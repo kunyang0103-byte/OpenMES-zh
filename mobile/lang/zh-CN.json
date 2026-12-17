@@ -8663,5 +8663,15 @@
     "Retry the photo upload with an active station session.": "请在有效工位会话中重试照片上传。",
     "Mobile photo upload link created.": "移动端照片上传二维码已生成。",
     "Process inspection updated.": "过程检验已更新。",
-    "The unit or operation focus has changed.": "当前整机或工序焦点已变更，请刷新后重试。"
+    "The unit or operation focus has changed.": "当前整机或工序焦点已变更，请刷新后重试。",
+    ":code taken off the load.": ":code 已从装车记录移除。",
+    "Pallet :code contains :count scrapped unit(s).": "托盘 :code 包含 :count 台已报废整机，禁止装车发运。",
+    "Carton :code contains :count scrapped unit(s).": "箱 :code 包含 :count 台已报废整机，禁止装车发运。",
+    "Pallet :code contains shipped units.": "托盘 :code 包含已发运整机，禁止重复装车。",
+    "The correction was already rejected.": "该更正申请已被驳回。",
+    "Provide a single list of staffing rows.": "请将所有人员配置明细合并为一个列表提交。",
+    "This idempotency key was used for different input.": "该幂等标识已用于其他提交内容，请刷新后重试。",
+    "The confirmed packing-list snapshot failed its integrity check.": "已确认的装箱单快照未通过完整性校验。",
+    "The packing-list PDF failed its integrity check.": "装箱单 PDF 未通过完整性校验。",
+    "The confirmed shipment does not include the unit’s container.": "已确认的发运单不包含该整机所在的容器。"
 }

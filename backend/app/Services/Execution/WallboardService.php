@@ -323,7 +323,7 @@ class WallboardService
             $listKey => 'required|array|list|max:1000',
         ])->errors()->toArray());
         if (array_key_exists('rows', $header) && array_key_exists('lines', $header)) {
-            $errors['rows'][] = 'Provide a single list of staffing rows.';
+            $errors['rows'][] = '请只提供一份出勤记录列表，不能同时提交“行”和“产线列表”。';
         }
         $lines = $this->lines($tenantId)->get(['id', 'code', 'name']);
         $shifts = Shift::forActiveTenantLines($tenantId);
@@ -361,7 +361,7 @@ class WallboardService
                 'between' => ':attribute须在 :min 至 :max 之间。',
             ], [
                 'business_date' => '生产日期', 'line_code' => '产线编码', 'shift_code' => '班次编码', 'shift_name' => '班次',
-                'planned_headcount' => '计划人数', 'actual_headcount' => '实到人数', 'crew_multiplier' => '班组系数',
+                'planned_headcount' => '应到人数', 'actual_headcount' => '实到人数', 'crew_multiplier' => '工时系数',
                 'target_output' => '目标产量', 'notes' => '备注',
             ])->errors()->toArray());
             $lineCode = $data['line_code'] ?? null;

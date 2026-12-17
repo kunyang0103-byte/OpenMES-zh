@@ -7,6 +7,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { hasErpBom } from './routeGraphHelper.js';
 
 const importTabs = [
     { value: 'inspection', label: '巡检标准表 (.xlsx)' },
@@ -20,23 +21,36 @@ const endpoints = {
     staffing: `${MES_API}/engineering/import/staffing-excel`,
 };
 
+const limitText = (value, max) => Array.from(String(value ?? '').trim()).slice(0, max).join('');
 const cleanName = (value) => String(value ?? '').replace(/[\s（）()·_-]/g, '').toLowerCase();
 
 function matchStep(steps, name) {
     const target = cleanName(name);
     if (!target) return null;
     return steps.find((step) => cleanName(step.name) === target)
-        ?? steps.find((step) => cleanName(step.name).includes(target) || target.includes(cleanName(step.name)))
+        ?? steps.find((step) => cleanName(step.name) && (cleanName(step.name).includes(target) || target.includes(cleanName(step.name))))
         ?? null;
 }
 
 function bomKey(row) {
-    return JSON.stringify([String(row.id), row.step_id ?? null, row.supply_mode ?? 'factory_bind']);
+    return JSON.stringify([String(row.id), row.step_id ?? null]);
 }
 
 function formatQty(value) {
     const number = Number(value);
     return Number.isFinite(number) ? String(Number(number.toFixed(3))) : '0';
+}
+
+function mergeConsumable(list, entry) {
+    const index = list.findIndex((row) => entry.code && row.code
+        ? row.code.trim().toUpperCase() === entry.code.trim().toUpperCase()
+        : row.name?.trim() === entry.name?.trim());
+    if (index !== -1) {
+        list[index] = { ...list[index], ...entry };
+        return index;
+    }
+    if (list.length >= 40) return -1;
+    return list.push(entry) - 1;
 }
 
 function mergePicking(design, sheet, materials) {
@@ -51,19 +65,23 @@ function mergePicking(design, sheet, materials) {
     const updated = new Set();
     const stepConsumables = new Map();
     let unmatched = 0;
-    let consumables = 0;
+    const written = new Set();
     for (const item of sheet.items ?? []) {
         const step = matchStep(design.steps, item.step_name);
         if (item.supply_mode === 'factory_consumable') {
             if (!step) { unmatched++; continue; }
-            const list = stepConsumables.get(step.id) ?? [...(step.consumables ?? [])];
-            list.push({
-                ...(item.material_code ? { code: item.material_code } : {}),
-                name: item.material_name || item.material_code,
-                ...(item.qty_note ? { qty_note: item.qty_note } : {}),
-            });
-            stepConsumables.set(step.id, list);
-            consumables++;
+            const list = stepConsumables.get(step.id) ?? [];
+            const code = limitText(item.material_code, 80);
+            const name = limitText(item.material_name, 120) || code;
+            if (!name) { unmatched++; continue; }
+            const entry = { ...(code && { code }), name, ...(item.qty_note && { qty_note: limitText(item.qty_note, 80) }) };
+            if (!stepConsumables.has(step.id)) {
+                for (const existing of step.consumables ?? []) mergeConsumable(list, existing);
+                stepConsumables.set(step.id, list);
+            }
+            const index = mergeConsumable(list, entry);
+            if (index === -1) { unmatched++; continue; }
+            written.add(`${step.id}:${index}`);
             continue;
         }
         const material = materialByCode.get(String(item.material_code ?? '').trim().toUpperCase());
@@ -74,7 +92,8 @@ function mergePicking(design, sheet, materials) {
             supply_mode: general && item.supply_mode !== 'supplier_provided'
                 ? 'factory_consumable' : item.supply_mode ?? 'factory_bind',
             qty: formatQty(item.qty ?? 0),
-            ...(item.supply_mode === 'supplier_provided' ? { supplier_qty: formatQty(item.supplier_qty ?? 0) } : {}),
+            ...(item.supplier_qty != null && (item.supplier_qty > 0 || item.supply_mode === 'supplier_provided')
+                ? { supplier_qty: formatQty(item.supplier_qty) } : {}),
         };
         const key = bomKey(entry);
         if (originalKeys.has(key)) updated.add(key);
@@ -83,7 +102,7 @@ function mergePicking(design, sheet, materials) {
     const steps = design.steps.map((step) => stepConsumables.has(step.id)
         ? { ...step, consumables: stepConsumables.get(step.id) }
         : step);
-    return { steps, bom: [...rows.values()], added: rows.size - originalKeys.size, updated: updated.size, unmatched, consumables };
+    return { steps, bom: [...rows.values()], added: rows.size - originalKeys.size, updated: updated.size, unmatched, consumables: written.size };
 }
 
 export default function ExcelImportModal({ open, design, data, onClose, onApply }) {
@@ -97,7 +116,8 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
     const [chosenSheet, setChosenSheet] = useState(0);
 
     const [confirmed, setConfirmed] = useState(false);
-    const needsConfirmation = tab === 'picking' && design?.source === 'erp';
+    const erpBlocked = tab === 'picking' && hasErpBom(data);
+    const needsConfirmation = !erpBlocked && tab === 'picking' && design?.source === 'erp';
     const emptyTemplate = (data?.template_bom?.length ?? 0) === 0;
     const [syncTemplateBom, setSyncTemplateBom] = useState(emptyTemplate);
 
@@ -128,9 +148,11 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
     }
 
     function applyToDraft() {
-        if (!preview?.sheets?.length || (needsConfirmation && !confirmed)) return;
+        if (erpBlocked || !preview?.sheets?.length || (needsConfirmation && !confirmed)) return;
         const sheet = preview.sheets[chosenSheet] ?? preview.sheets[0];
         if (!sheet) return;
+        setError('');
+        setNotice('');
         const inspectionVersion = (data?.actions ?? []).find((action) => action.kind === 'inspection_sheet');
 
         if (tab === 'inspection') {
@@ -182,25 +204,33 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
         }
 
         if (tab === 'staffing') {
+            const posts = (sheet.posts ?? []).filter((row) => cleanName(row.post_name));
             let updatedPosts = 0;
-            onApply((current) => {
-                const nextSteps = current.steps.map((step) => {
-                    const post = (sheet.posts ?? []).find((row) => cleanName(row.post_name) === cleanName(step.name)
-                        || cleanName(step.name).includes(cleanName(row.post_name))
-                        || cleanName(row.post_name).includes(cleanName(step.name)));
-                    if (!post) return step;
-                    updatedPosts++;
-                    return {
-                        ...step,
-                        ...(post.min_operators > 1 ? { min_operators: post.min_operators } : {}),
-                        ...(post.role_headcount ? { role_headcount: post.role_headcount } : {}),
-                        ...(post.required_certifications?.length ? { required_certifications: post.required_certifications } : {}),
-                        ...(post.ppe?.length ? { ppe: [...new Set([...(step.ppe ?? []), ...post.ppe])] } : {}),
-                        ...(post.safety_notes ? { safety_notes: [step.safety_notes, post.safety_notes].filter(Boolean).join('\n') } : {}),
-                    };
-                });
-                return { ...current, steps: nextSteps };
+            const steps = design.steps.map((step) => {
+                const name = cleanName(step.name);
+                if (!name) return step;
+                const post = posts.find((row) => cleanName(row.post_name) === name)
+                    ?? posts.find((row) => name.includes(cleanName(row.post_name)) || cleanName(row.post_name).includes(name));
+                if (!post) return step;
+                updatedPosts++;
+                const certifications = [...new Set([...(step.required_certifications ?? []), ...(post.required_certifications ?? [])])];
+                const ppe = [...new Set([...(step.ppe ?? []), ...(post.ppe ?? [])])];
+                const notes = [...new Set([step.safety_notes, post.safety_notes].filter(Boolean))].join('\n');
+                return {
+                    ...step,
+                    ...(post.min_operators > 1 ? { min_operators: post.min_operators } : {}),
+                    ...(post.role_headcount ? { role_headcount: post.role_headcount } : {}),
+                    ...(certifications.length && { required_certifications: certifications }),
+                    ...(ppe.length && { ppe }),
+                    ...(notes && { safety_notes: notes }),
+                };
             });
+            if (steps.some((step) => Array.from(step.safety_notes ?? '').length > 2000
+                || step.required_certifications?.length > 10 || step.ppe?.length > 20)) {
+                setError('合并后单道工序的安全注意事项不得超过 2000 字，资质证书最多 10 项，防护用品最多 20 项。请调整后重新导入。');
+                return;
+            }
+            if (updatedPosts) onApply((current) => ({ ...current, steps }));
             setNotice(`已匹配并更新 ${updatedPosts} 道工序的定员、持证与 PPE 安全配置（请保存草稿生效）。`);
         }
     }
@@ -209,7 +239,7 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
     const activeSheet = sheets[chosenSheet] ?? sheets[0];
 
     return (
-        <AnimatedModal open={open} size="lg" title="Excel 工艺与标准表导入" onClose={() => { if (!busy) onClose(); }}>
+        <AnimatedModal open={open} size="lg" title="Excel 工艺与标准表导入" busy={busy} onClose={onClose}>
             {open && <div className="rd-fields">
                 <AnimatedTabs id="excel-import" label="Excel 类型" tabs={importTabs} value={tab} onChange={(next) => {
                     if (busy) return;
@@ -237,7 +267,8 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
                         <Button type="submit" disabled={!file || busy}><FileSpreadsheet size={16} />{busy ? '正在解析…' : '解析预览'}</Button>
                     </div>
                 </form>
-                {tab === 'picking' && <label className="rd-check">
+                {erpBlocked && <InlineAlert tone="warning">此产品版本已关联 ERP BOM，不能切换为试制 BOM。请使用独立的试制产品版本。</InlineAlert>}
+                {tab === 'picking' && !erpBlocked && <label className="rd-check">
                     <input type="checkbox" checked={syncTemplateBom} onChange={(event) => setSyncTemplateBom(event.target.checked)} />
                     保存草稿时同步导入明细到模板 BOM
                 </label>}
@@ -271,7 +302,7 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
                             确认将本路线物料来源切换为试制 BOM</label>
                     </InlineAlert>}
                     <div className="mes-button-row">
-                        <Button onClick={applyToDraft} disabled={busy || !activeSheet || (needsConfirmation && !confirmed)}>应用到当前草稿</Button>
+                        <Button onClick={applyToDraft} disabled={busy || erpBlocked || !activeSheet || (needsConfirmation && !confirmed)}>应用到当前草稿</Button>
                     </div>
                 </div>}
             </div>}

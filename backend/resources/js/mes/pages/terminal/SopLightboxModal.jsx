@@ -67,7 +67,7 @@ function Viewer({ items, index, sessionId, release, onSelect, onClose, title = '
         onCancel={(event) => { event.preventDefault(); onClose(); }}>
         <div className="st-heading">
             <strong>第 {index + 1} / {items.length} 张</strong>
-            <button type="button" onClick={onClose}>关闭大图</button>
+            <button className="mes-button mes-button--secondary" type="button" onClick={onClose}>关闭大图</button>
         </div>
         <div className="st-lightbox-canvas" onWheel={(event) => zoom(event.deltaY < 0 ? 1.2 : 1 / 1.2)}
             onPointerDown={(event) => {
@@ -75,7 +75,7 @@ function Viewer({ items, index, sessionId, release, onSelect, onClose, title = '
                 event.currentTarget.setPointerCapture?.(event.pointerId);
                 pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
             }} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}>
-            {image.error ? <button type="button" onClick={image.retry}>原图加载失败，重试</button>
+            {image.error ? <button className="mes-button mes-button--secondary" type="button" onClick={image.retry}>原图加载失败，重试</button>
                 : image.src ? <img key={item.url} draggable={false} src={image.src} referrerPolicy="no-referrer"
                     onError={image.onError} alt={item.caption || '作业参考图'}
                     style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }} />
@@ -83,12 +83,12 @@ function Viewer({ items, index, sessionId, release, onSelect, onClose, title = '
         </div>
         <p>{item.caption || '作业参考图'}</p>
         <div className="mes-button-row">
-            <button type="button" disabled={!index} onClick={() => onSelect(index - 1)}>上一张</button>
-            <button type="button" disabled={view.scale <= 0.5} onClick={() => zoom(1 / 1.25)}>缩小</button>
-            <button type="button" onClick={() => setView(initialView)}>重置为 100%</button>
+            <button className="mes-button mes-button--secondary" type="button" disabled={!index} onClick={() => onSelect(index - 1)}>上一张</button>
+            <button className="mes-button mes-button--secondary" type="button" disabled={view.scale <= 0.5} onClick={() => zoom(1 / 1.25)}>缩小</button>
+            <button className="mes-button mes-button--secondary" type="button" onClick={() => setView(initialView)}>重置为 100%</button>
             <output>{Math.round(view.scale * 100)}%</output>
-            <button type="button" disabled={view.scale >= 6} onClick={() => zoom(1.25)}>放大</button>
-            <button type="button" disabled={index === items.length - 1} onClick={() => onSelect(index + 1)}>下一张</button>
+            <button className="mes-button mes-button--secondary" type="button" disabled={view.scale >= 6} onClick={() => zoom(1.25)}>放大</button>
+            <button className="mes-button mes-button--secondary" type="button" disabled={index === items.length - 1} onClick={() => onSelect(index + 1)}>下一张</button>
         </div>
     </dialog>;
 }

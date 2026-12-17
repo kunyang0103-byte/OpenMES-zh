@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ImagePlus, Trash2 } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
@@ -13,34 +14,50 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
     const [caption, setCaption] = useState('');
     const [error, setError] = useState('');
 
-    const loadMedia = useCallback(async () => {
+    const request = useRef(null);
+    const [deleting, setDeleting] = useState(null);
+    const loadMedia = useCallback(async (ids) => {
         if (!revisionId || !stepId) return;
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        const params = new URLSearchParams({ step_id: stepId });
+        // The draft can rename a step before it is saved. Resolve its linked
+        // images by ID as well, within the same revision and tenant.
+        for (const id of ids) params.append('media_ids[]', id);
         setLoading(true);
         setError('');
         try {
-            const { data } = await api(`${MES_API}/engineering/routes/${encodeURIComponent(revisionId)}/sop-media?step_id=${encodeURIComponent(stepId)}`);
+            const { data } = await api(`${MES_API}/engineering/routes/${encodeURIComponent(revisionId)}/sop-media?${params}`, {
+                signal: controller.signal,
+            });
+            if (controller.signal.aborted) return;
             setMedia(data ?? []);
             setLoaded(true);
         } catch (failure) {
-            setError(failure.message);
+            if (!controller.signal.aborted) setError(failure.message);
         } finally {
-            setLoading(false);
+            if (!controller.signal.aborted) setLoading(false);
         }
     }, [revisionId, stepId]);
 
     useEffect(() => {
         setMedia([]);
         setLoaded(false);
+        setLoading(false);
         setError('');
-        if (selectedIds.length > 0 && revisionId && stepId) {
-            loadMedia();
-        }
-    }, [revisionId, stepId, selectedIds.length, loadMedia]);
+        setDeleting(null);
+        return () => request.current?.abort();
+    }, [revisionId, stepId]);
+
+    useEffect(() => {
+        if (selectedIds.length && !loaded && !loading && !error && !busy) loadMedia(selectedIds);
+    }, [selectedIds, loaded, loading, error, busy, loadMedia]);
 
     async function handleUpload(event) {
         const file = event.target.files?.[0];
         event.target.value = '';
-        if (!file || busy || readOnly || !revisionId) return;
+        if (!file || busy || loading || readOnly || !revisionId) return;
         const body = new FormData();
         body.append('photo', file);
         body.append('step_id', stepId);
@@ -91,7 +108,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
             <div className="rd-row">
                 <strong>作业指导图片（SOP 媒体）</strong>
                 {!loaded && !loading && (
-                    <Button variant="ghost" onClick={loadMedia}>加载已传图片</Button>
+                    <Button variant="ghost" disabled={busy} onClick={() => loadMedia(selectedIds)}>加载已传图片</Button>
                 )}
             </div>
             {loading && <p className="mes-muted" role="status">正在加载图片…</p>}
@@ -110,13 +127,13 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                                 {!readOnly && (
                                     <div className="mes-button-row">
                                         {!linked
-                                            ? <Button variant="secondary" disabled={busy} onClick={() => onChangeIds([...selectedIds, id])}>关联本工序</Button>
+                                            ? <Button variant="secondary" disabled={busy || selectedIds.length >= 20} onClick={() => onChangeIds([...selectedIds, id])}>关联本工序</Button>
                                             : <>
                                                 <Button variant="secondary" disabled={busy} onClick={() => {
                                                     setError('');
                                                     onChangeIds(selectedIds.filter((entry) => entry !== id));
                                                 }}>取消关联</Button>
-                                                <Button variant="danger" disabled={busy || !row} onClick={() => removeMedia(row)}><Trash2 size={14} />删除文件</Button>
+                                                <Button variant="danger" disabled={busy || !row} onClick={() => setDeleting(row)}><Trash2 size={14} />删除文件</Button>
                                             </>}
                                     </div>
                                 )}
@@ -130,10 +147,15 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                     <Input label="图片说明（可选）" maxLength={200} value={caption} onChange={(event) => setCaption(event.target.value)} placeholder="如 正面接线实拍" />
                     <label className="mes-button mes-button--secondary w-fit cursor-pointer">
                         <ImagePlus size={16} />{busy ? '上传中…' : '上传作业图片'}
-                        <input type="file" accept="image/jpeg,image/png,image/webp" disabled={busy} className="sr-only" onChange={handleUpload} />
+                        <input type="file" accept="image/jpeg,image/png,image/webp" disabled={busy || loading || selectedIds.length >= 20} className="sr-only" onChange={handleUpload} />
                     </label>
                 </div>
             )}
+            <ConfirmDialog open={Boolean(deleting)} title="删除作业指导图片？" confirmLabel="确认删除文件" destructive busy={busy}
+                onCancel={() => setDeleting(null)} onConfirm={async () => {
+                    await removeMedia(deleting);
+                    setDeleting(null);
+                }}>将永久删除「{deleting?.caption || deleting?.original_name || '作业指导图片'}」并取消关联。</ConfirmDialog>
         </div>
     );
 }

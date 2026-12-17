@@ -1,6 +1,6 @@
 const entries = ['missing_items', 'missing_photos', 'invalid_evidence', 'ng_items', 'missing_signatures', 'stale_signatures', 'missing_ipqc_items', 'ng_ipqc_items'];
 
-function scaledDecimal(value, precision = 6) {
+export function scaledDecimal(value, precision = 6) {
     const parts = /^(-?)(\d{1,12})(?:\.(\d{1,6}))?$/.exec(String(value));
     if (!parts || (parts[3]?.length ?? 0) > precision) return null;
     return BigInt(parts[1] + parts[2] + (parts[3] ?? '').padEnd(6, '0'));

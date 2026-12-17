@@ -238,8 +238,21 @@ class FinishedGoodsService
         return $package;
     }
 
+    public function requireDispatchPackage(SerialUnit $unit): array
+    {
+        $package = $this->requireSealedPackage($unit);
+        $pallet = $unit->pallet ?? $unit->carton?->pallet;
+        Execution::require(! $pallet || $pallet->quality_status === Pallet::QUALITY_PASS, '托盘尚未通过质量放行，禁止发运。');
+        Execution::require($pallet?->status !== PalletStatus::Shipped && ! $unit->carton?->isShipped(), '容器已发运，禁止重复装车。');
+        Execution::require($unit->carton?->status !== UnitCarton::STATUS_CANCELLED, '包装箱已作废，禁止装车发运。');
+
+        return $package;
+    }
+
     public function assertStored(SerialUnit $unit): void
     {
+        Execution::require($unit->status !== SerialUnit::STATUS_SCRAPPED, '整机已报废，禁止发运。');
+        UnitShortageService::assertNoOpenShortages($unit);
         $card = Execution::card($unit);
         Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件通过通用预装流程并入主线。');
         Execution::eligible($unit, $card);

@@ -285,7 +285,7 @@ describe('电子流转卡', () => {
             data.passes = [{ id: 4, step_no: 20, cycle: 1, production_record: { pending_final_sn: 'OLD' } },
                 { id: 6, step_no: 20, cycle: 2, production_record: JSON.stringify({ pending_final_sn: pending }) }];
             return json(data);
-        });
+        }, ['execution.operate'], '自定义装配员');
         await click('中途绑最终 SN');
         expect((await find(dialog)).querySelector('[name="rescan"]')).toBeNull();
         await submit({ psn: 'PSN-A', code: 'SN-NEW' });
@@ -297,12 +297,57 @@ describe('电子流转卡', () => {
         expect((await find(dialog)).querySelector('[name="code"]')).toBeNull();
         await submit(cancel ? {} : { rescan: 'SN-NEW' });
         if (cancel) {
-            expect(posts[1][0]).toBe('/operator/execution/process-inspection/101');
+            expect(posts[1][0]).toBe(`${base}/orders/units/101/label-cancel`);
             expect(posts[1][1]).toMatchObject({ kind: 'cancel_bind_final_sn', step: 20, release: 92, cycle: 2 });
         } else {
             expect(posts[1][0]).toBe(path);
             expect(posts[1][1]).toMatchObject({ code: 'SN-NEW', rescan: 'SN-NEW', action_id: 'bind_sn' });
         }
+    });
+
+    it('拆除一个预装件后仍要求复扫在装原件与替换件', async () => {
+        let saved;
+        await mount('/mes/orders/18?unit=101&step=20', async (url, options) => {
+            if (options.method === 'POST') {
+                saved = JSON.parse(options.body);
+                return json({});
+            }
+            const { data } = await traveler(url).json();
+            data.reworks = [{ id: 12, status: 'awaiting_retest', target_step: 20, test_step: 30, claimed_by: 7 }];
+            data.steps[1].reinspection = true;
+            data.current.traveler = { stock_feeders: [{ key: 'module', quantity: 2, label: '模块' }] };
+            data.passes = [{ id: 6, step_no: 20, cycle: 2, production_record: { stock_feeders: { module: ['PA-U-OLD'] } } }];
+            return json(data);
+        });
+        await click('完工确认');
+        await submit({ 'stock-module': 'PA-U-OLD PA-U-NEW' });
+        expect(saved.stock_feeders).toEqual({ module: ['PA-U-OLD', 'PA-U-NEW'] });
+    });
+
+    it('失效签名需要重签，检验值或备注改动后先保存再允许签认', async () => {
+        const mutual = { ...sheet, parameters: { ...sheet.parameters, sign_policy: 'mutual',
+            items: [{ id: 'visual', type: 'boolean', label: '外观', required: true }] } };
+        const stale = { role_type: 'mutual', action_id: sheet.id };
+        const inspection = { step: 20, cycle: 2, sheets: [mutual], items: [],
+            signatures: [{ ...stale, signer_name: '旧签名人' }], gate: { stale_signatures: [stale] } };
+        let saved;
+        await mount('/mes/orders/18?unit=101&step=20', (url, options) => {
+            if (url.pathname.endsWith('/inspection/record')) {
+                saved = JSON.parse(options.body);
+                return json(inspection);
+            }
+            return traveler(url, inspection);
+        });
+        const sign = await find(() => button('互检签名（需重签）'));
+        expect(sign.disabled).toBe(false);
+        expect(container.textContent).not.toContain('旧签名人');
+        await click('是 / 合格');
+        await type([...container.querySelectorAll('label')].find((row) => row.textContent === '外观备注').control, '无划痕');
+        expect(sign.disabled).toBe(true);
+        expect(container.textContent).toContain('请先保存检验修改后再签认');
+        await click('保存过程检验');
+        await submit();
+        expect(saved.items).toEqual([{ item_id: 'visual', value: 'true', note: '无划痕' }]);
     });
 
     it('已封箱可选择在用托盘上托、作废其他空箱并填写移出原因', async () => {
@@ -313,10 +358,11 @@ describe('电子流转卡', () => {
                 posts.push([url.pathname, JSON.parse(options.body)]);
                 return json({});
             }
-            if (url.pathname === path) return json({ pallets: [{ id: 5, pallet_no: 'P-5', qty: 1 }],
+            if (url.pathname === path) return json({ station_choices: [8], pallets: [{ id: 5, pallet_no: 'P-5', qty: 1 }],
                 cartons: [{ id: 6, carton_no: 'C-6', qty: '0' }, { id: 8, carton_no: 'C-8', qty: '1' }] });
             const { data } = await traveler(url).json();
             data.route.steps[3].traveler = { pack_to_stock: true };
+            Object.assign(data.steps[3], { station_id: null, station_choices: [] });
             data.packing = { state: 'sealed', carton_id: 4, carton: 'C-4' };
             data.fqc = { passed: true };
             return json(data);
@@ -355,10 +401,13 @@ describe('电子流转卡', () => {
             const { data } = await traveler(url, inspection).json();
             Object.assign(data.steps[1], { state, reinspection: true,
                 actions: [{ id: 'setting', kind: 'record_field', name: '工位设定' }] });
+            data.current.traveler = { stock_feeders: [{ key: 'module', label: '模块', quantity: 2 }] };
             data.reworks = [{ id: 9, status: 'claimed', target_step: 20, test_step: 30 }];
             return json(data);
         }, ['execution.operate', 'execution.quality', 'execution.supervise']);
         await find(() => container.textContent.includes('已签收返工'));
+        expect(container.textContent).toContain('在工位终端扫码换件');
+        expect(button('完工确认')).toBeUndefined();
         expect(container.textContent).toContain('实际宽度');
         expect(container.querySelector('input[aria-label="实际宽度"]')).toBeNull();
         expect(container.querySelector('input[aria-label="实际宽度 IPQC 复核"]')).toBeNull();
@@ -479,8 +528,8 @@ describe('电子流转卡', () => {
     });
 
     it.each([
-        [false, false, ['session', 'password', 'pin']],
-        [false, true, ['password', 'pin']],
+        [false, false, ['session', 'badge', 'password', 'pin']],
+        [false, true, ['password', 'pin', 'badge']],
         [true, false, ['session', 'badge', 'password', 'pin']],
         [true, true, ['password', 'pin', 'badge']],
     ])('offers the correct Quality mutual signing methods with badge=%s and reauthentication=%s', async (badged, reauth, methods) => {
@@ -499,19 +548,17 @@ describe('电子流转卡', () => {
         const method = form.elements.namedItem('quality_method');
         expect([...method.options].map((option) => option.value)).toEqual(methods);
         expect(method.value).toBe(methods[0]);
-        if (!badged || !reauth) expect(form.elements.namedItem('badge_code')).toBeNull();
+        if (!reauth) expect(form.elements.namedItem('badge_code')).toBeNull();
         if (!reauth) expect(form.elements.namedItem('quality_credential')).toBeNull();
-        if (badged) {
-            await select(method, 'badge');
-            expect(form.elements.namedItem('badge_code').required).toBe(true);
-            expect(form.elements.namedItem('quality_credential')).toBeNull();
-            await select(method, 'pin');
-            expect(form.elements.namedItem('badge_code').required).toBe(false);
-            expect(form.elements.namedItem('quality_credential').required).toBe(true);
-            await select(method, methods[0]);
-            if (reauth) expect(form.elements.namedItem('badge_code').required).toBe(false);
-        }
-        const credentials = reauth ? { quality_credential: 'test-password' } : {};
+        await select(method, 'badge');
+        expect(form.elements.namedItem('badge_code').required).toBe(true);
+        expect(form.elements.namedItem('quality_credential')).toBeNull();
+        await select(method, 'pin');
+        expect(form.elements.namedItem('badge_code').required).toBe(false);
+        expect(form.elements.namedItem('quality_credential').required).toBe(true);
+        await select(method, methods[0]);
+        if (reauth) expect(form.elements.namedItem('badge_code').required).toBe(false);
+        const credentials = reauth ? { quality_credential: 'test-password', ...(!badged && { badge_code: 'OTHER-STAFF' }) } : {};
         await submit(credentials);
         expect(signed).toEqual({
             step: 20, cycle: 2, release: 92, station_id: '8', action_id: sheet.id,
@@ -570,6 +617,22 @@ describe('电子流转卡', () => {
         } finally {
             clearIntervalSpy.mockRestore();
             setIntervalSpy.mockRestore();
+        }
+    });
+
+    it('手机照片轮询临时失败后保留二维码并继续接收回执', async () => {
+        const interval = vi.spyOn(globalThis, 'setInterval');
+        try {
+            const { inspection, photo, read, poll } = await openPhotoPreview(interval);
+            read.mockRejectedValueOnce(new Error('网络中断'));
+            await act(async () => poll());
+            expect(dialog().querySelector('svg[aria-label="手机上传二维码"]')).toBeTruthy();
+            inspection.evidences.push({ ...photo, id: 2 });
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(2);
+            expect(dialog().textContent).toContain('照片已收到');
+        } finally {
+            interval.mockRestore();
         }
     });
 
@@ -706,7 +769,7 @@ describe('办公室工单与预装', () => {
             if (url.pathname === `${base}/planning/options`) return json({ lines: [order.line] });
             if (url.pathname === `${base}/orders`) {
                 listQueries.push(Object.fromEntries(url.searchParams));
-                return json(url.searchParams.has('search') ? [] : [order], { last_page: 1 });
+                return json(url.searchParams.has('search') ? [] : [{ ...order, held_qty: 1, route_version: 4 }], { last_page: 1 });
             }
             if (url.pathname === `${base}/trace/search`) return json({ unit: { ...units[0], order_id: order.id } });
             return traveler(url);
@@ -714,6 +777,7 @@ describe('办公室工单与预装', () => {
         const link = await find(() => container.querySelector('a[href="/mes/orders/18"]'));
         expect(link.textContent).toBe('打开电子流转卡');
         await find(() => container.textContent.includes('冻结 1 台') && container.textContent.includes('路线 V4'));
+        expect(fetch.mock.calls.some(([url]) => String(url).includes('/traveler'))).toBe(false);
         await click('卡片');
         await select(container.querySelectorAll('select')[0], '4');
         await select(container.querySelectorAll('select')[1], 'in_progress');
@@ -756,7 +820,7 @@ describe('办公室工单与预装', () => {
             });
             if (path === '/preassembly/batches/8') return json({ ...batch, parts, reservations });
             return json(created ? [batch] : [], { last_page: 1 });
-        });
+        }, ['view work orders', 'create work orders', 'execution.operate', 'execution.quality']);
 
         await click('新建通用预装批次');
         await find(() => dialog()?.querySelector('option[value="5"]'));
@@ -784,6 +848,41 @@ describe('办公室工单与预装', () => {
         await find(() => container.textContent.includes('剩余预留 1 件'));
     });
 
+    it('只读台账保留列表展开，跨页签保留查询并显示库位码和主工单号', async () => {
+        const batch = { id: 8, code: 'PA-B-DEMO', item: '配件', revision: 'A', location_code: 'CAB-B2', work_order_id: 27,
+            quantity: 1, received: 1, available: 1, status: 'released' };
+        const queries = [];
+        let pending;
+        const detail = { ...batch, parts: [{ id: 2, code: 'PA-U-DEMO', bound_at: '2026-12-11T12:00:00Z' }],
+            reservations: [{ id: 3, target_order_no: 'WO-DEMO', step_no: 5, remaining_qty: 1 }] };
+        let first = true;
+        await mount('/mes/preassembly', (url) => {
+            if (url.pathname.endsWith('/batches/8')) {
+                if (!first) return json(detail);
+                first = false;
+                return new Promise((resolve) => { pending = () => resolve(json(detail)); });
+            }
+            queries.push(Object.fromEntries(url.searchParams));
+            return json([batch], { last_page: 1 });
+        }, ['view work orders']);
+        await click('预装单件与标签');
+        expect(container.textContent).toContain('CAB-B2');
+        expect(container.textContent).toContain('正在读取本批次单件');
+        expect(container.textContent).not.toContain('正在读取预装台账');
+        await act(async () => pending());
+        expect(container.textContent).toContain('PA-U-DEMO');
+        expect(button('新建通用预装批次')).toBeUndefined();
+        expect(button('分配/预留给主工单')).toBeUndefined();
+        expect(button('解绑/拆除（审计留痕）')).toBeUndefined();
+        await type(container.querySelector('input[type=search]'), 'DEMO');
+        await click('预装单件 PA-U-*');
+        expect(queries.at(-1)).toMatchObject({ q: 'DEMO', tab: 'parts' });
+        await click('工单预留分配');
+        expect(queries.at(-1)).toMatchObject({ q: 'DEMO', tab: 'allocations' });
+        await find(() => container.textContent.includes('WO-DEMO'));
+        expect(button('归还预留至通用库存')).toBeUndefined();
+    });
+
     it.each([['归还预留至通用库存', false], ['调配至另一需求', true]])('submits %s from the selected reservation and reloads the ledger', async (label, allocate) => {
         const batch = { id: 8, code: 'PA-B-DEMO', item: 'PA-KIT', revision: 'A', revision_id: 41, workstation_id: 8,
             location: 5, work_order_id: 27, quantity: 1, received: 1, available: 0, status: 'released' };
@@ -804,7 +903,7 @@ describe('办公室工单与预装', () => {
                     key: 'new-demand', product_revision_id: 41, station: 8 }] });
                 default: throw new Error(`Unexpected request ${url}`);
             }
-        });
+        }, ['view work orders', 'create work orders', 'execution.operate', 'execution.quality']);
 
         await click('工单预留分配');
         await click(label);

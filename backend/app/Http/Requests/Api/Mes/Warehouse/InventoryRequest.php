@@ -20,6 +20,7 @@ class InventoryRequest extends WarehouseRequest
             'storeBin', 'updateBin', 'triggerSync' => $manager,
             'reconcile', 'reconciliation', 'syncRun' => $manager || Execution::can($actor, Permissions::RECEIVE),
             default => $manager || Execution::can($actor, Permissions::RECEIVE)
+                || Execution::can($actor, 'tab:warehouse') || Execution::can($actor, 'warehouse.inventory')
                 || Execution::can($actor, Permissions::DISPOSITION) || Execution::can($actor, Execution::SHIP),
         };
     }

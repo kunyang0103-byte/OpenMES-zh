@@ -16,6 +16,18 @@ class WorkstationRequest extends EngineeringRequest
         }
     }
 
+    public function attributes(): array
+    {
+        return [
+            'line_id' => '所属产线', 'code' => '工位编码', 'name' => '工位名称', 'is_active' => '启用状态',
+            'workstation_type_id' => '工位类型', 'execution_capability_ids' => '工位能力',
+            'execution_capability_ids.*' => '工位能力编号', 'execution_capacity' => '工位并发产能',
+            'craft_bindings' => '人员技能绑定', 'craft_bindings.*' => '人员技能绑定',
+            'craft_bindings.*.qualification_id' => '上岗资格',
+            'craft_bindings.*.craft_ids' => '作业技能', 'craft_bindings.*.craft_ids.*' => '作业技能编号',
+        ];
+    }
+
     public function rules(): array
     {
         $actor = $this->user();

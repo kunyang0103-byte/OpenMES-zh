@@ -415,7 +415,14 @@ class StockDocumentService
 
                     if ($lot->status !== MaterialLot::STATUS_RELEASED) {
                         throw ValidationException::withMessages([
-                            'lines' => sprintf('批次 %s 状态为「%s」，仅已放行批次可过账发料。', $lot->lot_number ?? $lot->id, $lot->status),
+                            'lines' => sprintf('批次 %s 状态为「%s」，仅已放行批次可过账发料。', $lot->lot_number ?? $lot->id, match ($lot->status) {
+                                MaterialLot::STATUS_RECEIVED => '已收货',
+                                MaterialLot::STATUS_QUARANTINE => '隔离中',
+                                MaterialLot::STATUS_CONSUMED => '已耗尽',
+                                MaterialLot::STATUS_EXPIRED => '已过期',
+                                MaterialLot::STATUS_REJECTED => '已拒收',
+                                default => '未放行',
+                            }),
                         ]);
                     }
 

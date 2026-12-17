@@ -67,7 +67,7 @@ class StationMaterialSignController extends Controller
         $station = $terminal->workstation;
         $voucherId = isset($data['voucher_id']) ? (int) $data['voucher_id'] : null;
         $identity = [
-            'worker_session' => (string) $terminal->session_id,
+            'worker_session' => hash('sha256', (string) $terminal->session_id),
             'operation_id' => strtolower($data['operation']),
         ];
         $canonical = [

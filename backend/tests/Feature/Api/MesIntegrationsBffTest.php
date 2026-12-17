@@ -44,7 +44,6 @@ class MesIntegrationsBffTest extends TestCase
         parent::setUp();
         WebhookUrlGuard::resolveUsing(fn () => ['93.184.216.34']);
         Http::preventStrayRequests();
-        Queue::fake();
         $this->seed(RolesAndPermissionsSeeder::class);
     }
 
@@ -54,8 +53,30 @@ class MesIntegrationsBffTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_synchronous_test_delivery_reports_target_errors_and_preserves_each_attempt(): void
+    {
+        config(['queue.default' => 'sync']);
+        Http::fakeSequence()->push('不支持此方法', 405)->pushFailedConnection()->push('', 204);
+        $this->actingAs(User::factory()->admin()->create());
+        $id = $this->postJson(self::HOOKS, self::HOOK)->assertCreated()->json('data.webhook.id');
+        $url = self::HOOKS."/$id/test";
+
+        $failed = $this->postJson($url)->assertCreated()->assertJsonPath('data.delivery.status', 'failed')
+            ->assertJsonPath('data.delivery.attempts', 1)->assertJsonPath('data.delivery.response_code', 405)
+            ->assertJsonPath('data.delivery.last_error', 'HTTP 405')
+            ->assertJsonPath('message', '测试推送已发送，目标返回错误：HTTP 405')->json('data.delivery.id');
+        $this->assertDatabaseHas('webhook_deliveries', ['id' => $failed, 'status' => 'failed', 'response_code' => 405]);
+        $this->postJson($url)->assertCreated()->assertJsonPath('data.delivery.status', 'failed')
+            ->assertJsonPath('data.delivery.last_error', '推送失败，请检查目标地址、网络连接和队列。')
+            ->assertDontSee('receiver.example.com');
+        $this->postJson($url)->assertCreated()->assertJsonPath('data.delivery.status', 'success')
+            ->assertJsonPath('data.delivery.last_error', null);
+        $this->assertDatabaseCount('webhook_deliveries', 3);
+    }
+
     public function test_webhook_lifecycle_queues_test_and_only_discloses_generated_secret_on_creation(): void
     {
+        Queue::fake();
         $this->actingAs(User::factory()->admin()->create());
         $created = $this->postJson(self::HOOKS, [
             ...self::HOOK, 'headers' => ['X-Site' => 'east'], 'legacy_signature' => true,
@@ -135,6 +156,7 @@ class MesIntegrationsBffTest extends TestCase
 
     public function test_single_plant_allowlist_is_audited_and_rechecked_before_queueing(): void
     {
+        Queue::fake();
         $admin = User::factory()->admin()->create();
         $this->actingAs($admin)->getJson(self::HOOKS)->assertOk()->assertJsonPath('data.can_edit_allowlist', true);
         $path = self::HOOKS.'/allowlist';
@@ -220,6 +242,7 @@ class MesIntegrationsBffTest extends TestCase
 
     public function test_tenants_and_standalone_admin_are_isolated_even_for_matching_names_and_config_ids(): void
     {
+        Queue::fake();
         [$first, $second] = Tenant::factory()->count(2)->create();
         $tenantAdmin = User::factory()->admin()->create(['tenant_id' => $first->id]);
         $standalone = User::factory()->admin()->create();

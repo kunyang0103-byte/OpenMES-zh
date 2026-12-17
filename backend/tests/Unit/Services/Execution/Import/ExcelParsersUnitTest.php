@@ -305,7 +305,7 @@ class ExcelParsersUnitTest extends TestCase
         $out = $parser->parseSheets($this->sheetInput($cleanRows));
         $sheet = $out['sheets'][0];
         $this->assertSame(1, $sheet['unquantified_material_count']);
-        // Items: MAT-A (online factory_bind), MAT-SUP (offline factory_bind), MAT-SUP2 (offline supplier_provided), plus deduped CON-1 (qty 0.5 overrides '按需')
+        // Factory quantities leave the supply mode unset. CON-1 is counted once (0.5 overrides '按需').
         $this->assertSame(4, $sheet['item_count']);
         $this->assertCount(1, $sheet['consumables']);
         $this->assertCount(1, $sheet['consumables'][0]['items']);
@@ -313,7 +313,7 @@ class ExcelParsersUnitTest extends TestCase
 
         $byCode = collect($sheet['items'])->keyBy('material_code');
         $this->assertSame('online', $byCode['MAT-A']['stage']);
-        $this->assertSame('factory_bind', $byCode['MAT-A']['supply_mode']);
+        $this->assertNull($byCode['MAT-A']['supply_mode']);
         $this->assertSame('offline', $byCode['MAT-SUP']['stage']);
         $this->assertSame('offline', $byCode['MAT-SUP2']['stage']);
         $this->assertSame('supplier_provided', $byCode['MAT-SUP2']['supply_mode']);

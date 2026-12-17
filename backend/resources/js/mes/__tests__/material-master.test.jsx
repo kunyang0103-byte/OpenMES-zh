@@ -119,9 +119,9 @@ describe('物料主数据页面', () => {
         expect(button('物料目录').getAttribute('aria-selected')).toBe('true');
         expect([...catalog().querySelectorAll('th')].map((cell) => cell.textContent))
             .toEqual(['', '物料编码与名称', '物料分类', '计量单位', '追溯方式', '状态', '操作']);
-        expect(catalog().textContent).toContain('一般件 · 批次');
-        expect(catalog().querySelector('.mes-badge--teal').textContent).toBe('核心件 · 序列号 (SN)');
-        expect(catalog().textContent).toContain('一般件 · 无需追溯');
+        expect(catalog().textContent).toContain('批次追溯');
+        expect(catalog().querySelector('.mes-badge--teal').textContent).toBe('序列号 (SN)');
+        expect(catalog().textContent).toContain('无需追溯');
         expect(catalog().textContent).toContain('未分类');
         expect(catalog().textContent).toContain('原料');
         expect(catalog().textContent).toContain('kg');
@@ -145,7 +145,12 @@ describe('物料主数据页面', () => {
         expect(catalogQueries().at(-1).params.page).toBe('2');
         expect(catalog().querySelector('input:checked')).toBeNull();
         await check('选择物料 PLATE');
+        const beforeSearch = catalogQueries().length;
+        await filter('q', '薄');
         await filter('q', '  薄板  ');
+        expect(catalogQueries()).toHaveLength(beforeSearch);
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+        expect(catalogQueries()).toHaveLength(beforeSearch + 1);
         expect(catalogQueries().at(-1).params).toEqual({ page: '1', q: '薄板' });
         expect(button('批量设为 SN 件')).toBeUndefined();
         await filter('tracking_type', 'batch');
@@ -171,9 +176,9 @@ describe('物料主数据页面', () => {
         };
         await renderPage();
         await click('设为 SN 件');
-        expect(catalog().querySelector('tbody tr').textContent).toContain('核心件 · 序列号 (SN)');
+        expect(catalog().querySelector('tbody tr').textContent).toContain('序列号 (SN)');
         await click('改为批次');
-        expect(catalog().querySelector('tbody tr').textContent).toContain('一般件 · 批次');
+        expect(catalog().querySelector('tbody tr').textContent).toContain('批次追溯');
         expect(writes).toEqual(['serial', 'batch'].map((tracking_type) => ({
             method: 'PATCH', pathname: base + '/materials/7', body: { tracking_type },
         })));
@@ -225,6 +230,7 @@ describe('物料主数据页面', () => {
         expect(form.elements.unit_of_measure.value).toBe('pcs');
         expect(form.elements.is_active.value).toBe('1');
         reply = () => invalid('code', '该物料编码已存在。');
+        expect(form.getAttribute('aria-label')).toBe('新建物料');
         await submit(form, { code: 'PLATE', name: '螺母', material_type_id: '4', tracking_type: 'serial' });
         expect(dialog().textContent).toContain('该物料编码已存在。');
         expect(form.elements.name.value).toBe('螺母');
@@ -301,7 +307,7 @@ describe('物料主数据页面', () => {
     it('质量人员可查询三个页签，不能勾选、批量修改或执行单行操作', async () => {
         grants = ['execution.quality'];
         await renderPage();
-        expect(catalog().textContent).toContain('一般件 · 批次');
+        expect(catalog().textContent).toContain('批次追溯');
         for (const name of ['物料目录', '物料分类', '计量单位别名']) {
             await click(name);
             expect(container.querySelector('[role="search"]')).toBeTruthy();
@@ -320,7 +326,7 @@ describe('物料主数据', () => {
         const form = container.querySelector('form');
         expect(form.elements.material_type_id.value).toBe('4');
         expect(form.elements.default_scrap_percentage.value).toBe('2.50');
-        expect(form.textContent).toContain('按序列号');
+        expect(form.textContent).toContain('序列号 (SN)');
         reply = () => invalid('code', '该物料编码已存在。');
         await submit(form, { code: 'TAKEN', name: '钢板', is_active: '0', tracking_type: 'serial', material_type_id: '5' });
         expect(container.querySelector('[role="alert"]').textContent).toContain('该物料编码已存在。');

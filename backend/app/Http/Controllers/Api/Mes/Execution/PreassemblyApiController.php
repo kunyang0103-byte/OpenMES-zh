@@ -8,6 +8,7 @@ use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\ReceivingLocation;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory as Inventory;
 use Illuminate\Http\Request;
@@ -34,7 +35,25 @@ class PreassemblyApiController
             ->when($data['work_order'] ?? null, fn ($q, $id) => $q->where('work_order_id', $id))
             ->when($data['revision_id'] ?? null, fn ($q, $id) => $q->where('product_revision_id', $id))
             ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
-            ->when($data['q'] ?? null, fn ($q, $code) => $q->whereLike('code', "%$code%"));
+            ->when(filled($data['q'] ?? null), function ($query) use ($actor, $data, $request) {
+                $term = '%'.$data['q'].'%';
+                $query->where(function ($match) use ($actor, $term, $data, $request) {
+                    $match->whereLike('code', $term);
+                    if ($request->query('tab') === 'parts') {
+                        $match->orWhereIn('id', DB::table(Inventory::PARTS.' as p')
+                            ->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
+                            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+                            ->where('u.tenant_id', $actor->tenant_id)
+                            ->where(fn ($q) => $q->whereLike('p.code', $term)->orWhereLike('u.serial_no', $term)->orWhereLike('u.psn', $term))
+                            ->select('p.preassembly_batch_id'));
+                    } elseif ($request->query('tab') === 'allocations') {
+                        $match->orWhereIn('id', $this->visibleReservations($actor)
+                            ->where(fn ($q) => $q->whereLike('feeder_key', $term)->orWhereLike('target.order_no', $term)
+                                ->when(ctype_digit($data['q']) && strlen($data['q']) <= 16, fn ($q) => $q->orWhere('release_id', (int) $data['q'])))
+                            ->select('preassembly_batch_id'));
+                    }
+                });
+            });
 
         return ExecutionJson::page($query->latest('id')->paginate($request->perPage())->through($this->batchData(...)));
     }
@@ -44,14 +63,23 @@ class PreassemblyApiController
         $actor = $request->user();
         $this->guard($actor);
         $row = $this->inventory->batches($actor)->where('id', $batch)->firstOrFail();
+        $targets = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id', 'line_id');
         $parts = DB::table(Inventory::PARTS.' as p')->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->leftJoin(Inventory::BINDINGS.' as b', 'b.preassembly_part_id', '=', 'p.id')
+            ->leftJoin('execution_cards as installed', 'installed.id', '=', 'b.card_id')
+            ->leftJoinSub($targets, 'target', 'target.id', '=', 'installed.work_order_id')
             ->where('u.tenant_id', $actor->tenant_id)->where('p.preassembly_batch_id', $batch)->orderBy('p.id')
-            ->get(['p.id', 'p.code', 'p.recorded_at', 'b.bound_at', 'b.detached_at', 'u.id as unit_id', 'u.psn', 'u.serial_no'])
+            ->get(['p.id', 'p.code', 'p.recorded_at', 'b.bound_at', 'b.detached_at', 'u.id as unit_id', 'u.psn', 'u.serial_no',
+                'target.line_id as target_line_id'])
             ->map($this->partData(...));
+        $lines = $parts->whereNull('detached_at')->pluck('target_line_id')->filter()->unique();
+        $stations = $lines->isEmpty() || ! Execution::can($actor, Execution::OPERATE) ? [] : Workstation::active()
+            ->whereIn('line_id', $lines)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->orderBy('code')->get(['id', 'line_id', 'code', 'name']);
 
-        return ExecutionJson::success([...$this->batchData($row), 'parts' => $parts, 'reservations' => $this->reservations($batch, $actor)]);
+        return ExecutionJson::success([...$this->batchData($row), 'parts' => $parts, 'workstations' => $stations,
+            'reservations' => $this->reservations($batch, $actor)]);
     }
 
     public function catalog(ExecutionRequest $request)
@@ -136,7 +164,9 @@ class PreassemblyApiController
     private function batchData(object $row): array
     {
         $revision = DB::table('product_revisions as r')->join('product_types as p', 'p.id', '=', 'r.product_type_id')
-            ->where('r.id', $row->product_revision_id)->first(['p.code as item', 'r.revision_code as revision']);
+            ->leftJoin('receiving_locations as l', fn ($join) => $join->where('l.id', $row->location_id)
+                ->where('l.tenant_id', $row->tenant_key ?: null))
+            ->where('r.id', $row->product_revision_id)->first(['p.code as item', 'r.revision_code as revision', 'l.code as location_code']);
 
         return [...(array) $row, ...((array) $revision), 'revision_id' => $row->product_revision_id, 'location' => $row->location_id,
             'quantity' => $row->planned_qty, 'received' => $this->inventory->physical($row->id), 'available' => $this->inventory->available($row)];
@@ -147,11 +177,17 @@ class PreassemblyApiController
         return [...(array) $row, 'label_url' => route('mes-execution.preassembly-label', ['code' => $row->code], false)];
     }
 
+    private function visibleReservations(User $actor)
+    {
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id', 'order_no');
+
+        return $this->inventory->reservations()->join('execution_releases as r', 'r.id', '=', 'release_id')
+            ->joinSub($orders, 'target', 'target.id', '=', 'r.work_order_id');
+    }
+
     private function reservations(int $batch, User $actor)
     {
-        return $this->inventory->reservations($batch)
-            ->whereIn('release_id', DB::table('execution_releases')->whereIn('work_order_id',
-                WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id'))->select('id'))
-            ->orderBy('id')->get();
+        return $this->visibleReservations($actor)->where('preassembly_batch_id', $batch)
+            ->orderBy(Inventory::RESERVATIONS.'.id')->get([Inventory::RESERVATIONS.'.*', 'target.order_no as target_order_no']);
     }
 }

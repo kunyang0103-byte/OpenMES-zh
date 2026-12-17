@@ -12,6 +12,15 @@ class RouteRequest extends EngineeringRequest
 
     private const TOKEN = ['required', 'string', 'regex:/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i'];
 
+    public function attributes(): array
+    {
+        return [
+            'version' => '路线版本', 'token' => '草稿凭证', 'request_id' => '保存请求标识',
+            'design' => '路线设计', 'sync_template_bom' => '同步模板物料清单', 'fingerprint' => '质量指纹',
+            'options' => '产品选配项', 'options.*' => '选配值',
+        ];
+    }
+
     public function rules(): array
     {
         return match ($this->route()->getActionMethod()) {
@@ -42,10 +51,10 @@ class RouteRequest extends EngineeringRequest
             try {
                 $design = RouteDesignInput::route($this->input('design'), $this->user()->tenant_id);
                 foreach (array_diff(array_keys($this->input('design')), array_keys($design)) as $field) {
-                    $validator->errors()->add('design.'.$field, 'This field is not accepted.');
+                    $validator->errors()->add('design.'.$field, '不支持此字段。');
                 }
                 if (isset($design['line_id']) && ! Line::where('tenant_id', $this->user()->tenant_id)->whereKey($design['line_id'])->exists()) {
-                    $validator->errors()->add('design.line_id', 'Select a production line in this organization.');
+                    $validator->errors()->add('design.line_id', '请选择本组织内的产线。');
                 }
                 $this->checkRouteReferences($validator, $design['steps'] ?? [], 'design.steps', $design['bom'] ?? []);
             } catch (\Illuminate\Validation\ValidationException $exception) {

@@ -292,7 +292,7 @@ class PhaseOneExcelBlueprintsTest extends TestCase
 
         $root = self::API.'routes/'.$revision->id;
         $initial = $this->postJson($root.'/draft')->assertCreated()->json('data.token');
-        $applied = $this->postJson($root.'/apply-blueprint', ['blueprint' => $blueprint, 'line_id' => $line->id])
+        $applied = $this->postJson($root.'/apply-blueprint', ['blueprint' => $blueprint, 'line_id' => $line->id, 'edit_token' => $initial])
             ->assertOk()->assertJsonPath('data.inspection.valid', true)->json('data');
         $this->assertNotSame($initial, $applied['token']);
         $this->assertSame($line->id, $applied['design']['line_id']);

@@ -115,7 +115,9 @@ function Report({ data }) {
                 <Ranking title="故障原因前五" rows={cases.top_reasons} total={validCases} label={(row) => localizeReasonName(row.name)} />
             </div>
             <p className="mes-muted mt-4">坏件排行排除已取消案例。来料按全厂开检批次统计，共 {iqc.total} 批，
-                接收 {iqc.dispositions.accept} 批，让步接收 {iqc.dispositions.accept_with_deviation} 批，拒收 {iqc.dispositions.reject} 批。</p>
+                {Object.entries({ accept: '接收', accept_with_deviation: '让步接收', reject: '拒收', rework: '返工',
+                    scrap: '报废', quarantine: '隔离', return_to_supplier: '退回供应商', pending: '待处置' })
+                    .map(([key, label]) => `${label} ${iqc.dispositions[key] ?? 0} 批`).join('，')}。</p>
         </Card>
         <Card title="报废原因与分布">
             <div className="grid gap-6 lg:grid-cols-3">
@@ -158,7 +160,7 @@ function ReasonEditor({ draft, setDraft, busy, onSave }) {
     </form>;
 }
 
-function ReasonDictionary({ canManage, onSaved }) {
+function ReasonDictionary({ onSaved }) {
     const [filters, setFilters] = useState({ q: '', category: '', is_active: '' });
     const [page, setPage] = useState(1);
     const [revision, setRevision] = useState(0);
@@ -169,7 +171,7 @@ function ReasonDictionary({ canManage, onSaved }) {
     const params = new URLSearchParams({ page, per_page: 20 });
     Object.entries(filters).forEach(([key, value]) => { if (value) params.set(key, value); });
     const list = useQualityQuery(`${QUALITY_API}/scrap-reasons?${params}`, revision);
-    const editable = canManage && list.meta?.read_only === false;
+    const editable = list.meta?.can_manage_reasons === true && !list.meta.read_only;
     const rows = list.data ?? [];
 
     function filter(key, value) {
@@ -281,6 +283,6 @@ export default function QualityAnalyticsTab({ onChange }) {
         {report.loading && <p role="status">正在读取质量统计…</p>}
         {report.error && <InlineAlert tone="danger">{qualityError(report.error)}</InlineAlert>}
         {report.data && <Report data={report.data} />}
-        <ReasonDictionary canManage={report.data?.can_manage_reasons} onSaved={() => { refresh(); onChange?.(); }} />
+        <ReasonDictionary onSaved={() => { refresh(); onChange?.(); }} />
     </div>;
 }

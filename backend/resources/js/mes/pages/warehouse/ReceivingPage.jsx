@@ -45,6 +45,14 @@ const holdLabels = {
     no_arrival: '未到货',
     certificate_pending: '待补证书',
     standard_pending: '待发布收货标准',
+    approvals_pending: '让步接收待审批',
+    release_pending: '待质量放行',
+    quality_decision_pending: '待质量判定',
+    quarantine: '已隔离',
+    reject: '已拒收',
+    return_to_supplier: '退回供应商',
+    scrap: '已报废',
+    rework: '待返工',
 };
 const openingStates = { pending: '待确认', frozen: '冻结', cleared: '已放行' };
 const initialHeader = { supplier_code: '', delivery_no: '', delivery_date: '' };
@@ -97,7 +105,7 @@ function receiptStatusLabel(row) {
     if (row.status === 'put_away') return '已上架入库';
     if (row.status === 'pending_putaway') return '待上架';
     if (row.status === 'pending_iqc') return '待 IQC';
-    return holdLabels[row.intake_hold] ?? '待处理';
+    return holdLabels[row.receiving_state] ?? holdLabels[row.intake_hold] ?? '待处理';
 }
 
 function stageData(row) {
@@ -188,10 +196,10 @@ function RowFields({ row, onChange }) {
                 onChange={(event) => onChange({ ...row, received_qty: event.target.value })} />
         </div>
         {(row.supplier_lots ?? []).map((lot, index) => <div key={index} className="mes-button-row" style={formStrip}>
-            <Input label={`供应商批号 ${index + 1}`} maxLength={100} required value={lot.reference} onChange={(event) => {
+            <Input label={`供应商批号 ${index + 1}`} maxLength={100} required value={lot?.reference ?? ''} onChange={(event) => {
                 onChange({ ...row, supplier_lots: row.supplier_lots.map((item, i) => i === index ? { ...item, reference: event.target.value } : item) });
             }} />
-            <Input label={`批次数量 ${index + 1}`} type="number" min=".001" step=".001" required value={lot.quantity} onChange={(event) => {
+            <Input label={`批次数量 ${index + 1}`} type="number" min=".001" step=".001" required value={lot?.quantity ?? ''} onChange={(event) => {
                 onChange({ ...row, supplier_lots: row.supplier_lots.map((item, i) => i === index ? { ...item, quantity: event.target.value } : item) });
             }} />
             <Button type="button" variant="ghost" onClick={() => onChange({ ...row, supplier_lots: row.supplier_lots.filter((_, i) => i !== index) })}>移除批次</Button>
@@ -203,6 +211,7 @@ function RowFields({ row, onChange }) {
 
 const receiptActions = {
     review: '采购匹配核对',
+    close: '短关采购行',
     certificate: '登记证书',
     'refresh-standard': '刷新收货标准',
     standard: '发布收货标准',
@@ -213,7 +222,8 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
     const [note, setNote] = useState('');
     const [lineId, setLineId] = useState('');
     const [mode, setMode] = useState('ordinary');
-    const [applyNow, setApplyNow] = useState(true);
+    const canApply = receipt.intake_hold === 'standard_pending';
+    const [applyNow, setApplyNow] = useState(canApply);
     const [lot, setLot] = useState('');
     const [bin, setBin] = useState('');
     const [serialInput, setSerialInput] = useState({});
@@ -221,19 +231,17 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const row = receipt.row ?? {};
-    const refs = usePolledResource(({ signal }) => api(opening, { signal }), { intervalMs: 0, enabled: action === 'put-away' });
     const poLines = usePolledResource(({ signal }) => api(`${receiving}/purchase-lines?${new URLSearchParams({
         supplier_code: receipt.supplier_code, order_no: row.order_no, per_page: 100,
     })}`, { signal }), { intervalMs: 0, enabled: action === 'review' && Boolean(row.order_no) });
     const eligible = (poLines.data?.data ?? []).filter((item) => item.receivable && (!row.material_code || item.material?.code === row.material_code));
     const matchId = lineId || (eligible.length === 1 && !(poLines.data?.meta?.last_page > 1) ? eligible[0].id : '');
-    const materials = refs.data?.data?.materials ?? [];
-    const material = materials.find((item) => item.code === row.material_code);
-    const serialized = material ? material.tracking_type === 'serial' : serialFallback;
+    const tracking = receipt.material?.tracking_type;
+    const serialized = tracking ? tracking === 'serial' : serialFallback;
     const multiple = (row.supplier_lots?.length ?? 0) > 1;
     const batches = receipt.putaway_batches ?? [];
     const groups = batches.map((_, index) => splitSerials(serialInput[index] ?? ''));
-    const binsList = (refs.data?.data?.bins?.length ? refs.data.data.bins : initialBins) ?? [];
+    const binsList = useMemo(() => initialBins.filter((item) => !item.is_quarantine), [initialBins]);
     const lotMatches = lot.trim() === receipt.lot_code;
     const binMatches = binsList.some((item) => item.code === bin.trim());
 
@@ -257,6 +265,10 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
                 return;
             }
             body = { purchase_review_note: note.trim(), ...(matchId && { purchase_line_id: Number(matchId) }) };
+        } else if (action === 'close') {
+            if (!note.trim()) { setError('请填写短关原因。'); return; }
+            path = `${receiving}/purchase-lines/${receipt.purchase_line_id}/close`;
+            body = { close_reason: note.trim() };
         } else if (action === 'certificate') {
             body = { certificate_ref: note.trim() };
         } else if (action === 'standard') {
@@ -264,7 +276,7 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
             body = {
                 mode,
                 certificate_name: note.trim() || null,
-                ...(applyNow && { receipt_id: receipt.id }),
+                ...(canApply && applyNow && { receipt_id: receipt.id }),
             };
         } else if (action === 'put-away') {
             if (!lotMatches || !binMatches) {
@@ -285,12 +297,13 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
         }
         setBusy(true);
         try {
-            await api(path, { method: 'POST', body });
+            const result = await api(path, { method: 'POST', body });
             if (action === 'put-away') {
                 writeStoredBin(bin.trim());
             }
             onSaved(action === 'standard'
-                ? (applyNow ? '收货标准已发布并应用到当前收货行。' : '收货标准已发布，可刷新收货行应用新标准。')
+                ? (canApply && applyNow && result.data?.applied && result.data?.receipt?.intake_hold !== 'standard_pending'
+                    ? '收货标准已发布并应用到当前收货行。' : '收货标准已发布，当前收货行状态未变。')
                 : `${receiptActions[action]}已完成`);
         } catch (failure) {
             setError(errorText(failure));
@@ -310,6 +323,10 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
             </Select>}
             <Input label="采购核对说明" maxLength={500} required value={note} onChange={(event) => setNote(event.target.value)} />
         </>}
+        {action === 'close' && <>
+            <InlineAlert tone="warning">将关闭采购单 {row.order_no} 第 {row.purchase_line_no} 行的全部剩余数量，后续不能再收货。已登记的收货记录将保留。</InlineAlert>
+            <Input label="短关原因" required maxLength={500} value={note} onChange={(event) => setNote(event.target.value)} />
+        </>}
         {action === 'certificate' && <Input label={receipt.certificate_name ? `${receipt.certificate_name}编号或出处` : '证书编号或出处'} required
             maxLength={150} value={note} onChange={(event) => setNote(event.target.value)} />}
         {action === 'standard' && <>
@@ -317,7 +334,8 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
                 <option value="ordinary">普通免检</option><option value="iqc">IQC</option>
             </Select>
             <Input label="必查证书名称（选填）" value={note} maxLength={120} onChange={(event) => setNote(event.target.value)} />
-            <label><input type="checkbox" checked={applyNow} onChange={(event) => setApplyNow(event.target.checked)} /> 保存并立即应用到当前收货行</label>
+            {canApply ? <label><input type="checkbox" checked={applyNow} onChange={(event) => setApplyNow(event.target.checked)} /> 保存并立即应用到当前收货行</label>
+                : <p className="mes-muted">本次发布仅用于后续收货，当前收货行不变。</p>}
         </>}
         {action === 'refresh-standard' && <p>按当前发布的标准重新核对这行收货。</p>}
         {action === 'put-away' && <>
@@ -336,8 +354,8 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
                     {item.warehouse?.name ? `${item.name} · ${item.warehouse.name}` : item.name}
                 </option>)}
             </datalist>
-            {refs.error && <InlineAlert tone="danger" title="无法读取有效库位" actions={<Button variant="secondary" onClick={refs.refresh}>重试</Button>}>{errorText(refs.error)}</InlineAlert>}
-            {refs.data && !material && <label><input type="checkbox" checked={serialFallback} onChange={(event) => setSerialFallback(event.target.checked)} /> 此物料按零件序列号管理</label>}
+            {!binsList.length && <InlineAlert tone="warning">暂无有效的原料库位，请先在库存查询中维护库位。</InlineAlert>}
+            {!tracking && <label><input type="checkbox" checked={serialFallback} onChange={(event) => setSerialFallback(event.target.checked)} /> 此物料按零件序列号管理</label>}
             {serialized && batches.map((batch, index) => <label key={index} className="mes-field">
                 <span>{batch.reference ?? '放行批次'} · 扫描 {batch.quantity} 个零件序列号</span>
                 <textarea className="mes-input" rows={3} placeholder="每行一个序列号" required value={serialInput[index] ?? ''}
@@ -345,7 +363,7 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
             </label>)}
         </>}
         {error && <InlineAlert tone="danger" title="操作失败">{error}</InlineAlert>}
-        <Button type="submit" disabled={busy || (action === 'put-away' && !refs.data) || (action === 'review' && poLines.loading)}>
+        <Button type="submit" disabled={busy || (action === 'put-away' && !binsList.length) || (action === 'review' && poLines.loading)}>
             {busy ? '处理中…' : '确认'}
         </Button>
     </form>;
@@ -356,6 +374,7 @@ function receiptRowActions(row, can, onOpen) {
     const label = /^\/operator\/receiving\/[1-9]\d*\/label$/.test(row.label_url ?? '');
     const actions = [
         [review, 'review'],
+        [can('receiving.close') && row.purchase_line_id && !row.purchase_line_closed && !review, 'close'],
         [can('inspections.disposition') && row.intake_hold === 'certificate_pending', 'certificate'],
         [can('execution.quality') && row.intake_hold === 'standard_pending', 'refresh-standard'],
         [can('execution.quality') && row.purchase_line_id && !row.put_away_at, 'standard'],
@@ -394,7 +413,7 @@ function TodayReceiptsCard({ resource, onActionDone, onViewLedger }) {
         { key: 'status', label: '状态', render: (row) => <Badge tone={receiptStatusTone(row)} className="whitespace-nowrap">{receiptStatusLabel(row)}</Badge> },
         { key: 'location', label: '库位 / 入库单 / 条码', sortable: false, render: (row) => row.location ? <>
             <strong>{row.location.code}</strong>
-            <br /><span className="mes-muted mes-numeric">{row.stock_document_no ?? row.lot_code}</span>
+            <br /><span className="mes-muted mes-numeric">{row.document_no ?? row.stock_document_no ?? row.lot_code}</span>
         </> : <span className="mes-numeric" style={{ fontSize: '.8rem', wordBreak: 'break-all', display: 'inline-block', maxWidth: '12rem' }}>{row.lot_code ?? '—'}</span> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => receiptRowActions(row, can, setModal) },
     ];
@@ -449,7 +468,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         range: 'today', status: 'all', per_page: 15,
     })}`, { signal }), { intervalMs: 0, deps: [version] });
 
-    const availableBins = bins.length ? bins : (todayResource.data?.meta?.bins ?? []);
+    const availableBins = (bins.length ? bins : (todayResource.data?.meta?.bins ?? [])).filter((item) => !item.is_quarantine);
     const selectedChecklist = useMemo(() => checklistRows.filter((row) => row.checked), [checklistRows]);
     const selectedRows = useMemo(() => [...selectedChecklist, ...manualRows], [selectedChecklist, manualRows]);
     const locked = Boolean(manualRows.length || (sourceKind === 'delivery' && selectedChecklist.length > 0));
@@ -516,9 +535,10 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         }
     }
 
-    function nextLineNumber(existing = selectedRows) {
-        let number = existing.length + 1;
-        while (existing.some((row) => String(row.delivery_line_no) === String(number))) number++;
+    function nextLineNumber(reserved = new Set([...checklistRows, ...manualRows].map((row) => String(row.delivery_line_no).trim()))) {
+        let number = reserved.size + 1;
+        while (reserved.has(String(number))) number++;
+        reserved.add(String(number));
         return String(number);
     }
 
@@ -603,6 +623,10 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         if (!Array.isArray(scannedRows) || !scannedRows.length || scannedRows.some((row) => !row?.order_no || !row?.material_code)) {
             throw new Error('扫码明细缺少采购单号或物料编码。');
         }
+        if (scannedRows.some(({ supplier_lots: lots }) => lots != null &&
+            (!Array.isArray(lots) || lots.length > 100 || lots.some((lot) => !lot || typeof lot.reference !== 'string')))) {
+            throw new Error('请检查供应商批次格式，每行最多 100 个批次。');
+        }
         const scannedHeader = parsed.header ?? scannedRows[0].header ?? (Array.isArray(parsed) ? scannedRows[0] : parsed);
         if (scannedRows.some((row) => ['supplier_code', 'delivery_no', 'delivery_date'].some((field) => {
             const value = row.header?.[field] ?? row[field];
@@ -611,13 +635,20 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         }))) {
             throw new Error('扫码明细包含不同的送货单，请按单据分别录入。');
         }
+        const reserved = new Set([...checklistRows, ...manualRows].map((row) => String(row.delivery_line_no).trim()));
+        for (const row of scannedRows) {
+            if (row.delivery_line_no == null) continue;
+            const number = String(row.delivery_line_no).trim();
+            if (!number || reserved.has(number)) throw new Error('送货行号为空或重复，请核对后重新扫码。');
+            reserved.add(number);
+        }
         adoptHeader(scannedHeader);
         const added = scannedRows.map((item, idx) => ({
             ...emptyRow,
             ...item,
             key: `manual-${newOperationId()}-${idx}`,
             source: 'manual',
-            delivery_line_no: String(item.delivery_line_no ?? nextLineNumber([...selectedRows, ...scannedRows.slice(0, idx)])),
+            delivery_line_no: String(item.delivery_line_no ?? nextLineNumber(reserved)),
             received_qty: item.received_qty ?? item.expected_qty ?? '',
             supplier_lots: Array.isArray(item.supplier_lots) ? item.supplier_lots : [],
             checked: true,
@@ -766,7 +797,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         event.preventDefault();
         const staged = stageData(manualDraft);
         const targetKey = editingManualKey ?? `manual-${newOperationId()}`;
-        const conflict = selectedRows.some((row) => row.key !== targetKey && String(row.delivery_line_no) === staged.delivery_line_no);
+        const conflict = [...checklistRows, ...manualRows].some((row) => row.key !== targetKey && String(row.delivery_line_no) === staged.delivery_line_no);
         if (conflict) {
             notify('error', '当前送货单已有该送货行号，请修改送货行号。');
             return;
@@ -809,16 +840,8 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
     }
 
     async function submit() {
-        if (!selectedRows.length || stagingBusy || manualDraft) return;
+        if (submitHint) return;
         const supplierCode = header.supplier_code.trim();
-        if (!supplierCode) {
-            notify('error', '请先填写供应商编码，或通过采购单号查询自动带出。');
-            return;
-        }
-        if (selectedRows.some((row) => row.received_qty === '' || Number(row.received_qty) < 0)) {
-            notify('error', '请确认每条已勾选明细都已填写实收数量。');
-            return;
-        }
         const effectiveDeliveryNo = header.delivery_no.trim() || buildAutoDeliveryNo(selectedRows[0]?.order_no);
         const locationCode = defaultLocation.trim();
         setBusy(true);
@@ -866,6 +889,33 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         }
     }
 
+    function submissionBlocker() {
+        if (stagingBusy) return busy ? '正在提交收货。' : '请等待查单完成。';
+        if (manualDraft) return '请先保存或取消正在编辑的明细。';
+        if (!selectedRows.length) return '请先勾选待收明细。';
+        if (selectedRows.length > 100) return '每次最多提交 100 行收货明细。';
+        if (!header.supplier_code.trim()) return '请先填写供应商编码。';
+        for (const row of selectedRows) {
+            const prefix = `送货行 ${row.delivery_line_no}：`;
+            if (row.received_qty === '' || !Number.isFinite(Number(row.received_qty)) || Number(row.received_qty) < 0) {
+                return prefix + '请填写有效的实收数量。';
+            }
+            if (!row.supplier_lots?.length) continue;
+            if (row.supplier_lots.length > 100) return prefix + '每行最多 100 个供应商批次。';
+            const references = new Set();
+            let total = 0;
+            for (const lot of row.supplier_lots) {
+                const reference = String(lot?.reference ?? '').trim();
+                if (!reference || reference.length > 100 || references.has(reference)) return prefix + '供应商批号不能为空、重复或超过 100 个字符。';
+                if (!(Number(lot.quantity) > 0) || !/^\d+(?:\.\d{1,3})?$/.test(String(lot.quantity))) return prefix + '批次数量必须为正数，最多三位小数。';
+                references.add(reference);
+                total += Math.round(Number(lot.quantity) * 1000);
+            }
+            if (total !== Math.round(Number(row.received_qty) * 1000)) return prefix + '供应商批次数量合计必须等于实收数量。';
+        }
+        return '';
+    }
+    const submitHint = submissionBlocker();
     const visibleChecklist = filteredKeys
         ? checklistRows.filter((row) => filteredKeys.includes(row.key))
         : checklistRows;
@@ -891,12 +941,12 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                             value={docQuery} disabled={busy}
                             onChange={(event) => changeDocInput(event.target.value)} />
                     </div>
-                    <Button type="submit" disabled={!docQuery.trim() || busy}>
+                    <Button type="submit" style={{ minHeight: 58 }} disabled={!docQuery.trim() || busy} title={!docQuery.trim() ? '请先扫描或输入单号' : undefined}>
                         <ScanLine size={18} aria-hidden="true" />{lookingUp ? '查询中…' : '查单'}
                     </Button>
                 </form>
 
-                <div style={grid}>
+                <div className="items-start [&_input]:h-11" style={grid}>
                     <Input label="供应商编码" placeholder="查单后自动带出，或手工填写" value={header.supplier_code} maxLength={80}
                         disabled={locked || busy} onChange={(event) => setHeaderField('supplier_code', event.target.value)} />
                     <Input label="送货单号" placeholder="载入电子送货单自动带出；留空自动生成" value={header.delivery_no} maxLength={80}
@@ -968,7 +1018,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                                 placeholder="拿扫码枪连续扫物料条码，扫中自动勾选并填满可收数"
                                 onChange={(event) => { setMaterialScan(event.target.value); setFeedback(null); }} />
                         </div>
-                        <Button type="submit" disabled={busy || !materialScan.trim()}><ScanLine size={18} aria-hidden="true" />匹配物料</Button>
+                        <Button type="submit" style={{ minHeight: 58 }} disabled={busy || !materialScan.trim()} title={!materialScan.trim() ? '请先扫描物料条码' : undefined}><ScanLine size={18} aria-hidden="true" />匹配物料</Button>
                         {filteredKeys && <Button type="button" variant="ghost" onClick={() => setFilteredKeys(null)}>
                             显示全部（{checklistRows.length}）
                         </Button>}
@@ -1091,7 +1141,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                     </div></div>}
 
                     {undo && <div className="mes-button-row"><span>已移除送货行 {undo.row.delivery_line_no}</span>
-                        <Button type="button" variant="secondary" disabled={stagingBusy || selectedRows.some((row) => row.delivery_line_no === undo.row.delivery_line_no)}
+                        <Button type="button" variant="secondary" disabled={stagingBusy || [...checklistRows, ...manualRows].some((row) => row.delivery_line_no === undo.row.delivery_line_no)}
                             onClick={() => { setManualRows((prev) => [...prev.slice(0, undo.index), undo.row, ...prev.slice(undo.index)]); setUndo(null); }}>撤销移除</Button>
                     </div>}
 
@@ -1103,8 +1153,8 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                                     ? `仅非序列号免检物料直接入库至「${defaultLocation.trim()}」。序列号件进入「待上架」后需逐件录入 SN。`
                                     : '未填库位时免检物料提交后进入「待上架」'}
                             </span>
-                            <Button type="button" disabled={!selectedRows.length || stagingBusy || Boolean(manualDraft) || selectedRows.some((row) => row.received_qty === '')}
-                                onClick={submit}>
+                            {submitHint && <span role="status" className="mes-muted">{submitHint}</span>}
+                            <Button type="button" disabled={Boolean(submitHint)} title={submitHint || undefined} onClick={submit}>
                                 {busy ? '提交中…' : defaultLocation.trim()
                                     ? `确认收货并入库（${selectedRows.length} 行）`
                                     : `确认收货（${selectedRows.length} 行）`}
@@ -1161,7 +1211,7 @@ function ReceiptQueue({ version, onChanged }) {
         { key: 'status', label: '状态', render: (row) => <Badge tone={receiptStatusTone(row)} className="whitespace-nowrap">{receiptStatusLabel(row)}</Badge> },
         { key: 'lot_code', label: '库位 / 入库单 / 条码', render: (row) => row.location ? <>
             <strong>{row.location.code}</strong>
-            <br /><span className="mes-muted mes-numeric">{row.stock_document_no ?? row.lot_code}</span>
+            <br /><span className="mes-muted mes-numeric">{row.document_no ?? row.stock_document_no ?? row.lot_code}</span>
         </> : <span className="mes-numeric" style={{ fontSize: '.8rem', wordBreak: 'break-all', display: 'inline-block', maxWidth: '12rem' }}>{row.lot_code ?? '—'}</span> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => receiptRowActions(row, can, setModal) },
     ];
@@ -1177,7 +1227,7 @@ function ReceiptQueue({ version, onChanged }) {
     return <div className="mes-form">
         {kpis.length > 0 && <div style={kpiGrid}>
             {kpis.map((item) => <button key={item.key} type="button" className="mes-card mes-kpi"
-                style={{ textAlign: 'left', minHeight: '6.25rem', cursor: 'pointer' }} onClick={item.onClick}>
+                style={{ textAlign: 'left', minHeight: '6.25rem', cursor: 'pointer' }} onClick={() => { setSearch(''); setInput(''); item.onClick(); }}>
                 <p>{item.label}</p>
                 <strong className="mes-numeric">{item.value}</strong>
                 <span className="mes-muted mes-numeric" style={{ fontSize: '.8rem' }}>{item.sub}</span>
@@ -1235,8 +1285,15 @@ function OpeningStock() {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
-    const resource = usePolledResource(({ signal }) => api(`${opening}?${new URLSearchParams({ page })}`, { signal }), { deps: [page], intervalMs: 0 });
+    const [input, setInput] = useState('');
+    const [query, setQuery] = useState('');
+    const [state, setState] = useState('');
+    const resource = usePolledResource(({ signal }) => api(`${opening}?${new URLSearchParams({
+        page, ...(query && { q: query }), ...(state && { state }),
+    })}`, { signal }), { deps: [page, query, state], intervalMs: 0 });
     const data = resource.data?.data;
+    const tracking = data?.materials?.find((item) => item.code === draft.material_code.trim())?.tracking_type;
+    const quarantine = data?.bins?.some((item) => item.code === draft.location_code.trim() && item.is_quarantine);
     const seconds = ticket ? Math.max(0, Math.ceil((Date.parse(ticket.expires_at) - now) / 1000)) : 0;
 
     useEffect(() => {
@@ -1267,7 +1324,7 @@ function OpeningStock() {
                 setTicket(null);
                 setReview(null);
                 setDraft(openingDraft);
-                setNotice(result.stock_document_id ? `期初库存已过账，库存单 #${result.stock_document_id}` : '期初盘点已登记');
+                setNotice(result.document_no ? `期初库存已过账，库存单号 ${result.document_no}` : result.stock_document_id ? '期初库存已过账' : '期初盘点已登记');
                 if (page === 1) resource.refresh();
                 else setPage(1);
             } else {
@@ -1291,7 +1348,7 @@ function OpeningStock() {
         { key: 'source_reference', label: '来源编号 / 行', render: (row) => `${row.source_reference} / ${row.source_row}` },
         { key: 'quality_state', label: '状态', render: (row) => <Badge tone={row.quality_state === 'cleared' ? 'ok' : 'warning'}>{openingStates[row.quality_state]}</Badge> },
         { key: 'quantity', label: '盘点数量', numeric: true, sortable: false, render: (row) => `${qty(row.review_count?.quantity ?? row.initial_count?.quantity)} ${row.review_unit ?? row.initial_unit ?? ''}` },
-        { key: 'stock_document_id', label: '库存单 ID' },
+        { key: 'document_no', label: '库存单号' },
         { key: 'created_at', label: '登记时间', render: (row) => dateTime(row.created_at) },
         { key: 'recorded_by', label: '登记人', sortable: false, render: (row) => row.recorded_by?.name ?? '—' },
         { key: 'actions', label: '操作', sortable: false, render: (row) => can('inspections.disposition') && row.quality_state !== 'cleared' && <Button
@@ -1321,11 +1378,15 @@ function OpeningStock() {
                                 .map(([key, name]) => <option key={key} value={key}>{name}</option>)}
                         </Select>
                     </div>
+                    {tracking && <p className="mes-muted">{tracking === 'serial'
+                        ? '序列号追踪物料，请逐件填写不重复的零件序列号，数量须与实盘数量一致。'
+                        : tracking === 'batch' ? '批次追踪物料，请核对批号和盘点数量。' : '按数量管理，无需录入零件序列号。'}</p>}
+                    {quarantine && <InlineAlert tone="warning">所选库位为隔离区，库存不能用于生产发料。</InlineAlert>}
                     <label><input type="checkbox" checked={draft.no_revision} onChange={(event) => update('no_revision', event.target.checked)} /> 物料无版本</label>
                     <label className="mes-field"><span>零件序列号（每行一个）</span><textarea className="mes-input" rows={3} maxLength={10000}
                         value={draft.serial_labels} onChange={(event) => update('serial_labels', event.target.value)} /></label>
                     <datalist id="mes-opening-materials">{data?.materials?.map((item) => <option key={item.id} value={item.code}>{item.name}</option>)}</datalist>
-                    <datalist id="mes-opening-bins">{data?.bins?.map((item) => <option key={item.id} value={item.code}>{item.name}</option>)}</datalist>
+                    <datalist id="mes-opening-bins">{data?.bins?.map((item) => <option key={item.id} value={item.code}>{item.name}{item.is_quarantine && '（隔离区）'}</option>)}</datalist>
                 </fieldset>
                 {error && <InlineAlert tone="danger" title="操作失败">{error}</InlineAlert>}
                 {notice && <InlineAlert tone="ok" title={notice} />}
@@ -1345,7 +1406,20 @@ function OpeningStock() {
                 </InlineAlert>}
             </form>
         </Card>
-        <Card title="最近期初盘点">
+        <Card title="最近期初盘点" className="mes-form">
+            <form className="mes-button-row" style={formStrip} onSubmit={(event) => {
+                event.preventDefault();
+                if (input.trim() === query && page === 1) resource.refresh();
+                setQuery(input.trim());
+                setPage(1);
+            }}>
+                <Input type="search" label="搜索期初盘点" placeholder="来源编号或行号" maxLength={120} value={input} onChange={(event) => setInput(event.target.value)} />
+                <Select label="盘点状态" value={state} onChange={(event) => { setState(event.target.value); setPage(1); }}>
+                    <option value="">全部状态</option>
+                    {Object.entries(openingStates).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+                </Select>
+                <Button type="submit" variant="secondary">查询</Button>
+            </form>
             {resource.error && <InlineAlert tone="danger" title="无法读取盘点记录">{errorText(resource.error)}</InlineAlert>}
             <DataTable label="期初盘点" columns={columns} rows={data?.counts ?? []} searchable={false} loading={resource.loading && !resource.data} />
             <Pager page={page} meta={resource.data?.meta} onChange={setPage} />

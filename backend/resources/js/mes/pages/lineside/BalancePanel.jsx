@@ -7,7 +7,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { formatDateTime } from '../../lib/format.js';
-import { categories, filtersFrom, Material, options, useWrite } from './shared.jsx';
+import { categories, filtersFrom, formatQty, Material, options, useWrite } from './shared.jsx';
 
 const preassemblyStates = {
     open: '接收中', inspection: '待质量放行', released: '已放行', rejected: '检验拒收',
@@ -41,12 +41,12 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
         }] : []),
         { key: 'material_code', label: '物料 / 版本', render: (row) => <Material row={row} /> },
         { key: 'category', label: '类别', render: (row) => categories[row.category] },
-        { key: 'on_hand_qty', label: '账面库存', numeric: true, render: (row) => <strong className={Number(row.on_hand_qty) < 0 ? 'text-mes-ng' : ''}>{row.on_hand_qty}</strong> },
+        { key: 'on_hand_qty', label: '账面库存', numeric: true, render: (row) => <strong className={Number(row.on_hand_qty) < 0 ? 'text-mes-ng' : ''}>{formatQty(row.on_hand_qty)}</strong> },
         { key: 'uom', label: '单位' },
-        { key: 'unit_price', label: '单价', numeric: true },
-        { key: 'is_high_value', label: '高值判定', render: (row) => <div className="grid gap-1 min-w-28">
+        { key: 'unit_price', label: '单价', numeric: true, render: (row) => formatQty(row.unit_price) },
+        { key: 'is_high_value', label: '高值判定', render: (row) => <div className="grid gap-1 min-w-[8.5rem]">
             <Badge tone={row.is_high_value ? 'warning' : 'neutral'}>{row.is_high_value ? '高值' : '普通'} · {row.is_high_value_override == null ? '自动' : '手动'}</Badge>
-            {canManage && <Select aria-label={`${row.material_code} 高值标记`} disabled={busy}
+            {canManage && <Select className="min-w-[8.5rem]" aria-label={`${row.material_code} 高值标记`} disabled={busy}
                 value={String(row.is_high_value_override ?? '')} onChange={(event) => {
                     const value = event.target.value;
                     write('highValue', { is_high_value_override: value === '' ? null : value === 'true' },
@@ -55,10 +55,10 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
                 <option value="">按阈值自动</option><option value="true">指定高值</option><option value="false">指定普通</option>
             </Select>}
         </div> },
-        { key: 'total_received_qty', label: '累计签收', numeric: true },
-        { key: 'total_consumed_qty', label: '累计耗用', numeric: true },
-        { key: 'total_returned_qty', label: '累计退料', numeric: true },
-        { key: 'total_adjusted_qty', label: '累计调整', numeric: true },
+        { key: 'total_received_qty', label: '累计签收', numeric: true, render: (row) => formatQty(row.total_received_qty) },
+        { key: 'total_consumed_qty', label: '累计耗用', numeric: true, render: (row) => formatQty(row.total_consumed_qty) },
+        { key: 'total_returned_qty', label: '累计退料', numeric: true, render: (row) => formatQty(row.total_returned_qty) },
+        { key: 'total_adjusted_qty', label: '累计调整', numeric: true, render: (row) => formatQty(row.total_adjusted_qty) },
         { key: 'last_project_ref', label: '最近项目' },
         { key: 'last_movement_at', label: '最近异动', render: (row) => formatDateTime(row.last_movement_at) },
     ];
@@ -79,7 +79,7 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
             </form>
             <p className="mes-muted text-sm">项目号匹配曾发生该项目流水的物料，余额为当前线边仓共用总量。统计、导出与打印使用已应用的筛选条件。</p>
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-            {summary && (rows.length ? <DataTable columns={columns.map((column) => ({ nowrap: true, ...column }))}
+            {summary && (rows.length ? <DataTable columns={columns}
                 rows={rows} searchable={false} label="账面库存" /> : <InlineAlert>暂无匹配的线边仓账面库存。线边仓仅在「仓库发料并完成产线/工位物料签收」后入账，随后在工位扫码绑料或一般件完工过站时自动倒冲扣减；请确认是否已完成签收，或调整筛选条件。</InlineAlert>)}
         </Card>
         {summary && <Card title="在库预装半成品明细" className="min-w-0 mes-form">
@@ -99,7 +99,7 @@ export function CountSheet({ warehouse, rows, filters }) {
             <thead><tr>{['序号', '物料编码', '物料名称', '版本', '类别', '单位', '账面量', '实盘量', '差异', '处置及备注'].map((label) => <th key={label}>{label}</th>)}</tr></thead>
             <tbody>{rows.map((row, index) => <tr key={row.id}>
                 <td>{index + 1}</td><td>{row.material_code}</td><td>{row.material_name}{row.is_high_value && '（高值）'}</td>
-                <td>{row.material_revision}</td><td>{categories[row.category]}</td><td>{row.uom}</td><td>{row.on_hand_qty}</td>
+                <td>{row.material_revision}</td><td>{categories[row.category]}</td><td>{row.uom}</td><td>{formatQty(row.on_hand_qty)}</td>
                 <td /><td /><td />
             </tr>)}</tbody>
         </table>

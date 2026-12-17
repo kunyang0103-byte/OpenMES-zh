@@ -866,10 +866,17 @@ class LinesideWarehouseService
             ->where('lineside_warehouse_id', $warehouse->id)
             ->join('materials as m', 'm.id', '=', 'lineside_movements.material_id')->where('m.tenant_id', $warehouse->tenant_id)
             ->leftJoin('lines as l', fn ($join) => $join->on('l.id', '=', 'lineside_movements.line_id')->where('l.tenant_id', $warehouse->tenant_id))
+            ->leftJoin('work_orders as wo', fn ($join) => $join->on('wo.id', '=', 'lineside_movements.work_order_id')
+                ->where('wo.tenant_id', $warehouse->tenant_id))
+            ->leftJoin('serial_units as u', fn ($join) => $join->on('u.id', '=', 'lineside_movements.serial_unit_id')
+                ->where('u.tenant_id', $warehouse->tenant_id))
+            ->leftJoin('users as actor', fn ($join) => $join->on('actor.id', '=', 'lineside_movements.performed_by')
+                ->where('actor.tenant_id', $warehouse->tenant_id))
             ->when($actor !== null && ! $this->isFullAccessActor($actor), fn ($q) => $q->where(fn ($sub) => $sub
                 ->whereNull('lineside_movements.line_id')
                 ->orWhereIn('lineside_movements.line_id', $this->lines($actor)->select('lines.id'))))
-            ->select('lineside_movements.*', 'm.code as material_code', 'm.name as material_name', 'l.code as line_code', 'l.name as line_name')
+            ->select('lineside_movements.*', 'm.code as material_code', 'm.name as material_name', 'l.code as line_code', 'l.name as line_name',
+                'wo.order_no as work_order_no', 'u.serial_no', 'actor.name as performed_by_name')
             ->latest('lineside_movements.id');
         foreach (['movement_type', 'project_ref'] as $field) {
             if (isset($filter[$field])) {

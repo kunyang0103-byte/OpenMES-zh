@@ -23,7 +23,7 @@ export function materialBindingStatus(materials, allowShortage = true) {
 function ShortageBadges({ material }) {
     const total = units(material.authorized_short_qty);
     if (total <= 0) return null;
-    const deferred = (material.open_shortages ?? []).filter((item) => item.kind === 'deferred_sn')
+    const deferred = (material.open_shortages ?? []).filter((item) => !item.previous_cycle && item.kind === 'deferred_sn')
         .reduce((sum, item) => sum + units(item.remaining_qty), 0);
     return <>
         {total > deferred && <Badge tone="warning">已授权欠料 {(total - deferred) / 10000}</Badge>}
@@ -47,12 +47,13 @@ function OpenShortage({ shortage, material, job, request, openShortage, busy }) 
         <div className="st-heading">
             <span><Badge tone="warning">{deferred ? '待补录 SN' : '欠料'}</Badge> 剩余 {shortage.remaining_qty} · {shortage.reason}</span>
             <div className="mes-button-row">
-                <Button variant="secondary" disabled={busy} aria-expanded={resolving}
-                    onClick={() => setResolving(!resolving)}>{resolving ? '取消扫码' : '扫码补齐'}</Button>
+                {shortage.previous_cycle ? <span>第 {shortage.cycle} 轮放行已失效，请先撤销再核对实物。</span>
+                    : <Button variant="secondary" disabled={busy} aria-expanded={resolving}
+                    onClick={() => setResolving(!resolving)}>{resolving ? '取消扫码' : '扫码补齐'}</Button>}
                 <Button variant="ghost" disabled={busy} onClick={() => openShortage(material, shortage.kind, shortage)}>撤销放行</Button>
             </div>
         </div>
-        {resolving && <form className="st-inline-form" onSubmit={resolve}>
+        {!shortage.previous_cycle && resolving && <form className="st-inline-form" onSubmit={resolve}>
             <label className="st-field">{serial ? '零件 SN' : '补料批次码'}
                 <input autoFocus name="scanned_identifier" required autoComplete="off" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
             </label>
@@ -88,7 +89,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
             const key = materialKey(row);
             const remaining = remainingToBind(row, allowShortage);
             const complete = remaining === 0 && !row.invalid;
-            const released = Number(row.authorized_short_qty) > 0;
+            const released = allowShortage && Number(row.authorized_short_qty) > 0;
             const identifiers = row.bound_identifiers ?? scans[key] ?? [];
             const serial = row.tracking_type === 'serial';
             return <motion.li key={key} initial={false}

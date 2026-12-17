@@ -104,13 +104,15 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
 
     return <>
         <div className="mes-stack lineside-screen min-w-0">
-            <header className="mes-page-heading mes-page-heading--row">
-                <div>
-                    <h1>线边仓</h1>
-                    <p>{warehouse.code} · {warehouse.name}{warehouse.line_name ? ` · ${warehouse.line_name}` : ''}</p>
+            <header className="mes-page-heading grid gap-3">
+                <div className="mes-page-heading--row">
+                    <div>
+                        <h1>线边仓</h1>
+                        <p>{warehouse.code} · {warehouse.name}{warehouse.line_name ? ` · ${warehouse.line_name}` : ''}</p>
+                    </div>
+                    {selector}
                 </div>
-                {selector}
-                <div className="mes-button-row ml-auto justify-end" role="group" aria-label="线边仓操作">
+                <div className="mes-button-row lineside-actions" role="group" aria-label="线边仓操作">
                     <Button disabled={summary.loading} onClick={() => { setTab('balances'); summary.reload(); }}>
                         <RefreshCw size={16} />一键余料统计
                     </Button>
@@ -118,9 +120,9 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
                         download href={`${base}/summary/export?${query}&format=${format}`}>
                         <Download size={16} />导出 {format === 'xlsx' ? 'Excel' : 'CSV'}
                     </a>)}
-                    <Button variant="secondary" disabled={!rows.length} onClick={() => window.print()}><Printer size={16} />打印盘点表</Button>
+                    <Button variant="secondary" disabled={!rows.length} title={!rows.length ? '暂无可打印的库存行' : undefined} onClick={() => window.print()}><Printer size={16} />打印盘点表</Button>
                     {canRecord && <>
-                        <Button disabled={!canCreate || !summary.data} onClick={() => setDialog({ kind: 'stocktakes', chosen })}>发起线边盘点</Button>
+                        <Button disabled={!canCreate || !summary.data} title={!canCreate ? '该仓已停用' : !summary.data ? '请先读取库存' : undefined} onClick={() => setDialog({ kind: 'stocktakes', chosen })}>发起线边盘点</Button>
                         <Button variant="secondary" disabled={!canCreate} onClick={() => setDialog({ kind: 'movements' })}>手工录入/核销</Button>
                     </>}
                     {canManage && <Button variant="secondary" onClick={onCreateWarehouse}><Plus size={16} />新建线边仓</Button>}
@@ -151,7 +153,7 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
         </div>
         {dialog?.kind === 'detail' ? <StocktakeDialog id={dialog.id} initial={dialog.initial} canRecord={canRecord}
             canManage={canManage} close={close} refresh={refresh} /> : dialog && <CreateDialog kind={dialog.kind}
-            warehouse={warehouse} chosen={dialog.chosen} project={filters.project_ref} close={close} onCreated={created} />}
+            warehouse={warehouse} materials={rows} chosen={dialog.chosen} project={filters.project_ref} close={close} onCreated={created} />}
         {rows.length > 0 && <CountSheet warehouse={warehouse} rows={rows} filters={filters} />}
     </>;
 }

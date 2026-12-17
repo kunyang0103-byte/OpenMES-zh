@@ -1,5 +1,12 @@
 .lineside-print { display: none; }
-.lineside-screen .mes-table th { white-space: nowrap; }
+.lineside-screen .lineside-actions { gap: .5rem; }
+.lineside-screen .lineside-actions .mes-button { font-size: .875rem; padding-inline: .7rem; }
+.lineside-screen .mes-page-heading--row .mes-field { width: min(100%, 22rem); }
+.lineside-screen .mes-table :is(th, td) { padding: .45rem .4rem; font-size: .875rem; overflow-wrap: anywhere; }
+.lineside-screen .mes-table th button { gap: .15rem; }
+.lineside-screen .mes-table th, .lineside-screen .mes-table th button { white-space: normal; }
+.lineside-screen .mes-table .mes-table__number { white-space: nowrap; }
+.lineside-screen .mes-table .mes-select select { padding-inline: .5rem 1.7rem; }
 .lineside-screen .mes-table input[type="checkbox"] { width: 1.2rem; height: 1.2rem; accent-color: var(--color-mes-teal-hover); }
 .lineside-screen .mes-form { min-width: 0; }
 @media print {

@@ -143,13 +143,34 @@ describe('Webhook 通知', () => {
         await render(<WebhooksTab />);
         expect(container.querySelector('[name="entries"]').value).toBe('10.0.0.5/32');
         await fill('[name="entries"]', ' 10.0.0.6 \n\n erp.example ');
+        api.mockResolvedValueOnce({ data: {}, message: '已更新白名单。' });
         await click('保存内网白名单');
+        const card = container.querySelector('[name="entries"]').closest('.mes-card');
+        expect(card.textContent).toContain('已更新白名单。');
+        expect(container.querySelector('.mes-card').textContent).not.toContain('已更新白名单。');
+        api.mockRejectedValueOnce({ details: { errors: { entries: ['请核对地址。'] } } });
+        await click('保存内网白名单');
+        expect(card.textContent).toContain('请核对地址。');
         expect(api).toHaveBeenCalledWith(`${hooks}/allowlist`, { method: 'PUT', body: { entries: ['10.0.0.6', 'erp.example'] } });
         useAuth.mockReturnValue({ user: { id: 1, tenant_id: 3 } });
         api.mockResolvedValue({ data: { ...hookList.data, can_edit_allowlist: false } });
         await render(<WebhooksTab />);
         expect(container.textContent).not.toContain('内网白名单');
         expect(container.querySelector('[name="entries"]')).toBeNull();
+    });
+
+    it('同步测试推送失败显示错误，按订阅数量排序', async () => {
+        const item = hookList.data.items[0];
+        api.mockResolvedValue({ data: { ...hookList.data, items: [
+            { ...item, name: '两项', is_active: true, events: ['created', 'deleted'] },
+            { ...item, id: 22, name: '一项', is_active: true, events: ['updated'] },
+        ] } });
+        await render(<WebhooksTab />);
+        await click('订阅事件');
+        expect(container.querySelector('tbody tr').textContent).toContain('一项');
+        api.mockResolvedValueOnce({ data: { delivery: { status: 'failed' } }, message: '测试推送已发送，目标返回错误：HTTP 405' });
+        await click('测试推送');
+        expect(container.querySelector('[role="alert"]').textContent).toContain('HTTP 405');
     });
 
     it('编辑保留旧签名密钥并在弹窗内展示校验错误', async () => {

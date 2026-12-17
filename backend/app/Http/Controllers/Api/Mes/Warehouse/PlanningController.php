@@ -11,6 +11,7 @@ use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\WorkOrderPlanService;
@@ -78,6 +79,10 @@ class PlanningController extends Controller
     {
         $actor = $request->user();
         $query = $this->visibleOrders($actor);
+        $activeOnly = (bool) $request->validated('active_only');
+        if ($activeOnly) {
+            $query->whereIn('status', [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS]);
+        }
         $filters = $request->validated();
         foreach (['line_id' => 'line_id', 'revision_id' => 'product_revision_id', 'sales_line_id' => 'execution_sales_line_id', 'status' => 'status'] as $filter => $field) {
             $query->when(isset($filters[$filter]), fn ($q) => $q->where($field, $filters[$filter]));
@@ -94,12 +99,14 @@ class PlanningController extends Controller
         $vouchers = $this->releaseVouchers($request->user(), $page->getCollection()->modelKeys());
         $salesLines = $this->salesLineNumbers($page->getCollection());
 
+        $issued = $activeOnly ? app(MaterialVoucherService::class)->issuedForOrders($actor, $page->getCollection()) : null;
+
         return Json::page($page, fn ($order) => $this->present(
             $order,
             $actor,
             $vouchers->get($order->id, collect()),
             $salesLines->get($order->execution_sales_line_id),
-        ));
+        ) + ($activeOnly ? ['issued_materials' => $issued->get($order->id, [])] : []));
     }
 
     public function store(PlanningRequest $request): JsonResponse

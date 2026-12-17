@@ -119,7 +119,8 @@ class PurchaseReceivingService
             }
 
             $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)
-                ->where('code', $locationCode)->where('is_active', true)->with('warehouse')->first();
+                ->where('code', $locationCode)->where('is_active', true)->where('is_quarantine', false)
+                ->with('warehouse')->lockForUpdate()->first();
             if (! $location?->warehouse?->is_active || ! $location->warehouse->acceptsMaterials()) {
                 throw ValidationException::withMessages(['location_code' => __('Scan an active receiving location for raw materials.')]);
             }

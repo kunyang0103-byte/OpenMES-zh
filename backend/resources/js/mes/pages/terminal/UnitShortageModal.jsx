@@ -5,8 +5,9 @@ import { ApprovalFields, StationModal, takeApproval } from './TerminalUI.jsx';
 import { remainingToBind } from './MaterialBindChecklist.jsx';
 
 export default function UnitShortageModal({ job, worker, material, shortage, initialKind = 'missing_material', request, busy, close }) {
-    const [kind, setKind] = useState(initialKind);
+    const [choice, setKind] = useState(initialKind);
     const remaining = remainingToBind(material);
+    const kind = choice === 'deferred_sn' && remaining >= 1 && material.tracking_type === 'serial' ? choice : 'missing_material';
     const deferred = kind === 'deferred_sn';
     const cancelling = Boolean(shortage);
     const title = cancelling ? '撤销放行' : '主管授权欠料放行';
@@ -37,12 +38,12 @@ export default function UnitShortageModal({ job, worker, material, shortage, ini
                 <label className="st-field">放行类型
                     <select name="kind" value={kind} onChange={(event) => setKind(event.target.value)}>
                         <option value="missing_material">欠料</option>
-                        {material.tracking_type === 'serial' && <option value="deferred_sn">待补录 SN</option>}
+                        {material.tracking_type === 'serial' && <option value="deferred_sn" disabled={remaining < 1}>待补录 SN</option>}
                     </select>
                 </label>
                 <label className="st-field">放行数量
-                    <input name="qty_short" type="number" inputMode={deferred ? 'numeric' : 'decimal'} required
-                        min={deferred ? 1 : 0.0001} step={deferred ? 1 : 0.0001} max={remaining} defaultValue={remaining} />
+                    <input key={kind + remaining} name="qty_short" type="number" inputMode={deferred ? 'numeric' : 'decimal'} required
+                        min={deferred ? 1 : 0.0001} step={deferred ? 1 : 0.0001} max={remaining} defaultValue={deferred ? Math.floor(remaining) : remaining} />
                 </label>
             </div>}
             <label className="st-field">{cancelling ? '撤销原因' : '放行原因'}

@@ -139,7 +139,7 @@ class PurchaseDeliveryIntakeService
                 || $actual > $line->remainingQuantity(excludingReceiptId: $receipt->id))) {
             $hold = 'purchase_unavailable';
         }
-        if (! $hold && $actual > $expected) {
+        if (! $hold && $actual > $expected && $note === null) {
             $hold = 'over';
         }
         if (! $hold && $actual < $expected && $note === null) {

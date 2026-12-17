@@ -163,7 +163,7 @@ class ConnectivityRequest extends CoreRequest
         $sections = [
             'mqtt' => $credentials + [
                 'broker_host' => ['bail', 'string', 'max:255', $host], 'broker_port' => $port, 'client_id' => 'nullable|string|max:100',
-                'use_tls' => 'boolean', 'ca_cert' => 'nullable|string|max:32768', 'keep_alive_seconds' => 'integer|between:5,3600',
+                'use_tls' => 'boolean', 'ca_cert' => 'nullable|string|max:32768', 'clear_ca_cert' => 'boolean', 'keep_alive_seconds' => 'integer|between:5,3600',
                 'qos_default' => 'integer|between:0,2', 'clean_session' => 'boolean', 'connect_timeout' => 'integer|between:1,120',
                 'reconnect_delay_seconds' => 'integer|between:1,300',
             ],
@@ -175,7 +175,8 @@ class ConnectivityRequest extends CoreRequest
             'opcua' => $credentials + [
                 'endpoint_url' => ['bail', 'string', 'max:500', $host], 'auth_mode' => 'in:anonymous,username,certificate',
                 'security_policy' => 'in:None,Basic256Sha256', 'security_mode' => 'in:None,Sign,SignAndEncrypt',
-                'client_cert' => 'nullable|string|max:32768', 'client_key' => 'nullable|string|max:32768',
+                'client_cert' => 'nullable|string|max:32768', 'clear_client_cert' => 'boolean',
+                'client_key' => 'nullable|string|max:32768',
                 'clear_client_key' => 'boolean', 'publishing_interval_ms' => $interval,
             ],
         ];
@@ -210,6 +211,8 @@ class ConnectivityRequest extends CoreRequest
     public function messages(): array
     {
         return [
+            'mqtt.broker_port.*' => '消息服务器端口必须为 1 至 32767 的整数。',
+            'modbus.port.*' => '设备端口必须为 1 至 32767 的整数。',
             'condition_expr.regex' => '条件表达式须使用类似 value > 0 的格式。',
             'required' => '请填写必填项。', 'required_if' => '请补充所选配置的必填项。', 'integer' => '请输入整数。',
             'boolean' => '请选择有效的开关状态。', 'string' => '请输入文本。', 'in' => '请选择有效选项。',

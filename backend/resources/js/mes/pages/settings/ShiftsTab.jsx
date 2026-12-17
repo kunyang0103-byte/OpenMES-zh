@@ -64,6 +64,14 @@ function ShiftEditor({ shift, lineId, lines, canManageGlobal, onClose, onSaved }
     async function save(event) {
         event.preventDefault();
         if (busy) return;
+        if (draft.start_time && draft.start_time === draft.end_time) {
+            setFailure({ message: '开始时间和结束时间不能相同。' });
+            return;
+        }
+        if (draft.sort_order && (!Number.isInteger(Number(draft.sort_order)) || Number(draft.sort_order) < 0 || Number(draft.sort_order) > 32767)) {
+            setFailure({ message: '排序号必须为 0 至 32767 的整数。' });
+            return;
+        }
         const fields = {
             ...draft,
             name: draft.name.trim(),
@@ -124,7 +132,7 @@ function ShiftEditor({ shift, lineId, lines, canManageGlobal, onClose, onSaved }
                     {errorFor('days_of_week') && <span className="mes-field__error" id={daysField}>{errorFor('days_of_week')}</span>}
                 </fieldset>
                 <div className="grid items-center gap-3 sm:grid-cols-2">
-                    <Input label="排序号" type="number" min={0} max={65535} value={draft.sort_order}
+                    <Input label="排序号" type="number" min={0} max={32767} value={draft.sort_order}
                         onChange={(event) => update('sort_order', event.target.value)} error={errorFor('sort_order')} />
                     <label className="mes-button-row">
                         <input type="checkbox" role="switch" checked={draft.is_active} onChange={(event) => update('is_active', event.target.checked)} />

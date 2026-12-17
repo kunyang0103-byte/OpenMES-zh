@@ -58,12 +58,13 @@ afterEach(async () => {
     vi.restoreAllMocks();
 });
 
-async function mount({ readOnly = false, write, data = report } = {}) {
+async function mount({ readOnly = false, write, data = report, overviewError = false } = {}) {
     const onChange = vi.fn();
     const requests = vi.fn(async (url, options) => {
         if (options.method) return write(url, options);
+        if (url.startsWith(overview) && overviewError) return Response.json({ message: '统计暂不可用' }, { status: 503 });
         if (url.startsWith(overview)) return Response.json({ ok: true, data: { ...data, can_manage_reasons: !readOnly } });
-        if (url.startsWith(reasons)) return Response.json({ ok: true, data: [reason], meta: { page: 1, last_page: 1, read_only: readOnly } });
+        if (url.startsWith(reasons)) return Response.json({ ok: true, data: [reason], meta: { page: 1, last_page: 1, read_only: readOnly, can_manage_reasons: !readOnly } });
         throw new Error('意外的请求');
     });
     vi.stubGlobal('fetch', requests);
@@ -183,6 +184,14 @@ describe('质量统计分析', () => {
         expect(container.textContent).toContain('报废原因已删除');
     });
 
+    it('统计接口异常时仍按字典权限维护原因并保留草稿', async () => {
+        await mount({ overviewError: true });
+        await click('新建报废原因');
+        await change('原因名称', '端子变形');
+        expect(field('原因名称').value).toBe('端子变形');
+        expect(button('保存原因')).toBeDefined();
+    });
+
     it('只读账号可以筛选字典，隐藏所有维护入口', async () => {
         const { requests } = await mount({ readOnly: true });
         expect(container.textContent).toContain('只读');
@@ -237,7 +246,7 @@ describe('质量统计分析', () => {
         };
         const requests = vi.fn(async (url) => {
             if (url.startsWith(overview)) return Response.json({ ok: true, data: { ...englishReport, can_manage_reasons: true } });
-            if (url.startsWith(reasons)) return Response.json({ ok: true, data: seededReasons, meta: { page: 1, last_page: 1, read_only: false } });
+            if (url.startsWith(reasons)) return Response.json({ ok: true, data: seededReasons, meta: { page: 1, last_page: 1, read_only: false, can_manage_reasons: true } });
             throw new Error('意外的请求');
         });
         vi.stubGlobal('fetch', requests);

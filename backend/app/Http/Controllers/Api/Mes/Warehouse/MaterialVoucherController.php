@@ -46,7 +46,7 @@ class MaterialVoucherController extends Controller
     {
         $filters = $request->validated();
         $query = $this->query($request->user());
-        foreach (['voucher_type', 'work_order_id', 'warehouse_id'] as $field) {
+        foreach (['voucher_type', 'work_order_id', 'warehouse_id', 'voucher_no'] as $field) {
             $query->when(isset($filters[$field]), fn ($q) => $q->where($field, $filters[$field]));
         }
         $query->when($filters['q'] ?? null, function ($q, $term) {
@@ -57,23 +57,29 @@ class MaterialVoucherController extends Controller
                 ->orWhereHas('lines', fn ($l) => $l->whereLike('material_code', $term)->orWhereLike('material_name', $term)));
         });
 
-        $counts = collect(VoucherRequest::STATUSES)->reject(fn ($status) => $status === Voucher::CANCELLED)
+        $counts = collect(VoucherRequest::STATUSES)
             ->mapWithKeys(fn ($status) => [$status => (clone $query)->where('status', $status)->count()])->all();
+        $terminal = [Voucher::RECEIVED, Voucher::CLOSED, Voucher::CANCELLED];
         $counts['urgent'] = (clone $query)->where('priority', 'urgent')
-            ->whereNotIn('status', [Voucher::RECEIVED, Voucher::CLOSED, Voucher::CANCELLED])->count();
+            ->whereNotIn('status', $terminal)->count();
 
-        $page = $query->when(isset($filters['status']), fn ($q) => $q->where('status', $filters['status']),
-            fn ($q) => $q->where('status', '!=', Voucher::CANCELLED))
-            ->when($filters['priority'] ?? null, fn ($q, $priority) => $q->where('priority', $priority))
+        if (isset($filters['status'])) {
+            $query->where('status', $filters['status']);
+        } elseif (! isset($filters['voucher_no'])) {
+            $query->whereNotIn('status', ($filters['priority'] ?? null) === 'urgent' ? $terminal : [Voucher::CANCELLED]);
+        }
+        $page = $query->when($filters['priority'] ?? null, fn ($q, $priority) => $q->where('priority', $priority))
             ->with([
-                'workOrder:id,order_no,line_id,planned_qty,erp_project_no', 'workOrder.erpJobs',
+                'workOrder:id,order_no,status,line_id,planned_qty,erp_project_no', 'workOrder.erpJobs',
                 'workOrder.line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
                 'line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
                 'warehouse' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
             ])->withCount('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')
             ->paginate($request->perPage(), page: $request->pageNumber());
 
-        return Json::success(['vouchers' => $page->getCollection()->map($this->header(...)), 'counts' => $counts], meta: [
+        $names = $this->actorNames($request->user(), $page->getCollection());
+
+        return Json::success(['vouchers' => $page->getCollection()->map(fn ($row) => $this->header($row, $names)), 'counts' => $counts], meta: [
             'page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(), 'last_page' => $page->lastPage(),
         ]);
     }
@@ -266,10 +272,22 @@ class MaterialVoucherController extends Controller
         });
     }
 
+    private function extraQuery(User $actor): \Illuminate\Database\Query\Builder
+    {
+        return DB::table('execution_extra_requests')
+            ->select('execution_extra_requests.*')
+            ->addSelect([
+                'material_code' => Material::withTrashed()->select('code')->where('tenant_id', $actor->tenant_id)
+                    ->whereColumn('id', 'execution_extra_requests.material_id'),
+                'material_name' => Material::withTrashed()->select('name')->where('tenant_id', $actor->tenant_id)
+                    ->whereColumn('id', 'execution_extra_requests.material_id'),
+            ])->whereIn('work_order_id', $this->orders($actor)->select('id'));
+    }
+
     public function extraRequests(VoucherRequest $request): JsonResponse
     {
         $actor = $request->user();
-        $query = DB::table('execution_extra_requests')->whereIn('work_order_id', $this->orders($actor)->select('id'))
+        $query = $this->extraQuery($actor)
             ->when($request->validated('work_order_id'), fn ($q, $id) => $q->where('work_order_id', $id))
             ->when($request->validated('q'), fn ($q, $term) => $q->whereLike('reason', '%'.$term.'%'));
         match ($request->validated('status')) {
@@ -291,7 +309,7 @@ class MaterialVoucherController extends Controller
             Material::where('tenant_id', $actor->tenant_id)->findOrFail($input['material_id']);
             $this->handoff->extra($order, (int) $input['material_id'], (float) $input['quantity'], $input['reason'],
                 $actor, $input['material_revision'] ?? null);
-            $row = DB::table('execution_extra_requests')->where('work_order_id', $order->id)->latest('id')->firstOrFail();
+            $row = $this->extraQuery($actor)->where('work_order_id', $order->id)->latest('id')->firstOrFail();
 
             return Json::success($this->presentExtra($row), 201);
         });
@@ -304,7 +322,7 @@ class MaterialVoucherController extends Controller
         Execution::authorize($actor, $side === 'engineering' ? Execution::ENGINEER : Execution::QUALITY);
 
         return DB::transaction(function () use ($actor, $id, $side) {
-            $query = DB::table('execution_extra_requests')->where('id', $id)->whereIn('work_order_id', $this->orders($actor)->select('id'));
+            $query = $this->extraQuery($actor)->where('id', $id);
             $order = Execution::order($query->firstOrFail()->work_order_id, $actor);
             $this->handoff->approve($order, (int) $id, $side, $actor);
 
@@ -413,10 +431,18 @@ class MaterialVoucherController extends Controller
         }];
     }
 
-    private function header(Voucher $voucher): array
+    private function actorNames(User $actor, Collection $records): Collection
+    {
+        $ids = $records->flatMap(fn ($row) => [$row->requested_by ?? null, $row->issued_by ?? null,
+            $row->received_by ?? null, $row->signed_by ?? null])->filter()->unique();
+
+        return User::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $ids)->pluck('name', 'id');
+    }
+
+    private function header(Voucher $voucher, Collection $names): array
     {
         $voucher->loadMissing([
-            'workOrder:id,order_no,line_id,planned_qty,erp_project_no',
+            'workOrder:id,order_no,status,line_id,planned_qty,erp_project_no',
             'workOrder.erpJobs',
             'warehouse' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
         ]);
@@ -426,9 +452,13 @@ class MaterialVoucherController extends Controller
                 'warehouse_id', 'execution_release_id', 'bad_part_case_id', 'serial_unit_id', 'notes', 'requested_by',
                 'requested_at', 'issued_by', 'issued_at', 'received_by', 'received_at', 'erp_voucher_no', 'erp_sync_status',
                 'erp_synced_at', 'erp_notes', 'cancelled_reason', 'exception_reason', 'created_at', 'updated_at', 'lines_count'),
+            'requested_by_name' => $names->get($voucher->requested_by),
+            'issued_by_name' => $names->get($voucher->issued_by),
+            'received_by_name' => $names->get($voucher->received_by),
+            'signed_by_name' => $names->get($voucher->received_by),
             'warehouse' => $voucher->warehouse?->only('id', 'code', 'name'),
             'work_order' => $voucher->workOrder ? [
-                ...$voucher->workOrder->only('id', 'order_no', 'erp_project_no'),
+                ...$voucher->workOrder->only('id', 'order_no', 'status', 'erp_project_no'),
                 'planned_qty' => (int) $voucher->workOrder->planned_qty,
                 'erp_job_nos' => $voucher->workOrder->erpJobs->pluck('erp_job_no')->all(),
             ] : null,
@@ -456,7 +486,8 @@ class MaterialVoucherController extends Controller
         $perUnit = $this->vouchers->perUnitDecimilliunits($plan, $lines)
             ->map(fn ($qty) => $qty === null ? null : (string) BigDecimal::of($qty)->withPointMovedLeft(4));
         $approvals = $releaseId === null ? collect() : $this->approvals->list($voucher->workOrder, $releaseId);
-        $header = $this->header($voucher);
+        $names = $this->actorNames($actor, $transfers->concat([$voucher]));
+        $header = $this->header($voucher, $names);
         $locations = $this->prepLists->stepLocations($voucher, $lines, $actor, $plan);
         $unknownLocation = ['step_name' => null, 'step_stage' => null, 'step_responsible' => null, 'workstations' => [], 'step_location' => null];
         $lots = $this->availableLots($voucher, $lines, $approvals, $actor);
@@ -467,6 +498,8 @@ class MaterialVoucherController extends Controller
         $inventory = $signedLots->isEmpty() ? null : app(StepMaterials::class)->forOrder($voucher->workOrder);
         $consumables = $lines->pluck('is_consumable', 'id');
         foreach ($transfers as $row) {
+            $row->issued_by_name = $names->get($row->issued_by);
+            $row->signed_by_name = $names->get($row->signed_by);
             $row->auto_signed = (bool) ($row->auto_signed ?? false);
             $lot = $signedLots->get($row->material_lot_id);
             $row->is_consumable = $consumables->get($row->voucher_line_id);
@@ -477,6 +510,7 @@ class MaterialVoucherController extends Controller
 
         return [
             ...$header, 'lines_count' => $lines->count(), 'bad_part_case' => $badPart,
+            'approval_names' => $approvals->pluck('label', 'id'),
             'lines' => $lines->map(fn ($line) => [
                 ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'uom',
                     'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
@@ -511,21 +545,20 @@ class MaterialVoucherController extends Controller
                 ->whereColumn('warehouse_stocks.warehouse_id', 'material_lots.warehouse_id')], 'quantity')
             ->whereIn('material_id', $lines->pluck('material_id')->merge($approvals->pluck('actual_material_id')))
             ->when($voucher->warehouse_id, fn ($q, $warehouseId) => $q->orderByRaw('case when warehouse_id = ? then 0 else 1 end', [$warehouseId]))
-            ->orderBy('received_at')->orderBy('id')->get()->where('warehouse_balance', '>', 0)->groupBy('material_id');
-        $lots = $candidates->collapse();
+            ->orderBy('received_at')->orderBy('id')->get()->where('warehouse_balance', '>', 0);
+        $locations = MaterialHandoffService::issueLocations($candidates, $actor->tenant_id);
+        $lots = $candidates->filter(fn ($lot) => $locations->has($lot->id))->values();
+        $candidates = $lots->groupBy('material_id');
         $pools = app(LotSerialRegistry::class)->poolsForLots($actor->tenant_id, $lots);
-        $receipts = \App\Models\PurchaseReceipt::where('tenant_id', $actor->tenant_id)
-            ->whereIn('inspection_id', $lots->pluck('inspection_id')->filter())
-            ->pluck('material_revision', 'inspection_id');
 
-        return $lines->mapWithKeys(function ($line) use ($candidates, $receipts, $approvals, $pools) {
+        return $lines->mapWithKeys(function ($line) use ($candidates, $locations, $approvals, $pools) {
             $approved = $approvals->where('primary_material_id', $line->material_id)
                 ->whereStrict('primary_revision', $line->material_revision)->where('step_no', $line->step_no);
             $matches = $candidates->get($line->material_id, collect())->merge(
                 $approved->pluck('actual_material_id')->unique()->flatMap(fn ($id) => $candidates->get($id, collect())),
             )->unique('id');
-            $lots = $matches->map(function (MaterialLot $lot) use ($line, $receipts, $approved, $pools) {
-                $revision = $receipts->get($lot->inspection_id) ?? $lot->extra_data['revision'] ?? null;
+            $lots = $matches->map(function (MaterialLot $lot) use ($line, $locations, $approved, $pools) {
+                $revision = $locations[$lot->id]['revision'];
                 $primary = $lot->material_id === $line->material_id && $revision === $line->material_revision;
                 $substitutes = $approved->where('actual_material_id', $lot->material_id)->whereStrict('actual_revision', $revision)->pluck('id')->values();
                 if (! $primary && $substitutes->isEmpty()) {

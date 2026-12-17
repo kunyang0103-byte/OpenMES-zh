@@ -129,7 +129,8 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                 const verdict = model.items[itemKey(id, item.id)].saved?.verdict;
                 return verdict === 'ok' || verdict === 'ng';
             }).length;
-            const recorder = [...new Set(inspection.items.filter((row) => row.action_id === id && row.verdict !== 'pending').map((row) => row.recorded_by))];
+            const recorder = [...new Set(inspection.items.filter((row) => row.action_id === id && row.verdict !== 'pending')
+                .map((row) => row.recorded_by_name || (String(row.recorded_by) === String(worker?.user_id) ? worker.name : '姓名未知')))];
             const pendingIpqc = sheet.items.filter((item) => {
                 const key = itemKey(id, item.id);
                 const saved = model.items[key].saved;
@@ -192,6 +193,7 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                                 {ipqcRow?.saved && ipqcRow.saved.verdict !== 'pending' && !canIpqcEdit && (
                                     <p className="text-sm mes-muted">
                                         复核值：{verifiedValue(item, ipqcRow.saved)}{item.unit ? ` ${item.unit}` : ''}
+                                        {ipqcRow.saved.recorded_by_name && ` · 复核人 ${ipqcRow.saved.recorded_by_name}`}
                                         {ipqcRow.saved.note ? ` · ${ipqcRow.saved.note}` : ''}
                                     </p>
                                 )}
@@ -265,8 +267,7 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                     <Pulse key={highlight?.id === inspectionRowId(id) ? highlight.sequence : 'signatures'}
                         active={highlight?.id === inspectionRowId(id)} className="st-stack">
                         {stale && <Badge tone="warning">数据已改，需重新签认</Badge>}
-                        <p className="mes-muted">记录人 · {recorder.length ? recorder.map((id) => String(id) === String(worker?.user_id)
-                            ? worker.name : '员工 #' + id).join('、') : '待记录'}</p>
+                        <p className="mes-muted">记录人 · {recorder.length ? recorder.join('、') : '待记录'}</p>
                         <div className="mes-button-row">
                             {inspectionRoles(sheet).map((role) => {
                                 const signed = inspection.signatures.find((row) => row.action_id === id && row.role_type === role && !row.invalidated_at);
@@ -277,8 +278,8 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                                     return <Button key={role} disabled={busy || !recorded || missing || changed.length > 0}
                                         onClick={() => setSecondary('supervisor')}>主管现场签核</Button>;
                                 }
-                                return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {String(signed.signer_id) === String(worker?.user_id)
-                                    ? worker.name : '员工 #' + signed.signer_id}</Badge>
+                                return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {signed.signer_name || (String(signed.signer_id) === String(worker?.user_id)
+                                    ? worker.name : '姓名未知')}</Badge>
                                     : <Button key={role} variant="secondary" disabled={!allowed || !recorded || missing || changed.length > 0 || busy}
                                         onClick={() => role === 'mutual' ? setMutual(id)
                                             : request('/inspection/sign', { action_id: id, role, quality_method: 'session' })}>{roleName(role)}签认</Button>;

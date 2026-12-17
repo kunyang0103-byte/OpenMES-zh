@@ -4,8 +4,6 @@ namespace App\Http\Requests\Api\Mes\Core;
 
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Validator;
 
 class ShiftSettingsRequest extends CoreRequest
@@ -15,6 +13,10 @@ class ShiftSettingsRequest extends CoreRequest
         $actor = $this->user();
         if (! $actor || $actor->isWorkstationAccount() || $actor->force_password_change || $actor->hasRole(ShippedUnitTrace::ROLE)) {
             return false;
+        }
+
+        if ($this->routeIs('mes.core.corrections.reject')) {
+            return Execution::can($actor, Execution::SUPERVISE);
         }
 
         return $this->canManage() || ($this->routeIs('mes.core.settings.shifts.index')
@@ -28,6 +30,9 @@ class ShiftSettingsRequest extends CoreRequest
 
     public function rules(): array
     {
+        if ($this->routeIs('mes.core.corrections.reject')) {
+            return ['note' => 'required|string|max:1000'];
+        }
         if ($this->routeIs('mes.core.settings.shifts.index')) {
             return [
                 ...$this->pageRules(),
@@ -46,11 +51,11 @@ class ShiftSettingsRequest extends CoreRequest
             'name' => [...$required, 'string', 'max:50'],
             'code' => [...$required, 'string', 'max:10'],
             'start_time' => [...$required, 'date_format:H:i'],
-            'end_time' => [...$required, 'date_format:H:i'],
+            'end_time' => [...$required, 'date_format:H:i', 'different:start_time'],
             'line_id' => 'nullable|integer|min:1',
             'days_of_week' => 'nullable|array|list|min:1|max:7',
             'days_of_week.*' => 'integer|between:1,7|distinct',
-            'sort_order' => 'nullable|integer|min:0|max:65535',
+            'sort_order' => 'nullable|integer|min:0|max:32767',
             'is_active' => 'nullable|boolean',
         ];
     }
@@ -65,6 +70,10 @@ class ShiftSettingsRequest extends CoreRequest
             'code.string' => '班次编码必须为文本。',
             'code.max' => '班次编码不能超过 10 个字符。',
             'start_time.required' => '请选择开始时间。',
+            'note.required' => '请填写驳回原因。',
+            'note.string' => '驳回原因必须为文本。',
+            'note.max' => '驳回原因不能超过 1000 个字符。',
+            'end_time.different' => '开始时间和结束时间不能相同。',
             'end_time.required' => '请选择结束时间。',
             'start_time.date_format' => '开始时间须使用时分格式，例如 08:00。',
             'end_time.date_format' => '结束时间须使用时分格式，例如 20:00。',
@@ -73,7 +82,7 @@ class ShiftSettingsRequest extends CoreRequest
             'days_of_week.*.between' => '生效星期必须在周一至周日之间。',
             'days_of_week.*.distinct' => '生效星期不能重复。',
             'days_of_week.*' => '请从周一至周日中至少选择一天。',
-            'sort_order.*' => '排序号必须为 0 至 65535 的整数。',
+            'sort_order.*' => '排序号必须为 0 至 32767 的整数。',
             'is_active.*' => '请选择有效的启用状态。',
             'scope.*' => '请选择有效的适用范围。',
             'page.*' => '页码无效。',
@@ -96,12 +105,6 @@ class ShiftSettingsRequest extends CoreRequest
             }
             if ($this->routeIs('mes.core.settings.shifts.update') && ! array_intersect($fields, $accepted)) {
                 $validator->errors()->add('_', '请至少提供一个需要更新的字段。');
-            }
-
-            // PostgreSQL maps the original unsignedSmallInteger to signed smallint.
-            if ($validator->errors()->isEmpty() && $this->integer('sort_order') > 32767
-                && DB::getDriverName() === 'pgsql' && Schema::getColumnType('shifts', 'sort_order') === 'int2') {
-                $validator->errors()->add('sort_order', '当前数据库支持的排序号上限为 32767。');
             }
         });
     }

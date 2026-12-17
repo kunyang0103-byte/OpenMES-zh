@@ -29,10 +29,13 @@ const units = { daily: '天', weekly: '周', monthly: '个月', quarterly: '季�
 const tones = { available: 'ok', in_use: 'info', maintenance: 'warning', overdue: 'danger', due_soon: 'warning',
     ok: 'ok', pending: 'warning', in_progress: 'info', completed: 'ok' };
 const choices = (labels) => Object.entries(labels).map(([value, label]) => ({ value, label }));
-const refs = (items = [], blank = '未选择') => [
-    { value: '', label: blank },
-    ...items.map(({ id, code, name }) => ({ value: id, label: code ? `${code} · ${name}` : name })),
-];
+function refs(items = [], blank = '未选择', currentId, currentName) {
+    const options = items.map(({ id, code, name }) => ({ value: id, label: code ? `${code} · ${name}` : name }));
+    if (currentId != null && !options.some(({ value }) => String(value) === String(currentId))) {
+        options.push({ value: currentId, label: `${currentName || '原记录 #' + currentId}（已停用或删除）` });
+    }
+    return [{ value: '', label: blank }, ...options];
+}
 const dateTime = (value) => value?.slice(0, 16).replace('T', ' ') || '未排期';
 const targets = (row) => [
     row.tool_id && (row.tool_name ?? '原工装已删除'),
@@ -76,7 +79,7 @@ function ToolFields({ row, options }) {
         <Input label="编码" name="code" required maxLength={50} defaultValue={row.code} />
         <Input label="名称" name="name" required maxLength={255} defaultValue={row.name} />
         <Select label="工位类型" name="workstation_type_id" required={options.requires_type}
-            defaultValue={row.workstation_type_id ?? ''} options={refs(options.workstation_types, options.requires_type ? '请选择专属工位类型' : '不关联')} />
+            defaultValue={row.workstation_type_id ?? ''} options={refs(options.workstation_types, options.requires_type ? '请选择专属工位类型' : '不关联', row.workstation_type_id, row.workstation_type_name)} />
         <Select label="工装状态" name="status" defaultValue={row.status ?? 'available'} options={choices(toolStates)} />
         <Input label="下次校准日期" type="date" name="next_service_at" defaultValue={row.next_service_at ?? ''} />
         {options.requires_type && !options.workstation_types?.length && <InlineAlert tone="warning">请先创建本组织专属工位类型。</InlineAlert>}
@@ -90,17 +93,17 @@ function WorkFields({ row, options, schedule }) {
         <Select label="维保类型" name="event_type" defaultValue={row.event_type ?? (schedule ? 'planned' : 'corrective')} options={choices(kinds)} />
         <fieldset className="grid gap-3 sm:col-span-2 sm:grid-cols-3">
             <legend className="mes-muted mb-2">维保对象（至少选择一项）</legend>
-            <Select label="工装或仪器" name="tool_id" defaultValue={row.tool_id ?? ''} options={refs(options.tools)} />
-            <Select label="产线" name="line_id" defaultValue={row.line_id ?? ''} options={refs(options.lines)} />
-            <Select label="工位" name="workstation_id" defaultValue={row.workstation_id ?? ''} options={refs(options.workstations)} />
+            <Select label="工装或仪器" name="tool_id" defaultValue={row.tool_id ?? ''} options={refs(options.tools, '未选择', row.tool_id, row.tool_name)} />
+            <Select label="产线" name="line_id" defaultValue={row.line_id ?? ''} options={refs(options.lines, '未选择', row.line_id, row.line_name)} />
+            <Select label="工位" name="workstation_id" defaultValue={row.workstation_id ?? ''} options={refs(options.workstations, '未选择', row.workstation_id, row.workstation_name)} />
         </fieldset>
-        <Select label="负责人" name="assigned_to_id" defaultValue={row.assigned_to_id ?? ''} options={refs(options.users, '待分配')} />
+        <Select label="负责人" name="assigned_to_id" defaultValue={row.assigned_to_id ?? ''} options={refs(options.users, '待分配', row.assigned_to_id, row.assigned_to_name)} />
         {schedule ? <>
             <Input label="下次到期时间" type="datetime-local" step="1" name="next_due_at" required defaultValue={row.next_due_at} />
             <Input label="周期间隔" type="number" name="interval_value" required min={1} max={3650} defaultValue={row.interval_value ?? 1} />
             <Select label="周期单位" name="frequency" defaultValue={row.frequency ?? 'monthly'} options={choices(units)} />
             <Input label="提前生成天数" type="number" name="lead_time_days" required min={0} max={90} defaultValue={row.lead_time_days ?? 0} />
-            <label className="mes-button-row"><input type="checkbox" name="is_active" defaultChecked={row.is_active ?? true} />启用计划</label>
+            <label className="inline-flex items-center gap-2 self-end py-2"><input className="size-4 accent-teal-700" type="checkbox" name="is_active" defaultChecked={row.is_active ?? true} />启用计划</label>
         </> : <Input label="计划执行时间" type="datetime-local" step="1" name="scheduled_at" required defaultValue={row.scheduled_at ?? ''} />}
     </>;
 }
@@ -148,7 +151,9 @@ function Editor({ tab, row, options, complete, busy, error, onClose, run }) {
                 </> : <>
                     {tab === 'tools' ? <ToolFields row={row} options={options} />
                         : <WorkFields row={row} options={options} schedule={tab === 'schedules'} />}
-                    <Input label="说明" name="description" maxLength={2000} defaultValue={row.description ?? ''} />
+                    <label className="mes-field sm:col-span-2">说明
+                        <textarea className="mes-input" name="description" maxLength={2000} rows={3} defaultValue={row.description ?? ''} />
+                    </label>
                 </>}
             </fieldset>
             <div className="mes-dialog-actions">
@@ -172,7 +177,10 @@ const columns = {
         { key: 'code', label: '编码' }, { key: 'name', label: '名称' }, { key: 'workstation_type_name', label: '工位类型' },
         stateColumn('status', '状态', toolStates),
         { key: 'next_service_at', label: '下次校准/保养' },
-        stateColumn('calibration_status', '校准状态', calibration),
+        { key: 'calibration_status', label: '校准状态',
+            value: (row) => row.status === 'retired' ? '无需校准' : calibration[row.calibration_status],
+            render: (row) => row.status === 'retired' ? <Badge>无需校准</Badge>
+                : <Badge tone={tones[row.calibration_status]}>{calibration[row.calibration_status]}</Badge> },
     ],
     schedules: [
         { key: 'name', label: '计划名称' }, targetColumn, kindColumn,
@@ -200,12 +208,14 @@ function Maintenance({ realtime }) {
     const [tab, setTab] = useState('tools');
     const [page, setPage] = useState(1);
     const [filter, setFilter] = useState('');
+    const [query, setQuery] = useState('');
     const [dialog, setDialog] = useState(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
     const params = new URLSearchParams({ page: String(page) });
     if (tab === 'events' && filter) params.set('status', filter);
+    if (query.trim()) params.set('q', query.trim());
     const options = usePolledResource(({ signal }) => api(`${MES_API}/maintenance/options`, { signal }), { intervalMs: 0 });
     const alerts = usePolledResource(({ signal }) => api(`${MES_API}/maintenance/calibration-alerts`, { signal }), { realtime, intervalMs: 60000 });
     const filtered = tab === 'tools' && Boolean(filter);
@@ -216,12 +226,14 @@ function Maintenance({ realtime }) {
     }, { realtime, enabled: !filtered, deps: [tab, params.toString()], intervalMs: 30000 });
     const config = options.data?.data ?? {};
     const counts = alerts.data?.data;
-    const rows = filtered ? (counts?.alerts ?? []).filter((row) => row.calibration_status === filter) : list.data?.data ?? [];
+    const rows = filtered ? (counts?.alerts ?? []).filter((row) => row.calibration_status === filter
+        && [row.code, row.name].some((text) => text?.toLowerCase().includes(query.trim().toLowerCase()))) : list.data?.data ?? [];
     const failure = options.error || alerts.error || list.error;
     const title = tabs.find((item) => item.value === tab).label;
 
     function select(value, status = '') {
         if (busy) return;
+        if (value !== tab) setQuery('');
         setTab(value);
         setFilter(status);
         setPage(1);
@@ -251,7 +263,7 @@ function Maintenance({ realtime }) {
             const result = await write();
             setDialog(null);
             setNotice(success ?? `已生成 ${result.data.generated_count} 张维保工单。`);
-            if (page > 1 && rows.length === 1 && (dialog?.action === 'delete' || (tab === 'events' && filter))) setPage(page - 1);
+            if (page > 1 && rows.length === 1 && dialog?.action === 'delete') setPage(page - 1);
             refresh();
         } catch (reason) {
             setError(failureText(reason));
@@ -278,7 +290,7 @@ function Maintenance({ realtime }) {
                 {(pending || running) && <Button variant="secondary" disabled={busy} onClick={() => open('cancel', row)}>取消工单</Button>}
             </>}
             {(tab !== 'events' || pending) && <Button variant="secondary" disabled={busy} onClick={() => open('edit', row)}>编辑</Button>}
-            {!running && <Button variant="ghost" disabled={busy} onClick={() => open('delete', row)}>删除</Button>}
+            {!running && <Button variant="danger" disabled={busy} onClick={() => open('delete', row)}>删除</Button>}
         </div>;
     }
 
@@ -286,8 +298,8 @@ function Maintenance({ realtime }) {
     const cancel = dialog?.action === 'cancel';
     const cancelPath = cancel ? `${MES_API}/maintenance/events/${dialog.row.id}/cancel` : null;
     return <PageTransition className="mes-stack">
-        <header className="mes-page-heading">
-            <h1 className="flex items-center gap-2"><Wrench size={24} />工装与校准维保</h1>
+        <header className="mes-page-heading mes-page-heading--row">
+            <h1 className="flex items-center gap-2"><Wrench size={24} />工装与维保</h1>
             <Button variant="secondary" onClick={refresh} disabled={busy}>刷新</Button>
         </header>
         {failure && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={refresh}>重试</Button>}>{failureText(failure)}</InlineAlert>}
@@ -312,8 +324,13 @@ function Maintenance({ realtime }) {
                 <Button disabled={busy} onClick={() => open('edit')}><Plus size={16} />新建{names[tab]}</Button>
             </div>}>
             <div className="mes-stack">
-                {tab === 'events' && <Select label="工单状态" value={filter} onChange={(event) => select(tab, event.target.value)}
-                    options={[{ value: '', label: '全部状态' }, ...choices(eventStates)]} />}
+                <div className="grid items-end gap-3 sm:grid-cols-2">
+                    <Input label={'搜索' + title} type="search" name="q" maxLength={120} value={query} disabled={busy}
+                        placeholder={{ tools: '输入编码或名称', schedules: '输入计划名称', events: '输入工单标题' }[tab]}
+                        onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+                    {tab === 'events' && <Select label="工单状态" disabled={busy} value={filter} onChange={(event) => select(tab, event.target.value)}
+                        options={[{ value: '', label: '全部状态' }, ...choices(eventStates)]} />}
+                </div>
                 <DataTable key={tab} label={title} columns={tableColumns} rows={rows} searchable={false}
                     loading={!rows.length && (filtered ? alerts.loading : list.loading)} />
                 {!filtered && <Pagination meta={list.data?.meta} onChange={setPage} />}

@@ -13,7 +13,8 @@ class PlanningRequest extends WarehouseRequest
 
         return match ($this->route()->getActionMethod()) {
             'updateErpBinding' => Execution::can($actor, 'edit work orders'),
-            'options', 'orders' => WorkOrderPlanService::canPlan($actor) || Execution::can($actor, 'view work orders'),
+            'options', 'orders' => WorkOrderPlanService::canPlan($actor) || Execution::can($actor, 'view work orders')
+                || Execution::can($actor, 'edit work orders'),
             default => WorkOrderPlanService::canPlan($actor),
         };
     }
@@ -24,7 +25,7 @@ class PlanningRequest extends WarehouseRequest
             'options' => [],
             'salesLines' => ['order_no' => 'required|string|max:80', 'revision_id' => 'nullable|'.self::ID],
             'orders' => [...self::LIST, 'line_id' => 'nullable|'.self::ID, 'revision_id' => 'nullable|'.self::ID,
-                'sales_line_id' => 'nullable|'.self::ID, 'status' => 'nullable|string|max:30'],
+                'sales_line_id' => 'nullable|'.self::ID, 'status' => 'nullable|string|max:30', 'active_only' => 'sometimes|boolean'],
             'updateErpBinding' => $this->bindingRules(),
             'store' => [
                 ...$this->bindingRules(),
@@ -67,7 +68,7 @@ class PlanningRequest extends WarehouseRequest
         return [...parent::after(), function (\Illuminate\Validation\Validator $validator): void {
             if ($this->route()->getActionMethod() === 'store' && $this->filled(['order_no', 'plan_ref'])
                 && $this->input('order_no') !== $this->input('plan_ref')) {
-                $validator->errors()->add('plan_ref', 'The plan reference must match the work order number.');
+                $validator->errors()->add('plan_ref', '计划编号必须与工单号一致。');
             }
         }];
     }

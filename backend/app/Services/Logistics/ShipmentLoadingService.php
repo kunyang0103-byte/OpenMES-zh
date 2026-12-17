@@ -164,8 +164,8 @@ class ShipmentLoadingService
             $shipment->items()->create([
                 'unit_type' => $type,
                 'identifier' => $identifier,
-                'pallet_id' => $type === ShipmentItem::TYPE_PALLET ? Pallet::where('pallet_no', $identifier)->value('id') : null,
-                'carton_id' => $type === ShipmentItem::TYPE_CARTON ? UnitCarton::where('carton_no', $identifier)->value('id') : null,
+                'pallet_id' => $type === ShipmentItem::TYPE_PALLET ? Pallet::whereRaw('UPPER(pallet_no) = ?', [strtoupper($identifier)])->value('id') : null,
+                'carton_id' => $type === ShipmentItem::TYPE_CARTON ? UnitCarton::whereRaw('UPPER(carton_no) = ?', [strtoupper($identifier)])->value('id') : null,
                 'tenant_id' => $shipment->tenant_id,
             ]);
         }
@@ -177,10 +177,10 @@ class ShipmentLoadingService
      */
     public function detectType(string $identifier): string
     {
-        if (Pallet::where('pallet_no', $identifier)->exists()) {
+        if (Pallet::whereRaw('UPPER(pallet_no) = ?', [strtoupper($identifier)])->exists()) {
             return ShipmentItem::TYPE_PALLET;
         }
-        if (UnitCarton::where('carton_no', $identifier)->exists()) {
+        if (UnitCarton::whereRaw('UPPER(carton_no) = ?', [strtoupper($identifier)])->exists()) {
             return ShipmentItem::TYPE_CARTON;
         }
 
@@ -216,7 +216,7 @@ class ShipmentLoadingService
                 ]);
             }
 
-            if ($shipment->status === ShipmentStatus::Planned) {
+            if ($verdict['result'] === ShipmentScan::RESULT_LOADED && $shipment->status === ShipmentStatus::Planned) {
                 $shipment->update([
                     'status' => ShipmentStatus::Loading->value,
                     'started_at' => now(),
@@ -331,7 +331,14 @@ class ShipmentLoadingService
             ->selectRaw("{$column} AS unit_id, COUNT(*) AS n")
             ->pluck('n', 'unit_id');
 
-        $byPallet = $grouped('pallet_id', $items->where('unit_type', ShipmentItem::TYPE_PALLET)->pluck('pallet_id')->filter()->unique()->values());
+        $palletIds = $items->where('unit_type', ShipmentItem::TYPE_PALLET)->pluck('pallet_id')->filter()->unique();
+        // A unit may have both links. Count it once even when its carton is on the same pallet.
+        $byPallet = $palletIds->isEmpty() ? collect() : SerialUnit::query()
+            ->leftJoinSub(UnitCarton::select('id', 'pallet_id'), 'boxes', 'boxes.id', '=', 'serial_units.carton_id')
+            ->where(fn ($q) => $q->whereIn('serial_units.pallet_id', $palletIds)->orWhereIn('boxes.pallet_id', $palletIds))
+            ->where('serial_units.status', '!=', SerialUnit::STATUS_SCRAPPED)
+            ->selectRaw('COALESCE(serial_units.pallet_id, boxes.pallet_id) AS unit_id, COUNT(*) AS n')
+            ->groupByRaw('COALESCE(serial_units.pallet_id, boxes.pallet_id)')->pluck('n', 'unit_id');
         $byCarton = $grouped('carton_id', $items->where('unit_type', ShipmentItem::TYPE_CARTON)->pluck('carton_id')->filter()->unique()->values());
 
         return $items->mapWithKeys(function (ShipmentItem $item) use ($byPallet, $byCarton) {
@@ -429,6 +436,7 @@ class ShipmentLoadingService
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
             DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->whereNull('issue_document_id')->delete();
+            $shipment->items()->update(['loaded_at' => null, 'loaded_by_id' => null]);
             $shipment->update(['status' => ShipmentStatus::Cancelled->value]);
 
             return $shipment;
@@ -465,8 +473,8 @@ class ShipmentLoadingService
         if ($code === '') {
             return [null, null];
         }
-        $palletId = Pallet::where('pallet_no', $code)->value('id');
-        $carton = UnitCarton::where('carton_no', $code)->lockForUpdate()->first();
+        $palletId = Pallet::whereRaw('UPPER(pallet_no) = ?', [$code])->value('id');
+        $carton = UnitCarton::whereRaw('UPPER(carton_no) = ?', [$code])->lockForUpdate()->first();
         $pallets = $this->lockPallets([$palletId, $carton?->pallet_id]);
         if ($carton && $carton->pallet_id && $pallets->has($carton->pallet_id)) {
             $carton->setRelation('pallet', $pallets->get($carton->pallet_id));
@@ -543,7 +551,7 @@ class ShipmentLoadingService
     private function evaluate(Shipment $shipment, string $code, ?Pallet $pallet, ?UnitCarton $carton): array
     {
         if (! $pallet && ! $carton) {
-            $item = $code === '' ? null : $shipment->items()->where('identifier', $code)->first();
+            $item = $code === '' ? null : $shipment->items()->whereRaw('UPPER(identifier) = ?', [$code])->first();
 
             return ['result' => ShipmentScan::RESULT_UNKNOWN, 'item' => $item, 'pallet' => null, 'carton' => null, 'message' => $item
                 ? __(':code is on the list but no such pallet or carton exists in OpenMES.', ['code' => $code])
@@ -556,17 +564,17 @@ class ShipmentLoadingService
             ->where(function ($q) use ($code, $pallet, $carton) {
                 if ($pallet) {
                     $q->orWhere(fn ($q) => $q->where('unit_type', ShipmentItem::TYPE_PALLET)
-                        ->where(fn ($q) => $q->where('identifier', $code)->orWhere('pallet_id', $pallet->id)));
+                        ->where(fn ($q) => $q->whereRaw('UPPER(identifier) = ?', [$code])->orWhere('pallet_id', $pallet->id)));
                 }
                 if ($carton) {
                     $q->orWhere(fn ($q) => $q->where('unit_type', ShipmentItem::TYPE_CARTON)
-                        ->where(fn ($q) => $q->where('identifier', $code)->orWhere('carton_id', $carton->id)));
+                        ->where(fn ($q) => $q->whereRaw('UPPER(identifier) = ?', [$code])->orWhere('carton_id', $carton->id)));
                 }
             })
             ->get()
             // The row naming this exact label wins over one matched by unit id;
             // a pallet row over a carton row when the number names both.
-            ->sortBy(fn (ShipmentItem $i) => ($i->identifier === $code ? 0 : 2) + ($i->unit_type === ShipmentItem::TYPE_PALLET ? 0 : 1))
+            ->sortBy(fn (ShipmentItem $i) => (strtoupper($i->identifier) === $code ? 0 : 2) + ($i->unit_type === ShipmentItem::TYPE_PALLET ? 0 : 1))
             ->first();
 
         // The unit this scan is about: the one the matching row expects, else
@@ -595,7 +603,7 @@ class ShipmentLoadingService
             return $answer(ShipmentScan::RESULT_DUPLICATE, __('Carton :code is on pallet :pallet, already loaded. Not counted again.', ['code' => $label, 'pallet' => $palletItem->identifier]));
         }
 
-        if ($blocker = $this->blocker($shipment, $pallet, $carton)) {
+        if ($blocker = $this->blocker($shipment, $pallet, $carton, checkManifest: $item || $palletItem)) {
             return $answer(ShipmentScan::RESULT_BLOCKED, $blocker);
         }
 
@@ -614,11 +622,8 @@ class ShipmentLoadingService
      * Why this unit may not go on (or stay on) this truck, or null when it may.
      * Used for every scan and again for every loaded unit at confirm.
      */
-    private function blocker(Shipment $shipment, ?Pallet $pallet, ?UnitCarton $carton): ?string
+    private function blocker(Shipment $shipment, ?Pallet $pallet, ?UnitCarton $carton, bool $checkManifest = true): ?string
     {
-        if ($reason = app(\App\Services\Execution\SalesDispatchService::class)->reason($shipment, $pallet, $carton)) {
-            return $reason;
-        }
         if ($pallet) {
             if ($pallet->status === PalletStatus::Open) {
                 return __('Pallet :code is still open. Close it before loading.', ['code' => $pallet->pallet_no]);
@@ -640,7 +645,10 @@ class ShipmentLoadingService
             }
             $scrapped = (clone $palletUnits)->where('status', SerialUnit::STATUS_SCRAPPED)->count();
             if ($scrapped > 0) {
-                return "托盘 {$pallet->pallet_no} 包含 {$scrapped} 台已报废整机，禁止装车发运。";
+                return __('Pallet :code contains :count scrapped unit(s).', ['code' => $pallet->pallet_no, 'count' => $scrapped]);
+            }
+            if ((clone $palletUnits)->where(fn ($q) => $q->where('status', SerialUnit::STATUS_SHIPPED)->orWhereNotNull('shipped_at'))->exists()) {
+                return __('Pallet :code contains shipped units.', ['code' => $pallet->pallet_no]);
             }
             // One of its cartons already went on this truck on its own.
             $looseHere = $shipment->items()
@@ -669,12 +677,16 @@ class ShipmentLoadingService
             if ($parent && $parent->quality_status !== Pallet::QUALITY_PASS) {
                 return __('Carton :code is on pallet :pallet, which is not released by quality yet.', ['code' => $carton->carton_no, 'pallet' => $parent->pallet_no]);
             }
-            $units = SerialUnit::where('carton_id', $carton->id)->where('status', '!=', SerialUnit::STATUS_SCRAPPED)->get(['id', 'status']);
+            $units = SerialUnit::where('carton_id', $carton->id)->get(['id', 'status', 'shipped_at']);
+            $scrapped = $units->where('status', SerialUnit::STATUS_SCRAPPED)->count();
+            if ($scrapped > 0) {
+                return __('Carton :code contains :count scrapped unit(s).', ['code' => $carton->carton_no, 'count' => $scrapped]);
+            }
             $held = $units->where('status', SerialUnit::STATUS_BLOCKED)->count();
             if ($held > 0) {
                 return __('Carton :code holds :count held unit(s).', ['code' => $carton->carton_no, 'count' => $held]);
             }
-            if ($units->isNotEmpty() && $units->every(fn ($u) => $u->status === SerialUnit::STATUS_SHIPPED)) {
+            if ($units->contains(fn ($u) => $u->status === SerialUnit::STATUS_SHIPPED || $u->shipped_at)) {
                 return __('Carton :code has already been shipped.', ['code' => $carton->carton_no]);
             }
             $other = $this->loadedElsewhere($shipment, palletId: $carton->pallet_id, cartonId: $carton->id);
@@ -687,7 +699,7 @@ class ShipmentLoadingService
             ]);
         }
 
-        return null;
+        return app(\App\Services\Execution\SalesDispatchService::class)->reason($shipment, $pallet, $carton, $checkManifest);
     }
 
     /**
@@ -735,7 +747,7 @@ class ShipmentLoadingService
     /** @throws ShipmentLoadingException */
     private function assertActive(Shipment $shipment): void
     {
-        if (! $shipment->isActive()) {
+        if (! $shipment->isActive() || $shipment->confirmed_at !== null) {
             throw new ShipmentLoadingException(__('Shipment :no is :status; it can no longer be changed.', [
                 'no' => $shipment->shipment_no,
                 'status' => $shipment->status->label(),
@@ -746,6 +758,6 @@ class ShipmentLoadingService
     /** Scanner input as stored: trimmed, control characters (CR/LF/GS from a wedge) removed. */
     public function normalise(string $code): string
     {
-        return trim((string) preg_replace('/[\x00-\x1F\x7F]/u', '', $code));
+        return strtoupper(trim((string) preg_replace('/[\x00-\x1F\x7F]/u', '', $code)));
     }
 }

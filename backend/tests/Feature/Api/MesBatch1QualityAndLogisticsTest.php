@@ -330,9 +330,11 @@ class MesBatch1QualityAndLogisticsTest extends TestCase
         $this->assertDatabaseCount('station_operations', 1);
 
         $malformed = ['Idempotency-Key' => 'invalid'];
-        $nonDock = User::factory()->create()->givePermissionTo(Execution::SHIP);
+        $nonDock = User::factory()->create(['account_type' => 'workstation'])->givePermissionTo(Execution::SHIP);
         $nonDock->lines()->attach($this->fixture['line']);
-        foreach ([$this->users['operator'], $nonDock] as $denied) {
+        $unroled = User::factory()->create();
+        $unroled->lines()->attach($this->fixture['line']);
+        foreach ([$this->users['operator'], $nonDock, $unroled] as $denied) {
             $this->loginAsUser($denied);
             $this->patchJson($url, [], $malformed)->assertForbidden();
             $this->patchJson($url, $input, $headers)->assertForbidden();

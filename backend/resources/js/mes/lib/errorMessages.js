@@ -33,6 +33,46 @@ const ERROR_MESSAGE_MAP = {
     'Enter a valid command UUID.': '请求幂等标识格式无效，请刷新页面后重试。',
     'This command UUID was used for different input.': '该操作请求编号已被用于其他提交内容，请刷新后重试。',
 
+    // Shipment loading, packing lists and staffing
+    'Shipment :no is already :status and can no longer be replaced.': '发运单 :no 当前为「:status」，无法替换。',
+    ':identifier is already loaded. Undo the scan before removing it from the list.': ':identifier 已装车。请先撤销扫码，再从清单移除。',
+    ':identifier is not loaded.': ':identifier 尚未装车。',
+    ':identifier taken off the load.': ':identifier 已从装车记录移除。',
+    'Nothing has been loaded yet.': '尚未装车任何项目。',
+    'This load is short (:count missing). Only a supervisor can confirm it.': '本次装车少装 :count 件，须由主管确认。',
+    'Give a reason for shipping a short load.': '请填写短装发运原因。',
+    'The load cannot be confirmed: :reasons Undo these units first.': '无法确认装车：:reasons。请先撤销这些项目的装车记录。',
+    ':code is on the list but no such pallet or carton exists in OpenMES.': '清单中列有 :code，但 OpenMES 中找不到对应托盘或纸箱。',
+    ':code is not a known pallet or carton.': '未识别到托盘或箱 :code。',
+    ':code is already loaded.': ':code 已装车。',
+    'Carton :code is on pallet :pallet, already loaded. Not counted again.': '箱 :code 随托盘 :pallet 已装车，本次无需重复计数。',
+    ':code loaded.': ':code 已装车。',
+    'Carton :code is on pallet :pallet. Scan the pallet label instead.': '箱 :code 在托盘 :pallet 上，请扫描托盘标签。',
+    ':code is not on this shipment.': ':code 不在本发运单上。',
+    'Pallet :code is still open. Close it before loading.': '托盘 :code 尚未封托，请先封托再装车。',
+    'Pallet :code has already been shipped.': '托盘 :code 已发运。',
+    'Pallet :code failed quality control.': '托盘 :code 质检不合格。',
+    'Pallet :code is not released by quality yet.': '托盘 :code 尚未获得质量放行。',
+    'Pallet :code carries :count held unit(s).': '托盘 :code 有 :count 台处于冻结状态。',
+    'Pallet :code contains :count scrapped unit(s).': '托盘 :code 包含 :count 台已报废整机，禁止装车发运。',
+    'Pallet :code contains shipped units.': '托盘 :code 包含已发运整机，禁止重复装车。',
+    'Carton :carton from pallet :code is already loaded on its own. Undo it before loading the whole pallet.': '托盘 :code 中的箱 :carton 已单独装车。请先撤销该箱装车，再扫描整托。',
+    'Carton :code is still open. Close it before loading.': '箱 :code 尚未封箱，请先封箱再装车。',
+    'Carton :code has already been shipped.': '箱 :code 已发运。',
+    'Carton :code is on pallet :pallet, which failed quality control.': '箱 :code 在质检不合格的托盘 :pallet 上。',
+    'Carton :code is on pallet :pallet, which is not released by quality yet.': '箱 :code 位于尚未获质量放行的托盘 :pallet 上。',
+    'Carton :code contains :count scrapped unit(s).': '箱 :code 包含 :count 台已报废整机，禁止装车发运。',
+    'Carton :code holds :count held unit(s).': '箱 :code 内有 :count 台处于冻结状态。',
+    ':code is already loaded on shipment :shipment.': ':code 已在发运单 :shipment 中装车。',
+    'Shipment :no is :status; it can no longer be changed.': '发运单 :no 当前为「:status」，无法继续修改。',
+    ':code taken off the load.': ':code 已从装车记录移除。',
+    'The correction was already rejected.': '该更正申请已被驳回。',
+    'Provide a single list of staffing rows.': '请将所有人员配置明细合并为一个列表提交。',
+    'This idempotency key was used for different input.': '该幂等标识已用于其他提交内容，请刷新后重试。',
+    'The confirmed packing-list snapshot failed its integrity check.': '已确认的装箱单快照未通过完整性校验。',
+    'The packing-list PDF failed its integrity check.': '装箱单 PDF 未通过完整性校验。',
+    'The confirmed shipment does not include the unit’s container.': '已确认的发运单不包含该整机所在的容器。',
+
     // MaterialVoucherService
     'Provide materials and a valid priority.': '请提供有效的物料明细及优先级。',
     'Select a released work order that can receive material.': '请选择已下达且允许领料的工单。',
@@ -122,7 +162,23 @@ const ERROR_MESSAGE_MAP = {
     'The photo upload link has expired or been revoked.': '照片上传链接已过期或已撤销。',
 };
 
+// Older scan logs contain interpolated English labels. Only compile our own templates.
+const shipmentMessages = Object.entries(ERROR_MESSAGE_MAP)
+    .filter(([key]) => /:[a-z]+/.test(key))
+    .map(([key, translation]) => {
+        const names = [];
+        const pattern = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/:[a-z]+/g, (name) => {
+            names.push(name);
+            return name === ':reasons' ? '(.+)' : '(\\S+)';
+        });
+        return [new RegExp(`^${pattern}$`), (match) => translation.replace(/:[a-z]+/g, (name) => {
+            const value = match[names.indexOf(name) + 1];
+            return name === ':reasons' ? translateSingleMessage(value) : value;
+        })];
+    });
+
 const PATTERN_TRANSLATORS = [
+    ...shipmentMessages,
     [
         /^The import contains an unsupported or duplicated column:\s*(.+)$/,
         (match) => `导入文件包含不支持或重复的列：${match[1]}`,

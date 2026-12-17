@@ -6,6 +6,13 @@ use App\Models\WorkstationType;
 
 class CapabilityRequest extends EngineeringRequest
 {
+    public function attributes(): array
+    {
+        return [
+            'code' => '能力编码', 'name' => '能力名称', 'description' => '能力说明', 'is_active' => '启用状态',
+        ];
+    }
+
     public function rules(): array
     {
         $capability = $this->route('capability');

@@ -68,6 +68,47 @@ class MesIpqcTabletTest extends TestCase
             'user_id' => $this->operator->id, 'cert_code' => 'ELEC', 'cert_name' => '电工证', 'valid_until' => today()->addMonth()->toDateString()]);
     }
 
+    public function test_final_only_can_search_then_view_focused_evidence_and_loses_access_when_no_longer_pending(): void
+    {
+        $unit = $this->unit('FINAL');
+        $this->recordSelf($unit);
+        $this->loginAsUser($this->quality);
+        $this->post($this->base($unit).'/evidence', $this->focus($unit) + [
+            'item_id' => 'voltage', 'photo' => UploadedFile::fake()->image('fqc.png'),
+        ])->assertCreated();
+        $card = Execution::card($unit);
+        $this->finishFirstStep($card);
+        DB::table('execution_cards')->where('id', $card->id)->update(['completed_at' => now()]);
+        $queue = self::API.'/fqc-queue';
+        $detail = $queue.'?unit_id='.$unit->id;
+        $this->getJson($detail)->assertForbidden();
+        $fqc = $this->onlyPermission('fqc', Execution::FINAL);
+        $this->loginAsUser($fqc);
+        $this->getJson($queue.'?q=WO-FINAL')->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.sn', 'SN-FINAL')->assertJsonPath('data.0.order_no', 'WO-FINAL')
+            ->assertJsonPath('data.0.total_steps', 1)->assertJsonPath('data.0.completed_steps', 1)
+            ->assertJsonMissingPath('data.0.inspections');
+        $this->getJson($queue.'?q=other')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson($queue.'?unit_id=-1')->assertUnprocessable();
+        $this->getJson($queue.'?q[]=bad')->assertUnprocessable();
+        $photo = $this->getJson($detail)->assertOk()->assertJsonPath('data.route.fqc.0', '外观')
+            ->assertJsonMissingPath('data.inspections.0.evidences.0.path')->json('data.inspections.0.evidences.0.url');
+        $this->get($photo)->assertOk()->assertHeader('Content-Type', 'image/png');
+        $this->assertFalse($fqc->can('view work orders'));
+        $fqc->lines()->detach();
+        $this->getJson($detail)->assertNotFound();
+        $this->get($photo)->assertNotFound();
+        $fqc->lines()->attach($unit->workOrder->line_id);
+        $sign = ['unit_id' => $unit->id, 'checks' => ['外观']];
+        $challenge = $this->postJson(self::API.'/fqc/signature', $sign)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), $this->app['session']->getId());
+        $this->postJson(self::API.'/fqc', $sign + [
+            'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD,
+        ])->assertOk()->assertJsonPath('data.receipt.verified', true);
+        $this->getJson($detail)->assertNotFound();
+        $this->get($photo)->assertNotFound();
+    }
+
     public function test_queue_filters_summary_pagination_and_line_and_tenant_isolation(): void
     {
         $ready = $this->unit('READY');
@@ -326,6 +367,9 @@ class MesIpqcTabletTest extends TestCase
         $sign = $focus + ['role' => 'mutual'];
         if ($reauth) {
             $this->postJson("$base/sign", $sign)->assertUnprocessable();
+            $this->postJson("$base/sign", $sign + ['quality_method' => 'pin', 'quality_credential' => '0000'], $this->key())
+                ->assertUnauthorized()->assertJsonPath('message', '个人凭据核验未通过。')
+                ->assertJsonPath('errors.quality_credential.0', '个人凭据核验未通过。');
             $sign += ['quality_method' => 'pin', 'quality_credential' => $pin];
         }
         $headers = $this->key();

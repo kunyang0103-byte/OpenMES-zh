@@ -105,7 +105,7 @@ describe('工程图纸与交互式模型', () => {
         await click('预览');
         expect(frame()).toBeNull();
         expect(container.textContent).toContain('链接已失效');
-        await click('重新获取预览链接');
+        await click('重试加载');
         expect(requests.at(-1).path).toBe(`${base}/12/viewer-url`);
         expect(frame().getAttribute('sandbox')).toBe('allow-scripts');
         expect(frame().getAttribute('referrerpolicy')).toBe('no-referrer');
@@ -157,7 +157,7 @@ describe('工程图纸与交互式模型', () => {
         await click('预览');
         expect(frame()).toBeNull();
         expect(urls.createObjectURL).not.toHaveBeenCalled();
-        await click('重新获取预览链接');
+        await click('重试加载');
         expect(frame().getAttribute('src')).toBe('blob:local');
         await click('关闭');
         expect(urls.revokeObjectURL).toHaveBeenCalledWith('blob:local');

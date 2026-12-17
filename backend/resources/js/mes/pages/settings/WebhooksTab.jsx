@@ -22,6 +22,7 @@ export function useIntegrationList(load) {
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
     const [secret, setSecret] = useState('');
+    const [feedbackScope, setFeedbackScope] = useState('list');
     const resource = usePolledResource(({ signal }) => load(new URLSearchParams({ page, q: query }), signal),
         { deps: [query, page], intervalMs: 0 });
 
@@ -38,14 +39,19 @@ export function useIntegrationList(load) {
         setPage(1);
     }
 
-    async function submit(request, onSuccess, removing = false) {
+    async function submit(request, onSuccess, removing = false, scope = 'list') {
         if (busy) return;
         clear();
+        setFeedbackScope(scope);
         setBusy(true);
         try {
             const result = await request();
             onSuccess?.(result.data);
-            if (!result.data?.plaintext_key && !result.data?.signing_secret_once) setNotice(result.message || '操作成功。');
+            if (result.data?.delivery?.status === 'failed') {
+                setError(result.message || '测试推送失败，请检查投递日志。');
+            } else if (!result.data?.plaintext_key && !result.data?.signing_secret_once) {
+                setNotice(result.message || '操作成功。');
+            }
             if (removing && page > 1 && resource.data?.data?.items?.length === 1) setPage(page - 1);
             else resource.refresh();
         } catch (failure) {
@@ -55,7 +61,7 @@ export function useIntegrationList(load) {
         }
     }
 
-    return { resource, data: resource.data?.data, setPage, search, busy, clear, error, notice, submit, secret, setSecret };
+    return { resource, data: resource.data?.data, setPage, search, busy, clear, error, notice, feedbackScope, submit, secret, setSecret };
 }
 
 export function IntegrationToolbar({ list, label, secretLabel, showError }) {
@@ -84,8 +90,8 @@ export function IntegrationToolbar({ list, label, secretLabel, showError }) {
             <Button variant="secondary" disabled={list.busy || list.resource.loading} onClick={list.resource.refresh}>刷新</Button>
         </form>
         <ResourceError resource={list.resource} />
-        {list.notice && <InlineAlert tone="ok">{list.notice}</InlineAlert>}
-        {list.error && showError && <InlineAlert tone="danger">{list.error}</InlineAlert>}
+        {list.feedbackScope === 'list' && list.notice && <InlineAlert tone="ok">{list.notice}</InlineAlert>}
+        {list.feedbackScope === 'list' && list.error && showError && <InlineAlert tone="danger">{list.error}</InlineAlert>}
     </>;
 }
 
@@ -192,13 +198,13 @@ function Webhooks() {
     function saveAllowlist() {
         const entries = (draft ?? data.allowlist.join('\n')).split(/\r?\n/).map((entry) => entry.trim()).filter(Boolean);
         list.submit(() => api(`${MES_API}/settings/webhooks/allowlist`, { method: 'PUT', body: { entries } }),
-            () => setDraft(null));
+            () => setDraft(null), false, 'allowlist');
     }
 
     const columns = [
         { key: 'name', label: '名称' },
         { key: 'url', label: '回调地址', render: (row) => <span className="block max-w-xs break-all">{row.url}</span> },
-        { key: 'events', label: '订阅事件', render: (row) => <Badge tone="teal">{row.events.length} 项</Badge> },
+        { key: 'events', label: '订阅事件', numeric: true, value: (row) => row.events.length, render: (row) => <Badge tone="teal">{row.events.length} 项</Badge> },
         { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
         { key: 'last_triggered_at', label: '最近触发', render: (row) => displayTime(row.last_triggered_at) },
         { key: 'deliveries_count', label: '投递次数', numeric: true },
@@ -223,12 +229,14 @@ function Webhooks() {
         {data?.can_edit_allowlist === true && <Card className="grid gap-3" title="内网白名单">
             <label className="mes-field">每行填写一条 CIDR 网段、IP 地址或主机名
                 <textarea className="mes-input" rows={4} name="entries" disabled={busy} value={draft ?? data.allowlist.join('\n')}
-                    onChange={(event) => setDraft(event.target.value)} />
+                    onChange={(event) => { setDraft(event.target.value); if (list.feedbackScope === 'allowlist') list.clear(); }} />
             </label>
             <p className="mes-muted">清空后禁止所有内网推送。回环地址、链路本地地址和云元数据地址始终禁止访问。</p>
+            {list.feedbackScope === 'allowlist' && list.error && <InlineAlert tone="danger">{list.error}</InlineAlert>}
+            {list.feedbackScope === 'allowlist' && list.notice && <InlineAlert tone="ok">{list.notice}</InlineAlert>}
             <Button disabled={busy || resource.loading} className="w-fit" onClick={saveAllowlist}>保存内网白名单</Button>
         </Card>}
-        <AnimatedModal open={Boolean(editing)} title={editing?.id ? '编辑 Webhook' : '新建 Webhook'} size="lg"
+        <AnimatedModal open={Boolean(editing)} busy={busy} title={editing?.id ? '编辑 Webhook' : '新建 Webhook'} size="lg"
             onClose={() => { if (!busy) { list.clear(); setEditing(null); } }}>
             {editing && <WebhookForm hook={editing} events={data?.events ?? []} list={list} onClose={() => setEditing(null)} />}
         </AnimatedModal>

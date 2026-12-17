@@ -9,7 +9,7 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { formatDateTime } from '../../lib/format.js';
-import { categories, Material, options, ReadStatus, scopes, useRead, useWrite } from './shared.jsx';
+import { categories, formatQty, Material, options, ReadStatus, scopes, useRead, useWrite } from './shared.jsx';
 
 const statuses = { draft: '草稿', confirmed: '已确认', cancelled: '已取消' };
 const dispositions = { carry_forward: '结转', suggest_return: '建议退料', scrap_writeoff: '报废核销' };
@@ -51,7 +51,8 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
     const [current, setCurrent] = useState(initial);
     const [edits, setEdits] = useState({});
     const [action, setAction] = useState('');
-    const { busy, write, error, clearError } = useWrite();
+    const { busy, write, error, conflict, clearError } = useWrite();
+    const [reloadKey, setReloadKey] = useState(0);
     const dirty = Object.keys(edits).length > 0;
 
     function changeAction(next) {
@@ -72,12 +73,13 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
         const draft = detail.status === 'draft';
         const editable = draft && canRecord;
         const remaining = detail.lines.filter((row) => row.counted_qty == null).length;
-        const complete = detail.lines.length > 0 && !remaining && !dirty;
+        const confirmHint = dirty ? '请先保存实盘量，再确认盘点。' : !detail.lines.length ? '盘点单没有明细。'
+            : remaining ? '请完成所有物料的实盘量录入并保存。' : '';
         const adjustments = detail.lines.filter((row) => row.disposition === 'scrap_writeoff');
         const changed = Object.values(edits);
         function update(row, field, value) {
             const original = {
-                id: row.id, counted_qty: String(row.counted_qty ?? ''),
+                id: row.id, counted_qty: row.counted_qty == null ? '' : formatQty(row.counted_qty),
                 disposition: row.disposition ?? 'carry_forward', notes: row.notes ?? '',
             };
             setEdits((previous) => {
@@ -104,9 +106,9 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
                     <div className="mes-table"><div className="mes-table__scroll">
                         <table aria-label="盘点明细">
                             <thead><tr>
-                                <th>物料 / 版本</th><th>类别 / 单位</th><th>单价</th><th>账面量</th>
-                                {detail.status === 'confirmed' && <th>确认时账面量</th>}
-                                <th>实盘量</th><th>差异</th><th>处置</th><th>备注</th>
+                                <th>物料 / 版本</th><th>类别 / 单位</th><th className="mes-table__number">单价</th><th className="mes-table__number">账面量</th>
+                                {detail.status === 'confirmed' && <th className="mes-table__number">确认时账面量</th>}
+                                <th className="mes-table__number">实盘量</th><th className="mes-table__number">差异</th><th>处置</th><th>备注</th>
                             </tr></thead>
                             <tbody>{detail.lines.map((row) => {
                                 const line = edits[row.id] ?? row;
@@ -114,14 +116,15 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
                                 return <tr key={row.id}>
                                     <td><Material row={row} />{row.is_high_value && <Badge tone="warning">高值</Badge>}</td>
                                     <td>{categories[row.category]} / {row.uom}</td>
-                                    <td>{row.unit_price ?? '—'}</td><td>{row.book_qty}</td>
-                                    {detail.status === 'confirmed' && <td>{row.book_qty_at_confirm ?? '—'}</td>}
-                                    <td className="min-w-36">{editable
-                                        ? <Input aria-label={`${code} 实盘量`} type="number" min="0" step="0.0001"
-                                            required={Boolean(edits[row.id])} value={line.counted_qty ?? ''}
+                                    <td className="mes-table__number">{formatQty(row.unit_price)}</td>
+                                    <td className="mes-table__number">{formatQty(row.book_qty)}</td>
+                                    {detail.status === 'confirmed' && <td className="mes-table__number">{formatQty(row.book_qty_at_confirm)}</td>}
+                                    <td className="min-w-32 mes-table__number">{editable
+                                        ? <Input className="text-right" aria-label={`${code} 实盘量`} type="number" min="0" step="0.0001"
+                                            required={Boolean(edits[row.id])} value={edits[row.id] || line.counted_qty == null ? line.counted_qty ?? '' : formatQty(line.counted_qty)}
                                             onChange={(event) => update(row, 'counted_qty', event.target.value)} />
-                                        : row.counted_qty ?? '—'}</td>
-                                    <td>{edits[row.id] ? '待保存' : row.variance_qty ?? '—'}</td>
+                                        : formatQty(row.counted_qty)}</td>
+                                    <td className="mes-table__number">{edits[row.id] ? '待保存' : formatQty(row.variance_qty)}</td>
                                     <td className="min-w-36">{editable
                                         ? <Select aria-label={`${code} 处置`} options={options(dispositions)} value={line.disposition ?? 'carry_forward'}
                                             onChange={(event) => update(row, 'disposition', event.target.value)} />
@@ -133,9 +136,10 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
                             })}</tbody>
                         </table>
                     </div></div>
+                    {dirty && <p role="status" className="mes-muted">已修改 {changed.length} 项，请先保存实盘量。</p>}
                     <div className="mes-button-row">
-                        {editable && <Button type="submit" disabled={!dirty}>保存实盘量</Button>}
-                        {draft && canManage && <Button variant="secondary" disabled={!complete} onClick={() => changeAction('confirm')}>确认盘点</Button>}
+                        {editable && <Button type="submit" disabled={!dirty} title={dirty ? undefined : '请先录入或修改实盘量'}>保存实盘量</Button>}
+                        {draft && canManage && <Button variant="secondary" disabled={Boolean(confirmHint)} title={confirmHint || undefined} onClick={() => changeAction('confirm')}>确认盘点</Button>}
                         {editable && <Button variant="danger" onClick={() => changeAction('cancel')}>取消盘点</Button>}
                     </div>
                 </fieldset>
@@ -163,7 +167,15 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
                     <Button variant="danger" onClick={close}>放弃更改并关闭</Button>
                 </div>
             </InlineAlert>}
-            {error && <InlineAlert tone="danger">{error}{action === 'confirm' && ' 若账面已变化，请返回检查，取消草稿后重新盘点。'}</InlineAlert>}
+            {error && <InlineAlert tone="danger" actions={conflict && <Button variant="secondary" onClick={() => {
+                changeAction('');
+                setEdits({});
+                setCurrent(null);
+                setReloadKey((key) => key + 1);
+                refresh();
+            }}>刷新盘点单</Button>}>
+                {error}{conflict && <p>请刷新盘点单并核对最新记录。{dirty && '刷新将清除未保存的修改，请先记录实盘量。'}</p>}
+            </InlineAlert>}
         </div>;
     }
     return <AnimatedModal open title="线边盘点单详情" size="xl" onClose={() => {
@@ -171,6 +183,6 @@ export function StocktakeDialog({ id, initial, canRecord, canManage, close, refr
         if (dirty) changeAction('discard');
         else close();
     }}>
-        {current ? content(current) : <LoadDetail id={id} onLoaded={content} />}
+        {current ? content(current) : <LoadDetail key={reloadKey} id={id} onLoaded={content} />}
     </AnimatedModal>;
 }

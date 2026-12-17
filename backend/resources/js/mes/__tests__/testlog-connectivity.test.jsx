@@ -69,7 +69,7 @@ async function change(name, value) {
     });
 }
 
-async function mount({ admin = true, manage = true } = {}) {
+async function mount({ admin = true, manage = true, overrides = {} } = {}) {
     const rows = {
         '/options': { is_admin: admin, can_manage: manage, lines: [{ id: 1, name: '装配线' }], workstations: stations, steps: [], sources: [{ type: 'tag', id: 9, label: '良品' }] },
         '/connections': [mqtt, opc],
@@ -81,10 +81,13 @@ async function mount({ admin = true, manage = true } = {}) {
         '/counters/3/readings': [{ id: 12, status: 'unassigned', delta: 2, applied_qty: 0 }],
         '/monitor': [{ ...stations[0], state: 'IDLE', availability: 75, quality: 98.5 }],
         '/gateway-tokens': [{ id: 11, name: '网关甲' }],
+        ...overrides,
     };
     vi.stubGlobal('fetch', vi.fn(async (url, options) => {
         const path = url.slice(base.length).split('?')[0];
-        if (!options.method) return Response.json({ ok: true, data: rows[path] });
+        if (!options.method) return Response.json({ ok: true, data: rows[path],
+            meta: path.endsWith('/messages') ? { page: Number(new URL(url, 'https://example.test').searchParams.get('page')), total: 32, last_page: 2 } : undefined,
+        });
         const body = options.body ? JSON.parse(options.body) : null;
         writes.push([path, options.method, body]);
         if (path === '/monitor/workstations/4/state') rows['/monitor'][0].state = body.state;
@@ -155,10 +158,48 @@ describe('工业设备联网', () => {
         expect(writes.slice(3).map(([path, method]) => [path, method])).toEqual([['/connections/1/toggle', 'POST'], ['/connections/1', 'DELETE']]);
     });
 
+    it('展示心跳时长和证书状态，主动清除并限制端口', async () => {
+        await mount({ overrides: { '/connections': [{ ...mqtt, has_ca_cert: true, heartbeat_seconds: 7320 }, { ...opc, has_client_cert: true }] } });
+        expect(host.querySelector('header.mes-page-heading').textContent).toContain('工业设备联网');
+        expect(host.textContent).toContain('2 小时前');
+        await click('编辑');
+        expect(field('broker_port').min).toBe('1');
+        expect(field('broker_port').max).toBe('32767');
+        await act(async () => field('clear_ca_cert').click());
+        expect(field('ca_cert').disabled).toBe(true);
+        await click('保存');
+        expect(writes[0][2].mqtt.clear_ca_cert).toBe(true);
+        expect(writes[0][2].mqtt).not.toHaveProperty('ca_cert');
+        await click('编辑', 1);
+        await act(async () => field('clear_client_cert').click());
+        await click('保存');
+        expect(writes[1][2].opcua.clear_client_cert).toBe(true);
+    });
+
+    it('无计数来源禁止注册，按点位和产线筛选工位，非良品仅能忽略', async () => {
+        await mount({ overrides: {
+            '/options': { lines: [], workstations: [...stations, { id: 5, line_id: 1, name: '其他点位' }, { id: 6, line_id: 2, name: '其他产线' }], steps: [], sources: [] },
+            '/counters': [{ id: 3, label: '计数', mode: 'cumulative', kind: 'good', line_id: 1, machine_tag_id: 9, tag_workstation_id: 4 }],
+            '/counters/3/readings': [{ id: 12, kind: 'reject', status: 'unassigned', delta: 2, applied_qty: 0 }],
+        } });
+        await click('注册计数器');
+        expect(host.querySelector('dialog button[type="submit"]').disabled).toBe(true);
+        await click('取消');
+        await click('配置');
+        expect([...field('workstation_id').options].map((option) => option.value)).toEqual(['', '4']);
+        await click('取消');
+        await click('查看读数');
+        await click('复核');
+        expect(field('decision').textContent).not.toContain('补记合格数');
+        expect(writes).toHaveLength(0);
+    });
+
     it('主题抽屉支持八种动作和报文记录', async () => {
         await mount();
         await click('详情');
         expect(host.textContent).toContain('test/message');
+        await click('下一页');
+        expect(fetch).toHaveBeenCalledWith(`${base}/connections/1/messages?page=2`, expect.anything());
         expect(host.textContent).toContain('工位工序计数');
         await click('新增动作映射');
         expect(field('action_type').options).toHaveLength(8);
@@ -211,6 +252,7 @@ describe('工业设备联网', () => {
         await click('签发令牌');
         await change('name', '网关甲');
         await click('签发');
+        await act(async () => host.querySelector('input[readonly]').closest('dialog').dispatchEvent(new Event('cancel', { cancelable: true })));
         expect(host.querySelector('input[readonly]').value).toBe('once-only-example');
         await click('已保存，关闭');
         expect(host.querySelector('input[readonly]')).toBeNull();

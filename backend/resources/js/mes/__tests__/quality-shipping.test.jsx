@@ -12,6 +12,7 @@ import QualityPage from '../pages/quality/QualityPage.jsx';
 import SecondaryAuthModal from '../pages/quality/SecondaryAuthModal.jsx';
 import ShippingPage from '../pages/shipping/ShippingPage.jsx';
 import { AuthProvider } from '../lib/auth.jsx';
+import { translateErrorMessage } from '../lib/errorMessages.js';
 import { formatDateTime } from '../lib/format.js';
 
 let root;
@@ -97,7 +98,7 @@ function signatureChallenge() {
 }
 
 async function waitFor(find) {
-    for (let attempts = 0; attempts < 40; attempts++) {
+    for (let attempts = 0; attempts < 150; attempts++) {
         const value = find();
         if (value) return value;
         await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
@@ -106,6 +107,65 @@ async function waitFor(find) {
 }
 
 describe('质量工作台', () => {
+    it.each([
+        [['Supervisor'], [], 'routes', '质量统计与报废'],
+        [[], ['execution.engineer'], 'ipqc', null],
+        [[], ['inspections.perform'], 'routes', 'IQC 来料检验'],
+    ])('角色 %j 和权限 %j 不能通过深链接触发隐藏工作项请求', async (roles, permissions, tab, visible) => {
+        mockApi(() => ({ id: 8, roles, permissions }));
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=' + tab);
+        await waitFor(() => container.textContent.includes('访问受限'));
+        if (visible) expect(button(visible)).toBeDefined();
+        expect(container.querySelector('[aria-label="质量总览"]')).toBeNull();
+        expect(requests.map(({ path }) => path)).toEqual([base + '/me']);
+    });
+
+    it('质量签核只查询待签核路线，隐藏终检计数', async () => {
+        mockApi(({ path }) => {
+            if (path === base + '/me') return { id: 9, roles: [], permissions: ['execution.quality'] };
+            if (path === quality + '/summary') return { pending_fqc: 31, route_approvals: 2 };
+            return [];
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=routes');
+        await waitFor(() => container.textContent.includes('本页暂无待签核草稿'));
+        expect(requests.find(({ path }) => path === base + '/engineering/routes').query.get('quality_review_status')).toBe('pending');
+        expect(container.textContent).not.toContain('待 FQC 放行');
+        expect(container.textContent).toContain('待工艺路线签核 2');
+    });
+
+    it('独立 FQC 只读取整机摘要，选择后才加载证据并签署，无需流转卡权限', async () => {
+        const queue = quality + '/fqc-queue';
+        const rows = [1, 2, 3].map((id) => ({ card_id: id, unit_id: id, sn: 'FG-' + id, order_no: 'WO-' + id,
+            work_order_id: id, total_steps: 3, completed_steps: 3, revision: 'B', product_name: '电机' }));
+        mockApi(({ path, query }) => {
+            if (path === base + '/me') return { id: 15, roles: [], permissions: ['execution.fqc'] };
+            if (path === quality + '/summary') return { pending_fqc: 3, route_approvals: 7 };
+            if (path === queue && !query.has('unit_id')) return rows;
+            if (path === queue) return { order: { order_no: 'WO-1' }, route: { fqc: ['外观'] }, steps: [{ number: 1, state: 'completed' }],
+                bad_part_cases: [{ id: 31, case_no: 'BP01', status: 'closed', quarantine_disposition: 'reinspected_ok' }] };
+            if (path === quality + '/fqc/signature') return signatureChallenge();
+            if (path === quality + '/fqc') return {};
+            throw new Error('意外请求 ' + path);
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality');
+        await waitFor(() => button('签署 FQC 放行'));
+        expect(container.textContent).toContain('电机 / B');
+        expect(container.textContent).not.toContain('待工艺路线签核');
+        expect(requests.filter(({ path }) => path === queue)).toHaveLength(1);
+        await click(button('签署 FQC 放行'));
+        await waitFor(() => button('确认清单并进入签署'));
+        expect(requests.filter(({ query }) => query.has('unit_id')).map(({ query }) => query.get('unit_id'))).toEqual(['1']);
+        expect(container.textContent).toContain('复检合格回库');
+        expect(container.querySelector('[name="target_step"]').value).toBe('');
+        expect(container.querySelector('a[href^="/orders/"]')).toBeNull();
+        await click(container.querySelector('input[type="checkbox"]'));
+        await click(button('确认清单并进入签署'));
+        await change(await waitFor(() => container.querySelector('input[type="password"]')), '1234');
+        await click(button('确认签署'));
+        expect(requests.find(({ path }) => path === quality + '/fqc').body).toMatchObject({ unit_id: 1, checks: ['外观'] });
+        expect(requests.some(({ path }) => path.includes('/traveler'))).toBe(false);
+    });
+
     it('在 FQC 深链接保留访问受限提示并允许切换到有权访问的工作项', async () => {
         mockApi(({ path }) => {
             if (path === `${base}/me`) return { id: 5, permissions: ['execution.quality'], roles: [] };
@@ -310,6 +370,8 @@ describe('质量工作台', () => {
         const reject = container.querySelector('dialog[open] details summary');
         expect(reject.textContent).toBe('FQC 不合格 / 打回返工');
         await click(reject);
+        expect(field('返工工序').value).toBe('');
+        await change(field('返工工序'), '1');
         await change(field('打回原因'), '整机铭牌不符');
         await click(button('确认打回返工'));
         expect(requests.find(({ method }) => method === 'POST')).toMatchObject({
@@ -334,7 +396,8 @@ describe('质量工作台', () => {
         await mount(<FqcQueueTab onChange={onChange} />);
         await click(await waitFor(() => !button('签署 FQC 放行')?.disabled && button('签署 FQC 放行')));
         await click(container.querySelector('dialog[open] details summary'));
-        expect([...field('返工工序').options].map((option) => option.value)).toEqual(['1']);
+        expect([...field('返工工序').options].map((option) => option.value)).toEqual(['', '1']);
+        await change(field('返工工序'), '1');
         expect(button('确认清单并进入签署').disabled).toBe(true);
         await change(field('打回原因'), '铭牌不符');
         await click(button('确认打回返工'));
@@ -545,11 +608,33 @@ describe('质量工作台', () => {
         expect(button('完成检验').disabled).toBe(false);
     });
 
+    it('只有检验执行权限时可查看结果，没有处置和供应商退货入口', async () => {
+        const row = { id: 4, status: 'fail', lot_number: 'LOT-R', results: [] };
+        mockApi(({ path }) => path.endsWith('/iqc') ? [row] : row);
+        await mount(<IqcTab can={(permission) => permission === 'inspections.perform'} />);
+        await click(button('打开检验'));
+        expect(button('提交处置')).toBeUndefined();
+        expect(button('登记实物退货')).toBeUndefined();
+        expect(button('来料检验方案')).toBeUndefined();
+        expect(requests.some(({ path }) => path.endsWith('/receiving/receipts'))).toBe(false);
+    });
+
+    it('质量单一权限看得到返工阶段，不能执行操作员或 PMC 动作', async () => {
+        mockApi(() => ['claim_rework', 'repair_rework'].map((guidance_stage, index) => ({
+            id: index + 1, kind: 'ipqc', guidance_stage, serial: 'FG-' + index, order_id: 1, unit_id: index + 1,
+        })));
+        await mount(<HoldsReworkTab can={(permission) => permission === 'execution.quality'} />);
+        for (const label of ['认领返工', '登记修复', '登记拆件', 'PMC 授权补投', '查看返工记录']) expect(button(label)).toBeUndefined();
+        expect(container.textContent).toContain('等待操作员认领');
+        expect(container.textContent).toContain('等待操作员登记修复');
+        expect(requests.map(({ path }) => path)).toEqual([quality + '/holds']);
+    });
+
     it('仅有过程质量权限也可上传 SIP 抽样照片和提交隔离处置', async () => {
         const path = `${quality}/iqc`;
         let row = { id: 4, status: 'pending', lot_number: 'LOT-SIP', results: [{ id: 8, required: true, is_passed: true,
             criterion_name: '外观', criterion_type: 'visual', value_boolean: true }],
-        sample: { id: 9, required_qty: 2, accept_count: 0, reject_count: 1 } };
+        sample: { id: 9, required_qty: 2, accept_count: 0, reject_count: 1, photo_required: true } };
         vi.stubGlobal('URL', class extends URL {
             static createObjectURL() { return 'blob:http://localhost/sip'; }
             static revokeObjectURL() {}
@@ -560,7 +645,7 @@ describe('质量工作台', () => {
             if (requested === `${path}/4/sampling`) {
                 expect(body.get('sampled_qty')).toBe('2');
                 expect(body.get('photo').name).toBe('sample.png');
-                return row.sample = { ...row.sample, recorded_at: '2026-12-10', sampled_qty: 2, defective_qty: 1, photo: { url: 'photo' } };
+                return row.sample = { ...row.sample, recorded_at: '2026-12-10', sampled_qty: 2, defective_qty: 1, photo: { url: 'photo', sha256: 'abc123' } };
             }
             if (requested === `${path}/4/complete`) return row = { ...row, status: 'fail' };
             if (requested === `${path}/4/disposition`) {
@@ -580,7 +665,7 @@ describe('质量工作台', () => {
             photo.dispatchEvent(new Event('change', { bubbles: true }));
         });
         await submit(photo);
-        expect(container.querySelector('img[alt="已上传抽样照片"]')).toBeTruthy();
+        expect(container.querySelector('img[alt="已上传抽样照片"]').getAttribute('src')).toBe(path + '/4/sampling/photo?v=abc123');
         await click(button('完成检验'));
         await change(field('检验处置'), 'quarantine');
         await submit(field('检验处置'));
@@ -907,7 +992,7 @@ describe('质量工作台', () => {
             if (query.get('lot_number') === 'LOT-7') return { lot: lots[0], affected_units: [] };
             if (query.get('lot_number') === '阀体 + 1') return Response.json({ message: '未找到批次' }, { status: 404 });
             if (query.has('q')) return { lots };
-            if (query.get('lot_id') === '8') return { lot: lots[1], active_stop: { id: 3 }, affected_units: [{ id: 12, sn: 'SN-12', status: 'shipped' }] };
+            if (query.get('lot_id') === '8') return { lot: lots[1], active_stop: { id: 3 }, truncated: true, affected_units: [{ id: 12, sn: 'SN-12', status: 'shipped', order_id: 77, order_no: 'WO-77' }] };
             return Response.json({ message: '无权访问' }, { status: 403 });
         });
         await mount(<HoldsReworkTab />);
@@ -922,6 +1007,8 @@ describe('质量工作台', () => {
         await click(button('LOT-8 · M-1 阀体 · 已停用'));
         expect(container.textContent).toContain('SN-12');
         expect(button('解冻批次')).toBeTruthy();
+        expect(container.textContent).toContain('当前仅显示部分整机');
+        expect(container.querySelector('a[href="/orders/77?unit_id=12"]').textContent).toBe('WO-77');
         await fillAndSubmit(label, 'LOT-9');
         expect(container.textContent).toContain('无权访问');
         expect(button('解冻批次')).toBeUndefined();
@@ -932,6 +1019,17 @@ describe('质量工作台', () => {
 });
 
 describe('同屏装车与发运', () => {
+    it.each([
+        ['Pallet P-12 carries 2 held unit(s).', '托盘 P-12 有 2 台处于冻结状态。'],
+        ['CT-9 loaded.', 'CT-9 已装车。'],
+        ['CT-9 is not on this shipment.', 'CT-9 不在本发运单上。'],
+        ['The correction was already rejected.', '该更正申请已被驳回。'],
+        ['Provide a single list of staffing rows.', '请将所有人员配置明细合并为一个列表提交。'],
+        ['This idempotency key was used for different input.', '该幂等标识已用于其他提交内容，请刷新后重试。'],
+    ])('历史记录及接口消息中文化 %s', (source, result) => {
+        expect(translateErrorMessage(source)).toBe(result);
+    });
+
     it('重试建单时只在物流内容变化后更新单号，未填写的选填项不提交', async () => {
         const path = `${shipping}/shipments`;
         mockApi(({ path: requested, method }) => {
@@ -1048,11 +1146,18 @@ describe('同屏装车与发运', () => {
         expect(container.querySelector('table[aria-label="回扫记录"]').textContent).toContain('BOX-8');
         const search = field('搜索发运单 / 车牌 / 司机 / ERP 出库单');
         expect(requests.filter((request) => request.path === path).some(({ query }) => query.has('q'))).toBe(false);
+        vi.useFakeTimers();
+        await change(search, ' 鲁Y ');
         await change(search, ' 鲁Y 67890 ');
+        expect(requests.filter((request) => request.path === path).some(({ query }) => query.has('q'))).toBe(false);
+        await act(async () => vi.advanceTimersByTimeAsync(310));
         expect(requests.at(-1).path).toBe(path);
         expect(requests.at(-1).query.get('q')).toBe('鲁Y 67890');
         expect(container.textContent).toContain('专车 · 车牌 鲁Y 67890');
+        await change(field('筛选运输方式'), 'dedicated');
+        expect(requests.at(-1).query.get('transport_mode')).toBe('dedicated');
         await change(search, '');
+        await act(async () => vi.advanceTimersByTimeAsync(310));
         expect(requests.at(-1).query.has('q')).toBe(false);
     });
 

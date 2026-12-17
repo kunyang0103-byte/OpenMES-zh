@@ -132,6 +132,8 @@ class MesLinesideWarehouseTest extends TestCase
             ->assertJsonPath('meta.total', 3)->assertJsonPath('meta.last_page', 2)->assertJsonPath('meta.page', 2);
         $this->query('movements', ['movement_type' => 'manual_consume', 'project_ref' => 'LS-02'])->assertOk()
             ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $consumed['id'])
+            ->assertJsonPath('data.0.performed_by_name', $this->fixture['users']['operator']->name)
+            ->assertJsonPath('data.0.work_order_no', null)->assertJsonPath('data.0.serial_no', null)
             ->assertJsonStructure(['data' => [['material_name', 'category', 'material_revision', 'uom', 'reference',
                 'project_ref', 'reason', 'occurred_at', 'performed_by', 'work_order_id', 'serial_unit_id']]]);
         $this->query('movements', ['project_ref' => 'LS-01'])->assertOk()->assertJsonPath('meta.total', 1);
@@ -613,6 +615,9 @@ class MesLinesideWarehouseTest extends TestCase
         $this->assertDatabaseHas('lineside_movements', [
             'movement_type' => 'component_bind', 'quantity_delta' => -1, 'balance_after' => 1, 'serial_unit_id' => $unit->id,
         ]);
+        $this->query('movements', ['movement_type' => 'component_bind'])->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.work_order_no', $order->order_no)
+            ->assertJsonPath('data.0.serial_no', $unit->serial_no)->assertJsonPath('data.0.performed_by_name', $operator->name);
         $trace->unbindComponent($mistake, $operator, '误扫撤回', $station, restoreQuota: true);
         $this->assertDatabaseHas('lineside_movements', [
             'movement_type' => 'bind_restore', 'quantity_delta' => 1, 'balance_after' => 2, 'serial_unit_id' => $unit->id,

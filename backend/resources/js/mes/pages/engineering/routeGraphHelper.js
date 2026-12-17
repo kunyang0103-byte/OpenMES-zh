@@ -4,13 +4,16 @@ export function normalizeDesign(design = {}) {
     const rawSteps = (design.steps ?? []).map((step) => ({ ...step, actions: step.actions ?? [] }));
     const ids = new Set(rawSteps.map(({ id }) => id));
     const steps = rawSteps.map((step) => {
+        if (step.quality_disposition?.target_step_id && !ids.has(step.quality_disposition.target_step_id)) {
+            step.quality_disposition = { ...step.quality_disposition, target_step_id: null };
+        }
         if (!step.failure_routing) return step;
         const failureRouting = { ...step.failure_routing };
         if (failureRouting.target_step_id && !ids.has(failureRouting.target_step_id)) {
             failureRouting.target_step_id = null;
         }
         if (Array.isArray(failureRouting.cascade_recheck_step_ids)) {
-            failureRouting.cascade_recheck_step_ids = failureRouting.cascade_recheck_step_ids.filter((id) => ids.has(id) && id !== step.id);
+            failureRouting.cascade_recheck_step_ids = failureRouting.cascade_recheck_step_ids.filter((id) => ids.has(id));
         }
         return { ...step, failure_routing: failureRouting };
     });
@@ -44,6 +47,9 @@ export function renameStepReferences(design, oldId, newId) {
         ...design,
         steps: design.steps.map((step) => {
             const next = { ...step, id: rename(step.id), depends_on: step.depends_on?.map(rename) };
+            if (step.quality_disposition?.target_step_id) {
+                next.quality_disposition = { ...step.quality_disposition, target_step_id: rename(step.quality_disposition.target_step_id) };
+            }
             if (step.failure_routing) {
                 next.failure_routing = {
                     ...step.failure_routing,
@@ -62,6 +68,37 @@ export function renameStepReferences(design, oldId, newId) {
             conditions: design.graph.conditions.map((condition) => ({ ...condition, step_id: rename(condition.step_id) })),
         },
     };
+}
+
+export function mapConditionRules(conditions, transform) {
+    return conditions.map((condition) => {
+        if (!Array.isArray(condition.rules)) return transform(condition);
+        const rules = condition.rules.map(transform).filter(Boolean);
+        return rules.length ? { ...condition, rules } : null;
+    }).filter(Boolean);
+}
+
+export function upstreamSteps(edges, stepId) {
+    const parents = new Set();
+    const visit = (id) => {
+        for (const edge of edges) {
+            if (edge.to === id && edge.from !== stepId && !parents.has(edge.from)) {
+                parents.add(edge.from);
+                visit(edge.from);
+            }
+        }
+    };
+    visit(stepId);
+    return parents;
+}
+
+export function reusableStep(step) {
+    const { sop_media_ids, failure_routing, quality_disposition, ...reusable } = step;
+    return reusable;
+}
+
+export function hasErpBom(data) {
+    return data?.erp_ref != null || data?.erp_bom != null || Boolean(data?.erp_rows?.length);
 }
 
 export function connectionProblem(steps, edges, { from, to }) {

@@ -17,6 +17,18 @@ class BomItemRequest extends EngineeringRequest
         'notes' => 'nullable|string',
     ];
 
+    public const FIELDS = [
+        'material_id' => '物料', 'product_type_id' => '子产品', 'quantity_per_unit' => '单台用量',
+        'scrap_percentage' => '损耗率', 'sort_order' => '排序', 'notes' => '备注',
+        'template_step_id' => '模板工序', 'per' => '用量基准', 'consumed_at' => '消耗时点',
+        'supply_mode' => '供料方式',
+    ];
+
+    public function attributes(): array
+    {
+        return self::FIELDS;
+    }
+
     public function rules(): array
     {
         $template = $this->route('template');
@@ -53,7 +65,7 @@ class BomItemRequest extends EngineeringRequest
                 return;
             }
             if (isset($data['material_id']) === isset($data['product_type_id'])) {
-                $validator->errors()->add('material_id', 'Select exactly one material or product component.');
+                $validator->errors()->add('material_id', '请在物料和子产品中选择一项。');
             }
         }];
     }

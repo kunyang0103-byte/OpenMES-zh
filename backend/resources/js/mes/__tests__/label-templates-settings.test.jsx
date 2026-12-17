@@ -142,6 +142,38 @@ describe('标签模板设置', () => {
         expect(container.textContent).toContain('标签模板已保存');
     });
 
+    it('草稿样张 419 后核对当前用户并携带新令牌重试一次，校验错误保留编辑内容', async () => {
+        let attempts = 0;
+        await mount((path, options) => {
+            if (path.endsWith('/csrf-token')) return ok({ csrf_token: 'new-session' });
+            if (++attempts === 1) return new Response(null, { status: 419 });
+            if (options.headers.get('X-CSRF-TOKEN') !== 'new-session') return new Response(null, { status: 419 });
+            return invalid('请选择至少一个打印字段。');
+        });
+        await click('新建标签模板');
+        await change(field('模板名称'), '留存草稿');
+        await click('实时预览样张');
+        expect(attempts).toBe(2);
+        expect(requests.mock.calls.filter(([path]) => path.endsWith('/me'))).toHaveLength(2);
+        expect(container.textContent).toContain('请选择至少一个打印字段。');
+        await click('返回编辑');
+        expect(field('模板名称').value).toBe('留存草稿');
+        expect(URL.createObjectURL).not.toHaveBeenCalled();
+    });
+
+    it('会话刷新后已切换组织时，不向新组织重发原草稿', async () => {
+        await mount(() => new Response(null, { status: 419 }));
+        await click('新建标签模板');
+        await change(field('模板名称'), '切换前草稿');
+        requests.mockImplementationOnce(async () => new Response(null, { status: 419 }))
+            .mockImplementationOnce(async () => ok({ csrf_token: 'new-session' }))
+            .mockImplementationOnce(async () => ok({ user: { id: 2, tenant_id: 6 } }));
+        await click('实时预览样张');
+        expect(requests.mock.calls.filter(([path]) => path.endsWith('/preview-draft'))).toHaveLength(1);
+        expect(container.textContent).toContain('当前登录人员或组织已变化');
+        expect(URL.createObjectURL).not.toHaveBeenCalled();
+    });
+
     it('只读用户可以预览已有模板，卸载时释放地址', async () => {
         await mount(pdf, { ...options, can_manage: false });
         expect(container.textContent).not.toContain('新建标签模板');

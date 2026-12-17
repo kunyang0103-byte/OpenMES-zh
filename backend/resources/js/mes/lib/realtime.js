@@ -6,7 +6,12 @@ const sharedChannels = new WeakMap();
 async function listenForUpdates({ channel, event, echo }, refresh) {
     const connection = echo ?? window.Echo ?? (await import('../../lib/echo.js')).echo;
     if (!sharedChannels.has(connection)) sharedChannels.set(connection, createSharedChannels(connection));
-    return sharedChannels.get(connection).join(channel, event, refresh, refresh);
+    // The initial snapshot is already loading. Only resubscriptions need a catch-up read.
+    let subscribed = false;
+    return sharedChannels.get(connection).join(channel, event, refresh, () => {
+        if (subscribed) refresh();
+        subscribed = true;
+    });
 }
 
 export function useRealtimeNudge(realtime, onUpdate, { enabled = true } = {}) {
@@ -97,6 +102,7 @@ export function usePolledResource(fetcher, {
         const onVisibilityChange = () => {
             if (document.hidden) pause();
             else if (shouldRefreshOnVisible()) load();
+            else schedule();
         };
 
         refreshRef.current = load;

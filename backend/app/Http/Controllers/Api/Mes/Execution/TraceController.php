@@ -12,6 +12,7 @@ use App\Models\MaterialLot;
 use App\Models\Pallet;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
+use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
@@ -56,23 +57,33 @@ class TraceController
                     ->latest('id')->first()) : null,
                 'lot' => $this->lot($this->findLot($term, $actor), $orders, $units),
                 'component_sn' => $this->componentSn($term, $normalized, $actor, $orders, $units),
-                'work_order' => ($order = (clone $orders)->where('order_no', $term)->first()) ? [
-                    'order' => $order->only('id', 'order_no', 'status', 'line_id'),
-                    'units' => (clone $units)->where('work_order_id', $order->id)->orderBy('id')->get()->map(OrderTravelerController::unitData(...)),
-                ] : null,
-                'pallet' => ($pallet = Pallet::where('tenant_id', $actor->tenant_id)->where('pallet_no', $term)
+                'work_order' => ($order = (clone $orders)->whereRaw('UPPER(order_no) = ?', [strtoupper(trim($term))])
+                    ->with(['line' => fn ($q) => $q->where('tenant_id', $actor->tenant_id)])->first()) ? [
+                        'order' => $order->only('id', 'order_no', 'status', 'line_id') + [
+                            'line_code' => $order->line?->code, 'line_name' => $order->line?->name,
+                        ],
+                        'units' => (clone $units)->where('work_order_id', $order->id)->orderBy('id')->get()->map(fn (SerialUnit $unit) => OrderTravelerController::unitData($unit) + ['order_no' => $order->order_no]),
+                    ] : null,
+                'pallet' => ($pallet = Pallet::where('tenant_id', $actor->tenant_id)->whereRaw('UPPER(pallet_no) = ?', [strtoupper(trim($term))])
                     ->whereIn('work_order_id', (clone $orders)->select('id'))->first()) ? [
                         'pallet' => $pallet->only('id', 'pallet_no', 'status'),
-                        'units' => (clone $units)->where('pallet_id', $pallet->id)->orderBy('id')->get()->map(OrderTravelerController::unitData(...)),
+                        'units' => (clone $units)->where(fn ($q) => $q->where('pallet_id', $pallet->id)
+                            ->orWhereIn('carton_id', UnitCarton::where('tenant_id', $actor->tenant_id)->where('pallet_id', $pallet->id)->select('id')))
+                            ->with('workOrder:id,order_no')->orderBy('id')->get()->map($this->unitSummary(...)),
                     ] : null,
                 'preassembly' => $this->preassembly($term, clone $units),
             };
             if ($found !== null) {
-                return ExecutionJson::success(['type' => $candidate, ...$found]);
+                return ExecutionJson::success(['type' => $candidate, ...$this->trace->isoTimes($found)]);
             }
         }
 
         abort(404);
+    }
+
+    private function unitSummary(SerialUnit $unit): array
+    {
+        return OrderTravelerController::unitData($unit) + ['order_no' => $unit->workOrder?->order_no];
     }
 
     private function serial(?SerialUnit $unit): ?array
@@ -81,30 +92,42 @@ class TraceController
             return null;
         }
         $history = $this->serials->getHistory($unit);
+        $unit->load([
+            'carton' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
+            'carton.pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
+            'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
+        ]);
+        $pallet = $unit->pallet ?? $unit->carton?->pallet;
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->where('work_order_id', $unit->work_order_id)->first(['id']);
+        $stock = $card ? OrderTravelerController::putawayState($unit, $card) : null;
         [$material, $tree] = $this->trace->materialsAndTree($unit);
         $aliases = DB::table('execution_identifiers')->where(['tenant_key' => $unit->tenant_id ?? 0, 'serial_unit_id' => $unit->id])
             ->whereNull('reserved_step_no')->orderBy('identifier')->pluck('identifier');
 
-        return ['unit' => OrderTravelerController::unitData($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
+        return ['unit' => $this->unitSummary($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
             'materials' => $material, 'material_tree' => $tree, 'history' => $history->history,
             'order_consumable_batches' => $this->trace->orderConsumableBatches($unit, internal: true),
             'process_inspections' => $this->trace->inspectionsForInternal($unit),
             'shipment' => $this->trace->shipmentForInternal($unit),
+            ...$this->trace->qualityHistoryForInternal($unit),
             'packing' => [
-                'carton_id' => $unit->carton_id, 'pallet_id' => $unit->pallet_id, 'packed_at' => $unit->packed_at,
+                'carton_id' => $unit->carton?->id, 'pallet_id' => $pallet?->id, 'packed_at' => $unit->packed_at,
+                'carton' => $unit->carton?->carton_no, 'pallet' => $pallet?->pallet_no, 'shipped_at' => $unit->shipped_at,
+                'receipt_document_no' => $stock?->document_no, 'fg_bin_code' => $stock?->bin_code, 'posted_at' => $stock?->posted_at,
             ]];
     }
 
     public function internalEvidence(Request $request, int $evidence)
     {
         $actor = $request->user();
-        abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+        $canTrace = ! $request->boolean('fqc') && Execution::can($actor, 'view work orders');
+        abort_unless(($canTrace || Execution::can($actor, Execution::FINAL)) && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
 
         $row = DB::table('execution_inspection_evidences')
             ->where('id', $evidence)
             ->where('tenant_id', $actor->tenant_id)
-            ->first(['serial_unit_id', 'disk', 'path', 'sha256']);
-        abort_unless($row, 404);
+            ->first(['serial_unit_id', 'card_id', 'disk', 'path', 'sha256', 'mime_type']);
+        abort_unless($row && ($canTrace || app(QualityController::class)->canViewFqcEvidence($actor, $row->serial_unit_id, $row->card_id)), 404);
 
         $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id');
         $visible = SerialUnit::where('tenant_id', $actor->tenant_id)
@@ -117,6 +140,13 @@ class TraceController
         abort_unless($row->path && $storage->exists($row->path), 404);
         $bytes = $storage->get($row->path);
         abort_unless(is_string($bytes) && $row->sha256 && hash_equals($row->sha256, hash('sha256', $bytes)), 409);
+
+        if (! $canTrace) {
+            $type = (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
+            abort_unless($type === $row->mime_type && in_array($type, ['image/jpeg', 'image/png', 'image/webp'], true), 409);
+
+            return response($bytes, 200, ['Content-Type' => $type, 'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
+        }
 
         return response($bytes, 200, [
             'Content-Type' => 'application/octet-stream',
@@ -154,7 +184,7 @@ class TraceController
         }
         $bindings = SerialUnitComponent::where('tenant_id', $lot->tenant_id)->where('material_lot_id', $lot->id)
             ->whereIn('serial_unit_id', (clone $units)->select('id'))
-            ->with('unit')->orderBy('id')->limit(1000)->get();
+            ->with('unit.workOrder:id,order_no')->orderBy('id')->limit(1000)->get();
         $issues = $this->trace->lotOrderIssues($lot, $orders);
         if ($bindings->isEmpty() && $issues->isEmpty() && $this->lotIsHidden($lot->id, $lot->tenant_id, $orders, $units)) {
             return null;
@@ -175,7 +205,7 @@ class TraceController
                 'tracking_type' => $lot->material?->tracking_type,
             ],
             'where_used' => $bindings->map(fn (SerialUnitComponent $row) => [
-                'unit' => OrderTravelerController::unitData($row->unit), 'identifier' => $row->identifier,
+                'unit' => $this->unitSummary($row->unit), 'identifier' => $row->identifier,
                 'binding_id' => $row->id, 'quantity' => $row->quantity, 'bound_at' => $row->bound_at, 'unbound_at' => $row->unbound_at,
             ]),
             'order_issues' => $issues,
@@ -257,15 +287,20 @@ class TraceController
 
     private function preassembly(string $code, $units): ?array
     {
+        $identifiers = ['c.serial_unit_id', 'u.serial_no', 'u.psn', 'o.id as order_id', 'o.order_no'];
         $row = DB::table(PreassemblyInventory::PARTS.' as p')->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->join('work_orders as o', 'o.id', '=', 'u.work_order_id')
+            ->join(PreassemblyInventory::BATCHES.' as batch', fn ($join) => $join->on('batch.id', '=', 'p.preassembly_batch_id')
+                ->on('batch.work_order_id', '=', 'o.id'))
             ->where('p.code', strtoupper($code))->whereIn('c.serial_unit_id', (clone $units)->select('id'))
-            ->first(['p.id', 'p.code', 'p.preassembly_batch_id', 'p.recorded_at', 'c.serial_unit_id']);
+            ->first(['p.id', 'p.code', 'p.preassembly_batch_id', 'p.recorded_at', 'batch.code as batch_code', ...$identifiers]);
         if (! $row) {
             return null;
         }
         $edges = DB::table(PreassemblyInventory::BINDINGS.' as b')->join('execution_cards as c', 'c.id', '=', 'b.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->join('work_orders as o', 'o.id', '=', 'u.work_order_id')
             ->where('b.preassembly_part_id', $row->id)->whereIn('c.serial_unit_id', (clone $units)->select('id'))
-            ->orderBy('b.id')->get(['b.id', 'b.step_no', 'b.bound_at', 'b.detached_at', 'c.serial_unit_id']);
+            ->orderBy('b.id')->get(['b.id', 'b.step_no', 'b.bound_at', 'b.detached_at', ...$identifiers]);
 
         return ['part' => $row, 'bindings' => $edges];
     }

@@ -82,7 +82,7 @@ class ReceivingController extends Controller
                         ->distinct()->limit(2)->pluck('supplier_code');
                     abort_if($suppliers->isEmpty(), 404);
                     if ($suppliers->count() > 1) {
-                        throw ValidationException::withMessages(['supplier_code' => 'Select the supplier for this delivery barcode.']);
+                        throw ValidationException::withMessages(['supplier_code' => '请为此送货条码选择供应商。']);
                     }
                     $filter['supplier_code'] = $suppliers->first();
                 }
@@ -121,7 +121,7 @@ class ReceivingController extends Controller
 
             if ($locationCode !== '') {
                 $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)
-                    ->where('code', $locationCode)->where('is_active', true)->with('warehouse')->first();
+                    ->where('code', $locationCode)->where('is_active', true)->where('is_quarantine', false)->with('warehouse')->first();
                 if (! $location?->warehouse?->is_active || ! $location->warehouse->acceptsMaterials()) {
                     throw ValidationException::withMessages(['location_code' => '请选择或扫描有效的原料库位。']);
                 }
@@ -291,7 +291,8 @@ class ReceivingController extends Controller
             $payload = $standard->only('id', 'material_id', 'revision', 'mode', 'certificate_name', 'published_by_id');
             if (! empty($data['receipt_id'])) {
                 $target = $this->receiptQuery($actor)->findOrFail($data['receipt_id']);
-                if ($target->intake_hold === 'standard_pending') {
+                $payload['applied'] = $target->intake_hold === 'standard_pending' && $target->purchase_order_line_id === $line->id;
+                if ($payload['applied']) {
                     $this->intake->refreshStandard($target, $actor);
                 }
                 $payload['receipt'] = $this->presentReceipt($target->refresh());
@@ -384,7 +385,7 @@ class ReceivingController extends Controller
     private function availableBins(?int $tenant): array
     {
         return ReceivingLocation::where('tenant_id', $tenant)
-            ->where('is_active', true)
+            ->where('is_active', true)->where('is_quarantine', false)
             ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $tenant)->active()->forMaterials())
             ->with('warehouse:id,code,name')
             ->orderBy('code')
@@ -439,7 +440,9 @@ class ReceivingController extends Controller
         $todayStart = now()->startOfDay();
         $todayEnd = now()->endOfDay();
         $tenantReceipts = PurchaseReceipt::where('tenant_id', $actor->tenant_id);
-        $todayReceived = (clone $tenantReceipts)->whereBetween('created_at', [$todayStart, $todayEnd]);
+        // Use the same activity window as the ledger, counting a receipt only once.
+        $todayReceived = (clone $tenantReceipts)->where(fn ($q) => $q
+            ->whereBetween('created_at', [$todayStart, $todayEnd])->orWhereBetween('put_away_at', [$todayStart, $todayEnd]));
         $todayPutAway = (clone $tenantReceipts)->whereBetween('put_away_at', [$todayStart, $todayEnd]);
 
         $allReady = $this->readyReceipts(clone $tenantReceipts)->select('purchase_receipts.id');
@@ -525,6 +528,7 @@ class ReceivingController extends Controller
             'putaway_batches' => array_values($receipt->putAwayBatches()), 'erp_reference' => $receipt->stockDocument?->erp_reference,
             'material' => $receipt->purchaseOrderLine?->material?->only('id', 'code', 'name', 'unit_of_measure', 'tracking_type'),
             'project_no' => $receipt->purchaseOrderLine?->project_no,
+            'purchase_line_closed' => $receipt->purchaseOrderLine?->closed_at !== null,
             'location' => $receipt->location ? [
                 'id' => $receipt->location->id,
                 'code' => $receipt->location->code,
@@ -533,6 +537,7 @@ class ReceivingController extends Controller
                 'warehouse_name' => $receipt->location->warehouse?->name,
             ] : null,
             'stock_document_no' => $receipt->stockDocument?->document_no,
+            'document_no' => $receipt->stockDocument?->document_no,
             'received_by' => $receipt->receivedBy?->only('id', 'name'),
         ];
     }

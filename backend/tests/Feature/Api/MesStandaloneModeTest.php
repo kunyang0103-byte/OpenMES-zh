@@ -336,7 +336,7 @@ class MesStandaloneModeTest extends TestCase
         DB::table('label_templates')->whereNull('tenant_id')->delete();
 
         $this->getJson($path)->assertOk()->assertJsonCount(7, 'data')->assertDontSee($private->name);
-        $this->getJson($path.'?type=carton')->assertOk()->assertJsonPath('data.0.name', 'Standard Carton');
+        $this->getJson($path.'?type=carton')->assertOk()->assertJsonPath('data.0.name', '标准箱标签');
         $this->assertSame(7, LabelTemplate::forScope(null)->count());
         $this->signInAs($tenantA)->getJson($path)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $private->id);
     }

@@ -147,7 +147,7 @@ function Registration({ options, busy, error, submit, onRetry }) {
     const lot = lots.find((item) => String(item.material_lot_id ?? item.id) === lotId);
     const loading = options.loading || scoped.loading;
     const loadError = options.error ?? scoped.error;
-    const ready = !busy && !loading && !loadError && codes.length > 0 && order && (unboxing || unit) && (needsLot ? lot : component);
+    const ready = !busy && !loading && !loadError && order && (unboxing || unit) && (needsLot ? lot : component);
 
     function chooseUnit(value) {
         setUnit(value);
@@ -161,8 +161,8 @@ function Registration({ options, busy, error, submit, onRetry }) {
         const form = new FormData(event.currentTarget);
         const defect = form.get('defect_code_id');
         const reason = form.get('defect_reason').trim();
-        if (!defect || !reason) return;
-        const body = { work_order_id: Number(order), defect_code_id: Number(defect), defect_reason: reason };
+        if ((codes.length && !defect) || !reason) return;
+        const body = { work_order_id: Number(order), ...(defect && { defect_code_id: Number(defect) }), defect_reason: reason };
         if (!unboxing) body.unit_id = Number(unit);
         if (needsLot) {
             body.material_id = lot.material_id;
@@ -236,11 +236,11 @@ function Registration({ options, busy, error, submit, onRetry }) {
                 {!unboxing && <Input name="step" label="工序号（同料多工序时填写）" type="number" inputMode="numeric" min="1" disabled={busy} />}
             </div>}
         </>}
-        <Select name="defect_code_id" label="缺陷代码" required disabled={busy || !codes.length} options={[
+        <Select name="defect_code_id" label="缺陷代码" required={codes.length > 0} disabled={busy || !codes.length} options={[
             { value: '', label: codes.length ? '请选择缺陷代码' : '暂无可用的缺陷代码' },
             ...codes.map(({ id, code, name }) => ({ value: id, label: describe(code, name) })),
         ]} />
-        {!loading && !loadError && !codes.length && <InlineAlert tone="warning">请先启用缺陷代码，再登记坏件。</InlineAlert>}
+        {!loading && !loadError && !codes.length && <InlineAlert tone="warning">暂无启用的缺陷代码，请填写缺陷原因后登记。</InlineAlert>}
         <Input name="defect_reason" label="缺陷原因" placeholder="说明缺陷部位和现象" required pattern=".*\S.*" maxLength={1500} disabled={busy} />
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         <Button type="submit" disabled={!ready}>确认登记坏件</Button>
@@ -249,6 +249,8 @@ function Registration({ options, busy, error, submit, onRetry }) {
 
 function BadPartCard({ row, bins, busy, error, clearError, write, saved, revision }) {
     const [disposing, setDisposing] = useState(false);
+    const [cancelling, setCancelling] = useState(false);
+    const [inspectionSaved, setInspectionSaved] = useState(false);
     const active = !['closed', 'cancelled'].includes(row.status);
     const code = row.defect_code;
     const disposition = row.quarantine_disposition;
@@ -257,6 +259,7 @@ function BadPartCard({ row, bins, busy, error, clearError, write, saved, revisio
     function advance(action, body, message) {
         write(() => api(`${endpoint}/${row.id}/${action}`, { method: 'POST', body }), () => {
             setDisposing(false);
+            setCancelling(false);
             saved(`${row.case_no} · ${message}`);
         });
     }
@@ -271,7 +274,7 @@ function BadPartCard({ row, bins, busy, error, clearError, write, saved, revisio
         <div className="ipqc-reference">
             <strong>{describe(row.material_code, row.defective_identifier) || '坏件'} · 数量 {row.quantity ?? '—'}</strong>
             <p>{describe(row.order_no ?? (row.work_order_id && `工单 #${row.work_order_id}`),
-                row.serial_unit_id ? row.serial ?? `整机 #${row.serial_unit_id}` : '开箱坏件',
+                row.serial_unit_id ? row.serial_no ?? row.psn ?? row.serial ?? '未分配整机编号' : '开箱坏件',
                 row.step_no && `工序 ${row.step_no}`, row.quarantine_bin_code && `隔离库位 ${row.quarantine_bin_code}`)}</p>
             <p>{code && <Badge tone="danger">{typeof code === 'string' ? code : describe(code.code, code.name)}</Badge>} {row.defect_reason}</p>
             {disposition && <p>隔离处置 · {dispositions[disposition] ?? '已处置'}</p>}
@@ -284,6 +287,33 @@ function BadPartCard({ row, bins, busy, error, clearError, write, saved, revisio
         {canDispose && disposing && <Disposition row={row} busy={busy} error={error}
             close={() => { if (!busy) { clearError(); setDisposing(false); } }}
             submit={(body) => advance('dispose', body, `已处置 · ${dispositions[body.disposition]}`)} />}
+        {['registered', 'quarantined', 'reissue_requested'].includes(row.status) && (cancelling
+            ? <form className="ipqc-stack" onSubmit={(event) => {
+                event.preventDefault();
+                const reason = new FormData(event.currentTarget).get('reason').trim();
+                if (reason) advance('cancel', { reason }, '坏件单已作废');
+            }}>
+                <Input name="reason" label="作废原因" maxLength={1500} pattern=".*\S.*" required disabled={busy} />
+                <div className="ipqc-controls">
+                    <Button variant="secondary" disabled={busy} onClick={() => setCancelling(false)}>取消</Button>
+                    <Button type="submit" variant="danger" disabled={busy}>确认作废</Button>
+                </div>
+            </form> : <Button variant="ghost" disabled={busy} onClick={() => { clearError(); setCancelling(true); }}>作废坏件单</Button>)}
+        {row.status === 'reinstalled' && !inspectionSaved && row.eligible_close_evidences?.length === 0
+            && row.serial_unit_id && row.close_ipqc_step_no && <form className="ipqc-stack" onSubmit={(event) => {
+                event.preventDefault();
+                const notes = new FormData(event.currentTarget).get('notes').trim();
+                if (!notes) return;
+                write(() => api(`${QUALITY_API}/ipqc`, { method: 'POST', body: {
+                    unit_id: row.serial_unit_id, step: row.close_ipqc_step_no, passed: true, notes,
+                } }), () => {
+                    setInspectionSaved(true);
+                    saved(`${row.case_no} · 已登记 IPQC 复检合格，请核对合格依据后关闭坏件单。`);
+                });
+            }}>
+                <Input name="notes" label="IPQC 复检说明" required pattern=".*\S.*" maxLength={1500} disabled={busy} />
+                <Button type="submit" variant="secondary" disabled={busy}>登记 IPQC 复检合格</Button>
+            </form>}
         {row.status === 'reinstalled' && <CloseCase evidences={row.eligible_close_evidences ?? []} busy={busy}
             submit={(body) => advance('close', body, '复检合格，坏件单已关闭')} />}
         {!disposing && error && <InlineAlert tone="danger">{error}</InlineAlert>}

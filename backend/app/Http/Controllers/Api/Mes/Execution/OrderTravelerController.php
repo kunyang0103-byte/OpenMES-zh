@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Mes\Execution;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Http\Requests\Api\Mes\Execution\SopMediaRequest;
+use App\Http\Requests\Execution\InspectionActionRequest;
 use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionUnitShortage;
@@ -28,6 +29,7 @@ use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationExceptionService;
 use App\Services\Execution\StepCrew;
+use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
@@ -69,9 +71,28 @@ class OrderTravelerController
                 ->orWhereHas('productType', fn ($p) => $p->whereLike('code', "%$search%")->orWhereLike('name', "%$search%"))
                 ->orWhereHas('serialUnits', fn ($u) => $u->whereLike('serial_no', "%$search%")->orWhereLike('psn', "%$search%"))));
 
-        return ExecutionJson::page($orders->latest('id')->paginate($request->perPage(), [
+        $page = $orders->latest('id')->paginate($request->perPage(), [
             'id', 'tenant_id', 'order_no', 'line_id', 'product_type_id', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id', 'erp_project_no',
-        ])->through(function (WorkOrder $order) {
+        ]);
+        $released = $page->getCollection()->whereNotNull('execution_release_id');
+        $ids = $released->modelKeys();
+        $versions = DB::table('execution_releases')->whereIn('work_order_id', $ids)
+            ->whereIn('id', $released->pluck('execution_release_id'))
+            ->get(['id', 'version', 'plan->route_version as route_version'])->keyBy('id');
+        $held = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $ids)
+            ->where('status', SerialUnit::STATUS_BLOCKED)
+            ->whereIn('id', DB::table('execution_cards')->whereIn('work_order_id', $ids)->select('serial_unit_id'))
+            ->groupBy('work_order_id')->selectRaw('work_order_id, count(*) as total')->pluck('total', 'work_order_id');
+        $shortages = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $ids)
+            ->where('status', ExecutionUnitShortage::STATUS_OPEN)->groupBy('work_order_id')
+            ->selectRaw('work_order_id, count(*) as total, count(distinct serial_unit_id) as units')->get()->keyBy('work_order_id');
+
+        return ExecutionJson::page($page->through(function (WorkOrder $order) use ($versions, $held, $shortages) {
+            $version = $versions->get($order->execution_release_id);
+            $order->route_version = $version?->route_version ?? $version?->version;
+            $order->held_qty = (int) $held->get($order->id, 0);
+            $order->open_shortages_count = (int) ($shortages->get($order->id)?->total ?? 0);
+            $order->open_shortages_units = (int) ($shortages->get($order->id)?->units ?? 0);
             $order->erp_job_nos = $order->erpJobs->pluck('erp_job_no')->all();
 
             return $order->unsetRelation('erpJobs');
@@ -232,6 +253,9 @@ class OrderTravelerController
             'ipqc_records' => $card ? $this->sheets->ipqcRecords($card, $actor)->all() : [],
             'materials' => $unit ? $this->travelerMaterials($unit, $card, $plan, $actor) : [],
             'remaining_bom' => $materials,
+            'substitute_approvals' => $unit && $selected && $materials && Execution::can($actor, Execution::OPERATE)
+                ? app(SubstituteApprovals::class)->list($order, $release)->where('step_no', $selected['number'])
+                    ->map(fn ($row) => ['id' => $row->id, 'label' => $row->label])->values() : [],
             'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
             'test_tasks' => $card ? DB::table('execution_test_tasks')->where('card_id', $card->id)->orderBy('opened_at')->get() : [],
             'test_reports' => $testReports,
@@ -466,6 +490,23 @@ class OrderTravelerController
         $preparation->complete($order, $release, $data['action_id'], $station, $actor);
 
         return ExecutionJson::success(['preparations' => $preparation->forTraveler($release, Execution::plan($release))]);
+    }
+
+    public function cancelLabel(InspectionActionRequest $request, int $serialUnit)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::OPERATE);
+        $data = $request->validated();
+        Execution::require($data['kind'] === UnitProductionService::CANCEL_FINAL_SN, '请选择取消待确认 SN 操作。');
+        $station = $this->selectedStation($request, (int) $data['station_id']);
+
+        return DB::transaction(function () use ($actor, $serialUnit, $data, $station) {
+            $unit = self::unit($actor, $serialUnit, lock: true);
+            self::checkFocus(Execution::card($unit), $data);
+            $this->production->cancelFinalSn($unit, (int) $data['step'], $station, $actor);
+
+            return ExecutionJson::success(self::unitData($unit));
+        });
     }
 
     public function label(ExecutionRequest $request, int $serialUnit)

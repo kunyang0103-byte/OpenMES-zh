@@ -5,6 +5,8 @@ import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../
 import { EngineeringDocumentsPanel } from '../../components/EngineeringDocumentsPanel.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
+import { trackingLabels } from './tracking.js';
+import { useDebouncedSearch } from './useDebouncedSearch.js';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
@@ -18,7 +20,7 @@ import RouteFlowCanvas, { layoutRoute, routePaletteType } from './RouteFlowCanva
 import RouteSimulateModal from './RouteSimulateModal.jsx';
 import StandardActionsDrawer from './StandardActionsDrawer.jsx';
 import StepInspectorDrawer from './StepInspectorDrawer.jsx';
-import { connectionProblem, edgeKey, localStepIssues, normalizeDesign, renameStepReferences, routeErrors } from './routeGraphHelper.js';
+import { connectionProblem, edgeKey, hasErpBom, localStepIssues, mapConditionRules, normalizeDesign, renameStepReferences, reusableStep, routeErrors } from './routeGraphHelper.js';
 
 const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
@@ -30,19 +32,27 @@ const sections = [
     { value: 'base', label: '基础信息' }, { value: 'bom', label: 'BOM 分配' },
     { value: 'fqc', label: 'FQC 终检清单' }, { value: 'options', label: '产品选配项' },
 ];
-const routeErrorText = (error) => ({
+const routeErrorMessages = {
+    STALE_DRAFT: '草稿已经变更，请刷新后重新操作。',
     INDEPENDENT_REVIEW_REQUIRED: '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。',
     SIGN_OFF_REQUIRED: '此版本须由独立质量人员确认后，再由工艺人员发布。',
     STALE_FINGERPRINT: '待审核路线已变更，请刷新状态后重新核对。',
     FORBIDDEN: '您没有执行此工艺路线操作的权限。',
     network_error: '网络连接失败，请重试。',
-})[error.code] ?? '工艺路线操作失败，请核对当前状态后重试。';
+};
+function routeErrorText(error) {
+    const errors = error.details?.errors ?? error.details?.error?.errors ?? {};
+    const localized = [...Object.values(errors).flat(), error.details?.message, error.details?.error?.message]
+        .find((message) => typeof message === 'string' && /[\u3400-\u9fff]/.test(message));
+    return localized ?? routeErrorMessages[error.code]
+        ?? (/[\u3400-\u9fff]/.test(error.message) ? error.message : '工艺路线操作失败，请核对当前状态后重试。');
+}
 const copyId = (prefix) => prefix + newOperationId().replaceAll('-', '');
 const emptyHistory = { past: [], present: { design: null, pendingTemplateSync: false }, future: [] };
 
 function RoutesIndex() {
-    const [query, setQuery] = useState('');
     const [page, setPage] = useState(1);
+    const { input, setInput, query } = useDebouncedSearch(setPage);
     const [response, setResponse] = useState(null);
     const [error, setError] = useState('');
     const [retry, setRetry] = useState(0);
@@ -60,8 +70,8 @@ function RoutesIndex() {
         <header className="mes-page-heading"><h1>工艺路线</h1><p>按已发布的产品版本编制路线、独立签核和发布快照。</p></header>
         <div className="mes-card rd-fields">
             <form className="rd-search" onSubmit={(event) => event.preventDefault()}>
-                <Input label="搜索产品或版本" placeholder="产品编码、产品名称或版本号" value={query} maxLength={120}
-                    onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+                <Input label="搜索产品或版本" placeholder="产品编码、产品名称或版本号" value={input} maxLength={120}
+                    onChange={(event) => setInput(event.target.value)} />
             </form>
             {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRetry(retry + 1)}>重试</Button>}>{error}</InlineAlert>}
             {!response && !error && <p role="status">正在加载已发布的产品版本…</p>}
@@ -112,7 +122,7 @@ function LineSignOption({ required, onChange }) {
 }
 
 function TrackingBadge({ type }) {
-    const label = { serial: '核心件 · SN', batch: '一般件 · 批次', none: '一般件 · 免追溯' }[type];
+    const label = trackingLabels[type];
     return label ? <span className="rd-inline">
         <small className="mes-muted">物料属性</small>
         <Badge tone={type === 'serial' ? 'teal' : 'neutral'}>{label}</Badge>
@@ -181,7 +191,8 @@ function BomConfig({ design, data, update, readOnly, dirty, onSyncTemplate, onUp
             按物料属性一键归类
         </Button>}
         {!readOnly && bom.length > 0 && data.template?.id && <>
-            <Button variant="secondary" disabled={dirty || !onSyncTemplate} onClick={onSyncTemplate}>同步到模板 BOM</Button>
+            <Button variant="secondary" disabled={dirty || !onSyncTemplate}
+                title={dirty ? '请先保存草稿后再同步' : !onSyncTemplate ? '请等待草稿刷新或解决版本冲突' : undefined} onClick={onSyncTemplate}>同步到模板 BOM</Button>
             {dirty && <small className="mes-muted">请先保存草稿后再同步到模板 BOM</small>}
         </>}
     </>;
@@ -215,7 +226,7 @@ function BomConfig({ design, data, update, readOnly, dirty, onSyncTemplate, onUp
     }
     const materialOptions = [...none, ...referenceChoices(data.materials ?? []).map((option) =>
         materialsById.get(Number(option.value))?.tracking_type === 'serial'
-            ? { ...option, label: option.label + '（核心件·SN）' } : option)];
+            ? { ...option, label: option.label + '（' + trackingLabels.serial + '）' } : option)];
     return <div className="rd-fields">
         <strong>试制 BOM 分配</strong>
         {summary}
@@ -267,7 +278,7 @@ function RouteOptions({ graph, onChange }) {
     const replaceOption = (index, next, transform = (rule) => rule) => onChange({
         ...graph,
         options: options.map((option, i) => i === index ? next : option),
-        conditions: conditions.map(transform).filter(Boolean),
+        conditions: mapConditionRules(conditions, transform),
     });
     const uniqueId = (value, entries, id) => new RegExp('^' + keyPattern + '$').test(value)
         && entries.every((entry) => entry.id === id || entry.id !== value);
@@ -306,7 +317,8 @@ function RouteOptions({ graph, onChange }) {
                 <Select label="默认选配值" value={option.selected ?? ''} options={values.map(({ id, label }) => ({ value: id, label: label || id }))}
                     onChange={(event) => change({ selected: event.target.value })} />
                 <Button variant="ghost" onClick={() => onChange({
-                    ...graph, options: options.filter((entry) => entry.id !== option.id), conditions: conditions.filter((rule) => rule.option !== option.id),
+                    ...graph, options: options.filter((entry) => entry.id !== option.id),
+                    conditions: mapConditionRules(conditions, (rule) => rule.option === option.id ? null : rule),
                 })}>删除选配项</Button>
             </section>;
         })}
@@ -318,12 +330,13 @@ function RouteOptions({ graph, onChange }) {
     </div>;
 }
 
-function RoutePalette({ design, data, readOnly, dirty, onSyncTemplate, onUpgrade, onInsert, onDeleteTemplate, onUpdate }) {
+function RoutePalette({ design, data, readOnly, dirty, onSyncTemplate, onUpgrade, onInsert, onDeleteTemplate, onUpdate, onConfirm }) {
     const [collapsed, setCollapsed] = useState(false);
     const [tab, setTab] = useState('base');
     const update = (changes) => onUpdate((current) => ({ ...current, ...changes }));
     const field = (key) => ({ value: design[key] ?? '', onChange: (event) => update({ [key]: event.target.value }) });
     const disabled = readOnly || design.steps.length >= 60;
+    const erpOnly = hasErpBom(data);
     const insert = (id) => ({
         disabled, onClick: () => onInsert(id), draggable: !disabled,
         onDragStart: (event) => {
@@ -373,12 +386,17 @@ function RoutePalette({ design, data, readOnly, dirty, onSyncTemplate, onUpgrade
                     <label className="mes-field">整机通用作业与检验标准<textarea className="mes-input" maxLength={6000} rows="3" {...field('general_standards')}
                         placeholder="如 整机无划痕、紧固件防松标记线完整" /></label>
                     <label className="mes-field">备注<textarea className="mes-input" maxLength={1500} rows="2" {...field('notes')} /></label>
-                    <Select label="BOM 来源" value={design.source} options={choices({ erp: 'ERP 已发布 BOM', trial: '试制 BOM' })}
+                    <Select label="BOM 来源" value={design.source} options={[
+                        { value: 'erp', label: 'ERP 已发布 BOM' }, { value: 'trial', label: '试制 BOM', disabled: erpOnly },
+                    ]} hint={erpOnly ? '此版本已关联 ERP BOM，试制请使用独立产品版本。' : undefined}
                         onChange={(event) => {
                             const source = event.target.value;
-                            if (source === design.source) return;
-                            if (design.bom?.length && !window.confirm('切换 BOM 来源将重置当前工序物料映射，是否继续？')) return;
-                            update({ source, bom: source === 'erp' ? (data.erp_rows ?? []).map(erpAssignment) : [] });
+                            if (source === design.source || (source === 'trial' && erpOnly)) return;
+                            const action = () => update({ source, bom: source === 'erp' ? (data.erp_rows ?? []).map(erpAssignment) : [] });
+                            if (design.bom?.length) onConfirm({
+                                title: '切换 BOM 来源？', message: '切换后将重置当前工序的物料映射。', label: '确认切换', destructive: true, action,
+                            });
+                            else action();
                         }} />
                     {design.source === 'trial' && <Input label="试制参考号" maxLength={120} {...field('trial_ref')} />}
                     <Select label="默认产线" value={design.line_id ?? ''} options={[...none, ...referenceChoices(data.lines)]}
@@ -426,6 +444,7 @@ function RouteEditor({ revisionId }) {
     const [simulate, setSimulate] = useState(false);
     const [excelOpen, setExcelOpen] = useState(false);
     const [blueprintOpen, setBlueprintOpen] = useState(false);
+    const [blueprintError, setBlueprintError] = useState('');
     const [blueprints, setBlueprints] = useState([]);
     const [blueprintId, setBlueprintId] = useState('');
     const lastSave = useRef(null);
@@ -468,6 +487,7 @@ function RouteEditor({ revisionId }) {
                 return;
             }
             lastSave.current = null;
+            savingPromiseRef.current = null;
             setSaving(null);
             setHistory({ ...emptyHistory, present: { design: next, pendingTemplateSync: false } });
             setBaseline(JSON.stringify(next));
@@ -477,7 +497,7 @@ function RouteEditor({ revisionId }) {
             setErrors(next ? routeErrors(view.inspection?.errors, next) : []);
             setConflict(false);
         } catch (failure) {
-            if (!stale()) setError(failure.message);
+            if (!stale()) setError(routeErrorText(failure));
         } finally {
             if (!controller.signal.aborted) {
                 setPendingView(false);
@@ -494,7 +514,8 @@ function RouteEditor({ revisionId }) {
         };
     }, [load]);
 
-    const canRefresh = draft && !dirty && !busy && !refreshing && !saving && !confirmation;
+    const overlayOpen = Boolean(confirmation || blueprintOpen || showActions || showDocs || simulate || excelOpen);
+    const canRefresh = draft && !dirty && !busy && !refreshing && !saving && !overlayOpen;
     const refreshDraft = useCallback(() => {
         if (canRefresh) load(undefined, token);
     }, [canRefresh, load, token]);
@@ -726,7 +747,7 @@ function RouteEditor({ revisionId }) {
         setNotice('');
         try {
             const { data: template } = await api(engineeringApi + '/operation-templates', {
-                method: 'POST', body: { name: step.name, step },
+                method: 'POST', body: { name: step.name, step: reusableStep(step) },
             });
             setData((view) => ({ ...view, operation_templates: [...(view.operation_templates ?? []), template] }));
             setNotice('已保存工序模板「' + template.name + '」。');
@@ -790,7 +811,7 @@ function RouteEditor({ revisionId }) {
         }
         const actionIds = new Map((template?.actions ?? []).map(({ id }) => [id, copyId('act_')]));
         const step = {
-            ...template, id: stepId, name: template?.name ?? '新工序', station_id: null,
+            ...reusableStep(template ?? {}), id: stepId, name: template?.name ?? '新工序', station_id: null,
             number,
             depends_on: [],
             actions: (template?.actions ?? []).map((action) => ({
@@ -849,31 +870,37 @@ function RouteEditor({ revisionId }) {
 
     async function openBlueprintModal() {
         setBlueprintOpen(true);
+        setBlueprintError('');
         if (blueprints.length) return;
+        setCommand('load-blueprints');
         try {
             const { data: list } = await api(engineeringApi + '/route-blueprints');
             setBlueprints(list ?? []);
             if (list?.[0]?.id) setBlueprintId(list[0].id);
         } catch (failure) {
-            setError(failure.message);
+            setBlueprintError(routeErrorText(failure));
+        } finally {
+            setCommand('');
         }
     }
 
     async function applyBlueprint() {
-        if (!blueprintId || busy) return;
+        if (!blueprintId || !token || busy || saving || conflict) return;
+        setBlueprintError('');
         setCommand('blueprint');
         setError('');
         setNotice('');
         try {
             await api(endpoint + '/apply-blueprint', {
                 method: 'POST',
-                body: { blueprint: blueprintId, ...(design?.line_id ? { line_id: design.line_id } : {}) },
+                body: { blueprint: blueprintId, edit_token: token, ...(design?.line_id ? { line_id: design.line_id } : {}) },
             });
             setBlueprintOpen(false);
             await load(0);
             setNotice('已套用选定工艺蓝图到当前草稿。');
         } catch (failure) {
-            reportFailure(failure);
+            if (failure.code === 'STALE_DRAFT') setConflict(true);
+            setBlueprintError(routeErrorText(failure));
         } finally {
             setCommand('');
         }
@@ -905,6 +932,18 @@ function RouteEditor({ revisionId }) {
             : !inspection.requires_quality ? '当前路线无需质量签核。'
                 : inspection.reviewed ? (inspection.from_previous ? '已签核 · 沿用相同质量指纹的签核记录。' : '已签核')
                     : '待质量签核 · 需由独立质量人员签核，草稿编辑人无法自签。';
+    const waitReason = busy ? '正在处理，请稍候。' : refreshing ? '正在刷新草稿状态，请稍候。' : '';
+    const saveReason = saving ? '正在保存草稿，请稍候。' : '';
+    const lockReason = waitReason || saveReason || (conflict ? '草稿版本已变化，请重新加载。' : '');
+    const setupReason = data?.revision?.lifecycle_status !== 'released' ? '请先发布产品版本。'
+        : !data.template ? '请先关联工艺模板。'
+            : data.template.is_active === false ? '请先启用工艺模板。'
+                : data.product?.is_active === false ? '请先启用产品。' : '';
+    const newDraftReason = waitReason || setupReason;
+    const refreshReason = waitReason || saveReason || (dirty ? '请先保存或放弃当前修改。' : overlayOpen ? '请先关闭当前对话框。' : '');
+    const approvalReason = lockReason || (dirty ? reviewReason : '') || (inspection?.may_approve ? '' : setupReason || reviewReason);
+    const publishReason = lockReason || (dirty ? reviewReason : '') || (inspection?.may_publish ? ''
+        : setupReason || (inspection?.reviewed ? '签核人不能发布自己签核的草稿。' : reviewReason));
     const confirmMutation = (kind, title, message, label) => setConfirmation({
         title, message, label, destructive: kind === 'discard', action: () => mutate(kind),
     });
@@ -919,7 +958,7 @@ function RouteEditor({ revisionId }) {
                 }}><ArrowLeft size={16} />返回路线列表</Link>
                 <h1>{data?.product?.name || '工艺路线画布'}</h1>
                 {data && <span className="rd-pill rd-pill--teal">{data.product?.code} · {data.revision.revision_code}</span>}
-                {data && <Select aria-label="路线版本" value={design ? data.selected_version : ''} disabled={busy || Boolean(saving)}
+                {data && <Select aria-label="路线版本" value={design ? data.selected_version : ''} disabled={busy || Boolean(saving)} title={waitReason || saveReason || undefined}
                     options={[
                         ...(!design ? [{ value: '', label: '暂无版本' }] : []),
                         ...(data.draft ? [{ value: 0, label: 'v0 草稿' }] : []),
@@ -930,35 +969,46 @@ function RouteEditor({ revisionId }) {
                     }} />}
                 {dirty && <span className="rd-dirty" role="status"><i />未保存修改</span>}
             </div>
-            {data && <div className="mes-button-row">
-                {engineer && !data.draft && <Button disabled={busy || data.template?.is_active === false} onClick={() => mutate('start')}>新建草稿</Button>}
-                {draft && <Button variant="secondary" disabled={!canRefresh} onClick={refreshDraft}>刷新状态</Button>}
-                {engineer && draft && <>
-                    <Button variant="secondary" title="Ctrl+Z" disabled={busy || !history.past.length} onClick={() => travel(false)}><Undo2 size={16} />撤销</Button>
-                    <Button variant="secondary" title="Ctrl+Y" disabled={busy || !history.future.length} onClick={() => travel(true)}><Redo2 size={16} />重做</Button>
-                    <Button variant="secondary" disabled={busy || !design?.steps.length} onClick={() => {
-                        moveSteps(Object.entries(layoutRoute(design.steps, design.graph.edges)));
-                        setFocus({});
-                    }}>
-                        <LayoutGrid size={16} />自动排布
-                    </Button>
-                    <Button disabled={busy || conflict || !dirty || saving === serialized} onClick={save}>
-                        {saving === serialized ? '保存中…' : '保存草稿'}
-                    </Button>
-                    <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={() => confirmMutation(
-                        'discard', '删除草稿？', '此操作会删除服务器草稿及当前未保存的修改。', '删除草稿',
-                    )}>删除草稿</Button>
-                    <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={openBlueprintModal}><Layers size={16} />套用工艺蓝图</Button>
-                    <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={() => setExcelOpen(true)}><FileSpreadsheet size={16} />导入 Excel</Button>
-                </>}
-                {design && <Button variant="secondary" disabled={busy} onClick={() => setSimulate(true)}>校验 / 试运行</Button>}
-                {quality && draft && <Button variant="secondary"
-                    disabled={busy || dirty || conflict || Boolean(saving) || !inspection?.may_approve}
-                    onClick={() => confirmMutation('approve', '质量签核', '确认签核当前草稿的 SHA-256 指纹 ' + inspection.fingerprint + '？', '确认签核')}>质量签核</Button>}
-                {engineer && draft && <Button disabled={busy || dirty || conflict || Boolean(saving) || !inspection?.may_publish}
-                    onClick={() => confirmMutation('publish', '发布新版本？', '当前草稿将冻结为新的只读版本。', '确认发布')}>发布新版本</Button>}
-                <Button variant="secondary" disabled={busy} onClick={() => setShowActions(true)}><Library size={16} />标准动作库</Button>
-                <Button variant="secondary" disabled={busy} onClick={() => setShowDocs(true)}>工程图纸 / 3D</Button>
+            {data && <div className="rd-tools">
+                <div className="mes-button-row" role="group" aria-label="草稿操作">
+                    {engineer && !data.draft && <Button disabled={Boolean(newDraftReason)} title={newDraftReason || undefined}
+                        onClick={() => mutate('start')}>新建草稿</Button>}
+                    {draft && <Button variant="secondary" disabled={!canRefresh} title={refreshReason || undefined} onClick={refreshDraft}>刷新状态</Button>}
+                    {engineer && draft && <>
+                        <Button variant="secondary" title={waitReason || (!history.past.length ? '没有可撤销的修改' : 'Ctrl+Z')}
+                            disabled={busy || !history.past.length} onClick={() => travel(false)}><Undo2 size={16} />撤销</Button>
+                        <Button variant="secondary" title={waitReason || (!history.future.length ? '没有可重做的修改' : 'Ctrl+Y')}
+                            disabled={busy || !history.future.length} onClick={() => travel(true)}><Redo2 size={16} />重做</Button>
+                        <Button variant="secondary" disabled={busy || !design?.steps.length} title={waitReason || (!design?.steps.length ? '请先添加工序' : undefined)}
+                            onClick={() => {
+                                moveSteps(Object.entries(layoutRoute(design.steps, design.graph.edges)));
+                                setFocus({});
+                            }}><LayoutGrid size={16} />自动排布</Button>
+                        <Button disabled={busy || conflict || !dirty || !token || saving === serialized}
+                            title={waitReason || (conflict ? '请重新加载最新草稿' : !token ? '缺少编辑凭证，请刷新' : !dirty ? '没有未保存的修改' : saving === serialized ? saveReason : undefined)}
+                            onClick={save}>{saving === serialized ? '保存中…' : '保存草稿'}</Button>
+                        <Button variant="danger" disabled={Boolean(lockReason)} title={lockReason || undefined} onClick={() => confirmMutation(
+                            'discard', '删除草稿？', '此操作会删除服务器草稿及当前未保存的修改。', '删除草稿',
+                        )}>删除草稿</Button>
+                    </>}
+                </div>
+                <div className="mes-button-row" role="group" aria-label="工艺资源">
+                    {engineer && draft && <>
+                        <Button variant="secondary" disabled={Boolean(lockReason) || !token} title={lockReason || (!token ? '缺少编辑凭证，请刷新' : undefined)}
+                            onClick={openBlueprintModal}><Layers size={16} />套用工艺蓝图</Button>
+                        <Button variant="secondary" disabled={Boolean(lockReason)} title={lockReason || undefined}
+                            onClick={() => setExcelOpen(true)}><FileSpreadsheet size={16} />导入 Excel</Button>
+                    </>}
+                    <Button variant="secondary" disabled={busy} title={waitReason || undefined} onClick={() => setShowActions(true)}><Library size={16} />标准动作库</Button>
+                    <Button variant="secondary" disabled={busy} title={waitReason || undefined} onClick={() => setShowDocs(true)}>工程图纸 / 3D</Button>
+                </div>
+                {design && <div className="mes-button-row" role="group" aria-label="校验与发布">
+                    <Button variant="secondary" disabled={busy} title={waitReason || undefined} onClick={() => setSimulate(true)}>校验 / 试运行</Button>
+                    {quality && draft && <Button variant="secondary" disabled={Boolean(approvalReason)} title={approvalReason || undefined}
+                        onClick={() => confirmMutation('approve', '质量签核', '确认签核当前草稿的 SHA-256 指纹 ' + inspection.fingerprint + '？', '确认签核')}>质量签核</Button>}
+                    {engineer && draft && <Button disabled={Boolean(publishReason)} title={publishReason || undefined}
+                        onClick={() => confirmMutation('publish', '发布新版本？', '当前草稿将冻结为新的只读版本。', '确认发布')}>发布新版本</Button>}
+                </div>}
             </div>}
         </header>
         {pendingView && <p role="status">正在读取路线…</p>}
@@ -966,10 +1016,10 @@ function RouteEditor({ revisionId }) {
         {error && <InlineAlert tone="danger" actions={!data && <Button variant="secondary" onClick={() => load()}>重试</Button>}>{error}</InlineAlert>}
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
         {conflict && <InlineAlert tone="danger" title="草稿版本已变化"
-            actions={<Button variant="secondary" disabled={busy || Boolean(saving)} onClick={() => guard(() => load())}>重新加载最新草稿</Button>}>
+            actions={<Button variant="secondary" disabled={busy || Boolean(saving)} title={waitReason || saveReason || undefined} onClick={() => guard(() => load())}>重新加载最新草稿</Button>}>
             当前画布中的未保存修改仍保留。重新加载前可检查或复制这些修改。
         </InlineAlert>}
-        {design && <details className="rd-review" open={quality && draft ? true : undefined}>
+        {design && <details className="rd-review" open={errors.length > 0 || (quality && draft) ? true : undefined}>
             <summary>{reviewReason}</summary>
             {inspection?.fingerprint && <p>SHA-256 <code>{inspection.fingerprint}</code></p>}
             {errors.length > 0 && <ul className="rd-fields">{errors.map(({ message, field, stepId }, i) =>
@@ -980,7 +1030,7 @@ function RouteEditor({ revisionId }) {
             <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep}
                 dirty={dirty} onSyncTemplate={saving || refreshing || conflict ? null : syncTemplate}
                 onUpgrade={readOnly || busy || saving || refreshing || conflict ? null : upgradeMaterial}
-                onDeleteTemplate={requestDeleteTemplate} onUpdate={update} />
+                onDeleteTemplate={requestDeleteTemplate} onUpdate={update} onConfirm={setConfirmation} />
             <RouteFlowCanvas design={design} data={data} problems={problems} selected={step?.id} focusRequest={focus}
                 readOnly={readOnly || busy} onSelect={selectStep} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
                 onRemoveEdge={(id) => update((current) => ({
@@ -988,38 +1038,48 @@ function RouteEditor({ revisionId }) {
                 }))} />
             <StepInspectorDrawer step={step} revisionId={revisionId} data={data} design={design} readOnly={readOnly || busy} problems={problems[step?.id] ?? []}
                 onPresetStart={beginPreset}
-                onClose={() => selectStep(null)} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate} onRemove={removeStep}
+                busy={busy} onClose={() => { if (!busy) selectStep(null); }} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate}
+                onRemove={() => setConfirmation({
+                    title: '删除工序？', message: '确认删除工序「' + (step.name || step.id) + '」及相关连线？请重新核对物料分配及返工规则。',
+                    label: '确认删除工序', destructive: true, action: removeStep,
+                })}
                 onCondition={(rule) => update((current) => ({
                     ...current, graph: { ...current.graph, conditions: [
                         ...current.graph.conditions.filter(({ step_id }) => step_id !== selected), ...(rule ? [rule] : []),
                     ] },
                 }))} />
         </div>}
-        <AnimatedDrawer open={showDocs} title="工程图纸与 3D" onClose={() => setShowDocs(false)}>
+        <AnimatedDrawer open={showDocs} size="lg" title="工程图纸与 3D" busy={busy} onClose={() => setShowDocs(false)}>
             {showDocs && <EngineeringDocumentsPanel entityType="product_revision" entityId={Number(revisionId)}
                 defaultRevision={data?.revision?.revision_code ?? ''} canManage={canManageDocuments} />}
         </AnimatedDrawer>
         {data && <StandardActionsDrawer open={showActions} onClose={() => setShowActions(false)} canEdit={engineer} data={data}
-            onSaved={(action) => setData((view) => ({ ...view, actions: [...(view.actions ?? []), action] }))} />}
+            onSaved={(action) => setData((view) => {
+                const versions = view.actions ?? [];
+                if (versions.some(({ id }) => id === action.id)) return view;
+                return { ...view, actions: [action, ...versions] };
+            })} />}
         {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={requestDesign} onErrors={setErrors}
             onSelect={(id) => { setSimulate(false); setSelected(id); setFocus({ id }); }} />}
         {design && excelOpen && <ExcelImportModal open design={design} data={data} onClose={() => setExcelOpen(false)} onApply={update} />}
-        <AnimatedModal open={blueprintOpen} title="套用行业标准工艺蓝图" onClose={() => setBlueprintOpen(false)}>
+        <AnimatedModal open={blueprintOpen} title="套用行业标准工艺蓝图" busy={busy} onClose={() => setBlueprintOpen(false)}>
             {blueprintOpen && <div className="rd-fields">
                 <InlineAlert tone="warning">套用蓝图将使用选中模板的工序、检验项、辅料及自由流转网络替换当前草稿内容。</InlineAlert>
-                <Select label="选择工艺蓝图" value={blueprintId} onChange={(e) => setBlueprintId(e.target.value)}
+                {blueprintError && <InlineAlert tone="danger">{blueprintError}</InlineAlert>}
+                <Select label="选择工艺蓝图" disabled={busy || conflict} value={blueprintId} onChange={(e) => setBlueprintId(e.target.value)}
                     options={blueprints.map((item) => ({ value: item.id, label: `${item.name}（${item.step_count} 工序）` }))} />
                 {blueprints.find((item) => item.id === blueprintId) && (
                     <p className="text-sm mes-muted">{blueprints.find((item) => item.id === blueprintId).summary}</p>
                 )}
                 <div className="mes-button-row">
-                    <Button disabled={!blueprintId || busy} onClick={applyBlueprint}>{command === 'blueprint' ? '套用中…' : '确认套用并重载草稿'}</Button>
+                    <Button disabled={!blueprintId || busy || conflict || !token} title={lockReason || (!token ? '缺少编辑凭证，请刷新' : !blueprintId ? '请选择工艺蓝图' : undefined)}
+                        onClick={() => guard(applyBlueprint)}>{command === 'blueprint' ? '套用中…' : '确认套用并重载草稿'}</Button>
                     <Button variant="secondary" disabled={busy} onClick={() => setBlueprintOpen(false)}>取消</Button>
                 </div>
             </div>}
         </AnimatedModal>
         <ConfirmDialog open={Boolean(confirmation)} title={confirmation?.title} confirmLabel={confirmation?.label}
-            destructive={confirmation?.destructive} onCancel={() => setConfirmation(null)} onConfirm={() => {
+            busy={busy} destructive={confirmation?.destructive} onCancel={() => setConfirmation(null)} onConfirm={() => {
                 confirmation.action();
                 setConfirmation(null);
             }}>{confirmation?.message}</ConfirmDialog>
@@ -1037,6 +1097,9 @@ const styles = `
     .rd-fields :is(h2, h3, legend) { color: #0f2740; font-weight: 700; }
     .rd-governance, .rd-review { background: #fff; border: 1px solid #d6e1eb; border-radius: 10px; padding: .85rem; }
     .rd-governance > .rd-row { justify-content: flex-start; }
+    .rd-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
+    .rd-tools .mes-button-row { gap: .35rem; }
+    .rd-tools .mes-button { padding: .45rem .6rem; }
     .rd-review summary, .rd-box summary { cursor: pointer; }
     .rd-review ul { margin-top: .5rem; }
     .rd-review code { overflow-wrap: anywhere; }
@@ -1056,13 +1119,13 @@ const styles = `
     .rd-palette, .rd-inspector {
         display: flex; flex-direction: column; flex-shrink: 0; z-index: 2; background: #fff;
     }
-    .rd-palette { width: min(280px, 27%); border-right: 1px solid #d6e1eb; }
+    .rd-palette { width: min(330px, 29%); border-right: 1px solid #d6e1eb; }
     .rd-inspector { width: min(350px, 33%); border-left: 1px solid #d6e1eb; box-shadow: -6px 0 16px #0f274009; }
     .rd-palette--collapsed { width: 54px; }
     .rd-panel-heading { flex-shrink: 0; padding: .55rem .65rem; border-bottom: 1px solid #e2e8f0; }
     .rd-panel-body { flex: 1; min-height: 0; grid-auto-rows: max-content; padding: .75rem; overflow: auto; }
-    .rd-palette .mes-tabs { flex-wrap: wrap; overflow: visible; }
-    .rd-palette .mes-tabs > button { flex: 1 0 43%; white-space: normal; padding: .35rem .45rem; line-height: 1.25; }
+    .rd-palette .mes-tabs { flex-wrap: nowrap; gap: .15rem; overflow-x: auto; }
+    .rd-palette .mes-tabs > button { flex: 1 0 auto; white-space: nowrap; padding: .45rem .18rem; font-size: .75rem; }
     .rd-template-list { grid-auto-rows: max-content; margin-top: .55rem; max-height: 12rem; overflow: auto; }
     .rd-template-row { display: flex; align-items: stretch; gap: .35rem; min-width: 0; }
     .rd-template-insert { flex: 1; min-width: 0; justify-content: flex-start; text-align: left; }

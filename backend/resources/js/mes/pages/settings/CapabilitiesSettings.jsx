@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -121,6 +121,8 @@ export function CraftCatalog() {
 }
 
 export function CertificationsSettings() {
+    const expiry = useRef(null);
+    const [editing, setEditing] = useState(null);
     const [filterUserId, setFilterUserId] = useState('');
     const query = filterUserId.trim() ? `certifications?user_id=${encodeURIComponent(filterUserId.trim())}` : 'certifications';
     const resource = useSettingsResource(query);
@@ -135,6 +137,18 @@ export function CertificationsSettings() {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
+
+    function fillCertificate(row) {
+        setEditing(row);
+        setUserId(row ? String(row.user_id) : '');
+        setCertCode(row?.cert_code ?? '');
+        setCertName(row?.cert_name ?? '');
+        setCertNo(row?.cert_no ?? '');
+        setValidUntil(row?.valid_until ?? '');
+        setError('');
+        setNotice('');
+        if (row) expiry.current?.focus();
+    }
 
     async function saveCert(event) {
         event.preventDefault();
@@ -153,11 +167,7 @@ export function CertificationsSettings() {
                     valid_until: validUntil,
                 },
             });
-            setUserId('');
-            setCertCode('');
-            setCertName('');
-            setCertNo('');
-            setValidUntil('');
+            fillCertificate(null);
             setNotice('资质证书已保存。');
             resource.refresh();
         } catch (failure) {
@@ -173,6 +183,7 @@ export function CertificationsSettings() {
         setError('');
         try {
             await api(`${endpoint}/certifications/${pendingDelete.id}`, { method: 'DELETE' });
+            if (editing?.id === pendingDelete.id) fillCertificate(null);
             setPendingDelete(null);
             setNotice('资质证书已删除。');
             resource.refresh();
@@ -183,20 +194,29 @@ export function CertificationsSettings() {
         }
     }
 
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const today = new Date();
+    const todayStr = resource.data?.meta?.factory_date ?? [today.getFullYear(), today.getMonth() + 1, today.getDate()]
+        .map((value) => String(value).padStart(2, '0')).join('-');
+    const isValid = (row) => String(row.valid_until ?? '') >= todayStr;
     const personOptions = people.map((person) => ({ value: String(person.id), label: `${person.name} (${person.username} · #${person.id})` }));
+    if (editing && !personOptions.some((item) => item.value === userId)) {
+        personOptions.push({ value: userId, label: editing.user_name || `员工 #${userId}` });
+    }
     const columns = [
         { key: 'user_name', label: '员工姓名', render: (row) => row.user_name ? `${row.user_name} (${row.username ?? ''}) · #${row.user_id}` : `#${row.user_id}` },
         { key: 'cert_code', label: '资质代码' },
         { key: 'cert_name', label: '资质名称' },
         { key: 'cert_no', label: '证书编号', value: (row) => row.cert_no ?? '—' },
         { key: 'valid_until', label: '有效期至', numeric: true },
-        { key: 'status', label: '状态', render: (row) => {
-            const valid = String(row.valid_until ?? '') >= todayStr;
+        { key: 'status', label: '状态', value: (row) => isValid(row) ? '有效' : '已过期', render: (row) => {
+            const valid = isValid(row);
             return <Badge tone={valid ? 'ok' : 'danger'}>{valid ? '有效' : '已过期'}</Badge>;
         } },
         { key: 'actions', label: '操作', sortable: false, render: (row) => (
-            <Button variant="ghost" disabled={busy} onClick={() => { setError(''); setPendingDelete(row); }}>删除</Button>
+            <div className="mes-button-row">
+                <Button variant="secondary" disabled={busy} onClick={() => fillCertificate(row)}>编辑/续期</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => { setError(''); setPendingDelete(row); }}>删除</Button>
+            </div>
         ) },
     ];
 
@@ -207,26 +227,29 @@ export function CertificationsSettings() {
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
         <Card title="录入 / 更新人员资质证书">
             <form onSubmit={saveCert} className="grid gap-3">
-                <Button variant="secondary" className="w-fit" disabled={busy} onClick={() => {
+                <Button variant="secondary" className="w-fit" disabled={busy || Boolean(editing)} onClick={() => {
                     setCertCode('electrician');
                     setCertName('电工证');
                 }}>填入：电工证（electrician）</Button>
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                    {personOptions.length > 0 ? (
-                        <Select label="员工" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)}
+                    {peopleResource.loading || personOptions.length > 0 ? (
+                        <Select label="员工" required disabled={busy || peopleResource.loading || Boolean(editing)} value={userId} onChange={(event) => setUserId(event.target.value)}
                             options={[{ value: '', label: '请选择员工' }, ...personOptions]} />
                     ) : (
                         <Input label="员工用户 ID" type="number" min="1" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)} />
                     )}
-                    <Input label="资质代码" maxLength={64} required disabled={busy} placeholder="electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
+                    <Input label="资质代码" maxLength={64} required disabled={busy || Boolean(editing)} placeholder="electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
                     <Input label="资质名称" maxLength={100} required disabled={busy} placeholder="电工证" value={certName} onChange={(event) => setCertName(event.target.value)} />
                     <Input label="证书编号（可选）" maxLength={100} disabled={busy} value={certNo} onChange={(event) => setCertNo(event.target.value)} />
-                    <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
+                    <Input ref={expiry} label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
                 </div>
-                <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : '保存资质证书'}</Button></div>
+                <div className="mes-button-row">
+                    <Button type="submit" disabled={busy || peopleResource.loading}><Plus size={16} />{busy ? '保存中…' : '保存资质证书'}</Button>
+                    {editing && <Button variant="secondary" disabled={busy} onClick={() => fillCertificate(null)}>取消编辑</Button>}
+                </div>
             </form>
         </Card>
-        <Card title="人员资质证书名册" actions={personOptions.length > 0 ? (
+        <Card title="人员资质证书名册" actions={peopleResource.loading || personOptions.length > 0 ? (
             <Select aria-label="按员工筛选" value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)}
                 options={[{ value: '', label: '全部员工' }, ...personOptions]} />
         ) : (

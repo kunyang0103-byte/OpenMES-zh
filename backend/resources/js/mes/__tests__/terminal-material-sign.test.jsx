@@ -269,7 +269,8 @@ describe('fixed terminal material sign-off', () => {
         expect(container.textContent).toContain('王师傅');
     });
 
-    it('兼岗班组长在岗时免二次刷卡直入签收台', async () => {
+    it('兼岗班组长免二次刷卡，签收超时后使用原操作编号重试', async () => {
+        const scans = [];
         const leadSession = {
             station,
             worker: { id: 15, user_id: 9, name: '张班长', session_id: 'lead-sess', expires_at: '2099-01-01T00:00:00Z', can_operate: true, can_material_sign: true },
@@ -277,8 +278,13 @@ describe('fixed terminal material sign-off', () => {
             revision: 22,
             personal_login: false,
         };
-        stub((path) => {
+        stub((path, options) => {
             if (path === '/station-terminal/session') return Response.json(leadSession);
+            if (path === '/station-terminal/material-sign/scan') {
+                scans.push(JSON.parse(options.body));
+                if (scans.length === 1) return Response.json({ message: '未收到结果' }, { status: 503 });
+                return Response.json({ status: 'signed', message: '已签收', replayed: true, signed: transferA });
+            }
             if (path === '/station-terminal/work') return Response.json({ job: null, waiting: '等待扫码作业' });
             if (path === '/station-terminal/material-sign/queue') {
                 return Response.json({
@@ -296,5 +302,12 @@ describe('fixed terminal material sign-off', () => {
         await until(() => modal.textContent.includes('ISS-202612-AAA'));
         expect(modal.textContent).toContain('物料签收仅确认「仓库 → 产线」整单收料入线边；装机时仍需在工位「物料绑定」中逐台扫码绑定到具体整机 SN。');
         expect(calls('/station-terminal/material-sign/authorize')).toHaveLength(0);
+        const scanner = modal.querySelector('input[id^="st-sign-scan"]');
+        await write(scanner, 'RCV-LOT-1');
+        await act(async () => scanner.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        await click('重试原请求');
+        expect(scans[0].operation).toBeTruthy();
+        expect(scans[1]).toEqual(scans[0]);
+        expect(modal.textContent).not.toContain('重试原请求');
     });
 });

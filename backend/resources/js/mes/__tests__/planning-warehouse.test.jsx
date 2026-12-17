@@ -97,6 +97,53 @@ async function change(label, value, scope = container) {
 }
 
 describe('生产计划与仓库', () => {
+    it('采购核对超收后解除挂起，允许有权限的人员短关余量', async () => {
+        let receipt = { id: 45, delivery_no: 'DN-O', delivery_line_no: '1', supplier_code: 'S', purchase_line_id: 4,
+            row: { order_no: 'PO-O', purchase_line_no: '1', material_code: 'PUMP' },
+            status: 'pending', intake_hold: 'over', receiving_state: 'over', received_qty: '5.000' };
+        await mount(ReceivingPage, ['receiving.close'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json([receipt], { ...listMeta(1), counts: { all: 1 } });
+            if (url.pathname.endsWith('/purchase-lines')) return json([{ id: 4, receivable: true, material: { code: 'PUMP' } }], listMeta(1));
+            if (url.pathname.endsWith('/receipts/45/review')) {
+                expect(JSON.parse(options.body)).toEqual({ purchase_line_id: 4, purchase_review_note: '已核对实物' });
+                receipt = { ...receipt, intake_hold: null, receiving_state: 'pending_putaway', status: 'pending_putaway' };
+                return json({ receipt });
+            }
+            if (url.pathname.endsWith('/purchase-lines/4/close')) {
+                expect(JSON.parse(options.body)).toEqual({ close_reason: '余量取消' });
+                receipt = { ...receipt, purchase_line_closed: true };
+                return json({});
+            }
+        }, { path: '/warehouse/receiving' });
+        expect(container.textContent).toContain('实收超量');
+        await click('采购匹配核对');
+        await change('采购核对说明', '已核对实物');
+        await click('确认', container.querySelector('dialog[open]'));
+        expect(receipt.intake_hold).toBeNull();
+        await click('短关采购行');
+        await change('短关原因', '余量取消');
+        await click('确认', container.querySelector('dialog[open]'));
+        expect(receipt.purchase_line_closed).toBe(true);
+    });
+
+    it('精确单号深链打开已取消发料单，保留独立已取消队列', async () => {
+        const cancelled = { id: 32, voucher_no: 'ISS-CANCELLED-32', status: 'cancelled', lines: [],
+            requested_by: 6, requested_by_name: '杨师傅', work_order: { order_no: 'WO-C' } };
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) {
+                const match = url.searchParams.get('voucher_no') === cancelled.voucher_no || url.searchParams.get('status') === 'cancelled';
+                return json({ vouchers: match ? [cancelled] : [], counts: { cancelled: 1 } }, listMeta(match ? 1 : 0));
+            }
+            if (url.pathname.endsWith('/vouchers/32')) return json(cancelled);
+            if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
+        }, { path: '/warehouse/issues?voucher=ISS-CANCELLED-32' });
+        expect(container.textContent).toContain('杨师傅');
+        expect(container.textContent).not.toContain('请领 #6');
+        expect(container.textContent).not.toContain('生产发起领料单');
+        await click('已取消 1');
+        expect(fetcher.mock.calls.some(([url]) => url.includes('status=cancelled'))).toBe(true);
+    });
+
     it('discards a slow delivery response when a newer purchase filter is submitted', async () => {
         let finishDelivery;
         let deliverySignal;
@@ -281,7 +328,10 @@ describe('生产计划与仓库', () => {
         expect(container.querySelector('table[aria-label="发料单明细"]').textContent).toContain('工序 2');
         await click('仓库扫码发料');
         const issue = container.querySelector('dialog[open]');
-        await click('LOT-9 · 12.000', issue);
+        await change('扫描批次条码', 'LOT-X', issue);
+        expect(issue.textContent).toContain('未匹配到本行可发料批次');
+        await change('扫描批次条码', ' loT- 9 ', issue);
+        expect(issue.textContent).not.toContain('未匹配到本行可发料批次');
         await change('本次发料数量', '10', issue);
         await click('确认仓库发料', issue);
         expect(button('取消').disabled).toBe(true);
@@ -291,7 +341,7 @@ describe('生产计划与仓库', () => {
         const receive = [...container.querySelectorAll('dialog[open]')].find((node) => node.textContent.includes('产线签收员'));
         await change('扫描批次条码', 'LOT-9', receive);
         await change('实点签收数量', '9', receive);
-        expect(receive.textContent).toContain('发 10.000 / 实收 9.000 / 差异 1.000');
+        expect(receive.textContent).toContain('发 10 / 实收 9 / 差异 1');
         expect(field('差异原因', receive).required).toBe(true);
         await change('差异原因', '少一件', receive);
         await click('确认产线签收', receive);
@@ -364,7 +414,7 @@ describe('生产计划与仓库', () => {
             }
         }, { path: '/warehouse/issues?voucher=31' });
 
-        expect(container.querySelector('table[aria-label="发料单明细"]').textContent).toContain('单台 2.000 件');
+        expect(container.querySelector('table[aria-label="发料单明细"]').textContent).toContain('单台 2 件');
         await click('仓库扫码发料');
         const issue = container.querySelector('dialog[open]');
         const amount = field('本次发料数量', issue);
@@ -388,7 +438,7 @@ describe('生产计划与仓库', () => {
     });
 
     it.each([
-        [{ over_issued_qty: '7.0000' }, '7.000'],
+        [{ over_issued_qty: '7.0000' }, '7'],
         [{ qty_written_off: '0.2500', qty_returned: '0.7499' }, '6.0001'],
     ])('工单减量后已签收物料提示超发 %j 并隐藏发料入口', async (quantities, excess) => {
         const voucher = {
@@ -417,7 +467,7 @@ describe('生产计划与仓库', () => {
             if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
         }, { path: '/warehouse/issues?voucher=31' });
         expect(button('取消').disabled).toBe(true);
-        expect(container.textContent.includes('单台 1.000 件')).toBe(voucher_type !== 'emergency_reissue');
+        expect(container.textContent.includes('单台 1 件')).toBe(voucher_type !== 'emergency_reissue');
         await click('仓库扫码发料');
         await click('LOT-9 · 12.000');
         const amount = field('本次发料数量');
@@ -545,7 +595,12 @@ describe('生产计划与仓库', () => {
             priority: 'urgent', work_order_id: 22, work_order: { id: 22, order_no: 'WO-22' }, release_id: 38, lines: [],
         };
         await mount(MaterialVouchersPage, ['execution.operate', 'view work orders'], (url, options) => {
-            if (url.pathname.endsWith('/planning/orders')) return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38 }], listMeta(1));
+            if (url.pathname.endsWith('/planning/orders')) {
+                expect(url.searchParams.get('active_only')).toBe('true');
+                return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38, planned_qty: 3,
+                    issued_materials: [{ material_id: 18, material_revision: 'B', step_no: 2, issued_qty: '1.5000' }],
+                }], listMeta(1));
+            }
             if (url.pathname.endsWith('/orders/22/traveler')) return json({
                 order: { line: { id: 4, name: 'CDU 装配线' } },
                 workstations: [{ id: 6, name: '换热补水预装工位', line: { id: 5, name: '预装产线' } }],
@@ -554,7 +609,7 @@ describe('生产计划与仓库', () => {
                     steps: [{ number: 30, name: '换热补水预装', stage: 'offline', stations: ['6'] }],
                     direct_bom: [
                         { id: 17, code: 'SUPPLIED', step: 2, supply_mode: 'supplier_provided' },
-                        { id: 18, code: 'PUMP', revision: 'B', step: 2 },
+                        { id: 18, code: 'PUMP', revision: 'B', step: 2, per_unit_qty: '2.0000' },
                         { id: 19, code: 'TUBE', step: 30, supply_mode: 'factory_consumable' },
                     ],
                 },
@@ -575,6 +630,7 @@ describe('生产计划与仓库', () => {
         await change('领料工单', '22', modal);
         expect(modal.textContent).toContain('PUMP');
         expect(modal.textContent).not.toContain('PREASSEMBLY');
+        expect(modal.textContent).toContain('2 / 6 / 1.5');
         expect(modal.textContent).not.toContain('SUPPLIED');
         const bom = modal.querySelector('table[aria-label="锁定 BOM"]');
         expect(bom.querySelectorAll('tbody tr')).toHaveLength(2);
@@ -596,7 +652,12 @@ describe('生产计划与仓库', () => {
 
     it('仅含供应商随件的工单不显示领料表单', async () => {
         await mount(MaterialVouchersPage, ['execution.operate', 'view work orders'], (url) => {
-            if (url.pathname.endsWith('/planning/orders')) return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38 }], listMeta(1));
+            if (url.pathname.endsWith('/planning/orders')) {
+                expect(url.searchParams.get('active_only')).toBe('true');
+                return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38, planned_qty: 3,
+                    issued_materials: [{ material_id: 18, material_revision: 'B', step_no: 2, issued_qty: '1.5000' }],
+                }], listMeta(1));
+            }
             if (url.pathname.endsWith('/orders/22/traveler')) return json({
                 route: { bom: [{ id: 17, code: 'VENDOR-KIT', step: 2, supply_mode: 'supplier_provided' }] },
             });
@@ -655,7 +716,7 @@ describe('生产计划与仓库', () => {
         expect(button('确认产线签收', receive).disabled).toBe(true);
 
         await change('扫描批次条码', 'rcv-abc123', receive);
-        expect(receive.textContent).toContain('仓库实发 4.000');
+        expect(receive.textContent).toContain('仓库实发 4');
         expect(field('实点签收数量', receive).value).toBe('4');
         await click('确认产线签收', receive);
     });
@@ -665,13 +726,11 @@ describe('生产计划与仓库', () => {
         await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
             if (url.pathname.endsWith('/receipts')) return json(putAway ? [] : [{
                 id: 95, supplier_code: 'SUP-1', delivery_no: 'DN-12', delivery_line_no: '1', received_qty: '2.000',
+                material: { code: 'SERIAL-PUMP', tracking_type: 'serial' },
                 row: { material_code: 'SERIAL-PUMP', supplier_lots: [{ reference: 'A' }, { reference: 'B' }] },
                 putaway_batches: [{ reference: 'A', quantity: '1.000' }, { reference: 'B', quantity: '1.000' }],
                 status: 'pending_putaway', can_put_away: true, lot_code: 'RCV-95', label_url: '/operator/receiving/95/label',
-            }], listMeta(putAway ? 0 : 1));
-            if (url.pathname.endsWith('/opening-stock')) return json({
-                bins: [{ id: 12, code: 'RM-01' }], materials: [{ code: 'SERIAL-PUMP', tracking_type: 'serial' }],
-            });
+            }], { ...listMeta(putAway ? 0 : 1), bins: [{ id: 12, code: 'RM-01' }, { id: 13, code: 'BLOCKED', is_quarantine: true }] });
             if (url.pathname.endsWith('/receipts/95/put-away')) {
                 expect(JSON.parse(options.body)).toEqual({ lot_code: 'RCV-95', location_code: 'RM-01', serials_by_lot: [['PUMP-A'], ['PUMP-B']] });
                 putAway = true;
@@ -683,6 +742,8 @@ describe('生产计划与仓库', () => {
         expect(container.querySelector('a[href="/operator/receiving/95/label"]').rel).toBe('noopener noreferrer');
         await click('扫码上架');
         const modal = container.querySelector('dialog[open]');
+        expect(fetcher.mock.calls.some(([url]) => url.includes('/opening-stock'))).toBe(false);
+        expect(modal.querySelector('option[value="BLOCKED"]')).toBeNull();
         await change('扫描上架批次条码', 'RCV-95', modal);
         await change('扫描库位条码', 'RM-01', modal);
         await change('A · 扫描 1.000 个零件序列号', 'PUMP-A', modal);
@@ -804,6 +865,20 @@ describe('生产计划与仓库', () => {
         expect(field('勾选 MAT-01 行 1').checked).toBe(true);
         expect(field('MAT-01 行 1 实收数量').value).toBe('3.000');
         expect(container.querySelector('dialog[open]')).toBeNull();
+        await click('异常 / 手工录入');
+        await click('手工录入一行');
+        expect(field('送货行号').value).toBe('3');
+        await click('取消');
+        await click('批次/详情');
+        await click('添加供应商批次');
+        await change('供应商批号 1', 'SUP-LOT');
+        await change('批次数量 1', '2');
+        const confirm = [...container.querySelectorAll('button')].find(node => node.textContent.startsWith('确认收货'));
+        expect(confirm.disabled).toBe(true);
+        expect(confirm.title).toContain('供应商批次数量合计必须等于实收数量');
+        await change('批次数量 1', '3');
+        expect(confirm.disabled).toBe(false);
+        await click('移除批次');
 
         await change('直接上架库位（选填，一步入库）', 'RM-A01');
         await click('确认收货并入库（1 行）');
@@ -856,7 +931,7 @@ describe('生产计划与仓库', () => {
                     received_at: '2026-12-10T07:45:00Z',
                     put_away_at: receiptStatus === 'put_away' ? '2026-12-10T07:50:00Z' : null,
                     row: { order_no: 'PO-ELEC-1', material_code: 'MAT-ELEC' },
-                    material: { code: 'MAT-ELEC', name: '传感器', unit_of_measure: 'EA' },
+                    material: { code: 'MAT-ELEC', name: '传感器', unit_of_measure: 'EA', tracking_type: 'batch' },
                     location: receiptStatus === 'put_away' ? { code: 'RM-01' } : null,
                     stock_document_no: receiptStatus === 'put_away' ? 'MR/2026/0002' : null,
                 }], {
@@ -869,9 +944,6 @@ describe('生产计划与仓库', () => {
                     },
                     bins: [{ id: 12, code: 'RM-01', name: '原料区' }],
                 });
-            }
-            if (url.pathname.endsWith('/opening-stock')) {
-                return json({ bins: [{ id: 12, code: 'RM-01', name: '原料区' }], materials: [{ code: 'MAT-ELEC', tracking_type: 'batch' }] });
             }
             if (url.pathname.endsWith('/receipts/77/put-away')) {
                 putAwayBody = JSON.parse(options.body);
@@ -904,6 +976,21 @@ describe('生产计划与仓库', () => {
         expect(container.textContent).toContain('扫码上架已完成');
     });
 
+    it('只读库存账号可查已耗用、过期和拒收批次，不能补录或打印 SN', async () => {
+        await mount(InventoryErpPage, ['warehouse.inventory'], (url) => {
+            if (url.pathname.endsWith('/inventory/materials')) return json([{
+                id: 1, lot_number: 'LOT-READONLY', material: { code: 'PUMP', tracking_type: 'serial' },
+                status: url.searchParams.get('status') ?? 'released', bin: { code: 'Q-01', is_quarantine: true },
+            }], listMeta(1));
+        }, { path: '/warehouse/inventory' });
+        expect(container.textContent).toContain('Q-01（隔离区）');
+        expect(container.textContent).not.toContain('补录 / 打印 SN');
+        for (const status of ['consumed', 'expired', 'rejected']) {
+            await change('批次状态', status);
+            expect(fetcher.mock.calls.at(-1)[0]).toContain(`status=${status}`);
+        }
+    });
+
     it('标明隔离区，并保存人工对账，同时库存单继续等待 ERP 回执', async () => {
         let stockDocument = { id: 16, document_no: 'STK-16', type: 'material_issue', erp_status: 'pending', posted_at: '2026-12-04T04:00:00Z' };
         await mount(InventoryErpPage, ['receiving.receive'], (url, options) => {
@@ -920,6 +1007,7 @@ describe('生产计划与仓库', () => {
                 expect(JSON.parse(options.body)).toEqual({ erp_reference: 'MANUAL-18', erp_notes: '采购核对' });
                 stockDocument = {
                     ...stockDocument,
+                    reconciled_by_name: '陈师傅',
                     manual_reconcile: { erp_reference: 'MANUAL-18', erp_notes: '采购核对', recorded_at: '2026-12-04T12:00:00Z', recorded_by: 7 },
                 };
                 return json(stockDocument);
@@ -928,6 +1016,8 @@ describe('生产计划与仓库', () => {
 
         await click('库位管理');
         expect(container.querySelector('.mes-badge--danger').textContent).toBe('待处理隔离区');
+        await change('筛选仓库', '99');
+        expect(fetcher.mock.calls.at(-1)[0]).toContain('warehouse_id=99');
         await click('新建库位');
         const createDrawer = container.querySelector('dialog[open]');
         expect([...field('所属仓库', createDrawer).options].map((option) => option.value)).toEqual(['', '99', '100']);
@@ -950,6 +1040,8 @@ describe('生产计划与仓库', () => {
         await click('保存人工对账', dialog);
         const documentTable = container.querySelector('table[aria-label="库存单据对账"]');
         expect(documentTable.textContent).toContain('MANUAL-18');
+        expect(documentTable.textContent).toContain('陈师傅');
+        expect(documentTable.textContent).not.toContain('#7');
         expect(documentTable.textContent).toContain('人工已记凭证');
         expect(documentTable.textContent).toContain('仍待 ERP 回执');
     });

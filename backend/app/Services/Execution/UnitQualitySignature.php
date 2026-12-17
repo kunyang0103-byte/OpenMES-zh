@@ -32,6 +32,8 @@ class UnitQualitySignature
     {
         $expires = now()->addSeconds(self::LIFETIME_SECONDS);
         $context = $this->context($request, $actor, $subject, $payload);
+        $methods = $this->inspectionMethods($actor);
+        Execution::require($methods !== [], '尚未设置车间签名 PIN，且未开通工作台登录，请联系管理员。');
 
         return [
             'challenge' => Crypt::encryptString(Execution::json([
@@ -40,7 +42,7 @@ class UnitQualitySignature
                 'expires' => $expires->timestamp,
             ])),
             'expires_at' => $expires->toIso8601String(),
-            'methods' => $actor->pin ? ['pin', 'password'] : ['password'],
+            'methods' => $methods,
         ];
     }
 
@@ -74,6 +76,7 @@ class UnitQualitySignature
         Execution::require($allowNew, '业务状态已变动，请重新核对。');
 
         $method = $input['quality_method'];
+        Execution::require(in_array($method, $this->inspectionMethods($actor), true), '当前签字核验方式不可用，请重新发起。');
         $this->verifyCredential($actor, $method, $input['quality_credential']);
 
         DB::table('execution_signatures')->insert([
@@ -219,6 +222,7 @@ class UnitQualitySignature
                 'context' => $this->terminalInspectionContext($terminal, $operator, $signer, $subject),
                 'expires' => $expires->timestamp,
             ])),
+            'signer_name' => $signer->name,
             'expires_at' => $expires->toIso8601String(),
             'methods' => $methods,
         ];

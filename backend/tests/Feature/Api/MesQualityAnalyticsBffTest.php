@@ -52,6 +52,28 @@ class MesQualityAnalyticsBffTest extends TestCase
         ]);
     }
 
+    public function test_daily_yield_uses_local_midnight_and_only_the_granted_line(): void
+    {
+        config(['app.timezone' => 'Asia/Shanghai']);
+        $actor = $this->actor('质检员')->givePermissionTo(Permission::findOrCreate(Execution::FINAL, 'web'));
+        $order = WorkOrder::factory()->create();
+        $hidden = WorkOrder::factory()->create();
+        $actor->lines()->attach($order->line_id);
+        foreach ([
+            [$order, '2026-03-01 15:59:59'], [$order, '2026-03-01 16:00:00'],
+            [$order, '2026-03-02 15:59:59'], [$order, '2026-03-02 16:00:00'],
+            [$hidden, '2026-03-02 01:00:00'],
+        ] as [$source, $utc]) {
+            SerialUnit::factory()->create(['work_order_id' => $source->id, 'status' => SerialUnit::STATUS_COMPLETED, 'produced_at' => $utc]);
+        }
+        $url = self::OVERVIEW.'?from=2026-03-02&to=2026-03-02';
+        $this->actingAs($actor)->getJson($url)->assertOk()->assertJsonCount(1, 'data.lines')
+            ->assertJsonPath('data.lines.0.id', $order->line_id)->assertJsonPath('data.fpy.total_units', 2)
+            ->assertJsonCount(1, 'data.fpy.daily_trend')->assertJsonPath('data.fpy.daily_trend.0.date', '2026-03-02')
+            ->assertJsonPath('data.fpy.daily_trend.0.total_units', 2);
+        $this->getJson($url.'&line_id='.$hidden->line_id)->assertOk()->assertJsonPath('data.fpy.total_units', 0);
+    }
+
     public function test_counts_each_serial_once_and_separates_scrap_quantity_from_scrapped_units(): void
     {
         $this->freezeTime();

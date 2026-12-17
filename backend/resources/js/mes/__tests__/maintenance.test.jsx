@@ -55,9 +55,11 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
-async function mount({ canManage = true, write } = {}) {
+async function mount({ canManage = true, write, historical = false, paged = false } = {}) {
     const writes = [];
-    let event = { ...job };
+    let event = { ...job, ...(historical && {
+        tool_id: 51, tool_name: null, assigned_to_id: 74, assigned_to_name: '原负责人', line_id: 61, workstation_id: 71,
+    }) };
     const fetcher = vi.fn(async (url, options) => {
         const path = url.slice(base.length).split('?')[0];
         if (options.method) {
@@ -74,7 +76,9 @@ async function mount({ canManage = true, write } = {}) {
             '/schedules': [plan],
             '/events': [event],
         };
-        return Response.json({ ok: true, data: data[path] });
+        const page = Number(new URL(url, location.origin).searchParams.get('page'));
+        const meta = paged ? { page, last_page: 2, total: 26 } : undefined;
+        return Response.json({ ok: true, data: data[path], meta });
     });
     vi.stubGlobal('fetch', fetcher);
     await act(async () => root.render(<MotionConfig reducedMotion="never"><MaintenancePage /></MotionConfig>));
@@ -100,7 +104,42 @@ async function change(name, value) {
     });
 }
 
-describe('工装与校准维保', () => {
+describe('工装与维保', () => {
+    it('三个页签均按关键词搜索，切换页签重置搜索框', async () => {
+        const { fetcher } = await mount();
+        expect(container.querySelector('header.mes-page-heading--row h1').textContent).toBe('工装与维保');
+        for (const [tab, path] of [['工装与计量仪器', '/tools'], ['校准与维保计划', '/schedules'], ['维保工单', '/events']]) {
+            await click(tab);
+            expect(container.querySelector('[name="q"]').value).toBe('');
+            await change('q', '校准');
+            expect(fetcher.mock.calls.some(([url]) => url.includes(path + '?page=1&q=' + encodeURIComponent('校准')))).toBe(true);
+        }
+    });
+
+    it('编辑历史工单保留已停用或删除的对象与负责人，修改说明不回退筛选分页', async () => {
+        const { writes } = await mount({ historical: true, paged: true });
+        await click('维保工单');
+        const status = container.querySelector('select');
+        await act(async () => {
+            status.value = 'pending';
+            status.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await click('下一页');
+        await click('编辑');
+        const form = container.querySelector('dialog form');
+        for (const [field, id] of Object.entries({ tool_id: 51, assigned_to_id: 74, line_id: 61, workstation_id: 71 })) {
+            expect(form.elements[field].value).toBe(String(id));
+        }
+        expect(form.elements.description.tagName).toBe('TEXTAREA');
+        await change('description', '检查历史设备');
+        await click('保存');
+        expect(writes[0]).toEqual(['/events/12', 'PATCH', { description: '检查历史设备' }]);
+        expect(container.textContent).toContain('第 2 / 2 页');
+        await click('删除');
+        await click('确认删除');
+        expect(container.textContent).toContain('第 1 / 2 页');
+    });
+
     it('按提醒类型筛选全量工装，切换页签后仍可回到台账', async () => {
         await mount();
         expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3);

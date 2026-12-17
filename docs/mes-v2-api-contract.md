@@ -680,6 +680,7 @@ StocktakeDetail = StocktakeHeader & {lines:[{id,balance_id,material_code,materia
 | POST | `/orders/execution/bind` | `TravelerFocus & {lot:S(128),quantity:Qty+,substitute_approval_id?:Id}` with `Idempotency-Key` UUID | `{unit:Unit,result:object}` |
 | POST | `/orders/execution/remove` | `{unit_id:Id,station_id:Id,release?:Id,step?:Id,component_id:Id,reason:S(1500),restore_quota?:boolean}` | `{unit:Unit,result:object}` |
 | POST | `/orders/units/{serialUnit}/bind-final-sn` | `TravelerFocus & {action_id?:KeyId,psn?:S(128),code:S(128),rescan?:S(128)}` | `{unit:Unit,old_psn:string,serial_no:string,pending_rescan:boolean}` |
+| POST | `/orders/units/{serialUnit}/label-cancel` | `{kind:"cancel_bind_final_sn",station_id:Id,step:Id,cycle:Id,release:Id}` | `Unit` · Cancels the pending final SN binding at the current station. |
 | GET | `/orders/units/{serialUnit}/packaging` | `{station_id?:Id}` | `UnitPackagingState` |
 | POST | `/orders/units/{serialUnit}/packaging/cartons` | `{station_id?:Id,code?:string,pallet_id?:Id}` | `{container:Container} & UnitPackagingState` · 201 |
 | POST | `/orders/units/{serialUnit}/packaging/pallets` | `{station_id?:Id,code?:string}` | `{container:Container} & UnitPackagingState` · 201 |
@@ -1439,6 +1440,7 @@ After-Sales requires `trace.after-sales`, accepts the normalized final SN of a s
 | GET | `/reports/shift-time` | `{line_id:Id,business_date:Date,shift_id?:Id}` | `ShiftTimeReport` |
 | POST | `/reports/shift-time/corrections` | `TimeCorrectionInput` | `TimeCorrection` · 201 |
 | POST | `/reports/shift-time/corrections/{id}/approve` | `{note?:S(1000)}` | `TimeCorrection` |
+| POST | `/reports/shift-time/corrections/{id}/reject` | `{note:S(1000)}` · required rejection reason | `TimeCorrection` · Rejection leaves the original time segment unchanged. |
 
 ```text
 ShiftRef = {id:Id,name:string,start:Time,end:Time,business_date:Date}
@@ -1455,17 +1457,19 @@ ShiftTime = {shift:ShiftRef,crew_multiplier:number,staffing_id:Id|null,staffing_
              segments:TimeSegment[],labor_seconds:Count,crew_adjusted_labor_seconds:Count,
              recorded_man_hours:number,crew_adjusted_man_hours:number}
 TimeTotal = {id:Id,label:string|null,seconds:Count}
-TimeSegment = {id:Id,pass_id:Id,user_id:Id|null,station_id:Id,order_no:string,serial_no:string|null,psn:string|null,step:Id,cycle:Id,
+TimeSegment = {id:Id,pass_id:Id,user_id:Id|null,station_id:Id,user_name:string|null,workstation_code:string|null,
+               order_no:string,work_order_no:string,serial_no:string|null,psn:string|null,step:Id,cycle:Id,
                started_at:Time,ended_at:Time|null,source:string,end_reason:string|null,state:"active"|"missing_end"|"closed"}
 TimeCorrectionInput = ({serial:S(128)} | {serial_unit_id:Id}) & {pass_id:Id,segment_id?:Id|null,
                        kind:"person"|"equipment",user_id?:Id|null,started_at:Time,ended_at:Time,reason:S(1000)}
 TimeCorrection = {id:Id,pass_id:Id,workstation_id:Id,user_id:Id|null,segment_id:Id|null,requested_by:Id,
+                  requested_by_name:string|null,user_name:string|null,work_order_no:string,serial_no:string|null,workstation_code:string|null,
                   state:string,reason:string,started_at:Time,ended_at:Time,reviewed_by:Id|null,
                   reviewed_at:Time|null,review_note:string|null}
 TimeAlert = {id:Id,order:string|null,reason:string,state:string,started_at:Time,ended_at:Time|null}
 ```
 
-To correct a reported segment, copy `shifts[].segments[].pass_id` into `pass_id` and the segment's `id` into `segment_id`. Use `serial_no` or the fallback `psn` for `serial`. Omit `user_id` for equipment time. A supervisor other than the requester and the affected worker must approve the correction. [Shift-time controller](../backend/app/Http/Controllers/Api/Mes/Core/ShiftReportController.php)
+To correct a reported segment, copy `shifts[].segments[].pass_id` into `pass_id` and the segment's `id` into `segment_id`. Use `serial_no` or the fallback `psn` for `serial`. Omit `user_id` for equipment time. A supervisor other than the requester and the affected worker must approve or reject the correction. Repeating the same decision returns the recorded outcome. An opposite decision returns `409 STATE_CONFLICT`. [Shift-time controller](../backend/app/Http/Controllers/Api/Mes/Core/ShiftReportController.php)
 
 Require existing line visibility for the display and `execution.supervise` for staffing writes. Resolve the shift occurrence in the plant time zone. The `business_date` is the start date even for a shift that ends after midnight. Version staffing by tenant, business date, line and shift. Preview verifies line and shift codes, resolves only available occurrences, rejects duplicate keys and binds the normalized rows and current revisions to actor, tenant and expiry for 30 minutes. Confirm applies all rows atomically or returns `STALE_PREVIEW` if any row changed. The report uses the staffing value for the reported occurrence with default `crew_multiplier=1` when absent. Include the staffing version in the report. `labor_seconds` sums closed, de-overlapped intervals per worker. `crew_adjusted_labor_seconds` is `labor_seconds × crew_multiplier` rounded half up to whole seconds. Leave raw person totals, equipment time, timestamps and production counts intact. Existing time corrections and exclusions for superseded segments still apply. [Plant overview](../backend/app/Services/Dashboard/PlantOverviewService.php) · [Shift board](../backend/app/Http/Controllers/Web/Production/ShiftBoardController.php) · [Shift report](../backend/app/Services/Execution/ProductionShiftReport.php) · [Production time windows](../backend/app/Services/Execution/ProductionTimeService.php)
 
@@ -1593,7 +1597,7 @@ CapabilityPackInput = CraftInput & {is_active?:boolean,role_ids?:Id[],role_names
 CapabilityPack = CraftRef & {description:string|null,is_active:boolean,role_ids:Id[],role_names:string[],
                              execution_grants:ExecutionGrant[],craft_ids:Id[],crafts:CraftRef[]}
 ShiftInput = {name:S(50),code:S(10),start_time:"HH:mm",end_time:"HH:mm",line_id?:Id|null,
-              days_of_week?:integer[]|null,sort_order?:0..65535|null,is_active?:boolean|null}
+              days_of_week?:integer[]|null,sort_order?:0..32767|null,is_active?:boolean|null}
 ShiftSetting = CodeRef & {start_time:"HH:mm",end_time:"HH:mm",days_of_week:integer[],line_id:Id|null,
                           line:CodeRef|null,scope:"global"|"line",is_active:boolean,is_overnight:boolean,
                           sort_order:Count,editable:boolean}
@@ -1922,7 +1926,7 @@ Normalize one accepted key per field before validating. English aliases are case
 
 ### 5. 开放集成中心
 
-- `/settings/webhooks` 维护回调。对 `/{webhook}` 可执行 `toggle`、`test`，通过 `GET /settings/webhooks/{webhook}/deliveries` 分页查看投递记录。测试成功表示已入队。自动生成的签名密钥仅在创建响应的 `signing_secret_once` 中返回。仅无租户管理员可通过 `PUT /settings/webhooks/allowlist` 更新内网白名单 `entries`。
+- `/settings/webhooks` 维护回调。对 `/{webhook}` 可执行 `toggle`、`test`，通过 `GET /settings/webhooks/{webhook}/deliveries` 分页查看投递记录。测试请求返回 201 表示已创建投递记录。异步投递的 `data.delivery.status` 初始为 `pending`，同步投递返回 `success` 或 `failed`。失败时 `data.delivery.last_error` 和 `message` 说明原因。自动生成的签名密钥仅在创建响应的 `signing_secret_once` 中返回。仅无租户管理员可通过 `PUT /settings/webhooks/allowlist` 更新内网白名单 `entries`。
 - `/settings/api-keys` 管理密钥的权限范围 `scopes`、来源限制 `ip_allowlist` 与有效期 `expires_at`。仅创建响应包含 `plaintext_key`，后续查询提供前缀。`POST /settings/api-keys/{apiKey}/toggle` 启停密钥，DELETE 吊销密钥并停用关联回调。
 
 ## Wave 3 接口契约
@@ -1964,8 +1968,8 @@ Normalize one accepted key per field before validating. English aliases are case
 
 以下路径相对 `/api/mes/v1/connectivity`。管理员及具备 `manage system settings` 或 `tab:connectivity` 权限的用户可管理连接。主管以及仅持有 `execution.supervise` 或 `tab:machine_counters` 权限的用户可访问选项、计数器和监控接口。
 
-- `GET /options` 返回 `can_manage`、`is_admin`、产线、工位、计数来源和工序。对 `/connections` 使用 GET 查询、POST 创建，按 `/{connection}` 使用 GET 查看详情、PUT 或 PATCH 更新、DELETE 删除。创建时提交 `name`、`protocol` 和同名配置对象，协议为 `mqtt`、`modbus` 或 `opcua`，创建后不可切换。响应以 `has_password`、`has_client_key` 标记凭据是否已配置。
+- `GET /options` 返回 `can_manage`、`is_admin`、产线、工位、计数来源和工序。对 `/connections` 使用 GET 查询、POST 创建，按 `/{connection}` 使用 GET 查看详情、PUT 或 PATCH 更新、DELETE 删除。创建时提交 `name`、`protocol` 和同名配置对象，协议为 `mqtt`、`modbus` 或 `opcua`，创建后不可切换。MQTT 与 Modbus 端口均为 1 至 32767。响应以 `has_password`、`has_client_key`、`has_ca_cert` 和 `has_client_cert` 标记凭据是否已配置。证书留空时保留原值，清除时提交 `mqtt.clear_ca_cert` 或 `opcua.clear_client_cert`，同时提交新值会返回 422。调整产线时若点位或计数器仍关联其他产线的工位，也会返回 422。
 - 在 `/connections/{connection}` 下，`POST /toggle` 启停连接，`GET /messages` 分页返回报文编号、主题、处理状态和接收时间。MQTT 使用 `/topics` 维护主题和 `/topics/{topic}/mappings` 维护动作映射，Modbus 与 OPC UA 使用 `/tags` 维护点位。主题和点位支持 GET 列表，映射随主题返回。三类资源均支持 POST 创建，按编号使用 PUT 或 PATCH 更新、DELETE 删除。
-- `GET /counters` 查询计数器，`POST /counters/register` 按 `source_type`（`tag` 或 `mapping`）与 `source_id` 注册，新建返回 201，已有通道返回 200。`PUT 或 PATCH /counters/{counter}` 提交 `mode`、`kind`、`workstation_id`、`note` 及可选的 `batch_step_id`。
-- 在 `/counters/{counter}` 下，`POST /reset` 需填写 `note` 重设基线，`GET /readings` 分页查询读数。`POST /readings/{reading}/review` 提交 `decision` 与 `note`，选择 `apply` 时须指定 `batch_step_id`，选择 `dismiss` 时忽略读数。仅模拟计数器可用 `POST /simulate` 提交 `value` 及可选的 `timestamp`、`event_id`。
+- `GET /counters` 查询计数器，返回的 `line_id` 与 `tag_workstation_id` 用于筛选可配置的工位。`POST /counters/register` 按 `source_type`（`tag` 或 `mapping`）与 `source_id` 注册，新建返回 201，已有通道返回 200。`PUT 或 PATCH /counters/{counter}` 提交 `mode`、`kind`、`workstation_id`、`note` 及可选的 `batch_step_id`。
+- 在 `/counters/{counter}` 下，`POST /reset` 需填写 `note` 重设基线，`GET /readings` 分页查询读数，`kind` 记录采集时的计数类型，仅 `good` 读数可补记合格数。`POST /readings/{reading}/review` 提交 `decision` 与 `note`，选择 `apply` 时须指定 `batch_step_id`，选择 `dismiss` 时忽略读数。仅模拟计数器可用 `POST /simulate` 提交 `value` 及可选的 `timestamp`、`event_id`。
 - `GET /monitor` 返回工位状态与运行指标。`POST /monitor/workstations/{workstation}/state` 提交 `state` 和可选 `note`。管理员界面通过 `GET /gateway-tokens` 列出本人网关令牌，POST 同路径提交 `name` 签发，明文仅在创建响应的 `plain_text_token` 中显示一次。`DELETE /gateway-tokens/{token}` 吊销本人网关令牌。

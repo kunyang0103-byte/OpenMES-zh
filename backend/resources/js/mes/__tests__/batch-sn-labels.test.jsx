@@ -202,7 +202,8 @@ describe('批量发号与标签打印', () => {
             }
             throw new Error(`意外请求：${url.pathname}`);
         });
-        await click('SN 标签');
+        expect([...container.querySelectorAll('button')].some(node => node.textContent === 'SN 标签')).toBe(false);
+        await click('投产 / 发号');
         const dialog = await find(() => modal('装配工单-18 · 预生成与打印 SN 标签'));
         expect(dialog.querySelector('input[name="quantity"]').value).toBe('2');
         await click('批量生成 SN', dialog);

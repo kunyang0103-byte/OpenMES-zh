@@ -2,6 +2,8 @@
 
 namespace App\Http\Requests\Api\Mes\Warehouse;
 
+use App\Http\Controllers\Api\Mes\Warehouse\OpeningStockController;
+use App\Models\StockDocument;
 use App\Services\Auth\WorkbenchSession;
 use App\Services\Traceability\ShippedUnitTrace;
 use Closure;
@@ -32,11 +34,31 @@ class WarehouseRequestMiddleware
 
         if ($response->getStatusCode() >= 400 || $response->isRedirection()) {
             $response = $this->normalize($response);
+        } elseif ($response instanceof JsonResponse && $request->route()?->getControllerClass() === OpeningStockController::class
+            && in_array($request->route()->getActionMethod(), ['index', 'confirm'], true)) {
+            $this->includeOpeningDocumentNumbers($request, $response);
         }
 
         $response->headers->set('Cache-Control', 'private, no-store');
 
         return $response;
+    }
+
+    private function includeOpeningDocumentNumbers(Request $request, JsonResponse $response): void
+    {
+        $payload = $response->getData();
+        $rows = $payload->data->counts ?? [$payload->data];
+        $ids = array_filter(array_column($rows, 'stock_document_id'));
+        if ($ids === []) {
+            return;
+        }
+
+        $numbers = StockDocument::withTrashed()->where('tenant_id', $request->user()->tenant_id)
+            ->whereIn('id', $ids)->pluck('document_no', 'id');
+        foreach ($rows as $row) {
+            $row->document_no = $numbers->get($row->stock_document_id ?? null);
+        }
+        $response->setData($payload);
     }
 
     private function authenticated(Request $request, Closure $next): Response

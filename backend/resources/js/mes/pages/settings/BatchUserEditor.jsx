@@ -38,7 +38,7 @@ function parseRows(text) {
                 index += 1;
             } else if (char === '"') quoted = false;
             else cell += char;
-        } else if (char === '"' && cell === '') quoted = true;
+        } else if (char === '"' && !cell.trim()) quoted = true;
         else if (char === '\n') {
             records.push([...row, cell]);
             row = [];
@@ -55,7 +55,7 @@ function parseRows(text) {
     if (!nonempty.length || nonempty.length > maxRows) throw new Error('请录入 1 至 200 行待注册用户。');
     if (nonempty.some((cells) => cells.length > fields.length)) throw new Error('每行最多四列。包含分隔符的字段请用双引号包住。');
 
-    return nonempty.map((cells) => Object.fromEntries(fields.map(([key], index) => [key, cells[index] ?? ''])));
+    return nonempty.map((cells) => Object.fromEntries(fields.map(([key], index) => [key, cells[index]?.trim() ?? ''])));
 }
 
 const blank = { name: '', username: '', email: '', password: '' };
@@ -87,11 +87,12 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
     const header = '姓名,登录账号,邮箱,密码';
     const template = 'data:text/csv;charset=utf-8,' + encodeURIComponent(`\uFEFF${header}\r\n`);
 
-    function parse() {
+    function parse(text) {
         setParseError('');
         try {
-            const parsed = parseRows(pasted);
+            const parsed = parseRows(text);
             setRows(parsed.map(newRow));
+            setPasted('');
             setErrors([]);
             setMode('rows');
         } catch (error) {
@@ -104,9 +105,21 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
         const file = input.files?.[0];
         if (!file) return;
         setParseError('');
-        try { setPasted(await file.text()); }
-        catch { setParseError('无法读取 CSV 文件，请重新选择。'); }
-        finally { input.value = ''; }
+        setBusy(true);
+        try {
+            const text = await file.text();
+            setPasted(text);
+            parse(text);
+        } catch { setParseError('无法读取 CSV 文件，请重新选择。'); }
+        finally { input.value = ''; setBusy(false); }
+    }
+
+    async function pasteClipboard() {
+        setParseError('');
+        setBusy(true);
+        try { setPasted(await navigator.clipboard.readText()); }
+        catch { setParseError('无法读取剪贴板，请手动粘贴到文本框。'); }
+        finally { setBusy(false); }
     }
 
     async function save(event) {
@@ -118,13 +131,13 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
         if (!submitted.length) { setErrors(['请至少填写一行待注册用户。']); return; }
         const users = submitted.map(({ row }) => ({
             name: row.name.trim(), username: row.username.trim(), email: row.email.trim() || null,
-            password: row.password.trim() ? row.password : null,
+            password: row.password.trim() || null,
         }));
         setErrors([]);
         setBusy(true);
         const defaultPassword = String(form.get('default_password') ?? '');
         const body = {
-            default_password: defaultPassword.trim() ? defaultPassword : null,
+            default_password: defaultPassword.trim() || null,
             account_type: type, force_password_change: form.has('force_password_change'), line_ids: lines,
             ...(personal
                 ? { role_ids: roleIds, workbench_permissions: grants }
@@ -140,10 +153,11 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
         } finally { setBusy(false); }
     }
 
-    return <AnimatedModal size="xl" open title="批量注册用户" onClose={() => { if (!busy) onClose(); }}>
+    const validation = errors.length > 0 && <InlineAlert tone="danger"><ul>{errors.map((message, index) => <li key={index}>{message}</li>)}</ul></InlineAlert>;
+    return <AnimatedModal size="xl" open busy={busy} title="批量注册用户" onClose={() => { if (!busy) onClose(); }}>
         {children}
         {roles && catalog && <form onSubmit={save} className="grid grid-cols-1 min-w-0 gap-4">
-            {errors.length > 0 && <InlineAlert tone="danger"><ul>{errors.map((message, index) => <li key={index}>{message}</li>)}</ul></InlineAlert>}
+            {validation}
             <fieldset disabled={busy} className="grid grid-cols-1 min-w-0 gap-3">
                 <legend className="font-semibold">公共默认设置</legend>
                 <Input label="统一初始密码" name="default_password" type="password" autoComplete="new-password" maxLength={512}
@@ -173,7 +187,8 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
                     <Input label="上传 CSV 文件" type="file" accept=".csv,text/csv" onChange={loadFile} />
                     {parseError && <InlineAlert tone="danger">{parseError}</InlineAlert>}
                     <div className="mes-button-row">
-                        <Button type="button" onClick={parse}>解析到待注册列表</Button>
+                        <Button type="button" variant="secondary" onClick={pasteClipboard}>从剪贴板粘贴</Button>
+                        <Button type="button" onClick={() => parse(pasted)}>解析到待注册列表</Button>
                         <a className="mes-button mes-button--secondary" href={template} download="批量注册模板.csv">下载 CSV 模板</a>
                     </div>
                 </> : <>
@@ -194,6 +209,7 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
                     <div><Button type="button" variant="secondary" disabled={rows.length >= maxRows} onClick={() => setRows([...rows, newRow()])}>增加一行</Button></div>
                 </>}
             </fieldset>
+            {validation}
             <Button type="submit" disabled={busy || mode !== 'rows'}>{busy ? '正在注册…' : '注册用户'}</Button>
         </form>}
     </AnimatedModal>;

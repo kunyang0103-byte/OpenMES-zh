@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useRef } from 'react';
 import {
-    AnimatePresence, LayoutGroup, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useSpring,
+    AnimatePresence, LayoutGroup, motion, useIsPresent, useMotionValue, useMotionValueEvent, useReducedMotion, useSpring,
 } from 'motion/react';
 import { CircleAlert, CircleCheck, X } from 'lucide-react';
 
@@ -71,6 +71,7 @@ export function AnimatedProgressBar({ value, max, label = '完成进度' }) {
 export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
     const generatedId = useId();
     const id = providedId ?? generatedId;
+    const focusIndex = Math.max(0, tabs.findIndex((tab) => tab.value === value));
 
     const onKeyDown = (event, index) => {
         const indices = {
@@ -99,7 +100,7 @@ export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
                             role="tab"
                             aria-selected={active}
                             aria-controls={`${id}-panel-${tab.value}`}
-                            tabIndex={active ? 0 : -1}
+                            tabIndex={index === focusIndex ? 0 : -1}
                             onClick={() => onChange(tab.value)}
                             onKeyDown={(event) => onKeyDown(event, index)}
                         >
@@ -113,38 +114,82 @@ export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
     );
 }
 
-function OverlayContent({ title, children, onClose, drawer, size = 'md' }) {
+function OverlayContent({ title, children, onClose, drawer, size = 'md', busy = false, role, side = 'right', className = '' }) {
     const ref = useRef(null);
+    const backdropPress = useRef(false);
     const titleId = useId();
+    const present = useIsPresent();
+    const reduced = useReducedMotion();
+    const offset = side === 'left' ? '-100%' : '100%';
+    const close = () => { if (present && !busy) onClose(); };
 
     useLayoutEffect(() => {
         const dialog = ref.current;
-        dialog.showModal();
-        return () => dialog.close();
+        if (!present || dialog.open) return;
+        if (typeof dialog.showModal === 'function') dialog.showModal();
+        else dialog.open = true;
+        const body = dialog.querySelector('.mes-overlay__body');
+        if (!body.contains(document.activeElement)) {
+            const controls = body.querySelectorAll('input:not([type="hidden"]), select, textarea, button, a[href], summary, [tabindex="0"]');
+            for (const control of controls) {
+                if (control.matches(':disabled') || control.closest('[hidden], [inert]')) continue;
+                control.focus({ preventScroll: true });
+                if (document.activeElement === control) break;
+            }
+        }
+    }, [present]);
+
+    useLayoutEffect(() => {
+        const dialog = ref.current;
+        return () => dialog.close?.();
     }, []);
+
+    useEffect(() => {
+        const dialog = ref.current;
+        if (present || !dialog?.open) return;
+        if (reduced) {
+            dialog.close?.();
+            return;
+        }
+        // Release the browser's modal top layer even if Motion never finishes the exit.
+        const timer = setTimeout(() => dialog.close?.(), 220);
+        return () => clearTimeout(timer);
+    }, [present, reduced]);
 
     return (
         <motion.dialog
             ref={ref}
-            className={`mes-overlay${drawer ? ' mes-overlay--drawer' : ''}`}
+            className={`mes-overlay${drawer ? ' mes-overlay--drawer' : ''} ${className}`.trim()}
+            role={role}
             aria-labelledby={titleId}
+            aria-busy={busy || undefined}
+            inert={!present}
+            style={{ pointerEvents: present ? 'auto' : 'none' }}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={quick}
-            onCancel={(event) => { event.preventDefault(); onClose(); }}
-            onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+            onCancel={(event) => { event.preventDefault(); close(); }}
+            onPointerDownCapture={(event) => { backdropPress.current = event.target === event.currentTarget; }}
+            onPointerCancel={() => { backdropPress.current = false; }}
+            onClickCapture={(event) => {
+                if (!present) { event.preventDefault(); event.stopPropagation(); }
+            }}
+            onClick={(event) => {
+                if (backdropPress.current && event.target === event.currentTarget) close();
+                backdropPress.current = false;
+            }}
         >
             <motion.section
                 className={`mes-overlay__panel${size === 'lg' || size === 'xl' ? ` mes-overlay__panel--${size}` : ''}`}
-                initial={drawer ? { x: '100%' } : { scale: 0.98, y: 6 }}
+                initial={drawer ? { x: offset } : { scale: 0.98, y: 6 }}
                 animate={drawer ? { x: 0 } : { scale: 1, y: 0 }}
-                exit={drawer ? { x: '100%' } : { scale: 0.98, y: 6 }}
-                transition={spring}
+                exit={drawer ? { x: offset, transition: quick } : { scale: 0.98, y: 6, transition: quick }}
+                transition={present ? spring : quick}
             >
                 <header className="mes-overlay__header">
                     <h2 id={titleId}>{title}</h2>
-                    <button type="button" className="mes-button mes-button--ghost mes-icon-button" aria-label="关闭" onClick={onClose}>
+                    <button type="button" className="mes-button mes-button--ghost mes-icon-button" aria-label="关闭" disabled={busy || !present} onClick={close}>
                         <X size={20} aria-hidden="true" />
                     </button>
                 </header>
@@ -167,18 +212,20 @@ const formatCount = (number) => formatInteger.format(Math.round(number));
 
 export function AnimatedNumber({ value, format = formatCount }) {
     const ref = useRef(null);
-    const initialLabel = useRef(format(value));
+    const valid = Number.isFinite(value);
+    const numeric = valid ? value : 0;
+    const label = valid ? format(value) : '—';
     const reduced = useReducedMotion();
-    const target = useMotionValue(value);
+    const target = useMotionValue(numeric);
     const animated = useSpring(target, spring);
 
     useMotionValueEvent(animated, 'change', (number) => {
-        if (ref.current && !reduced) ref.current.textContent = format(number);
+        if (ref.current && !reduced && valid && Number.isFinite(number)) ref.current.textContent = format(number);
     });
-    useEffect(() => {
-        target.set(value);
-        if (ref.current && reduced) ref.current.textContent = format(value);
-    }, [value, format, reduced, target]);
+    useLayoutEffect(() => {
+        target.set(numeric);
+        if (ref.current) ref.current.textContent = valid && !reduced ? format(animated.get()) : label;
+    }, [numeric, valid, label, format, reduced, target, animated]);
 
-    return <span className="mes-numeric" aria-label={format(value)}><span ref={ref} aria-hidden="true">{initialLabel.current}</span></span>;
+    return <span className="mes-numeric" aria-label={label}><span ref={ref} aria-hidden="true">{label}</span></span>;
 }

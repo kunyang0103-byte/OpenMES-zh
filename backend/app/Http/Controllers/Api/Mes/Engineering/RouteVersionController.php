@@ -25,8 +25,10 @@ use App\Services\Execution\StationCrafts;
 use App\Services\Material\TemplateBomSyncService;
 use Carbon\CarbonImmutable;
 use Closure;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -47,21 +49,53 @@ class RouteVersionController extends Controller
                 $revisions->where(fn ($rows) => $rows->whereLike('revision_code', $q)->orWhereHas('productType',
                     fn ($products) => $products->whereLike('code', $q)->orWhereLike('name', $q)));
             })->orderBy('product_type_id')->orderBy('revision_code')->orderBy('id');
+        if ($request->validated('quality_review_status') === 'pending') {
+            // Eligibility depends on compilation and the previous signed fingerprint.
+            // Inspect only drafts, in bounded batches, before counting/paginating.
+            $page = $request->integer('page', 1);
+            $perPage = $request->integer('per_page', 25);
+            $offset = ($page - 1) * $perPage;
+            $items = [];
+            $total = 0;
+            $rows->whereExists(fn ($query) => $query->from('execution_route_versions')
+                ->whereColumn('product_revision_id', 'product_revisions.id')->where('version', 0))
+                ->chunk(100, function (Collection $batch) use ($actor, $offset, $perPage, &$items, &$total) {
+                    foreach ($this->routeRows($batch, $actor) as $row) {
+                        if ($row['quality_review_status'] !== 'pending') {
+                            continue;
+                        }
+                        if ($total >= $offset && count($items) < $perPage) {
+                            $items[] = $row;
+                        }
+                        $total++;
+                    }
+                });
+
+            return Api::page(new LengthAwarePaginator($items, $total, $perPage, $page));
+        }
+
         $page = $request->paginate($rows);
-        $versions = DB::table('execution_route_versions')->whereIn('product_revision_id', $page->getCollection()->modelKeys())
+        $page->setCollection($this->routeRows($page->getCollection(), $actor));
+
+        return Api::page($page);
+    }
+
+    private function routeRows(Collection $revisions, User $actor): \Illuminate\Support\Collection
+    {
+        $versions = DB::table('execution_route_versions')->whereIn('product_revision_id', $revisions->modelKeys())
             ->latest('version')->get()->groupBy('product_revision_id');
         $authors = User::withTrashed()->where('tenant_id', $actor->tenant_id)
             ->whereKey($versions->flatten(1)->where('version', 0)->pluck('edited_by')->filter()->unique()->values()->all())
             ->pluck('name', 'id');
 
-        return Api::page($page, function (ProductRevision $revision) use ($actor, $versions, $authors) {
+        return $revisions->map(function (ProductRevision $revision) use ($actor, $versions, $authors) {
             $rows = $versions->get($revision->id, collect());
             $latest = $rows->first(fn ($row) => $row->version > 0);
             $draft = $rows->firstWhere('version', 0);
             $inspection = $draft ? $this->inspect($revision, $draft, $actor) : null;
 
             return $revision->only('id', 'product_type_id', 'process_template_id', 'revision_code', 'lifecycle_status') + [
-                'product' => $revision->productType->only('id', 'code', 'name'),
+                'product' => $revision->productType->only('id', 'code', 'name', 'is_active'),
                 'template' => $revision->processTemplate->only('id', 'name', 'version', 'is_active'),
                 'published' => $latest ? $this->version($latest) : null,
                 'has_draft' => $draft !== null,
@@ -108,7 +142,7 @@ class RouteVersionController extends Controller
         }
 
         return Api::ok($view + [
-            'product' => $revision->productType->only('id', 'code', 'name'),
+            'product' => $revision->productType->only('id', 'code', 'name', 'is_active'),
             'template' => $template?->only('id', 'name', 'version', 'is_active'),
             'design' => $row ? RouteDesignService::definition($row) : null,
             'draft_token' => $row && (int) $row->version === 0 ? $row->edit_token : null,
@@ -139,7 +173,12 @@ class RouteVersionController extends Controller
     {
         $actor = $request->user();
         $data = $request->validated();
-        $draft = $this->designs->applyBlueprint($revision, $actor, $data['blueprint'], isset($data['line_id']) ? (int) $data['line_id'] : null);
+        $draft = $this->designs->applyBlueprint(
+            $revision, $actor, $data['blueprint'], isset($data['line_id']) ? (int) $data['line_id'] : null, $data['edit_token'] ?? null,
+        );
+        if (! $draft) {
+            return $this->conflict($this->currentDraft($revision));
+        }
 
         return Api::ok($this->draft($draft) + ['inspection' => $this->inspect($revision, $draft, $actor)]);
     }

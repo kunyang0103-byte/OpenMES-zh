@@ -10,6 +10,7 @@ use App\Models\Inspection;
 use App\Models\ProductRevision;
 use App\Models\Shift;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
 use App\Services\Execution\ProductionShiftReport;
 use App\Services\Execution\RouteDesignService;
 use App\Support\ShiftWindow;
@@ -25,6 +26,9 @@ class HomeController extends Controller
     public function __invoke(Request $request, ProductionShiftReport $reports, RouteDesignService $routes): JsonResponse
     {
         $actor = $request->user();
+        abort_unless($actor->hasAnyRole(['Admin', 'Supervisor'])
+            || $actor->hasAnyPermission([Execution::SUPERVISE, 'manage system settings']), 403);
+
         $tenant = $actor->tenant_id;
         $businessDate = ShiftWindow::current(null, Shift::forActiveTenantLines($tenant))->businessDate;
         $anchor = Carbon::parse($businessDate);

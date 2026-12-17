@@ -11,10 +11,11 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
-import { usePolledResource } from '../../lib/realtime.js';
+import { useToast } from '../../components/ui/ToastProvider.jsx';
+import { usePolledResource, useRealtimeNudge } from '../../lib/realtime.js';
 import { mesRealtime } from '../../lib/realtimeChannels.js';
 import JsonImportModal from './JsonImportModal.jsx';
-import ShiftHandoverTab from './ShiftHandoverTab.jsx';
+import { ShiftHandoverTab } from './ShiftHandoverTab.jsx';
 import StaffingDrawer from './StaffingDrawer.jsx';
 
 const decimal = (number) => number.toFixed(2);
@@ -32,7 +33,18 @@ const boardStyle = `
     .mes-tv__controls { align-items:flex-end; padding:.85rem; background:var(--tv-panel); border:1px solid var(--tv-border); border-radius:.65rem; }
     .mes-tv .mes-tv__controls .mes-button,.mes-tv .mes-tv__controls .mes-input,.mes-tv__header .mes-button { color:var(--tv-text); background:var(--tv-panel); border:1px solid var(--tv-border); }
     .mes-tv .mes-tv__controls .mes-input::placeholder { color:var(--tv-muted); opacity:1; }
-    .mes-tv .mes-button:hover { border-color:var(--tv-accent); }
+    .mes-tv :is(.mes-tv__controls,.mes-tv__header) .mes-button:hover { border-color:var(--tv-accent); }
+    .mes-tv > .mes-empty { background:var(--tv-panel); color:var(--tv-text); border-radius:.65rem; }
+    .mes-tv > .mes-empty p { color:var(--tv-muted); }
+    .mes-tv > .mes-empty .mes-empty__icon { background:var(--tv-track); color:var(--tv-accent); }
+    .mes-tv__controls > .mes-field { flex:1 1 10rem; max-width:18rem; }
+    .mes-tv__controls > .mes-button { white-space:nowrap; }
+    @media (min-width:1280px) {
+        .mes-tv__controls { gap:.5rem; padding:.65rem; }
+        .mes-tv__controls > .mes-field { flex-basis:8rem; }
+        .mes-tv__controls > .mes-field:first-child { min-width:9.5rem; }
+        .mes-tv__controls > .mes-button { padding-inline:.55rem; font-size:.875rem; gap:.3rem; }
+    }
     .mes-tv__meta { color:var(--tv-muted); }
     .mes-tv__kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,9.2rem),1fr)); gap:.65rem; }
     .mes-tv__tile,.mes-tv__line { background:var(--tv-panel); border:1px solid var(--tv-border); border-radius:.65rem; padding:clamp(.8rem,1.5vw,1.35rem); height:100%; }
@@ -112,7 +124,7 @@ function LineCard({ row }) {
             <Progress value={output} max={target} label={`${line.name} 产量进度`} />
         </div>
         <div className="mes-tv__details">
-            <strong>实到 {row.actual_headcount ?? 0} / 应到 {row.planned_headcount ?? 0} 人 · 定编 ×{Number(row.crew_multiplier ?? 1).toFixed(3)}</strong>
+            <strong>实到 {row.actual_headcount ?? 0} / 应到 {row.planned_headcount ?? 0} 人 · 工时系数 ×{Number(row.crew_multiplier ?? 1).toFixed(3)}</strong>
             <span>在用工位 {row.active_stations_count ?? 0} / {row.total_stations_count ?? 0}</span>
         </div>
         <p className="mes-tv__meta">记录工时 {decimal(Number(row.recorded_man_hours ?? 0))} h → 班组人时 {decimal(Number(row.crew_adjusted_man_hours ?? 0))} h</p>
@@ -126,8 +138,20 @@ function LineCard({ row }) {
     </article>;
 }
 
+function StaffingWithFeedback({ refresh, ...props }) {
+    const { toast } = useToast();
+    return <StaffingDrawer {...props} onSaved={() => {
+        toast('班组出勤已保存。', { tone: 'ok' });
+        refresh();
+    }} />;
+}
+
 export default function WallboardPage() {
     const { user, role, can } = useAuth();
+    return <Wallboard key={`${user?.tenant_id}:${user?.id}`} user={user} role={role} can={can} />;
+}
+
+function Wallboard({ user, role, can }) {
     const canHandover = role === 'admin' || role === 'supervisor' || can('execution.supervise');
     const [theme, setTheme] = useState('dark');
     const [fullscreen, setFullscreen] = useState(false);
@@ -141,15 +165,20 @@ export default function WallboardPage() {
     if (date) filters.set('business_date', date);
     if (shift) filters.set('shift', shift);
     if (lineId) filters.set('line_id', lineId);
-    const polling = {
-        intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused, realtime: paused ? undefined : mesRealtime(user, 'wallboard'),
-    };
+    const filtering = Boolean(shift || lineId);
+    const polling = { intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused };
     const catalogPath = `${MES_API}/wallboard${date ? `?business_date=${date}` : ''}`;
     const catalog = usePolledResource(async ({ signal }) => (await api(catalogPath, { signal, cache: 'no-store' })).data,
-        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), ...polling });
+        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), ...(filtering ? { intervalMs: 0, refreshOnVisible: false } : polling) });
     const filtered = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard?${filters}`, { signal, cache: 'no-store' })).data,
         { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), ...polling });
-    const snapshot = shift || lineId ? filtered : catalog;
+    const snapshot = filtering ? filtered : catalog;
+    useRealtimeNudge(mesRealtime(user, 'wallboard'), snapshot.refresh, { enabled: Boolean(user?.id) && !paused });
+    function refresh() {
+        catalog.refresh();
+        if (filtering) filtered.refresh();
+    }
+    const unscheduled = lineId && shift && (snapshot.data?.lines.length === 0 || snapshot.error?.status === 404);
     const listings = catalog.data?.lines ?? [];
     const shiftNames = [...new Set([
         ...(catalog.data?.available_shifts ?? ['白班', '夜班']),
@@ -195,7 +224,7 @@ export default function WallboardPage() {
                 <option value="">全部产线</option>{lineOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
             </Select>
             <Button variant="secondary" onClick={() => setPaused(!paused)}>{paused ? <Play size={16} /> : <Pause size={16} />}{paused ? '恢复轮询' : '暂停轮询'}</Button>
-            <Button variant="secondary" onClick={snapshot.refresh}><RefreshCw size={16} />手动刷新</Button>
+            <Button variant="secondary" onClick={refresh}><RefreshCw size={16} />手动刷新</Button>
             <Button variant="secondary" aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
                 {theme === 'dark' ? <Moon size={16} /> : <Sun size={16} />}{theme === 'dark' ? '深色 TV 大屏' : '亮色办公'}
             </Button>
@@ -207,9 +236,11 @@ export default function WallboardPage() {
             </>}
         </div>
         {fullscreenError && <InlineAlert tone="warning">{fullscreenError}</InlineAlert>}
-        {snapshot.error && <InlineAlert tone="danger">{snapshot.error.message}</InlineAlert>}
+        {unscheduled ? <InlineAlert tone="info" actions={<Button variant="secondary" onClick={() => setShift('')}>查看全部班次</Button>}>
+            所选产线在该生产日期未安排“{shift}”，请切换班次或日期。
+        </InlineAlert> : snapshot.error && <InlineAlert tone="danger">{snapshot.error.message}</InlineAlert>}
         {snapshot.loading && !snapshot.data && <p role="status">正在读取产线数据…</p>}
-        {snapshot.data && <>
+        {snapshot.data && !unscheduled && <>
             <BoardKpis lines={snapshot.data.lines} />
             {snapshot.data.lines.length ? <StaggerList className="mes-tv__grid" stagger={0}>
                 {snapshot.data.lines.map((row, index) => <StaggerItem key={row.line.id} delay={Math.min(index * 0.03, 0.18)}>
@@ -218,9 +249,9 @@ export default function WallboardPage() {
             </StaggerList> : <EmptyState title="当前筛选无产线" />}
         </>}
         {canHandover && <AnimatedDrawer open={modal === 'handovers'} title="班组交接班" size="lg" onClose={() => setModal(null)}>
-            <ShiftHandoverTab user={user} />
+            <ShiftHandoverTab />
         </AnimatedDrawer>}
-        {modal === 'staffing' && <StaffingDrawer open lines={lineOptions} businessDate={businessDate} lineId={lineId} shift={shift} onClose={() => setModal(null)} onSaved={snapshot.refresh} />}
-        {modal === 'import' && <JsonImportModal open filters={filters} businessDate={businessDate} onClose={() => setModal(null)} onImported={snapshot.refresh} />}
+        {modal === 'staffing' && <StaffingWithFeedback open lines={lineOptions} businessDate={businessDate} lineId={lineId} shift={shift} onClose={() => setModal(null)} refresh={refresh} />}
+        {modal === 'import' && <JsonImportModal open filters={filters} businessDate={businessDate} onClose={() => setModal(null)} onImported={refresh} />}
     </main>;
 }

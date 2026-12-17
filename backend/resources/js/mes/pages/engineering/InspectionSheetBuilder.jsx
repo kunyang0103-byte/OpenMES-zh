@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Camera, Trash2, Zap } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
-import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
-import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { newOperationId } from '../../lib/api.js';
 
 const types = { numeric: '数值公差', boolean: '合格判定', enum: '枚举选项', text: '文本记录' };
 const photos = { none: '不需要', optional: '可选', required: '必传照片', required_on_ng: 'NG时必传' };
@@ -15,6 +15,22 @@ export const referenceChoices = (rows = []) => rows.map(({ id, code, name }) => 
     value: id, label: [code, name].filter(Boolean).join(' · '),
 }));
 export const numberOrNull = (value) => value === '' ? null : Number(value);
+
+// A partially typed integer belongs to the input, not to the saved design.
+export function IntegerInput({ value, onChange, min, max, ...props }) {
+    const [partial, setPartial] = useState(null);
+    return <Input {...props} type="number" min={min} max={max} value={partial ?? value ?? ''}
+        onBlur={() => setPartial(null)} onChange={(event) => {
+            const raw = event.target.value;
+            const number = event.target.valueAsNumber;
+            if (raw === '' || !Number.isInteger(number) || number < min || number > max) {
+                setPartial(raw);
+                return;
+            }
+            setPartial(null);
+            onChange(number);
+        }} />;
+}
 
 export function moveItem(items, from, to) {
     const next = [...items];
@@ -32,16 +48,16 @@ export function OrderButtons({ index, length, onMove, onDelete, label }) {
 
 function EnumEditor({ item, onChange }) {
     const options = item.options ?? [];
-    const accepted = item.ok_values ?? [];
+    const accepted = (item.ok_values ?? []).filter((entry) => entry.trim());
     return <div className="rd-fields">
         {options.map((option, index) => (
             <div className="rd-row" key={index}>
                 <Input label={'选项 ' + (index + 1)} value={option} maxLength={200} onChange={(event) => {
                     const value = event.target.value;
                     onChange({ options: options.map((entry, i) => i === index ? value : entry),
-                        ok_values: accepted.map((entry) => entry === option ? value : entry) });
+                        ok_values: accepted.map((entry) => entry === option ? value : entry).filter((entry) => entry.trim()) });
                 }} />
-                <label className="rd-check"><input type="checkbox" checked={accepted.includes(option)} disabled={!option}
+                <label className="rd-check"><input type="checkbox" checked={Boolean(option.trim()) && accepted.includes(option)} disabled={!option.trim()}
                     onChange={(event) => onChange({ ok_values: event.target.checked
                         ? [...accepted, option] : accepted.filter((entry) => entry !== option) })} />判为合格</label>
                 <Button variant="ghost" onClick={() => onChange({ options: options.filter((_, i) => i !== index),
@@ -113,69 +129,45 @@ function SheetPreview({ sheet }) {
     </section>;
 }
 
-export default function InspectionSheetBuilder({ value = {}, onChange, readOnly = false, crafts = [], onPresetStart }) {
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState('');
-    const [presets, setPresets] = useState(null);
+export default function InspectionSheetBuilder({ value = {}, onChange, readOnly = false, crafts = [], presets = [], onPresetStart }) {
     const [chosenPreset, setChosenPreset] = useState('');
-    const request = useRef(null);
-    useEffect(() => () => request.current?.abort(), []);
+    const [pending, setPending] = useState(null);
+    useEffect(() => {
+        if (pending) return onPresetStart?.();
+    }, [pending, onPresetStart]);
     const items = value.items ?? [];
     const patch = (changes) => onChange({ ...value, ...changes });
     const setItem = (index, item) => patch({ items: items.map((entry, i) => i === index ? item : entry) });
     const field = (key) => ({ value: value[key] ?? '', onChange: (event) => patch({ [key]: event.target.value }) });
 
-    async function fetchPresets() {
-        if (presets) return presets;
-        request.current?.abort();
-        const controller = new AbortController();
-        request.current = controller;
-        const finish = onPresetStart?.();
-        setLoading(true);
-        setError('');
-        try {
-            const { data } = await api(MES_API + '/engineering/inspection-presets', { signal: controller.signal });
-            if (controller.signal.aborted) return null;
-            setPresets(data ?? []);
-            return data ?? [];
-        } catch (failure) {
-            if (!controller.signal.aborted) setError(failure.message);
-            return null;
-        } finally {
-            finish?.();
-            if (!controller.signal.aborted) setLoading(false);
-        }
-    }
-
-    async function loadPreset(targetId = 'water_refill_unit') {
-        const list = await fetchPresets();
-        if (!list) return;
-        const preset = list.find(({ id }) => id === targetId);
-        if (!preset) {
-            setError(targetId === 'water_refill_unit' ? '未找到「补水单元安装」样板。' : '未找到所选巡检样板。');
-            return;
-        }
-        onChange(preset.parameters);
+    function loadPreset(id) {
+        const preset = presets.find((row) => row.id === id);
+        if (!preset || readOnly) return;
+        if (Object.keys(value).length) setPending(preset);
+        else onChange(preset.parameters);
     }
 
     return <div className="rd-fields">
-        {!readOnly && <div className="rd-fields">
-            <Button variant="secondary" onClick={() => loadPreset('water_refill_unit')} disabled={loading} className="rd-preset">
-                <Zap size={16} />{loading ? '正在载入样板…' : '载入「补水单元安装」样板（4 颗螺丝+感应器+拍照+自互检）'}
-            </Button>
+        {!readOnly && presets.length > 0 && <div className="rd-fields">
+            {presets.some(({ id }) => id === 'water_refill_unit') &&
+                <Button variant="secondary" onClick={() => loadPreset('water_refill_unit')} className="rd-preset">
+                    <Zap size={16} />载入「补水单元安装」样板（4 颗螺丝+感应器+拍照+自互检）
+                </Button>}
             <div className="rd-row">
-                <Select aria-label="更多巡检样板库" value={chosenPreset} disabled={loading}
-                    onClick={() => { if (!presets && !loading) fetchPresets(); }}
-                    onChange={(event) => setChosenPreset(event.target.value)}
+                <Select aria-label="更多巡检样板库" value={chosenPreset} onChange={(event) => setChosenPreset(event.target.value)}
                     options={[
-                        { value: '', label: presets ? '选择巡检样板（水冷 / CDU 等）' : '点击载入 7 套巡检样板库…' },
-                        ...(presets ?? []).map((preset) => ({ value: preset.id, label: preset.name })),
+                        { value: '', label: '选择巡检样板（水冷 / CDU 等）' },
+                        ...presets.map((preset) => ({ value: preset.id, label: preset.name })),
                     ]} />
-                <Button variant="secondary" disabled={loading || !chosenPreset} onClick={() => loadPreset(chosenPreset)}>应用样板</Button>
+                <Button variant="secondary" disabled={!chosenPreset} onClick={() => loadPreset(chosenPreset)}>应用样板</Button>
             </div>
         </div>}
-        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-        <fieldset disabled={readOnly || loading} className="rd-fields">
+        <ConfirmDialog open={Boolean(pending)} title="覆盖当前检验表？" confirmLabel="确认覆盖" destructive
+            onCancel={() => setPending(null)} onConfirm={() => {
+                if (!readOnly) onChange(pending.parameters);
+                setPending(null);
+            }}>样板「{pending?.name}」将替换现有检验项、判定标准及签名设置。</ConfirmDialog>
+        <fieldset disabled={readOnly} className="rd-fields">
             <Input label="检验表标题" maxLength={120} {...field('title')} />
             {items.map((item, index) => {
                 const update = (changes) => setItem(index, { ...item, ...changes });
@@ -211,8 +203,8 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
                             <Input label="标称值（可选）" inputMode="decimal" {...itemOptField('nominal')} />
                             <Input label="公差 ±（可选）" inputMode="decimal" {...itemOptField('tolerance')} />
                             <Input label="单位" maxLength={32} {...itemOptField('unit')} />
-                            <Input label="小数位数" type="number" min="0" max="6" value={item.precision ?? 6}
-                                onChange={(event) => update({ precision: numberOrNull(event.target.value) })} />
+                            <IntegerInput label="小数位数" min={0} max={6} value={item.precision ?? 6}
+                                onChange={(precision) => update({ precision })} />
                         </div>
                         <div className="rd-row">
                             <label className="rd-check"><input type="checkbox" checked={item.min_inclusive !== false}
@@ -260,9 +252,9 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
     </div>;
 }
 
-export function ActionParameters({ kind, value = {}, onChange, crafts, readOnly, onPresetStart }) {
+export function ActionParameters({ kind, value = {}, onChange, crafts, readOnly, presets, onPresetStart }) {
     const update = (key, field) => onChange({ ...value, [key]: field });
-    if (kind === 'inspection_sheet') return <InspectionSheetBuilder {...{ value, onChange, crafts, readOnly, onPresetStart }} />;
+    if (kind === 'inspection_sheet') return <InspectionSheetBuilder {...{ value, onChange, crafts, readOnly, presets, onPresetStart }} />;
     if (kind === 'bind_final_sn') return <label className="rd-check">
         <input type="checkbox" disabled={readOnly} checked={value.rescan ?? false} onChange={(event) => update('rescan', event.target.checked)} />要求回扫最终 SN
     </label>;

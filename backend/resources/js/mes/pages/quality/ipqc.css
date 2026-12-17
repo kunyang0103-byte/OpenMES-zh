@@ -22,6 +22,14 @@
 .ipqc-tabs .mes-tab-indicator { background: var(--color-mes-teal-hover); box-shadow: 0 2px 5px #0f274026; }
 .ipqc-tabs .mes-tabs > button:focus-visible { outline-offset: 1px; }
 .ipqc-tabs:disabled { opacity: .7; }
+.ipqc:not(.ipqc-standalone) > .ipqc-tabs .mes-tabs { padding: .15rem; gap: .15rem; }
+.ipqc:not(.ipqc-standalone) > .ipqc-tabs .mes-tabs > button { min-height: 40px; padding-inline: .75rem; font-size: .9rem; }
+@media (min-width: 900px) {
+    .ipqc:not(.ipqc-standalone) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+    .ipqc:not(.ipqc-standalone) > header { grid-column: 2; grid-row: 1; }
+    .ipqc:not(.ipqc-standalone) > .ipqc-tabs { grid-column: 1; grid-row: 1; }
+    .ipqc:not(.ipqc-standalone) > section { grid-column: 1 / -1; }
+}
 .ipqc-cards, .ipqc-fields {
     display: grid;
     gap: .85rem;

@@ -103,7 +103,7 @@ async function renderApp(element, { path = '/', permissions = ['create work orde
 }
 
 describe('#12a 生产计划页投产显性入口', () => {
-    it('对可投产的待投产工单显示「投产 / 发号」主按钮并保留既有「SN 标签」与「查看流转卡」，点击直达批量发号弹窗', async () => {
+    it('待投产工单通过「投产 / 发号」打开批量发号弹窗，在制工单保留「SN 标签」，两者均可查看流转卡', async () => {
         const launchedRequests = [];
         const acceptedOrder = {
             id: 31, order_no: 'WO-ACCEPT-31', status: 'ACCEPTED',
@@ -143,7 +143,7 @@ describe('#12a 生产计划页投产显性入口', () => {
 
         const [acceptedRow, wipRow, roRow] = rows;
         expect(button('投产 / 发号', acceptedRow)).toBeTruthy();
-        expect(button('SN 标签', acceptedRow)).toBeTruthy();
+        expect(button('SN 标签', acceptedRow)).toBeUndefined();
         expect(link('查看流转卡', acceptedRow)?.getAttribute('href')).toBe('/orders/31');
 
         expect(button('投产 / 发号', wipRow)).toBeUndefined();

@@ -30,11 +30,13 @@ class QualityAnalyticsController
 
     public function overview(QualityAnalyticsRequest $request): JsonResponse
     {
-        $tenantId = $request->user()->tenant_id;
+        $actor = $request->user();
+        $tenantId = $actor->tenant_id;
         $lineId = $request->validated('line_id');
-        $from = CarbonImmutable::parse($request->validated('from'));
-        $until = CarbonImmutable::parse($request->validated('to'))->addDay();
-        $orders = fn ($query) => $query->where('tenant_id', $tenantId)
+        $zone = config('app.timezone');
+        $from = CarbonImmutable::parse($request->validated('from'), $zone);
+        $until = CarbonImmutable::parse($request->validated('to'), $zone)->addDay();
+        $orders = fn ($query) => $query->forUser($actor)->where('tenant_id', $tenantId)
             ->when($lineId, fn ($q) => $q->where('line_id', $lineId));
 
         $daily = [];
@@ -47,7 +49,9 @@ class QualityAnalyticsController
 
         return $this->ok([
             'from' => $from->toDateString(), 'to' => $until->subDay()->toDateString(),
-            'lines' => Line::where('tenant_id', $tenantId)->active()->orderBy('code')->get(['id', 'code', 'name']),
+            'lines' => Line::where('tenant_id', $tenantId)->active()
+                ->unless($actor->hasAnyRole(['Admin', 'Supervisor']), fn ($q) => $q->whereIn('id', $actor->lines()->select('lines.id')))
+                ->orderBy('code')->get(['id', 'code', 'name']),
             'can_manage_reasons' => $request->canManageReasons(),
             'fpy' => [...$fpy, 'daily_trend' => array_values($daily)],
             'ncr' => $this->nonConformances($tenantId, $orders, $lineId !== null, $from, $until),
@@ -83,7 +87,7 @@ class QualityAnalyticsController
         $routed = Issue::query()->join('execution_issue_routing as r', 'r.issue_id', '=', 'issues.id')
             ->whereColumn('r.serial_unit_id', 'u.id')->whereColumn('issues.work_order_id', 'u.work_order_id')
             ->select('issues.id');
-        $rows = DB::query()->fromSub($units, 'u')->where('finished_at', '>=', $from)->where('finished_at', '<', $until)
+        $rows = DB::query()->fromSub($units, 'u')->where('finished_at', '>=', $from->utc())->where('finished_at', '<', $until->utc())
             ->select('u.*')
             ->selectSub(DB::table('execution_reworks')->whereColumn('card_id', 'u.card_id')->selectRaw('1')->limit(1), 'reworked')
             ->selectSub(ReworkOperation::whereColumn('work_order_id', 'u.work_order_id')->whereIn('issue_id', $routed)->selectRaw('1')->limit(1), 'issue_rework')
@@ -97,7 +101,7 @@ class QualityAnalyticsController
                 ->where(fn ($q) => $q->where('result', 'fail')->orWhere('parameters->event', 'blocked'))->selectRaw('1')->limit(1), 'failed');
 
         foreach ($rows->cursor() as $unit) {
-            $date = substr($unit->finished_at, 0, 10);
+            $date = CarbonImmutable::parse($unit->finished_at, 'UTC')->setTimezone($from->timezone)->toDateString();
             $daily[$date] ??= $this->emptyDay($date);
             $reworked = $unit->reworked || $unit->issue_rework;
             $scrapped = $unit->status === SerialUnit::STATUS_SCRAPPED || $unit->decision_id || $unit->issue_scrap;

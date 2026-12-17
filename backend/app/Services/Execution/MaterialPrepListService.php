@@ -4,10 +4,9 @@ namespace App\Services\Execution;
 
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
 use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\ExecutionMaterialVoucherLine;
 use App\Models\Line;
 use App\Models\MaterialLot;
-use App\Models\PurchaseReceipt;
-use App\Models\ReceivingLocation;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
@@ -172,6 +171,7 @@ class MaterialPrepListService
         $plan = $this->frozenPlan($voucher, $voucher->execution_release_id ?? $order->execution_release_id);
         $perUnit = app(MaterialVoucherService::class)->perUnitDecimilliunits($plan, $lines);
         $locations = $this->stepLocations($voucher, $lines, $actor, $plan);
+        $writtenOff = app(MaterialVoucherService::class)->writtenOffQuantities($voucher);
         $stock = $this->availableStock($actor->tenant_id, $lines->pluck('material_id')->unique()->all());
         $groups = [];
         foreach ($lines as $line) {
@@ -190,7 +190,7 @@ class MaterialPrepListService
                 'step_no' => $stepNo, 'step_nos' => $stepNo === null ? [] : [$stepNo],
                 'step_name' => $groups[$key]['step_name'], 'workstation_label' => $groups[$key]['workstation_label'],
                 'per_unit_qty' => $qty === null ? null : (string) BigDecimal::of($qty)->withPointMovedLeft(4),
-                'qty_requested' => BigDecimal::of($line->qty_requested), 'qty_issued' => BigDecimal::of($line->qty_issued),
+                'qty_requested' => BigDecimal::of($line->qty_requested), 'qty_issued' => $this->netIssued($line, $writtenOff),
                 'qty_received' => BigDecimal::of($line->qty_received),
             ], $stock);
         }
@@ -201,6 +201,7 @@ class MaterialPrepListService
     private function aggregate(Voucher $voucher): array
     {
         $lines = $voucher->lines()->where('tenant_id', $voucher->tenant_id)->get();
+        $writtenOff = app(MaterialVoucherService::class)->writtenOffQuantities($voucher);
         $stock = $this->availableStock($voucher->tenant_id, $lines->pluck('material_id')->unique()->all());
         $groups = [];
         foreach ($lines as $line) {
@@ -211,7 +212,8 @@ class MaterialPrepListService
             if ($line->step_no !== null) {
                 $groups[$key]['step_nos'][(int) $line->step_no] = (int) $line->step_no;
             }
-            foreach (['qty_requested', 'qty_issued', 'qty_received'] as $field) {
+            $groups[$key]['qty_issued'] = $this->netIssued($line, $writtenOff)->plus($groups[$key]['qty_issued'] ?? 0);
+            foreach (['qty_requested', 'qty_received'] as $field) {
                 $groups[$key][$field] = BigDecimal::of($groups[$key][$field] ?? 0)->plus($line->$field);
             }
         }
@@ -223,6 +225,12 @@ class MaterialPrepListService
         }
 
         return $items;
+    }
+
+    private function netIssued(ExecutionMaterialVoucherLine $line, Collection $writtenOff): BigDecimal
+    {
+        return BigDecimal::max(0, BigDecimal::of($line->qty_issued ?? 0)
+            ->minus($writtenOff->get($line->id, 0))->minus($line->qty_returned ?? 0));
     }
 
     private function withStock(array $group, array $stock): array
@@ -253,24 +261,13 @@ class MaterialPrepListService
             ->whereNotIn('material_lots.id', MaterialLotStopService::stoppedLots())
             ->orderBy('material_lots.received_at')->orderBy('material_lots.id')
             ->get(['material_lots.*', 's.quantity as stock_qty', 'w.code as warehouse_code']);
-        $receipts = PurchaseReceipt::where('tenant_id', $tenant)->whereIntegerInRaw('inspection_id', $lots->pluck('inspection_id')->filter())
-            ->get(['inspection_id', 'material_revision', 'receiving_location_id'])->keyBy('inspection_id');
-        $receiptBins = DB::table('stock_document_lines as l')->join('purchase_receipts as r', 'r.stock_document_id', '=', 'l.stock_document_id')
-            ->where('r.tenant_id', $tenant)->whereNull('l.deleted_at')->whereIntegerInRaw('l.material_lot_id', $lots->modelKeys())
-            ->whereNotNull('r.receiving_location_id')->pluck('r.receiving_location_id', 'l.material_lot_id');
-        $binIds = $lots->mapWithKeys(fn ($lot) => [$lot->id => $lot->extra_data['receiving_location_id']
-            ?? $receipts->get($lot->inspection_id)?->receiving_location_id ?? $receiptBins->get($lot->id)]);
-        $bins = ReceivingLocation::where('tenant_id', $tenant)->whereIntegerInRaw('id', $binIds->filter()->unique())
-            ->where('is_active', true)->where('is_quarantine', false)->get()->keyBy('id');
-
+        $locations = MaterialHandoffService::issueLocations($lots, $tenant);
         $stock = [];
         foreach ($lots as $lot) {
-            $binId = $binIds->get($lot->id);
-            $bin = $bins->get($binId);
-            if ($lot->isExpired() || ($binId && $bin?->warehouse_id !== $lot->warehouse_id)) {
+            if ($lot->isExpired() || ! $locations->has($lot->id)) {
                 continue;
             }
-            $revision = $receipts->get($lot->inspection_id)?->material_revision ?? $lot->extra_data['revision'] ?? null;
+            $revision = $locations[$lot->id]['revision'];
             $key = Execution::json([$lot->material_id, $revision]);
             $available = BigDecimal::min($lot->quantity_available, (string) $lot->stock_qty);
             $stock[$key] ??= ['total' => BigDecimal::zero(), 'lots' => []];
@@ -278,7 +275,7 @@ class MaterialPrepListService
             if (count($stock[$key]['lots']) < 5) {
                 $stock[$key]['lots'][] = [
                     'lot_number' => $lot->lot_number, 'warehouse_code' => $lot->warehouse_code,
-                    'bin_code' => $bin?->code, 'quantity_available' => (string) $available->toScale(4, RoundingMode::HalfUp),
+                    'bin_code' => $locations[$lot->id]['bin_code'], 'quantity_available' => (string) $available->toScale(4, RoundingMode::HalfUp),
                 ];
             }
         }

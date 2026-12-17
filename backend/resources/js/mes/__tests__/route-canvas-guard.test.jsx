@@ -11,10 +11,15 @@ import InventoryErpPage from '../pages/warehouse/InventoryErpPage.jsx';
 vi.mock('@xyflow/react', async (importOriginal) => ({
     ...await importOriginal(),
     Handle: () => null,
-    ReactFlow: ({ nodes, nodeTypes, edges, onNodeClick, onEdgeClick }) => <>
+    ReactFlow: ({ nodes, nodeTypes, edges, onNodeClick, onEdgeClick, onNodeDragStop, onNodesChange }) => <>
         {nodes.map((node) => {
             const Node = nodeTypes[node.type];
-            return <div key={node.id} data-node={node.id} onClick={(event) => onNodeClick(event, node)}>
+            return <div key={node.id} data-node={node.id} data-x={node.position.x} onDragEnd={(event) => {
+                const position = { x: 512, y: -44 };
+                onNodesChange([{ id: node.id, type: 'position', position, dragging: true }]);
+                onNodesChange([{ id: node.id, type: 'position', position: undefined, dragging: false }]);
+                onNodeDragStop(event, { ...node, position });
+            }} onClick={(event) => onNodeClick(event, node)}>
                 <Node data={node.data} selected={node.selected} />
             </div>;
         })}
@@ -116,6 +121,23 @@ async function mountRoute({ source = 'trial', editable = true } = {}) {
 }
 
 describe('路线画布与物料分配', () => {
+    it('拖动结束的变化不含坐标时仍在重新渲染后保留位置并写入草稿', async () => {
+        const saved = await mountRoute();
+        const node = find('[data-node="fit"]');
+        await act(async () => node.dispatchEvent(new Event('dragend', { bubbles: true })));
+        await act(async () => find('[data-node="check"]').click());
+        expect(node.dataset.x).toBe('512');
+        await click('保存草稿');
+        expect(saved[0].graph.positions).toEqual({ fit: { x: 512, y: -44 } });
+    });
+
+    it('只读画布忽略拖动且不允许保存', async () => {
+        const saved = await mountRoute({ editable: false });
+        await act(async () => find('[data-node="fit"]').dispatchEvent(new Event('dragend', { bubbles: true })));
+        expect(button('保存草稿')).toBeUndefined();
+        expect(saved).toHaveLength(0);
+    });
+
     it('节点和属性面板优先显示能力，切换能力后清空旧工位', async () => {
         const saved = await mountRoute();
         const node = find('[data-node="fit"]');

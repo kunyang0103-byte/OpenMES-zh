@@ -82,6 +82,7 @@ class StandardActionController extends Controller
             throw ValidationException::withMessages(['step.actions' => 'Select a valid standard action version for each action.']);
         }
 
+        unset($step['sop_media_ids'], $step['failure_routing'], $step['quality_disposition']);
         $step['depends_on'] = [];
         $step['station_id'] = null;
         $local = array_column($actions, 'id');
@@ -134,6 +135,9 @@ class StandardActionController extends Controller
 
     public static function operation(object $row): array
     {
-        return ['id' => (int) $row->id, 'name' => $row->name, 'step' => json_decode($row->definition, true, 512, JSON_THROW_ON_ERROR)];
+        $step = json_decode($row->definition, true, 512, JSON_THROW_ON_ERROR);
+        unset($step['sop_media_ids'], $step['failure_routing'], $step['quality_disposition']);
+
+        return ['id' => (int) $row->id, 'name' => $row->name, 'step' => $step];
     }
 }

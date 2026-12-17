@@ -10,26 +10,45 @@ import { countdownText, useCountdown, useObjectUrl } from './TerminalUI.jsx';
 import { mobileRequest } from './terminalApi.js';
 import './terminal.css';
 
+const tokenKey = 'mes:mobile-photo-grant';
+const jpegLimit = 8 * 1024 * 1024;
+
+function readGrant() {
+    const { hash, pathname, search } = window.location;
+    if (hash) return { token: new URLSearchParams(hash.slice(1)).get('token'), expires: Date.now() + 15 * 60_000 };
+    if (pathname !== '/mes/mobile-upload' || search) return {};
+    try {
+        const grant = JSON.parse(sessionStorage.getItem(tokenKey));
+        return grant?.expires > Date.now() ? grant : {};
+    } catch { return {}; }
+}
+
 const photoTypes = ['image/jpeg', 'image/png', 'image/webp'];
 const unsupportedPhoto = '仅支持 JPG、PNG、WebP 照片；若为 iPhone 拍摄的 HEIC 原图，请在“设置 → 相机 → 格式”切换为“兼容性最佳”后重拍。';
 
 async function preparePhoto(file) {
     const mime = (file.type || '').toLowerCase();
-    if ((photoTypes.includes(mime) || mime === 'image/jpg' || (mime === '' && /\.(?:jpe?g|png|webp)$/i.test(file.name)))
+    const largeJpeg = file.size > jpegLimit && (/^image\/jpe?g$/.test(mime) || /\.jpe?g$/i.test(file.name));
+    if (!largeJpeg && (photoTypes.includes(mime) || mime === 'image/jpg' || (mime === '' && /\.(?:jpe?g|png|webp)$/i.test(file.name)))
         && !/\.hei[cf]$/i.test(file.name)) return file;
 
     const canvas = document.createElement('canvas');
     const bitmap = await createImageBitmap(file);
     try {
-        const scale = Math.min(1, Math.sqrt(12_000_000 / (bitmap.width * bitmap.height)));
-        canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
-        canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) throw new Error(unsupportedPhoto);
-        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
-        if (!blob) throw new Error(unsupportedPhoto);
-        return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+        let scale = Math.min(1, Math.sqrt((largeJpeg ? 8_000_000 : 12_000_000) / (bitmap.width * bitmap.height)));
+        for (const quality of [0.9, 0.82, 0.75]) {
+            canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
+            canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) break;
+            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+            if (blob && blob.size <= jpegLimit) {
+                return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+            }
+            scale *= 0.8;
+        }
+        throw new Error(unsupportedPhoto);
     } finally {
         canvas.width = 0;
         canvas.height = 0;
@@ -44,7 +63,7 @@ function closedMessage(error) {
 }
 
 export function MobileUploadPage() {
-    const [token] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('token'));
+    const [{ token, expires }] = useState(readGrant);
     const [photo, setPhoto] = useState(null);
     const [receipt, setReceipt] = useState(null);
     const [failure, setFailure] = useState(null);
@@ -65,6 +84,19 @@ export function MobileUploadPage() {
             window.history.replaceState(window.history.state, '', '/mes/mobile-upload');
         }
     }, []);
+    useEffect(() => {
+        const deadline = Math.min(expires, Date.parse(data?.expires_at) || Infinity);
+        const discard = () => {
+            try { sessionStorage.removeItem(tokenKey); } catch { /* Private browsing may block storage. */ }
+        };
+        if (closed || deadline <= Date.now()) {
+            discard();
+            return;
+        }
+        try { sessionStorage.setItem(tokenKey, JSON.stringify({ token, expires: deadline })); } catch { /* Upload still works. */ }
+        const timer = setTimeout(discard, deadline - Date.now());
+        return () => clearTimeout(timer);
+    }, [token, expires, data?.expires_at, closed]);
     useEffect(() => () => upload.current?.abort(), []);
 
     async function selectPhoto(event) {
@@ -127,8 +159,8 @@ export function MobileUploadPage() {
                 {preview && <img className="st-mobile-preview" src={preview} alt={receipt ? '已上传照片' : '待上传照片'} />}
                 {data && !closed && !receipt && <form className="mes-form" onSubmit={submit}>
                     <label className="st-camera">
-                        <Camera size={28} />{preparing ? '正在处理照片…' : photo ? '重新拍摄' : '拍摄照片'}
-                        <input type="file" accept={photoTypes.join(',')} capture="environment" aria-label="拍摄照片"
+                        <Camera size={28} />{preparing ? '正在处理照片…' : photo ? '重新选择照片' : '拍摄或选择照片'}
+                        <input type="file" accept={photoTypes.join(',')} aria-label="拍摄照片"
                             disabled={pending || preparing} onChange={selectPhoto} />
                     </label>
                     <Button type="submit" disabled={!photo || pending}>{pending ? '正在上传…' : '上传照片'}</Button>

@@ -1,14 +1,13 @@
 import React, { useId } from 'react';
 import { ChevronDown } from 'lucide-react';
 
-export default function Select({ label, hint, error, id, options, children, className = '', ...props }) {
+export default function Select({ label, hint, error, id, options, children, className = '', wrapperClassName = '', ...props }) {
     const generatedId = useId();
     const selectId = id ?? generatedId;
-    const description = error || hint;
-    const describedBy = [props['aria-describedby'], description && `${selectId}-description`].filter(Boolean).join(' ');
+    const describedBy = [props['aria-describedby'], hint && `${selectId}-hint`, error && `${selectId}-error`].filter(Boolean).join(' ');
 
     return (
-        <div className="mes-field">
+        <div className={`mes-field ${wrapperClassName}`.trim()}>
             {label && <label htmlFor={selectId}>{label}</label>}
             <div className="mes-select">
                 <select
@@ -25,7 +24,8 @@ export default function Select({ label, hint, error, id, options, children, clas
                 </select>
                 <ChevronDown size={16} aria-hidden="true" />
             </div>
-            {description && <span className={error ? 'mes-field__error' : 'mes-muted'} id={`${selectId}-description`}>{description}</span>}
+            {hint && <span className="mes-muted" id={`${selectId}-hint`}>{hint}</span>}
+            {error && <span className="mes-field__error" id={`${selectId}-error`}>{error}</span>}
         </div>
     );
 }

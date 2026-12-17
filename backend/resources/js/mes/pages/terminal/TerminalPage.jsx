@@ -107,7 +107,7 @@ function StationCockpit({ model }) {
     const showDocs = Boolean(worker && !materialSignOnly && job?.order_id && docsOrderId === job.order_id);
     const pendingMaterialSignCount = Number(session.pending_material_sign_count ?? 0);
     const pendingSign = [job?.shortage_diagnosis, feedback?.shortage_diagnosis].find((item) => item?.has_pending_sign);
-    const allowShortage = !(job?.needs_fqc || job?.pack_to_stock || job?.step_meta?.pack_to_stock || packing.enabled
+    const allowShortage = job?.mode !== 'rework_claimed' && !(job?.needs_fqc || job?.pack_to_stock || job?.step_meta?.pack_to_stock || packing.enabled
         || job?.next?.kind === 'pack_to_stock' || job?.actions?.some((item) => item.kind === 'pack_to_stock'));
     const locked = busy || Boolean(retry);
     const selection = selected?.key === focusKey ? selected.values : {};
@@ -130,11 +130,24 @@ function StationCockpit({ model }) {
         if (materialSignOnly) return;
         const rescue = (event) => {
             if (event.ctrlKey || event.metaKey || event.altKey || (event.key?.length !== 1 && event.key !== 'Enter')) return;
-            if (event.target?.closest?.('input, textarea, select, button, [contenteditable]')) return;
+            if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+            // Preserve keyboard activation when tabbing through actions. A scanner starts with printable input.
+            if (event.target?.closest?.('button') && ['Enter', ' '].includes(event.key)) return;
             focusScanner();
         };
+        const afterClick = (event) => {
+            const button = event.target.closest?.('.st-terminal button');
+            if (!button || button.closest('dialog')) return;
+            queueMicrotask(() => {
+                if (document.activeElement === button || document.activeElement === document.body) focusScanner();
+            });
+        };
         document.addEventListener('keydown', rescue);
-        return () => document.removeEventListener('keydown', rescue);
+        document.addEventListener('click', afterClick);
+        return () => {
+            document.removeEventListener('keydown', rescue);
+            document.removeEventListener('click', afterClick);
+        };
     }, [materialSignOnly, focusScanner]);
     useEffect(() => {
         const restore = (event) => {
@@ -415,7 +428,7 @@ function StationCockpit({ model }) {
             <div className="st-station">
                 <div className="st-brand"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></div>
                 <div><div className="st-kicker">{station.line_name}</div><h1>{station.name} <span>{station.code}</span>
-                    {session.terminal?.label && <Badge tone="teal">{session.terminal.label}</Badge>}</h1></div>
+                    {session.terminal?.label && <Badge className="st-terminal-label">{session.terminal.label}</Badge>}</h1></div>
             </div>
             <div className="st-top-actions">
                 <div className="st-operator"><UserRound size={18} /><span>{worker?.name ?? '未上岗'}</span>
@@ -446,7 +459,7 @@ function StationCockpit({ model }) {
                             onClick={() => setExceptionModal({ mode: 'open', job })}>
                             <PauseCircle size={17} />{openExceptions.length > 0 ? `异常停工中 (${openExceptions.length})` : '异常 / 停工'}
                         </Button>
-                        {(Boolean(job?.unit) || queueCount > 0) &&
+                        {worker && (Boolean(job?.unit) || queueCount > 0) &&
                             <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
                         {Boolean(job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
                             onClick={() => setDocsOrderId(job.order_id)}>工程图纸 / 3D</Button>}
@@ -560,8 +573,8 @@ function StationCockpit({ model }) {
                 <MaterialSignDesk variant="modal" session={session} onClose={closeMaterialSign} />
             )}
         </AnimatedModal>
-        <LabelPrintQueueDrawer open={drawer} close={() => setDrawer(false)} queue={queue} preview={preview} show={setPreview}
-            sessionId={worker?.session_id} mark={markLabel} busy={locked} />
+        {worker && <LabelPrintQueueDrawer open={drawer} close={() => setDrawer(false)} queue={queue} preview={preview} show={setPreview}
+            sessionId={worker.session_id} mark={markLabel} busy={locked} />}
         {job && modal?.type === 'badPart' && <QuickBadPartModal open close={closeOperation}
             {...{ job, materials: rows, request, busy: locked }} />}
         {job?.unit && modal?.type === 'reprint' && <LabelReprintModal close={closeOperation}

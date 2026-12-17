@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, setApiSession } from '../lib/api.js';
+import { prepareTabletPhoto } from '../components/inspection/photoUpload.js';
 
 const csrfURL = '/api/mes/v1/csrf-token';
 const operationURL = '/api/mes/v1/operation';
@@ -15,12 +16,55 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.head.replaceChildren();
     setApiSession();
 });
 
+describe('inspection photo upload', () => {
+    it('accepts case-insensitive image types and a supported extension when the phone omits its MIME type', async () => {
+        const camera = { name: '相机', type: 'IMAGE/JPEG', size: 10 };
+        const image = new File(['图片'], '工位.WeBP');
+        await expect(prepareTabletPhoto(camera)).resolves.toBe(camera);
+        await expect(prepareTabletPhoto(image)).resolves.toBe(image);
+        await expect(prepareTabletPhoto(new File(['文档'], '图纸.jpg', { type: 'application/pdf' }))).rejects.toThrow('格式');
+    });
+
+    it('draws transparent images over white before JPEG encoding', async () => {
+        const bitmap = { width: 800, height: 600, close: vi.fn() };
+        const context = { drawImage: vi.fn(), fillRect: vi.fn() };
+        vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
+        vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['照片'], { type })));
+        const file = await prepareTabletPhoto({ name: '照片.PNG', type: '', size: 7 * 1024 * 1024 });
+        expect(file.type).toBe('image/jpeg');
+        expect(context.fillStyle).toBe('#fff');
+        expect(context.fillRect).toHaveBeenCalledWith(0, 0, 800, 600);
+        expect(context.fillRect.mock.invocationCallOrder[0]).toBeLessThan(context.drawImage.mock.invocationCallOrder[0]);
+        expect(bitmap.close).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe('MES API transport', () => {
+    it.each([actor, null, undefined])('refreshes the token and retries logout without a /me challenge (%j)', async (session) => {
+        setApiSession(session);
+        const logout = '/api/mes/v1/auth/logout';
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(Response.json({}, { status: 419 }))
+            .mockResolvedValueOnce(Response.json({ data: { csrf_token: 'refreshed' } }))
+            .mockImplementationOnce(async () => {
+                expect(document.querySelector('meta[name="csrf-token"]').content).toBe('refreshed');
+                return Response.json({ data: null }, { headers: { 'X-CSRF-TOKEN': 'guest' } });
+            });
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(api(logout, { method: 'POST', body: {} })).resolves.toEqual({ data: null });
+        expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([logout, csrfURL, logout]);
+        expect(fetchMock.mock.calls[2][1].headers.get('X-CSRF-TOKEN')).toBe('refreshed');
+        expect(document.querySelector('meta[name="csrf-token"]').content).toBe('guest');
+    });
+
     it('refreshes CSRF after a 419 and retries the same write once', async () => {
         const fetchMock = vi.fn()
             .mockResolvedValueOnce(Response.json({ code: 'CSRF_MISMATCH' }, { status: 419 }))

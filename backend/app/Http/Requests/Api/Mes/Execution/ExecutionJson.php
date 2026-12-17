@@ -77,14 +77,16 @@ class ExecutionJson
                     default => 'SERVER_ERROR',
                 };
                 $message = match ($status) {
-                    401 => __('Authentication is required.'),
-                    403 => __('You are not authorized to perform this action.'),
+                    401 => $body['errors']['quality_credential'][0] ?? __('Authentication is required.'),
+                    403 => is_string($body['message'] ?? null) && preg_match('/\p{Han}/u', $body['message'])
+                        ? $body['message'] : __('You are not authorized to perform this action.'),
                     404 => __('Resource not found.'),
                     419 => __('Your session has expired. Refresh the CSRF token.'),
                     500 => __('The server could not complete the request.'),
                     default => $body['message'] ?? Response::$statusTexts[$status] ?? __('The request failed.'),
                 };
                 $fields = match ($status) {
+                    401 => isset($body['errors']['quality_credential']) ? ['errors' => ['quality_credential' => $body['errors']['quality_credential']]] : [],
                     403 => ['required_permissions' => []],
                     422 => ['errors' => $body['errors'] ?? ['_' => [$message]]],
                     429 => ['retry_after' => (int) $response->headers->get('Retry-After', 60)],

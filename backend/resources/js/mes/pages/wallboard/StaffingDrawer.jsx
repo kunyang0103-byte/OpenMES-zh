@@ -59,7 +59,7 @@ function StaffingForm({ row, businessDate, lineId, shift, onSaved, reload, onBus
         <fieldset disabled={busy || conflict} className="grid gap-3">
             <Input label="应到人数" type="number" min="0" max="2147483647" required value={planned} onChange={(event) => setPlanned(event.target.value)} />
             <Input label="实到人数" type="number" min="0" max="2147483647" required value={actual} onChange={(event) => setActual(event.target.value)} />
-            <Input label="定编系数" type="number" min="0.001" max="100" step="0.001" required hint="保留三位小数，例如 3.000" value={multiplier}
+            <Input label="工时系数" type="number" min="0.001" max="100" step="0.001" required hint="保留三位小数，例如 3.000" value={multiplier}
                 onChange={(event) => setMultiplier(event.target.value)} onBlur={(event) => { if (event.currentTarget.validity.valid) setMultiplier(Number(multiplier).toFixed(3)); }} />
             <Input label="计划产量" type="number" min="0" max="2147483647" value={target} onChange={(event) => setTarget(event.target.value)} />
             <div className="mes-field"><label htmlFor={notesId}>备注</label><textarea id={notesId} className="mes-input" maxLength={500} rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} /></div>
@@ -98,7 +98,7 @@ function StaffingEditor({ lines, businessDate, lineId: preferredLine, shift: pre
         </form>
         {resource.loading && <p role="status">正在读取出勤记录…</p>}
         {resource.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={resource.refresh}>重试</Button>}>{resource.error.status === 404 ? '所选日期和产线无此班次。' : resource.error.message}</InlineAlert>}
-        {resource.data === null && <InlineAlert tone="warning">所选日期和产线无此班次。</InlineAlert>}
+        {resource.data === null && <InlineAlert tone="info">所选日期和产线无此班次。</InlineAlert>}
         {resource.data && shift === shiftInput.trim() && <StaffingForm key={`${lineId}:${date}:${shift}:${revision}`}
             row={resource.data} lineId={lineId} businessDate={date} shift={shift} onSaved={onSaved} onBusy={onBusy} reload={() => setRevision(revision + 1)} />}
     </div>;
@@ -106,7 +106,7 @@ function StaffingEditor({ lines, businessDate, lineId: preferredLine, shift: pre
 
 export default function StaffingDrawer({ open, onClose, onSaved, ...props }) {
     const [busy, setBusy] = useState(false);
-    return <AnimatedDrawer open={open} title="班组出勤填报" onClose={() => { if (!busy) onClose(); }}>
+    return <AnimatedDrawer open={open} busy={busy} title="班组出勤填报" onClose={() => { if (!busy) onClose(); }}>
         {open && <StaffingEditor {...props} busy={busy} onBusy={setBusy} onSaved={(row) => { onSaved?.(row); onClose(); }} />}
     </AnimatedDrawer>;
 }

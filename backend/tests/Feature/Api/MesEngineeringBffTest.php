@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Http\Requests\Api\Mes\Engineering;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\ProcessSegment;
@@ -44,6 +45,76 @@ class MesEngineeringBffTest extends TestCase
         parent::setUp();
         $this->seed(RolesAndPermissionsSeeder::class);
         $this->tenant = Tenant::create(['name' => 'Water unit manufacturing']);
+    }
+
+    public function test_engineering_validation_reports_chinese_field_labels(): void
+    {
+        $requests = [
+            Engineering\ProductRequest::class => 'unit_of_measure',
+            Engineering\MaterialRequest::class => 'default_scrap_percentage',
+            Engineering\RevisionRequest::class => 'process_template_id',
+            Engineering\LineRequest::class => 'planning_efficiency_pct',
+            Engineering\WorkstationRequest::class => 'craft_bindings.*.qualification_id',
+            Engineering\CapabilityRequest::class => 'code',
+            Engineering\BomItemRequest::class => 'quantity_per_unit',
+            Engineering\BomImportRequest::class => 'component_product_code',
+            Engineering\RouteImportRequest::class => 'sheet',
+            Engineering\ActionRequest::class => 'parameters.items.*.precision',
+        ];
+        foreach ($requests as $request => $field) {
+            $this->assertMatchesRegularExpression('/\p{Han}/u', (new $request)->attributes()[$field]);
+        }
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $response = $this->postJson(self::API.'/products', ['unit_of_measure' => str_repeat('x', 21)])
+            ->assertUnprocessable()->assertJsonValidationErrors(['code', 'name', 'unit_of_measure']);
+        $this->assertStringContainsString('计量单位', $response->json('errors.unit_of_measure.0'));
+        $this->assertStringNotContainsString('unit of measure', $response->json('message'));
+    }
+
+    public function test_quick_start_reuses_an_active_product_for_product_engineering_without_granting_route_edits(): void
+    {
+        $this->actingAs($this->actor('tab:product_engineering'));
+        $created = $this->quickStartProduct('TAB-ONLY');
+        $body = ['code' => 'TAB-ONLY', 'revision_code' => 'B', 'reuse_existing_product' => true];
+        $revision = $this->postJson(self::API.'/products/quick-start', $body)->assertCreated()
+            ->assertJsonPath('data.product.id', $created['product']['id'])->json('data.route_revision_id');
+        $this->assertDatabaseHas('execution_route_versions', ['product_revision_id' => $revision, 'version' => 0]);
+        $this->postJson(self::API.'/products/quick-start', $body)->assertConflict();
+        $this->postJson(self::API.'/products/quick-start', [...$body, 'code' => 'UNKNOWN'])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->putJson(self::API."/routes/{$revision}/draft", [])->assertForbidden();
+        $this->actingAs($this->actor(Execution::QUALITY))->postJson(self::API.'/products/quick-start', $body)->assertForbidden();
+    }
+
+    public function test_blueprint_requires_a_matching_edit_token_when_replacing_a_draft(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $created = $this->quickStartProduct('BLUEPRINT-LOCK');
+        $route = self::API.'/routes/'.$created['route_revision_id'];
+        $view = $this->getJson($route)->assertOk()->assertJsonPath('data.product.is_active', true)->json('data');
+        $body = ['blueprint' => 'cdu_125_full'];
+        $this->postJson($route.'/apply-blueprint', $body)->assertConflict()->assertJsonPath('code', 'STALE_DRAFT');
+        $this->postJson($route.'/apply-blueprint', $body + ['edit_token' => 'invalid'])->assertUnprocessable()->assertJsonValidationErrors('edit_token');
+        $this->postJson($route.'/apply-blueprint', $body + ['edit_token' => (string) Str::ulid()])
+            ->assertConflict()->assertJsonPath('details.current_token', $view['draft_token']);
+        $this->getJson($route)->assertJsonPath('data.design', $view['design']);
+        $this->postJson($route.'/apply-blueprint', $body + ['edit_token' => $view['draft_token']])
+            ->assertOk()->assertJsonPath('data.design.doc_code', 'SOP-CDU-STD');
+        $this->postJson($route.'/apply-blueprint', $body + ['edit_token' => $view['draft_token']])->assertConflict();
+    }
+
+    public function test_sop_media_can_follow_a_renamed_step_only_within_its_revision(): void
+    {
+        Storage::fake('local');
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('SOP-ONE')['route_revision_id'];
+        $other = $this->quickStartProduct('SOP-TWO')['route_revision_id'];
+        $media = $this->uploadDraftSopPhoto($revision);
+        $otherMedia = $this->uploadDraftSopPhoto($other);
+        $path = self::API."/routes/{$revision}/sop-media?step_id=renamed";
+        $this->getJson($path)->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson($path."&media_ids[]={$media->id}&media_ids[]={$otherMedia->id}")
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $media->id);
+        $this->getJson($path.'&media_ids[]=0')->assertUnprocessable()->assertJsonValidationErrors('media_ids.0');
     }
 
     public function test_second_product_and_line_can_publish_a_controlled_inspection_route_entirely_through_the_api(): void
@@ -145,6 +216,12 @@ class MesEngineeringBffTest extends TestCase
         $firstToken = $token = $save['save']['token'];
         $this->getJson(self::API.'/routes?q=REFILL')->assertOk()->assertJsonPath('data.0.quality_review_status', 'pending')
             ->assertJsonPath('data.0.draft_author_name', $engineer->name);
+        $pending = self::API.'/routes?quality_review_status=pending&per_page=1';
+        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $revision)
+            ->assertJsonPath('data.0.quality_review_status', 'pending');
+        $this->getJson($pending.'&page=2')->assertOk()->assertJsonCount(0, 'data')->assertJsonPath('meta.total', 1);
+        $this->getJson($pending.'&q=UNRELATED')->assertOk()->assertJsonPath('meta.total', 0);
+        $this->getJson(self::API.'/routes?quality_review_status=unknown')->assertUnprocessable()->assertJsonValidationErrors('quality_review_status');
         $this->assertTrue(Str::isUlid($token));
         $this->assertNotSame($draft['token'], $token);
         $this->putJson($route.'/draft', ['token' => $draft['token'], 'design' => [...$design, 'title' => 'Stale tab']])
@@ -186,6 +263,7 @@ class MesEngineeringBffTest extends TestCase
         $this->postJson($route.'/approve', [...$approval, 'fingerprint' => str_repeat('0', 64)])
             ->assertConflict()->assertJsonPath('code', 'STALE_FINGERPRINT');
         $this->postJson($route.'/approve', $approval)->assertOk()->assertJsonPath('data.inspection.reviewed', true);
+        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 0);
         $this->postJson($route.'/publish', ['token' => $token])->assertForbidden();
         $this->actingAs($engineer)->postJson($route.'/publish', ['token' => $token])
             ->assertCreated()->assertJsonPath('data.version', 1)
@@ -215,7 +293,11 @@ class MesEngineeringBffTest extends TestCase
         $step = ['id' => 'prepare', 'name' => '检查作业区', 'number' => 1, 'actions' => [
             ['id' => 'check_area', 'action_version_id' => $action],
         ]];
-        $first = $this->postJson($templates, ['name' => '作业前准备', 'step' => $step])->assertCreated()->json('data');
+        $first = $this->postJson($templates, ['name' => '作业前准备', 'step' => $step + [
+            'sop_media_ids' => [42], 'failure_routing' => ['mode' => 'route_back', 'target_step_id' => 'other'],
+            'quality_disposition' => ['mode' => 'rework_retest', 'target_step_id' => 'other'],
+        ]])->assertCreated()->assertJsonMissingPath('data.step.sop_media_ids')
+            ->assertJsonMissingPath('data.step.failure_routing')->assertJsonMissingPath('data.step.quality_disposition')->json('data');
         $firstId = $first['id'];
         $secondId = $this->postJson($templates, ['name' => '作业前准备', 'step' => $step])->assertCreated()->json('data.id');
 
@@ -372,6 +454,7 @@ class MesEngineeringBffTest extends TestCase
         $this->postJson($bom, [...$data, 'supply_mode' => 'invalid'])->assertUnprocessable()
             ->assertJsonPath('errors.supply_mode.0', '请选择有效的供料方式。');
         $id = $this->postJson($bom, $data)->assertCreated()->assertJsonPath('data.material.tracking_type', 'batch')
+            ->assertJsonPath('data.material.unit_of_measure', $material->unit_of_measure)
             ->assertJsonPath('data.supply_mode', 'supplier_provided')->assertJsonPath('data.effective_supply_mode', 'supplier_provided')
             ->json('data.id');
         $url = $bom.'/'.$id;
@@ -546,7 +629,10 @@ class MesEngineeringBffTest extends TestCase
         ]);
         $this->putJson(self::API.'/workstations/'.$station->id, [
             'craft_bindings' => [['qualification_id' => $qualification, 'craft_ids' => [$craft]]],
-        ])->assertOk()->assertJsonPath('data.craft_bindings.0.craft_ids', [$craft]);
+        ])->assertOk()->assertJsonPath('data.craft_bindings.0.craft_ids', [$craft])
+            ->assertJsonPath('data.craft_bindings.0.user_name', $engineer->name);
+        $this->actingAs($this->actor(Execution::ENGINEER))->getJson(self::API.'/workstations/'.$station->id)
+            ->assertOk()->assertJsonPath('data.craft_bindings.0.user_name', null);
 
         $other = Tenant::create(['name' => 'Foreign capabilities']);
         $foreign = User::factory()->create(['tenant_id' => $other->id])->givePermissionTo(Execution::ENGINEER);

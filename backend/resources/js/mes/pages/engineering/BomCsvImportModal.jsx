@@ -24,6 +24,18 @@ const errorFields = {
     step_number: '工序编号',
     template_step_id: '模板工序',
     supply_mode: '供料与绑定方式',
+    product_type_code: '产品编码',
+    process_template_version: '工艺模板版本',
+    per: '用量基准',
+    consumed_at: '消耗时点',
+    sort_order: '排序',
+    notes: '备注',
+    material_id: '物料',
+    product_type_id: '子产品',
+    template_id: '工艺模板',
+    file: '导入文件',
+    token: '预览凭证',
+    idempotency_key: '导入请求标识',
 };
 
 export function bindingLabel(trackingType) {
@@ -124,14 +136,14 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
         } },
         { key: 'errors', label: '错误详情', sortable: false, render: ({ errors }) => (
             Object.entries(errors ?? {}).map(([field, messages]) => (
-                <p key={field} className="text-sm text-red-800">{errorFields[field] ?? field} · {messages.join('；')}</p>
+                <p key={field} className="text-sm text-red-800">{errorFields[field] ?? '导入数据'} · {messages.join('；')}</p>
             ))
         ) },
     ];
 
     return (
         <div className="[&_.mes-overlay\_\_panel]:w-[min(100%,48rem)]!">
-            <AnimatedModal open={open} title="CSV BOM 导入向导" onClose={close}>
+            <AnimatedModal open={open} title="CSV BOM 导入向导" busy={mutation.busy} onClose={close}>
                 <div className="mes-form mes-numeric">
                     <EngineeringError error={mutation.error} title="导入失败" />
                     {receipt ? (
@@ -145,13 +157,16 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
                         </a>
                         <code className="break-all rounded-lg bg-slate-100 p-2 text-xs">{sampleHeader}</code>
                         <form className="mes-form" onSubmit={previewFile}>
-                            <Input label="CSV 文件" name="file" type="file" accept=".csv,text/csv" required disabled={mutation.busy}
+                            <Input label="CSV 或 Excel 文件" name="file" type="file" accept=".csv,.xlsx,.xls" disabled={mutation.busy}
+                                hint={file ? '已选择：' + file.name : '支持 CSV、XLSX、XLS 格式'}
                                 onChange={(event) => {
                                     setFile(event.target.files[0] ?? null);
+                                    event.target.value = '';
                                     setPreview(null);
                                     mutation.clearError();
                                 }} />
-                            <Button type="submit" variant="secondary" className="w-fit" disabled={!file || mutation.busy}>预览文件</Button>
+                            <Button type="submit" variant="secondary" className="w-fit" disabled={!file || mutation.busy}
+                                title={mutation.busy ? '正在处理，请稍候' : !file ? '请先选择文件' : undefined}>预览文件</Button>
                         </form>
                         {preview && <>
                             <InlineAlert tone={preview.can_import ? 'ok' : 'warning'}>
@@ -163,7 +178,8 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
                     </>}
                     <div className="mes-button-row justify-end">
                         <Button variant="secondary" disabled={mutation.busy} onClick={close}>{receipt ? '完成' : '关闭向导'}</Button>
-                        {!receipt && <Button disabled={!preview?.idempotencyKey || mutation.busy} onClick={commit}>确认导入</Button>}
+                        {!receipt && <Button disabled={!preview?.idempotencyKey || mutation.busy}
+                            title={mutation.busy ? '正在处理，请稍候' : !preview?.idempotencyKey ? '请先预览文件并修正错误行' : undefined} onClick={commit}>确认导入</Button>}
                     </div>
                 </div>
             </AnimatedModal>

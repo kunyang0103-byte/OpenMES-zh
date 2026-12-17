@@ -10,7 +10,7 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
     <link rel="manifest" href="/manifest.json">
-    <meta name="theme-color" content="#fe5d02">
+    <meta name="theme-color" content="#0f2740">
     @viteReactRefresh
     @vite(['resources/js/mes/main.jsx', 'resources/js/mes/mes.css'])
 </head>

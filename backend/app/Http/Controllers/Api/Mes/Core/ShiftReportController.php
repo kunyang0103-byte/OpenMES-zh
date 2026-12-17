@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Mes\Core;
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\ShiftReportRequest;
+use App\Http\Requests\Api\Mes\Core\ShiftSettingsRequest;
 use App\Models\ExecutionShiftStaffing;
 use App\Models\Line;
 use App\Models\SerialUnit;
@@ -46,7 +47,7 @@ class ShiftReportController extends Controller
         $pending = $this->corrections($actor)->where('w.line_id', $line->id)->where('x.state', 'pending')
             ->leftJoin('execution_time_segments as s', 's.id', '=', 'x.segment_id')
             ->where('x.started_at', '>=', $date)->where('x.started_at', '<', $date->copy()->addDays(2))
-            ->orderBy('x.started_at')->orderBy('x.id')->get(['x.*', 's.business_date', 's.shift_name']);
+            ->orderBy('x.started_at')->orderBy('x.id')->addSelect('s.business_date', 's.shift_name')->get();
         $visiblePending = $pending->filter(function ($row) use ($line, $schedule, $day, $filter) {
             $at = Carbon::parse($row->started_at);
             $window = ShiftWindow::at($line->id, $at, $schedule) ?? ShiftWindow::fallbackAround($at);
@@ -83,6 +84,7 @@ class ShiftReportController extends Controller
                     ...Arr::only($shift, ['completed_steps', 'completed_units', 'pending', 'workers', 'equipment']),
                     'segments' => collect($shift['segments'])->map(fn ($row) => [
                         ...Arr::only($row, ['id', 'pass_id', 'user_id', 'order_no', 'serial_no', 'psn', 'cycle', 'source', 'end_reason', 'state']),
+                        'work_order_no' => $row['order_no'], 'workstation_code' => $row['station_code'], 'user_name' => $row['person'],
                         'station_id' => $row['workstation_id'], 'step' => $row['step_no'],
                         'started_at' => $this->iso($row['started_at']), 'ended_at' => $this->iso($row['ended_at']),
                     ])->values(),
@@ -118,7 +120,7 @@ class ShiftReportController extends Controller
             }
             $id = $corrections->request($unit, $data['pass_id'], $actor, $data);
 
-            return $this->corrections($actor)->where('x.id', $id)->firstOrFail(['x.*']);
+            return $this->corrections($actor)->where('x.id', $id)->firstOrFail();
         }, 3);
 
         return $this->ok($this->present($row), status: 201);
@@ -126,23 +128,31 @@ class ShiftReportController extends Controller
 
     public function approve(ShiftReportRequest $request, int $id, ProductionTimeCorrections $corrections): JsonResponse
     {
-        $actor = $request->user();
-        $corrections->authorizeSupervisor($actor);
-        $data = $request->validated();
+        return $this->review($request->user(), $id, $corrections, true, $request->validated('note', ''));
+    }
 
-        return DB::transaction(function () use ($actor, $id, $data, $corrections) {
-            $row = $this->corrections($actor)->where('x.id', $id)->firstOrFail(['x.*', 'c.serial_unit_id']);
+    public function reject(ShiftSettingsRequest $request, int $id, ProductionTimeCorrections $corrections): JsonResponse
+    {
+        return $this->review($request->user(), $id, $corrections, false, $request->validated('note'));
+    }
+
+    private function review(User $actor, int $id, ProductionTimeCorrections $corrections, bool $approve, string $note): JsonResponse
+    {
+        $corrections->authorizeSupervisor($actor);
+
+        return DB::transaction(function () use ($actor, $id, $note, $approve, $corrections) {
+            $row = $this->corrections($actor)->where('x.id', $id)->firstOrFail();
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($row->serial_unit_id);
             Execution::order($unit->work_order_id, $actor);
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($unit->id);
             abort_if((int) $row->requested_by === $actor->id || (int) $row->user_id === $actor->id, 403);
             $current = DB::table('execution_time_corrections')->where('id', $id)->lockForUpdate()->firstOrFail();
-            if ($current->state === 'rejected') {
-                return $this->fail('STATE_CONFLICT', 'The correction was already rejected.', 409);
+            if ($current->state === ($approve ? 'rejected' : 'approved')) {
+                return $this->fail('STATE_CONFLICT', $approve ? '该工时补正已被驳回。' : '该工时补正已通过审批。', 409);
             }
-            $corrections->review($unit, $id, $actor, true, $data['note'] ?? '');
+            $corrections->review($unit, $id, $actor, $approve, $note);
 
-            return $this->ok($this->present(DB::table('execution_time_corrections')->where('id', $id)->firstOrFail()));
+            return $this->ok($this->present($this->corrections($actor)->where('x.id', $id)->firstOrFail()));
         }, 3);
     }
 
@@ -155,6 +165,11 @@ class ShiftReportController extends Controller
             ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->join('work_orders as w', 'w.id', '=', 'c.work_order_id')
+            ->leftJoin('users as requester', fn ($join) => $join->on('requester.id', 'x.requested_by')->where('requester.tenant_id', $actor->tenant_id))
+            ->leftJoin('users as worker', fn ($join) => $join->on('worker.id', 'x.user_id')->where('worker.tenant_id', $actor->tenant_id))
+            ->leftJoin('workstations as station', fn ($join) => $join->on('station.id', 'x.workstation_id')->on('station.line_id', 'w.line_id'))
+            ->select('x.*', 'c.serial_unit_id', 'requester.name as requested_by_name', 'worker.name as user_name',
+                'w.order_no as work_order_no', 'u.serial_no', 'u.psn', 'station.code as workstation_code')
             ->where('u.tenant_id', $actor->tenant_id)->whereColumn('u.work_order_id', 'w.id')->whereIn('w.id', $orders);
     }
 
@@ -162,6 +177,9 @@ class ShiftReportController extends Controller
     {
         return [
             ...Arr::only((array) $row, ['id', 'pass_id', 'workstation_id', 'user_id', 'segment_id', 'requested_by', 'state', 'reason', 'reviewed_by', 'review_note']),
+            'requested_by_name' => $row->requested_by_name, 'user_name' => $row->user_name,
+            'work_order_no' => $row->work_order_no, 'serial_no' => $row->serial_no ?? $row->psn,
+            'workstation_code' => $row->workstation_code,
             'started_at' => $this->iso($row->started_at), 'ended_at' => $this->iso($row->ended_at),
             'reviewed_at' => $this->iso($row->reviewed_at),
         ];

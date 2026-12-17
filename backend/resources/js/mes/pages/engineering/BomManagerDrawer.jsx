@@ -1,6 +1,7 @@
-import React, { Fragment, useId, useMemo, useState } from 'react';
+import React, { Fragment, useEffect, useId, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { Link, useInRouterContext } from 'react-router-dom';
+import { trackingOptions } from './tracking.js';
 import { api } from '../../lib/api.js';
 import { AnimatedDrawer, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
@@ -119,7 +120,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                     ]} />}
                 <Input label="用量" name="quantity_per_unit" type="number" required min="0.0001" max="99999999.9999"
                     step="0.0001" defaultValue={row?.quantity_per_unit} />
-                <Input label="计量单位" value={current?.unit_of_measure ?? ''} placeholder="取自组件主数据" readOnly />
+                <Input label="计量单位" value={current?.unit_of_measure ?? (retained ? (row?.material ?? row?.product_type)?.unit_of_measure : null) ?? ''} placeholder="取自组件主数据" readOnly />
                 <Select label="计量基准" name="per" options={basisOptions} defaultValue={row?.per ?? 'unit'} />
                 <Input label="损耗率（%）" name="scrap_percentage" type="number" min="0" max="100" step="0.01"
                     defaultValue={row?.scrap_percentage} />
@@ -133,7 +134,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                 <Input label="备注" name="notes" defaultValue={row?.notes} />
             </fieldset>
             {material && <p className="mes-muted text-sm">{automaticSupplyHint} 可手动指定供料方式。</p>}
-            <SaveActions busy={busy} onCancel={onCancel} disabled={!component.id} />
+            <SaveActions busy={busy} onCancel={onCancel} disabled={!component.id} disabledTitle="请先选择物料或子产品" />
         </form>
     );
 }
@@ -141,6 +142,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
 const snapshotColumns = [
     { key: 'code', label: '物料', render: (row) => [row.code, row.name].filter(Boolean).join(' · ') || row.key || `物料 #${row.id}` },
     { key: 'qty', label: '用量', numeric: true },
+    { key: 'supplier_qty', label: '供应商随件用量', numeric: true, value: (row) => row.supplier_qty ?? '—' },
     { key: 'step', label: '工序', value: (row) => row.step ?? row.step_id },
     { key: 'supply_mode', label: '供料与绑定', render: (row) => (
         <SupplyModeBadge mode={row.supply_mode || defaultSupplyMode(row.tracking_type)} trackingType={row.tracking_type} />
@@ -184,11 +186,12 @@ function SnapshotGroup({ title, description, snapshots, trial, onSync, disabled 
                             {snapshot.snapshot_at && <time dateTime={snapshot.snapshot_at} className="mes-muted">{snapshot.snapshot_at}</time>}
                         </>}
                         {onSync && snapshot.rows?.length > 0 && (
-                            <Button variant="secondary" disabled={disabled} onClick={() => onSync(snapshot)}>同步到模板 BOM</Button>
+                            <Button variant="secondary" disabled={disabled} title={disabled ? '请先完成当前编辑或等待刷新' : undefined} onClick={() => onSync(snapshot)}>同步到模板 BOM</Button>
                         )}
                     </div>
-                    <DataTable columns={snapshotColumns} rows={snapshot.rows ?? []}
-                        rowKey={(row) => row.key ?? `${row.id}:${row.step ?? row.step_id}`} label={title} searchable={false} />
+                    <DataTable columns={snapshotColumns} rows={(snapshot.rows ?? []).map((row, index) => ({
+                        ...row, rowKey: `${snapshotKey(snapshot)}:${row.key ?? row.id}:${index}`,
+                    }))} rowKey={(row) => row.rowKey} label={title} searchable={false} />
                 </div>
             ))}
         </section>
@@ -209,6 +212,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
     const [selectedSnapshotKey, setSelectedSnapshotKey] = useState('');
     const [syncMode, setSyncMode] = useState('merge');
     const [steps, setSteps] = useState(template.steps ?? []);
+    useEffect(() => { setSteps(template.steps ?? []); }, [template.id, template.steps]);
     const [filters, setFilters] = useState(emptyFilters);
     const [upgrading, setUpgrading] = useState(null);
     const path = `/templates/${template.id}/bom`;
@@ -234,6 +238,8 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
     });
     const blocked = Boolean(editor) || mutation.busy || Boolean(bom.loading && bom.data) || syncOpen;
     const editingBlocked = !permissions.productEngineering || blocked;
+    const busyReason = editor ? '请先保存或取消当前编辑' : syncOpen ? '请先完成或取消快照同步' : blocked ? '正在处理，请稍候' : undefined;
+    const editReason = !permissions.productEngineering ? '需要产品工程配置权限' : busyReason;
 
     function closeSync() {
         setSyncOpen(false);
@@ -332,151 +338,149 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
 
     return (
         <>
-            <div className="[&_.mes-overlay\_\_panel]:w-[min(100%,66rem)]!">
-                <AnimatedDrawer open={open} title={`管理 BOM · ${template.name} · V${template.version}`} onClose={close}>
-                    <div className="mes-form mes-numeric">
-                        <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="BOM 数据来源" onChange={(next) => {
-                            if (mutation.busy) return;
-                            if (next === 'snapshots' && tab !== next && !syncOpen) snapshots.reload();
-                            if (syncOpen && next !== 'template') closeSync();
-                            setTab(next);
-                        }} />
-                        <section role="tabpanel" id={`${tabId}-panel-template`} aria-labelledby={`${tabId}-tab-template`} hidden={tab !== 'template'}>
-                            <div className="mes-form">
-                                <InlineAlert title="模板 BOM">
-                                    在此维护工艺模板的物料清单和供料预设。执行用的 ERP BOM 与试制路线 BOM 可在「快照」页签查看。
-                                </InlineAlert>
-                                <div className="mes-button-row">
-                                    <Button disabled={editingBlocked}
-                                        title={!permissions.productEngineering ? '需要产品工程配置权限' : undefined}
-                                        onClick={() => edit(null)}>新增 BOM 行</Button>
-                                    <Button variant="secondary" disabled={editingBlocked}
-                                        title={!permissions.productEngineering ? '需要产品工程配置权限' : undefined}
-                                        onClick={() => { setSyncNotice(''); setImportOpen(true); }}>CSV 导入</Button>
-                                    <Button variant="secondary" disabled={editingBlocked || !permissions.routeRead}
-                                        title={!permissions.productEngineering ? '需要产品工程配置权限' : !permissions.routeRead ? '需要路线查看权限' : undefined}
-                                        onClick={() => openSync()}>从路线 / ERP 快照同步</Button>
-                                    {permissions.materialRead && (inRouter
-                                        ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">管理物料主数据</Link>
-                                        : <a className="mes-button mes-button--secondary" href="/mes/engineering/materials">管理物料主数据</a>)}
-                                </div>
-                                {syncNotice && <InlineAlert tone="ok">{syncNotice}</InlineAlert>}
-                                {syncOpen && <form className="mes-form rounded-lg border border-teal-200 bg-teal-50/50 p-3"
-                                    aria-label="从快照同步到模板 BOM" onSubmit={syncSnapshot}>
-                                    <h3 className="font-semibold">从快照同步到模板 BOM</h3>
-                                    <EngineeringError error={snapshots.error} title="读取执行 BOM 快照" onRetry={snapshots.reload} />
-                                    {snapshots.loading && <p className="mes-muted" role="status">正在加载执行 BOM 快照…</p>}
-                                    {!snapshots.loading && !snapshots.error && (choices.length > 0 ? <>
-                                        <fieldset disabled={mutation.busy} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                            <Select label="来源快照" value={selected ? snapshotKey(selected) : ''}
-                                                onChange={(event) => setSelectedSnapshotKey(event.target.value)}
-                                                options={[
-                                                    ...(!selected ? [{ value: '', label: '快照已变更，请重新选择' }] : []),
-                                                    ...choices.map((entry) => ({ value: snapshotKey(entry), label: `${snapshotLabel(entry)} · ${entry.rows.length} 行` })),
-                                                ]} />
-                                            <Select label="同步方式" value={syncMode} onChange={(event) => setSyncMode(event.target.value)} options={[
-                                                { value: 'merge', label: '合并更新（默认，保留子产品行）' },
-                                                { value: 'replace', label: '全量覆盖物料行（与快照对齐，保留子产品行）' },
-                                            ]} />
-                                        </fieldset>
-                                        {syncMode === 'replace' && <InlineAlert tone="warning">将移除本次未同步的模板物料行，保留子产品行。</InlineAlert>}
-                                    </> : <p className="mes-muted">暂无可同步的路线或 ERP 物料快照。</p>)}
-                                    <SaveActions label="确认同步" busy={mutation.busy} onCancel={closeSync}
-                                        disabled={!selected || snapshots.loading || Boolean(snapshots.error)} />
-                                </form>}
-                                {!remove && <EngineeringError error={mutation.error} title="维护模板 BOM" />}
-                                <EngineeringError error={bom.error} title="读取模板 BOM" onRetry={bom.reload} />
-                                <EngineeringError error={materials.error} title="读取物料单位与编码" onRetry={materials.reload} />
-                                {editor && !editor.row && form}
-                                <fieldset className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-4" aria-label="筛选模板 BOM"
-                                    disabled={Boolean(editor) || mutation.busy}>
-                                    <Input label="搜索物料" type="search" placeholder="物料编码或名称" {...filterField('search')} />
-                                    <Select label="筛选追溯方式" {...filterField('tracking')} options={[
-                                        { value: '', label: '全部追溯方式' }, { value: 'serial', label: '序列号 (SN)' },
-                                        { value: 'batch', label: '批次' }, { value: 'none', label: '无需追溯' },
-                                    ]} />
-                                    <Select label="筛选供料方式" {...filterField('mode')} options={[
-                                        { value: '', label: '全部供料方式' }, ...supplyModeOptions,
-                                    ]} />
-                                    <Select label="筛选工序" {...filterField('step')} options={[
-                                        { value: '', label: '全部工序' }, { value: 'unassigned', label: '未指定工序' }, ...stepOptions,
-                                    ]} />
-                                </fieldset>
-                                {Object.values(filters).some(Boolean) && <div className="mes-button-row">
-                                    <small className="mes-muted" role="status">匹配 {visible.length} / {rows.length} 行</small>
-                                    <Button variant="ghost" disabled={Boolean(editor) || mutation.busy} onClick={() => setFilters(emptyFilters)}>清空筛选</Button>
-                                </div>}
-                                <div className="mes-table">
-                                    <div className="mes-table__scroll" aria-busy={bom.loading}>
-                                        <table aria-label="模板 BOM 明细">
-                                            <thead><tr>{header.map((label, index) => (
-                                                <th key={label} scope="col" className={index === 2 || index === 4 ? 'mes-table__number' : ''}>{label}</th>
-                                            ))}</tr></thead>
-                                            <tbody>
-                                                {visible.map(({ row, material, master, component, tracking, mode, stepText }) => {
-                                                    return (
-                                                        <Fragment key={row.id}>
-                                                            <tr>
-                                                                <td>{material ? '物料' : '子产品'}</td>
-                                                                <td>{component ? `${component.code} · ${component.name}` : '—'}</td>
-                                                                <td className="mes-table__number">{row.quantity_per_unit}</td>
-                                                                <td>{master?.unit_of_measure ?? '—'} · {basisOptions.find(({ value }) => value === (row.per ?? 'unit'))?.label}</td>
-                                                                <td className="mes-table__number">{row.scrap_percentage}%</td>
-                                                                <td className="min-w-32 break-words">{stepText}</td>
-                                                                <td>
-                                                                    <SupplyModeBadge mode={mode} trackingType={tracking} /> <small className="mes-muted">{row.supply_mode ? '手动' : '自动'}</small>
-                                                                    {permissions.materialWrite && row.material?.id && row.supply_mode === 'factory_bind' && tracking !== 'serial' && (
-                                                                        <Button variant="ghost" disabled={blocked} title="修改物料主数据，所有使用该物料的模板都会生效"
-                                                                            onClick={() => upgradeTracking(row.material)}>
-                                                                            {upgrading === row.material.id ? '设置中…' : '设为 SN'}
-                                                                        </Button>
-                                                                    )}
-                                                                </td>
-                                                                <td className="break-words">{row.notes ?? '—'}</td>
-                                                                <td><div className="mes-button-row">
-                                                                    <Button variant="ghost" disabled={editingBlocked}
-                                                                        title={!permissions.productEngineering ? '需要产品工程配置权限' : undefined}
-                                                                        onClick={() => edit(row)}>编辑</Button>
-                                                                    <Button variant="ghost" disabled={editingBlocked}
-                                                                        title={!permissions.productEngineering ? '需要产品工程配置权限' : undefined}
-                                                                        onClick={() => { mutation.clearError(); setRemove(row); }}>删除</Button>
-                                                                </div></td>
-                                                            </tr>
-                                                            {editor?.row?.id === row.id && <tr><td colSpan={header.length}>{form}</td></tr>}
-                                                        </Fragment>
-                                                    );
-                                                })}
-                                                {!visible.length && !bom.error && (
-                                                    <tr><td colSpan={header.length} className="mes-muted">
-                                                        {bom.loading ? '正在加载模板 BOM…' : rows.length ? '没有符合筛选条件的 BOM 行。'
-                                                            : '暂无模板 BOM 行。若已在工艺路线或 ERP 中维护执行 BOM，可点击「从路线 / ERP 快照同步」一键导入。'}
-                                                    </td></tr>
-                                                )}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
+            <AnimatedDrawer open={open} busy={mutation.busy} size="xl" title={`管理 BOM · ${template.name} · V${template.version}`} onClose={close}>
+                <div className="mes-form mes-numeric">
+                    <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="BOM 数据来源" onChange={(next) => {
+                        if (mutation.busy) return;
+                        if (next === 'snapshots' && tab !== next && !syncOpen) snapshots.reload();
+                        if (syncOpen && next !== 'template') closeSync();
+                        setTab(next);
+                    }} />
+                    <section role="tabpanel" id={`${tabId}-panel-template`} aria-labelledby={`${tabId}-tab-template`} hidden={tab !== 'template'}>
+                        <div className="mes-form">
+                            <InlineAlert title="模板 BOM">
+                                在此维护工艺模板的物料清单和供料预设。执行用的 ERP BOM 与试制路线 BOM 可在「快照」页签查看。
+                            </InlineAlert>
+                            <div className="mes-button-row">
+                                <Button disabled={editingBlocked}
+                                    title={editReason}
+                                    onClick={() => edit(null)}>新增 BOM 行</Button>
+                                <Button variant="secondary" disabled={editingBlocked}
+                                    title={editReason}
+                                    onClick={() => { setSyncNotice(''); setImportOpen(true); }}>CSV 导入</Button>
+                                <Button variant="secondary" disabled={editingBlocked || !permissions.routeRead}
+                                    title={editReason ?? (!permissions.routeRead ? '需要路线查看权限' : undefined)}
+                                    onClick={() => openSync()}>从路线 / ERP 快照同步</Button>
+                                {permissions.materialRead && (inRouter
+                                    ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">管理物料主数据</Link>
+                                    : <a className="mes-button mes-button--secondary" href="/mes/engineering/materials">管理物料主数据</a>)}
                             </div>
-                        </section>
-                        <section role="tabpanel" id={`${tabId}-panel-snapshots`} aria-labelledby={`${tabId}-tab-snapshots`} hidden={tab !== 'snapshots'}>
-                            {tab === 'snapshots' && <motion.div className="mes-form" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.18 }}>
-                                <InlineAlert title="执行 BOM 快照 · 只读">
-                                    按关联的产品版本与路线版本对照执行清单。修改模板 BOM 不会改变已发布路线的快照。
-                                </InlineAlert>
-                                {!permissions.routeRead && <AccessDenied title="ERP / 试制路线 BOM 快照" />}
+                            {syncNotice && <InlineAlert tone="ok">{syncNotice}</InlineAlert>}
+                            {syncOpen && <form className="mes-form rounded-lg border border-teal-200 bg-teal-50/50 p-3"
+                                aria-label="从快照同步到模板 BOM" onSubmit={syncSnapshot}>
+                                <h3 className="font-semibold">从快照同步到模板 BOM</h3>
                                 <EngineeringError error={snapshots.error} title="读取执行 BOM 快照" onRetry={snapshots.reload} />
                                 {snapshots.loading && <p className="mes-muted" role="status">正在加载执行 BOM 快照…</p>}
-                                {!snapshots.loading && !snapshots.error && snapshots.data && <>
-                                    <SnapshotGroup title="ERP BOM 快照" description="来源为产品版本导入的正式 ERP 执行物料清单。"
-                                        snapshots={snapshots.data.execution_boms} disabled={editingBlocked} onSync={permissions.productEngineering ? openSync : null} />
-                                    <SnapshotGroup title="试制路线 BOM" description="来源为路线画布中的试制草稿，或已发布试制路线的冻结清单。"
-                                        snapshots={snapshots.data.trial_route_boms} trial disabled={editingBlocked} onSync={permissions.productEngineering ? openSync : null} />
-                                </>}
-                            </motion.div>}
-                        </section>
-                    </div>
-                </AnimatedDrawer>
-            </div>
+                                {!snapshots.loading && !snapshots.error && (choices.length > 0 ? <>
+                                    <fieldset disabled={mutation.busy} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                        <Select label="来源快照" value={selected ? snapshotKey(selected) : ''}
+                                            onChange={(event) => setSelectedSnapshotKey(event.target.value)}
+                                            options={[
+                                                ...(!selected ? [{ value: '', label: '快照已变更，请重新选择' }] : []),
+                                                ...choices.map((entry) => ({ value: snapshotKey(entry), label: `${snapshotLabel(entry)} · ${entry.rows.length} 行` })),
+                                            ]} />
+                                        <Select label="同步方式" value={syncMode} onChange={(event) => setSyncMode(event.target.value)} options={[
+                                            { value: 'merge', label: '合并更新（默认，保留子产品行）' },
+                                            { value: 'replace', label: '全量覆盖物料行（与快照对齐，保留子产品行）' },
+                                        ]} />
+                                    </fieldset>
+                                    {syncMode === 'replace' && <InlineAlert tone="warning">将移除本次未同步的模板物料行，保留子产品行。</InlineAlert>}
+                                </> : <p className="mes-muted">暂无可同步的路线或 ERP 物料快照。</p>)}
+                                <SaveActions label="确认同步" busy={mutation.busy} onCancel={closeSync}
+                                    disabled={!selected || snapshots.loading || Boolean(snapshots.error)}
+                                    disabledTitle={snapshots.loading ? '正在读取快照' : snapshots.error ? '快照读取失败，请重试' : '请选择有物料的快照'} />
+                            </form>}
+                            {!remove && <EngineeringError error={mutation.error} title="维护模板 BOM" />}
+                            <EngineeringError error={bom.error} title="读取模板 BOM" onRetry={bom.reload} />
+                            <EngineeringError error={materials.error} title="读取物料单位与编码" onRetry={materials.reload} />
+                            {editor && !editor.row && form}
+                            <fieldset className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-4" aria-label="筛选模板 BOM"
+                                disabled={Boolean(editor) || mutation.busy}>
+                                <Input label="搜索物料" type="search" placeholder="物料编码或名称" {...filterField('search')} />
+                                <Select label="筛选追溯方式" {...filterField('tracking')} options={[
+                                    { value: '', label: '全部追溯方式' }, ...trackingOptions,
+                                ]} />
+                                <Select label="筛选供料方式" {...filterField('mode')} options={[
+                                    { value: '', label: '全部供料方式' }, ...supplyModeOptions,
+                                ]} />
+                                <Select label="筛选工序" {...filterField('step')} options={[
+                                    { value: '', label: '全部工序' }, { value: 'unassigned', label: '未指定工序' }, ...stepOptions,
+                                ]} />
+                            </fieldset>
+                            {Object.values(filters).some(Boolean) && <div className="mes-button-row">
+                                <small className="mes-muted" role="status">匹配 {visible.length} / {rows.length} 行</small>
+                                <Button variant="ghost" disabled={Boolean(editor) || mutation.busy} title={busyReason} onClick={() => setFilters(emptyFilters)}>清空筛选</Button>
+                            </div>}
+                            <div className="mes-table">
+                                <div className="mes-table__scroll" aria-busy={bom.loading}>
+                                    <table aria-label="模板 BOM 明细">
+                                        <thead><tr>{header.map((label, index) => (
+                                            <th key={label} scope="col" className={index === 2 || index === 4 ? 'mes-table__number' : ''}>{label}</th>
+                                        ))}</tr></thead>
+                                        <tbody>
+                                            {visible.map(({ row, material, master, component, tracking, mode, stepText }) => {
+                                                return (
+                                                    <Fragment key={row.id}>
+                                                        <tr>
+                                                            <td>{material ? '物料' : '子产品'}</td>
+                                                            <td>{component ? `${component.code} · ${component.name}` : '—'}</td>
+                                                            <td className="mes-table__number">{row.quantity_per_unit}</td>
+                                                            <td>{component?.unit_of_measure ?? master?.unit_of_measure ?? '—'} · {basisOptions.find(({ value }) => value === (row.per ?? 'unit'))?.label}</td>
+                                                            <td className="mes-table__number">{row.scrap_percentage}%</td>
+                                                            <td className="min-w-32 break-words">{stepText}</td>
+                                                            <td>
+                                                                <SupplyModeBadge mode={mode} trackingType={tracking} /> <small className="mes-muted">{row.supply_mode ? '手动' : '自动'}</small>
+                                                                {permissions.materialWrite && row.material?.id && row.supply_mode === 'factory_bind' && tracking !== 'serial' && (
+                                                                    <Button variant="ghost" disabled={blocked} title={busyReason ?? '修改物料主数据，所有使用该物料的模板都会生效'}
+                                                                        onClick={() => upgradeTracking(row.material)}>
+                                                                        {upgrading === row.material.id ? '设置中…' : '设为 SN'}
+                                                                    </Button>
+                                                                )}
+                                                            </td>
+                                                            <td className="break-words">{row.notes ?? '—'}</td>
+                                                            <td><div className="mes-button-row">
+                                                                <Button variant="ghost" disabled={editingBlocked}
+                                                                    title={editReason}
+                                                                    onClick={() => edit(row)}>编辑</Button>
+                                                                <Button variant="danger" disabled={editingBlocked}
+                                                                    title={editReason}
+                                                                    onClick={() => { mutation.clearError(); setRemove(row); }}>删除</Button>
+                                                            </div></td>
+                                                        </tr>
+                                                        {editor?.row?.id === row.id && <tr><td colSpan={header.length}>{form}</td></tr>}
+                                                    </Fragment>
+                                                );
+                                            })}
+                                            {!visible.length && !bom.error && (
+                                                <tr><td colSpan={header.length} className="mes-muted">
+                                                    {bom.loading ? '正在加载模板 BOM…' : rows.length ? '没有符合筛选条件的 BOM 行。'
+                                                        : '暂无模板 BOM 行。若已在工艺路线或 ERP 中维护执行 BOM，可点击「从路线 / ERP 快照同步」一键导入。'}
+                                                </td></tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </section>
+                    <section role="tabpanel" id={`${tabId}-panel-snapshots`} aria-labelledby={`${tabId}-tab-snapshots`} hidden={tab !== 'snapshots'}>
+                        {tab === 'snapshots' && <motion.div className="mes-form" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.18 }}>
+                            <InlineAlert title="执行 BOM 快照 · 只读">
+                                按关联的产品版本与路线版本对照执行清单。修改模板 BOM 不会改变已发布路线的快照。
+                            </InlineAlert>
+                            {!permissions.routeRead && <AccessDenied title="ERP / 试制路线 BOM 快照" />}
+                            <EngineeringError error={snapshots.error} title="读取执行 BOM 快照" onRetry={snapshots.reload} />
+                            {snapshots.loading && <p className="mes-muted" role="status">正在加载执行 BOM 快照…</p>}
+                            {!snapshots.loading && !snapshots.error && snapshots.data && <>
+                                <SnapshotGroup title="ERP BOM 快照" description="来源为产品版本导入的正式 ERP 执行物料清单。"
+                                    snapshots={snapshots.data.execution_boms} disabled={editingBlocked} onSync={permissions.productEngineering ? openSync : null} />
+                                <SnapshotGroup title="试制路线 BOM" description="来源为路线画布中的试制草稿，或已发布试制路线的冻结清单。"
+                                    snapshots={snapshots.data.trial_route_boms} trial disabled={editingBlocked} onSync={permissions.productEngineering ? openSync : null} />
+                            </>}
+                        </motion.div>}
+                    </section>
+                </div>
+            </AnimatedDrawer>
             <ConfirmDialog open={Boolean(remove)} title="删除 BOM 行" confirmLabel="删除" busy={mutation.busy} destructive
                 onCancel={() => { mutation.clearError(); setRemove(null); }} onConfirm={deleteItem}>
                 <p>删除组件 {remove?.material?.code ?? remove?.product_type?.code} 的模板 BOM 行？</p>

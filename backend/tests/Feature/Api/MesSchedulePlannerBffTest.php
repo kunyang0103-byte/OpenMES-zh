@@ -232,6 +232,30 @@ class MesSchedulePlannerBffTest extends TestCase
         }
     }
 
+    public function test_planning_options_are_scoped_for_viewers_and_editors_and_edits_keep_plant_time(): void
+    {
+        config(['app.timezone' => 'Asia/Shanghai']);
+        $own = Line::factory()->create();
+        $other = Line::factory()->create();
+        $order = $this->order($own);
+        $url = '/api/mes/v1/planning';
+        $this->getJson("$url/options")->assertUnauthorized();
+        foreach (['view work orders', 'edit work orders'] as $grant) {
+            $actor = $this->actor('排程权限测试')->givePermissionTo(Permission::findOrCreate($grant, 'web'));
+            $actor->lines()->attach($own->id);
+            $this->actingAs($actor)->getJson("$url/options")->assertOk()->assertJsonCount(1, 'data.lines')
+                ->assertJsonPath('data.lines.0.id', $own->id)->assertJsonCount(0, 'data.revisions');
+            $this->getJson("$url/orders?active_only=invalid")->assertUnprocessable()->assertJsonValidationErrors(['active_only']);
+            $this->getJson("$url/orders?active_only=1&line_id=$other->id")->assertOk()->assertJsonCount(0, 'data');
+            $this->postJson("$url/orders", [])->assertForbidden();
+        }
+        $path = self::ORDERS.$order->id;
+        $this->patchJson($path, self::WINDOW)->assertOk();
+        $this->patchJson($path, self::WINDOW)->assertOk();
+        $this->assertSame('08:00', $order->fresh()->planned_start_at->format('H:i'));
+        $this->assertDatabaseCount('schedule_change_logs', 1);
+    }
+
     public function test_line_assignment_read_only_permissions_and_input_bounds(): void
     {
         $line = Line::factory()->create();

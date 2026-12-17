@@ -6,10 +6,9 @@ import Select from '../../components/ui/Select.jsx';
 import { api } from '../../lib/api.js';
 import { executionStages, routeErrors } from './routeGraphHelper.js';
 
-function Simulator({ design, endpoint, onErrors, onSelect }) {
+function Simulator({ design, endpoint, onErrors, onSelect, busy, setBusy }) {
     const [options, setOptions] = useState({});
     const [result, setResult] = useState(null);
-    const [busy, setBusy] = useState(false);
     const request = useRef(null);
     useEffect(() => () => request.current?.abort(), []);
 
@@ -77,7 +76,8 @@ function Simulator({ design, endpoint, onErrors, onSelect }) {
 }
 
 export default function RouteSimulateModal({ open, onClose, ...props }) {
-    return <AnimatedModal open={open} title="校验 / 试运行" onClose={onClose}>
-        {open && <Simulator {...props} />}
+    const [busy, setBusy] = useState(false);
+    return <AnimatedModal open={open} title="校验 / 试运行" busy={busy} onClose={onClose}>
+        {open && <Simulator {...props} busy={busy} setBusy={setBusy} />}
     </AnimatedModal>;
 }

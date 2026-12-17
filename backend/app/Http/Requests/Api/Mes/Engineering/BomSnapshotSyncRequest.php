@@ -4,6 +4,13 @@ namespace App\Http\Requests\Api\Mes\Engineering;
 
 class BomSnapshotSyncRequest extends EngineeringRequest
 {
+    public function attributes(): array
+    {
+        return [
+            'source' => '快照来源', 'revision_id' => '产品版本', 'version' => '路线版本', 'mode' => '同步方式',
+        ];
+    }
+
     public function rules(): array
     {
         return [

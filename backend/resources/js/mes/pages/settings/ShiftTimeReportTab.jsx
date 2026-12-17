@@ -12,6 +12,7 @@ import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
+import { validationMessage } from './CapabilitiesSettings.jsx';
 
 const endpoint = `${MES_API}/reports/shift-time`;
 const recordedLabel = '记录工时（扫码人）';
@@ -31,8 +32,8 @@ const segmentColumns = [
     { key: 'id', label: '工时段 ID', numeric: true }, { key: 'pass_id', label: '工序执行记录 ID', numeric: true },
     { key: 'order_no', label: '工单' }, { key: 'serial_no', label: '序列号', value: (row) => row.serial_no ?? row.psn },
     { key: 'step', label: '工序', numeric: true, value: (row) => row.step_no ?? row.step },
-    { key: 'station_id', label: '工位 ID', numeric: true, value: (row) => row.workstation_id ?? row.station_id },
-    { key: 'user_id', label: '扫码人 ID', numeric: true },
+    { key: 'workstation_code', label: '工位' },
+    { key: 'user_name', label: '扫码人', value: (row) => row.user_id == null ? '设备时段' : row.user_name ?? '—' },
     { key: 'started_at', label: '开始', value: (row) => localTime(row.started_at) }, { key: 'ended_at', label: '结束', value: (row) => localTime(row.ended_at) },
 ];
 
@@ -85,7 +86,7 @@ function CorrectionForm({ ref, onSaved, canReview, busy, setBusy }) {
             setFields(emptyCorrection);
             setNotice({ tone: 'ok', text: '工时补正已提交，等待其他主管审批。' });
             onSaved();
-        } catch (error) { setNotice({ tone: 'danger', text: error.message }); }
+        } catch (error) { setNotice({ tone: 'danger', text: validationMessage(error) }); }
         finally { setBusy(false); }
     }
 
@@ -118,35 +119,48 @@ function PendingCorrections({ rows, user, canReview, refresh }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const noteId = useId();
+    const rejecting = review?.decision === 'reject';
+    function openReview(row, decision) {
+        setError('');
+        setNote('');
+        setReview({ ...row, decision });
+    }
     const columns = [
-        { key: 'id', label: '补正单号', numeric: true }, { key: 'requested_by', label: '申请人 ID', numeric: true },
-        { key: 'user_id', label: '扫码人 ID', numeric: true }, { key: 'reason', label: '申请原因' },
+        { key: 'id', label: '补正单号', numeric: true }, { key: 'requested_by_name', label: '申请人' },
+        { key: 'work_order_no', label: '工单' }, { key: 'serial_no', label: '序列号' }, { key: 'workstation_code', label: '工位' },
+        { key: 'user_name', label: '扫码人', value: (row) => row.user_id == null ? '设备时段' : row.user_name ?? '—' }, { key: 'reason', label: '申请原因' },
         { key: 'started_at', label: '开始', value: (row) => localTime(row.started_at) }, { key: 'ended_at', label: '结束', value: (row) => localTime(row.ended_at) },
         { key: 'review', label: '审批', sortable: false, render: (row) => {
             const independent = ![row.requested_by, row.user_id].some((id) => String(id) === String(user?.id));
-            return canReview && independent ? <Button variant="secondary" onClick={() => { setError(''); setNote(''); setReview(row); }}>审核通过</Button>
-                : <Badge tone="warning">待其他主管审批</Badge>;
+            return canReview && independent ? <div className="mes-button-row">
+                <Button variant="secondary" onClick={() => openReview(row, 'approve')}>审核通过</Button>
+                <Button variant="danger" onClick={() => openReview(row, 'reject')}>驳回</Button>
+            </div> : <Badge tone="warning">待其他主管审批</Badge>;
         } },
     ];
 
-    async function approve() {
+    async function decide() {
         if (!review || busy) return;
+        if (rejecting && !note.trim()) { setError('请填写驳回原因。'); return; }
         setBusy(true);
         setError('');
         try {
-            await api(`${endpoint}/corrections/${review.id}/approve`, { method: 'POST', body: note.trim() ? { note: note.trim() } : {} });
+            const body = note.trim() ? { note: note.trim() } : {};
+            if (rejecting) await api(`${endpoint}/corrections/${review.id}/reject`, { method: 'POST', body });
+            else await api(`${endpoint}/corrections/${review.id}/approve`, { method: 'POST', body });
             setReview(null);
             refresh();
-        } catch (failure) { setError(failure.message); }
+        } catch (failure) { setError(validationMessage(failure)); }
         finally { setBusy(false); }
     }
 
     return <Card title="待审批工时补正">
         <DataTable label="待审批工时补正" columns={columns} rows={rows} searchable={false} />
-        <ConfirmDialog open={Boolean(review)} title="确认工时补正" onCancel={() => setReview(null)} onConfirm={approve} busy={busy} confirmLabel="通过补正">
+        <ConfirmDialog open={Boolean(review)} title={rejecting ? '驳回工时补正' : '确认工时补正'} onCancel={() => setReview(null)}
+            onConfirm={decide} busy={busy} destructive={rejecting} confirmLabel={rejecting ? '确认驳回' : '通过补正'}>
             <div className="grid gap-3">
                 <p>补正单 #{review?.id} · {review?.reason}</p>
-                <div className="mes-field"><label htmlFor={noteId}>审批备注（选填）</label><textarea className="mes-input" id={noteId} maxLength={1000} rows={2} value={note} onChange={(event) => setNote(event.target.value)} disabled={busy} /></div>
+                <div className="mes-field"><label htmlFor={noteId}>{rejecting ? '驳回原因' : '审批备注（选填）'}</label><textarea required={rejecting} className="mes-input" id={noteId} maxLength={1000} rows={2} value={note} onChange={(event) => setNote(event.target.value)} disabled={busy} /></div>
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             </div>
         </ConfirmDialog>
@@ -155,6 +169,10 @@ function PendingCorrections({ rows, user, canReview, refresh }) {
 
 export default function ShiftTimeReportTab() {
     const { user, can } = useAuth();
+    return <ShiftTimeReport key={`${user?.tenant_id}:${user?.id}`} user={user} can={can} />;
+}
+
+function ShiftTimeReport({ user, can }) {
     const [date, setDate] = useState('');
     const [selectedLine, setSelectedLine] = useState('');
     const [shift, setShift] = useState('');
@@ -169,7 +187,7 @@ export default function ShiftTimeReportTab() {
         const query = new URLSearchParams({ line_id: lineId, business_date: businessDate });
         if (shift) query.set('shift', shift);
         return (await api(`${endpoint}?${query}`, { signal, cache: 'no-store' })).data;
-    }, { deps: [user?.id, lineId, businessDate, shift], enabled: Boolean(lineId && businessDate), intervalMs: 0 });
+    }, { deps: [user?.id, user?.tenant_id, lineId, businessDate, shift], enabled: Boolean(lineId && businessDate), intervalMs: 0 });
     const data = report.data;
     const canReview = can('execution.supervise');
     const canCorrect = Boolean(lineId && (canReview || can('execution.operate')));
@@ -177,7 +195,9 @@ export default function ShiftTimeReportTab() {
     const [submitting, setSubmitting] = useState(false);
     const columns = canCorrect ? [...segmentColumns, {
         key: 'correct', label: '操作', sortable: false, render: (row) =>
-            <Button variant="secondary" disabled={submitting} onClick={() => correction.current.prefill(row)}>发起补正</Button>,
+            canReview || row.user_id == null || String(row.user_id) === String(user.id)
+                ? <Button variant="secondary" disabled={submitting} onClick={() => correction.current.prefill(row)}>发起补正</Button>
+                : '—',
     }] : segmentColumns;
     const shiftOptions = [...new Set(['白班', '夜班', ...(board.data?.lines ?? []).map((row) => row.shift?.name), ...(data?.shifts ?? []).map((row) => row.shift.name)].filter(Boolean))];
     const segments = data?.shifts?.flatMap((row) => row.segments ?? []) ?? [];
@@ -196,8 +216,8 @@ export default function ShiftTimeReportTab() {
                 <Button variant="secondary" disabled={!lineId || !businessDate} onClick={report.refresh}>刷新班报</Button>
             </form>
         </Card>
-        {board.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={board.refresh}>重试</Button>}>{board.error.message}</InlineAlert>}
-        {report.error && <InlineAlert tone="danger">{report.error.message}</InlineAlert>}
+        {board.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={board.refresh}>重试</Button>}>{validationMessage(board.error)}</InlineAlert>}
+        {report.error && <InlineAlert tone="danger">{validationMessage(report.error)}</InlineAlert>}
         {(report.loading || board.loading) && !data && <p role="status">正在读取班报…</p>}
         {data && <>
             <div className="grid gap-3 sm:grid-cols-2">

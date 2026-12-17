@@ -124,6 +124,7 @@ async function submit(scope, fields) {
 async function upload(scope, contents, filename) {
     const file = new File([contents], filename, { type: 'text/csv' });
     const field = scope.querySelector('input[type="file"]');
+    expect(field.accept).toBe('.csv,.xlsx,.xls');
     Object.defineProperty(field, 'files', { configurable: true, value: [file] });
     await act(async () => field.dispatchEvent(new Event('change', { bubbles: true })));
     const form = field.form;
@@ -295,11 +296,11 @@ describe('工程主数据', () => {
         expect(details.querySelector('tbody td').colSpan).toBe(details.querySelectorAll('th').length);
         await click('新增 BOM 行', drawer);
         await select(drawer, '物料', pump.id);
-        expect(drawer.querySelector('form').textContent).toContain('核心件 · 序列号 (SN)');
+        expect(drawer.querySelector('form').textContent).toContain('序列号 (SN)');
         await select(drawer, '物料', tape.id);
-        expect(drawer.querySelector('form').textContent).toContain('一般件 · 无需追溯');
+        expect(drawer.querySelector('form').textContent).toContain('无需追溯');
         await select(drawer, '物料', screw.id);
-        expect(drawer.querySelector('form').textContent).toContain('一般件 · 批次');
+        expect(drawer.querySelector('form').textContent).toContain('批次追溯');
         expect(drawer.querySelector('[name="supply_mode"]').value).toBe('');
         await select(drawer, '供料与绑定方式', 'factory_bind');
         await submit(drawer, { quantity_per_unit: '2' });
@@ -466,8 +467,8 @@ describe('工程主数据', () => {
             id: 9, line_id: 1, code: 'WS-01', name: '装配工位', workstation_type_id: assembly.id,
             execution_capacity: 1, is_active: true, terminal_paired: false,
             craft_bindings: [
-                { qualification_id: 1, craft_ids: [31] },
-                { qualification_id: 19, craft_ids: [] },
+                { qualification_id: 1, user_name: '王师傅', craft_ids: [31] },
+                { qualification_id: 19, user_name: '赵师傅', craft_ids: [] },
                 { qualification_id: 46, craft_ids: [32] },
             ],
         };
@@ -493,8 +494,8 @@ describe('工程主数据', () => {
         await find(() => details.querySelectorAll('fieldset').length === 3, 'craft binding fieldsets');
         const fieldsets = [...details.querySelectorAll('fieldset')];
         expect(fieldsets.map((node) => node.querySelector('legend').textContent)).toEqual([
-            '操作员工种 · 授权记录 #1',
-            '操作员工种 · 授权记录 #19',
+            '操作员工种 · 王师傅 · 授权记录 #1',
+            '操作员工种 · 赵师傅 · 授权记录 #19',
             '操作员工种 · 授权记录 #46',
         ]);
         await check(fieldsets[1], '管路装配');
@@ -617,6 +618,64 @@ describe('工程主数据', () => {
         expect(drawer.textContent).toContain('WH-DEL · 旧料仓（已删除）');
         await submit(drawer, { code: 'L1', name: '重命名产线' });
         expect(patches).toEqual([{ code: 'L1', name: '重命名产线', description: '' }]);
+    });
+
+    it('删除工位仅在生产管理确认后发起请求，能力字典可按中文状态检索', async () => {
+        const remove = vi.fn(() => ({ deleted: true }));
+        await mount(LinesWorkstationsPage, {
+            'GET /lines': [{ ...line1, workstations: [{ id: 9, code: 'WS-09', name: '试压工位', is_active: true }] }],
+            'DELETE /workstations/9': remove,
+            'GET /capabilities': [{ ...assembly, scope: 'system' }, { ...packing, is_active: false }],
+        }, ['tab:production']);
+        await click('删除工位');
+        expect(remove).not.toHaveBeenCalled();
+        const modal = await dialog('删除工位');
+        expect(modal.textContent).toContain('WS-09');
+        await act(async () => textButton('删除', modal).click());
+        expect(remove).toHaveBeenCalledOnce();
+        const search = await bySelector('input[aria-label="搜索工位能力字典"]');
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, '系统预置');
+            search.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        const rows = container.querySelector('table[aria-label="工位能力字典"] tbody');
+        expect(rows.textContent).toContain(assembly.name);
+        expect(rows.textContent).not.toContain(packing.name);
+    });
+
+    it('复用已有产品时无需名称和单位，关闭重开向导后恢复默认值', async () => {
+        await mount(ProductsPage, {
+            'GET /route-blueprints': [{ id: 'cdu_125_full', name: '项目蓝图', step_count: 18 }],
+        });
+        await click('新产品一键向导');
+        const modal = await dialog('新产品一键向导');
+        await find(() => modal.querySelector('option[value="cdu_125_full"]'), '工艺蓝图');
+        await select(modal, '初始工艺蓝图', 'cdu_125_full');
+        await act(async () => modal.querySelector('input[type="checkbox"]').click());
+        expect(modal.querySelector('[name="name"]')).toBeNull();
+        expect(modal.querySelector('[name="unit_of_measure"]')).toBeNull();
+        await act(async () => textButton('取消', modal).click());
+        await click('新产品一键向导');
+        const fresh = await dialog('新产品一键向导');
+        expect(fresh.querySelector('[name="blueprint"]').value).toBe('');
+        expect(fresh.querySelector('input[type="checkbox"]').checked).toBe(false);
+        expect(fresh.querySelector('[name="name"]').required).toBe(true);
+    });
+
+    it('只有产品工程权限时，填已有编码可建版本，避免请求未授权的目录或打开路线编辑器', async () => {
+        const quickStart = vi.fn(() => ({ product: { id: 7, code: 'EXISTING' }, revision: { revision_code: 'B' }, route_revision_id: 42 }));
+        const router = await mount(ProductsPage, { 'POST /products/quick-start': quickStart }, ['tab:product_engineering']);
+        await click('新产品一键向导');
+        const modal = await dialog('新产品一键向导');
+        await act(async () => modal.querySelector('input[type="checkbox"]').click());
+        expect(modal.querySelector('[name="blueprint"]')).toBeNull();
+        await submit(modal, { code: 'EXISTING', revision_code: 'B' });
+        expect(JSON.parse(quickStart.mock.calls[0][0].body)).toEqual({
+            code: 'EXISTING', revision_code: 'B', reuse_existing_product: true,
+        });
+        expect(container.textContent).toContain('已创建 EXISTING · B 和工艺路线草稿');
+        expect(router.state.location.pathname).toBe('/mes/engineering/master');
+        expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/api/mes/v1/me', base + '/products/quick-start']);
     });
 
     it('creates a product, template, revision and blueprint route through quick-start and navigates to route designer', async () => {

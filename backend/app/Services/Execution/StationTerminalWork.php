@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionDefectCode;
 use App\Models\ProcessTemplatePhoto;
@@ -546,11 +547,9 @@ class StationTerminalWork
             $job['substitute_approvals'] = $this->substituteApprovals($unit, $card, $target);
         } elseif ($job['mine']) {
             $record = $this->sequence->record($card, $target);
-            $feeders = array_values(array_filter(
-                $target['traveler']['stock_feeders'] ?? [],
-                fn ($feeder) => count($record['stock_feeders'][$feeder['key']] ?? []) < (int) $feeder['quantity']
-            ));
-            if ($feeders !== []) {
+            // PreassemblyInventory::bind verifies a complete set, including retained pieces.
+            $feeders = $target['traveler']['stock_feeders'] ?? [];
+            if (collect($feeders)->contains(fn ($feeder) => count($record['stock_feeders'][$feeder['key']] ?? []) < (int) $feeder['quantity'])) {
                 $job['next'] = ['kind' => 'stock_feeders', 'name' => '扫描预装件', 'feeders' => $feeders];
             }
         }
@@ -583,14 +582,20 @@ class StationTerminalWork
 
                 return $this->job($unit->workOrder, $step, $unit, $card) + [
                     'mode' => 'inspection_hold', 'hold_id' => $hold->id,
-                    'next' => ['kind' => 'inspection_hold', 'name' => 'Process inspection hold'],
+                    'next' => ['kind' => 'inspection_hold', 'name' => '过程检验冻结'],
                     'presented' => $this->presented($station, $card, $step, $actor, $session, $state),
-                    'inspection' => $this->inspection->getSheetState($card, $number, $cycle),
+                    'inspection' => $this->inspectionState($unit, $card, $number, $cycle),
                 ];
             }
         }
 
         return null;
+    }
+
+    private function inspectionState(SerialUnit $unit, object $card, int $step, int $cycle): array
+    {
+        return OrderTravelerController::presentSheetState($unit, $this->inspection->getSheetState($card, $step, $cycle),
+            terminal: true, includeRecorders: true);
     }
 
     private function packStationMatches(object $card, array $pack, int $stationId): bool
@@ -684,7 +689,7 @@ class StationTerminalWork
         $job['presented'] = $job['mine'] || $this->presented($station, $card, $step, $actor, $session, $state);
         $job['inputs'] = $state ? json_decode($state->inputs ?? '{}', true, 512, JSON_THROW_ON_ERROR) : [];
         if (ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []) {
-            $job['inspection'] = $this->inspection->getSheetState($card, $step['number'], $job['cycle']);
+            $job['inspection'] = $this->inspectionState($unit, $card, $step['number'], $job['cycle']);
         }
 
         if (! $job['active']) {
@@ -805,8 +810,9 @@ class StationTerminalWork
             && ($action = $this->materialAction($materials, allowShortage: ! ($step['traveler']['pack_to_stock'] ?? false)))) {
             return $action;
         }
-        if (($rows === [] || ($row['kind'] ?? null) === 'material_bind') && ($feeders = array_values(array_filter(
-            $step['traveler']['stock_feeders'] ?? [], fn ($item) => ! isset($record['stock_feeders'][$item['key']]))))) {
+        $feeders = $step['traveler']['stock_feeders'] ?? [];
+        if (($rows === [] || ($row['kind'] ?? null) === 'material_bind')
+            && collect($feeders)->contains(fn ($item) => count($record['stock_feeders'][$item['key']] ?? []) < (int) $item['quantity'])) {
             return ['kind' => 'stock_feeders', 'name' => '扫描预装件', 'feeders' => $feeders];
         }
         if ($step['test'] && ($rows === [] || ($row['kind'] ?? null) === 'device_test') && ! TestReportService::requirementsMet($card, $step)) {

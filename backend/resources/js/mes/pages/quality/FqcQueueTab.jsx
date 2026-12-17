@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
@@ -28,12 +28,24 @@ const badPartStatuses = {
     reinstalled: '已复装', closed: '已关闭', cancelled: '已取消',
 };
 
-export default function FqcQueueTab({ onChange = () => {} }) {
+const dispositions = { scrapped: '报废', returned_to_supplier: '退回供应商', reinspected_ok: '复检合格回库' };
+
+export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
+    const canViewOrders = can('view work orders');
+    const [term, setTerm] = useState('');
+    const [search, setSearch] = useState('');
     const [selected, setSelected] = useState(null);
     const [page, setPage] = useState(1);
     const [revision, setRevision] = useState(0);
     const [receipt, setReceipt] = useState(null);
-    const queue = useQualityQuery(`${QUALITY_API}/fqc-queue?page=${page}&per_page=12`, revision);
+    useEffect(() => {
+        if (term.trim() === search) return;
+        const timer = setTimeout(() => { setSearch(term.trim()); setPage(1); }, 300);
+        return () => clearTimeout(timer);
+    }, [term, search]);
+    const params = new URLSearchParams({ page, per_page: 12 });
+    if (search) params.set('q', search);
+    const queue = useQualityQuery(`${QUALITY_API}/fqc-queue?${params}`, revision);
     const rows = (queue.data ?? []).filter((row) => !queue.loading || row.unit_id !== receipt?.unitId);
 
     function record(result) {
@@ -45,7 +57,7 @@ export default function FqcQueueTab({ onChange = () => {} }) {
         onChange();
     }
 
-    const packingPath = receipt?.orderId
+    const packingPath = canViewOrders && receipt?.orderId
         ? `/orders/${receipt.orderId}?${new URLSearchParams({
             ...(receipt.unitId != null ? { unit_id: String(receipt.unitId) } : {}),
             tab: 'packing',
@@ -72,13 +84,14 @@ export default function FqcQueueTab({ onChange = () => {} }) {
                                 前往流转卡「包装与入库」
                             </Link>
                         )}
-                        <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
+                        {can('execution.ship') && <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
                             前往发运管理
-                        </Link>
+                        </Link>}
                     </div>
                 </div>
             </Card>}
             <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
+                <Input type="search" label="搜索成品 SN / PSN / 工单号" maxLength={120} value={term} onChange={(event) => setTerm(event.target.value)} />
                 {queue.loading && <p role="status">正在读取待放行整机…</p>}
                 {queue.error && <InlineAlert tone="danger">{qualityError(queue.error)}</InlineAlert>}
                 {!queue.loading && !queue.error && !rows.length && <EmptyState title="暂无待放行整机" />}
@@ -86,34 +99,38 @@ export default function FqcQueueTab({ onChange = () => {} }) {
                     <div className="mes-table__scroll">
                         <table aria-label="待 FQC 放行">
                             <thead><tr>{['工单', '成品 SN', '产品 / 版本', '已通过工序', '操作'].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
-                            <tbody>{rows.map((row) => <QueueRow key={row.card_id} row={row} onSelect={setSelected} />)}</tbody>
+                            <tbody>{rows.map((row) => <QueueRow key={row.card_id} row={row} canViewOrders={canViewOrders} onSelect={setSelected} />)}</tbody>
                         </table>
                     </div>
                 </div>}
                 <QualityPager meta={queue.meta} onPage={setPage} />
             </Card>
             <AnimatedDrawer open={Boolean(selected)} title="FQC 放行检查" size="xl" onClose={() => setSelected(null)}>
-                {selected && <FqcChecklist key={selected.unit_id} row={selected} onVerified={record} />}
+                {selected && <FqcEvidence key={selected.unit_id} row={selected} canViewOrders={canViewOrders} onVerified={record} />}
             </AnimatedDrawer>
         </div>
     );
 }
 
-function QueueRow({ row, onSelect }) {
-    const traveler = useQualityQuery(`${MES_API}/orders/${row.work_order_id}/traveler?unit_id=${row.unit_id}`);
-    const detail = traveler.data;
-    const product = detail?.order?.productType ?? detail?.order?.product_type;
-    const steps = detail?.steps ?? [];
+function FqcEvidence({ row, canViewOrders, onVerified }) {
+    // Older queue responses omit summaries. Only users with work-order access can use that read path.
+    const path = canViewOrders && row.order_no === undefined
+        ? `${MES_API}/orders/${row.work_order_id}/traveler?unit_id=${row.unit_id}`
+        : `${QUALITY_API}/fqc-queue?unit_id=${row.unit_id}`;
+    const focus = useQualityQuery(path);
+    if (focus.error) return <InlineAlert tone="danger">{qualityError(focus.error)}</InlineAlert>;
+    if (!focus.data) return <p role="status">正在读取终检证据…</p>;
+    return <FqcChecklist row={{ ...row, detail: focus.data }} canViewOrders={canViewOrders} onVerified={onVerified} />;
+}
+
+function QueueRow({ row, onSelect, canViewOrders }) {
     return (
         <tr className="mes-numeric">
-            <td><Link className="underline text-mes-teal-hover" to={travelerPath(row)}>{detail?.order?.order_no ?? `#${row.work_order_id}`}</Link></td>
+            <td>{canViewOrders ? <Link className="underline text-mes-teal-hover" to={travelerPath(row)}>{row.order_no ?? '查看工单'}</Link> : row.order_no}</td>
             <td>{row.sn}</td>
-            <td>{detail ? `${product?.name ?? product?.code ?? '—'} / ${detail.route?.revision ?? '—'}` : '—'}</td>
-            <td>{detail ? `${steps.filter((step) => step.state === 'completed').length} / ${steps.length}` : '—'}</td>
-            <td>
-                <Button variant="secondary" disabled={!detail} onClick={() => onSelect({ ...row, detail })}>签署 FQC 放行</Button>
-                {traveler.error && <p className="mes-muted text-sm">无法读取该台的检验要求</p>}
-            </td>
+            <td>{row.product_name ?? row.product_code ?? '—'} / {row.revision ?? '—'}</td>
+            <td>{row.completed_steps ?? '—'} / {row.total_steps ?? '—'}</td>
+            <td><Button variant="secondary" onClick={() => onSelect(row)}>签署 FQC 放行</Button></td>
         </tr>
     );
 }
@@ -274,7 +291,7 @@ function QualityOverview({ detail, routeSteps, workSteps }) {
                 {' '}{row.reason} {row.repair_notes}
             </p>)}
             {cases.map((row) => <p key={row.id}>
-                <strong>{row.case_no}</strong> <Badge>{badPartStatuses[row.status] ?? '状态未知'}</Badge> {row.defect_reason} {row.disposition}
+                <strong>{row.case_no}</strong> <Badge>{badPartStatuses[row.status] ?? '状态未知'}</Badge> {row.defect_reason} {dispositions[row.quarantine_disposition] ?? row.disposition}
             </p>)}
         </OverviewPanel> : <div><Badge tone="ok">无异常、返工或坏件记录</Badge></div>}
         {lightbox && <div className="ipqc">
@@ -284,7 +301,7 @@ function QualityOverview({ detail, routeSteps, workSteps }) {
     </section>;
 }
 
-function FqcChecklist({ row, onVerified }) {
+function FqcChecklist({ row, onVerified, canViewOrders }) {
     const [checked, setChecked] = useState([]);
     const [signing, setSigning] = useState(null);
     const selectId = useId();
@@ -309,7 +326,7 @@ function FqcChecklist({ row, onVerified }) {
         if (rejecting || signing) return;
         const form = new FormData(event.currentTarget);
         const override = form.get('max_rework_override_reason')?.trim();
-        if (limitWarning && !override) return;
+        if (!form.get('target_step') || (limitWarning && !override)) return;
         setRejecting(true);
         setError('');
         try {
@@ -338,7 +355,7 @@ function FqcChecklist({ row, onVerified }) {
     return (
         <div className="grid gap-4">
             <p className="mes-numeric">工单 {row.detail.order?.order_no ?? row.work_order_id} · SN {row.sn}</p>
-            <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>查看整机流转卡</Link>
+            {canViewOrders && <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>查看整机流转卡</Link>}
             <QualityOverview detail={row.detail} routeSteps={routeSteps} workSteps={workSteps} />
             <fieldset className="grid gap-2">
                 <legend className="mb-2 font-semibold">逐项确认成品检验要求</legend>
@@ -361,7 +378,7 @@ function FqcChecklist({ row, onVerified }) {
             <details className="rounded-lg border border-mes-border p-3">
                 <summary className="cursor-pointer font-semibold">FQC 不合格 / 打回返工</summary>
                 {targets.length ? <form className="mt-3 grid gap-3" onSubmit={reject}>
-                    <Select name="target_step" label="返工工序" options={targets} required />
+                    <Select name="target_step" label="返工工序" options={[{ value: '', label: '请选择返工工序' }, ...targets]} required />
                     <Input name="reason" label="打回原因" required pattern=".*\S.*" maxLength={1500} />
                     {limitWarning && <>
                         <InlineAlert tone="warning" title="已达到返工次数上限">{limitWarning}</InlineAlert>

@@ -13,6 +13,7 @@ use App\Models\Shipment;
 use App\Models\ShipmentItem;
 use App\Models\StockDocument;
 use App\Models\Tenant;
+use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -23,6 +24,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
 class MesExecutionBffShippingTest extends TestCase
@@ -109,7 +111,7 @@ class MesExecutionBffShippingTest extends TestCase
         $this->seed(RolesAndPermissionsSeeder::class);
         [$url, $payload] = $this->shipmentCommand('scan', null);
         $ungranted = User::factory()->create()->assignRole('Operator');
-        $denied = User::factory()->create()->givePermissionTo(Execution::SHIP);
+        $denied = User::factory()->create(['account_type' => 'workstation'])->givePermissionTo(Execution::SHIP);
         $allowed = User::factory()->create()->assignRole('Operator')->givePermissionTo(Execution::SHIP);
         $malformed = ['Idempotency-Key' => 'invalid-uuid'];
         $key = ['Idempotency-Key' => (string) Str::uuid()];
@@ -129,7 +131,7 @@ class MesExecutionBffShippingTest extends TestCase
         $this->assertDatabaseCount('shipment_scans', 1);
     }
 
-    public function test_shipping_operator_can_create_a_dispatch_but_cannot_confirm_short_or_cancel(): void
+    public function test_shipping_operator_can_create_a_dispatch_but_cannot_confirm_short_or_cancel_without_a_grant(): void
     {
         $this->seed(RolesAndPermissionsSeeder::class);
         $operator = User::factory()->create(['username' => 'cdu-shipping'])->assignRole('Operator');
@@ -144,13 +146,13 @@ class MesExecutionBffShippingTest extends TestCase
         $this->actingAs($operator);
         $this->postJson($create, [], $invalidKey)->assertForbidden();
         $this->postJson($create, [], $key)->assertForbidden();
+        $this->postJson($cancel, [], $invalidKey)->assertForbidden();
+        $this->postJson($cancel, [], $key)->assertForbidden();
         $operator->givePermissionTo(Execution::SHIP);
         $this->postJson($create, [], $invalidKey)->assertUnprocessable()->assertJsonValidationErrors('operation');
         $this->postJson($create, [], $key)->assertUnprocessable()->assertJsonValidationErrors(['sales_order', 'rows']);
         $this->postJson($confirm, ['short_reason' => []], $invalidKey)->assertForbidden();
         $this->postJson($confirm, ['short_reason' => []], $key)->assertForbidden();
-        $this->postJson($cancel, [], $invalidKey)->assertForbidden();
-        $this->postJson($cancel, [], $key)->assertForbidden();
         $this->assertDatabaseCount('station_operations', 0);
 
         $order = WorkOrder::factory()->inProgress()->create();
@@ -175,7 +177,7 @@ class MesExecutionBffShippingTest extends TestCase
             'revision' => $revision->revision_code, 'quantity' => 1, 'active' => true, 'snapshot_at' => now(),
         ]);
         $body = ['shipment_no' => 'DISPATCH-SHIPPING', 'sales_order' => 'SO-SHIPPING', 'rows' => [['line' => '10', 'serial' => $unit->serial_no]]];
-        $nonDock = User::factory()->create()->givePermissionTo(Execution::SHIP);
+        $nonDock = User::factory()->create();
         $nonDock->lines()->attach($order->line_id);
         $this->actingAs($nonDock)->postJson($create, $body, $key)->assertForbidden();
         $this->postJson($create, $body, $key)->assertForbidden();
@@ -183,10 +185,22 @@ class MesExecutionBffShippingTest extends TestCase
         $this->assertDatabaseCount('station_operations', 0);
 
         $this->actingAs($operator);
+        $order->forceFill(['execution_release_id' => $release])->saveQuietly();
+        $scan = '/api/mes/v1/shipping/dispatch-scan?barcode='.strtolower($pallet->pallet_no);
+        $pallet->update(['quality_status' => Pallet::QUALITY_FAIL]);
+        $this->getJson($scan)->assertUnprocessable();
+        $this->postJson($create, $body, $key)->assertUnprocessable();
+        $pallet->update(['quality_status' => Pallet::QUALITY_PASS]);
+        $this->getJson($scan)->assertOk()->assertJsonPath('data.rows.0.serial', $unit->serial_no);
         $dispatch = $this->postJson($create, $body, $key)->assertCreated()->assertJsonPath('data.totals.expected', 1)->json();
         $this->postJson($create, $body, $key)->assertCreated()->assertExactJson($dispatch);
         $this->assertDatabaseHas('shipments', ['id' => $dispatch['data']['id'], 'created_by_id' => $operator->id]);
         $this->assertDatabaseHas('execution_dispatch_units', ['sales_line_id' => $salesLine, 'card_id' => $card, 'shipment_id' => $dispatch['data']['id']]);
+
+        $offList = Pallet::factory()->closed()->for($order)->create(['quality_status' => Pallet::QUALITY_PASS]);
+        SerialUnit::factory()->for($order)->for($batch)->for($offList)->create(['packed_at' => now()]);
+        $this->postJson($create.'/'.$dispatch['data']['id'].'/scan', ['code' => $offList->pallet_no], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertOk()->assertJsonPath('data.scan.result', 'unexpected')->assertJsonPath('data.status', 'planned');
 
         $legacy = $this->recordLegacyReceipt($create, $body, $nonDock, $dispatch['data']);
         $this->actingAs($nonDock)->postJson($create, $body, $legacy)->assertForbidden();
@@ -228,6 +242,72 @@ class MesExecutionBffShippingTest extends TestCase
         $key = ['Idempotency-Key' => (string) Str::uuid()];
         $result = $this->postJson($url, $payload, $key)->assertOk()->json();
         $this->postJson($url, $payload, $key)->assertOk()->assertExactJson($result);
+    }
+
+    public function test_warehouse_and_personal_grants_allow_complete_loads_and_cancel_without_stale_scans(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->withSession(['locale' => 'zh-CN']);
+        [$url, $payload, $shipment, $item] = $this->shipmentCommand('scan', null);
+        $warehouse = User::factory()->create()->assignRole(Role::findOrCreate('Warehouse Manager', 'web'));
+        $personal = User::factory()->create()->givePermissionTo(Execution::SHIP);
+        foreach ([$warehouse, $personal] as $actor) {
+            $this->assertTrue($actor->can('viewAny', Shipment::class));
+            foreach (['view', 'load', 'confirm', 'cancel'] as $ability) {
+                $this->assertTrue($actor->can($ability, $shipment));
+            }
+            $this->assertFalse($actor->can('confirmShort', $shipment));
+        }
+        $warehouse->givePermissionTo(Execution::SHIP);
+        $this->actingAs($warehouse);
+        $other = Pallet::factory()->closed()->create(['pallet_no' => 'PL-OFF', 'quality_status' => Pallet::QUALITY_PASS]);
+        $item->pallet->update(['quality_status' => Pallet::QUALITY_FAIL]);
+        $key = fn () => ['Idempotency-Key' => (string) Str::uuid()];
+        foreach ([
+            ['no-such-box', 'unknown', '未识别到托盘或箱 NO-SUCH-BOX。'],
+            [strtolower($other->pallet_no), 'unexpected', 'PL-OFF 不在本发运单上。'],
+            [$payload['code'], 'blocked', '托盘 '.$payload['code'].' 质检不合格。'],
+        ] as [$code, $verdict, $message]) {
+            $this->postJson($url, ['code' => $code], $key())->assertOk()
+                ->assertJsonPath('data.scan.result', $verdict)->assertJsonPath('data.scan.message', $message)
+                ->assertJsonPath('data.status', 'planned')->assertJsonPath('data.totals.loaded', 0);
+            $this->assertNull($shipment->refresh()->started_at);
+        }
+        $item->pallet->update(['quality_status' => Pallet::QUALITY_PASS]);
+        $this->postJson($url, ['code' => strtolower($payload['code'])], $key())->assertOk()
+            ->assertJsonPath('data.status', 'loading')->assertJsonPath('data.scan.message', $payload['code'].' 已装车。');
+        $this->postJson($url, $payload, $key())->assertOk()->assertJsonPath('data.scan.result', 'duplicate');
+        $this->assertSame($warehouse->id, $item->refresh()->loaded_by_id);
+        $cancel = dirname($url).'/cancel';
+        $operation = $key();
+        $result = $this->actingAs($personal)->postJson($cancel, [], $operation)->assertOk()
+            ->assertJsonPath('data.totals.loaded', 0)->assertJsonPath('data.can_cancel', false)->json();
+        $this->postJson($cancel, [], $operation)->assertOk()->assertExactJson($result);
+        $this->assertDatabaseHas('shipment_items', ['id' => $item->id, 'loaded_at' => null, 'loaded_by_id' => null]);
+        $this->assertDatabaseCount('shipment_scans', 5);
+        $this->assertFalse($personal->can('cancel', Shipment::factory()->confirmed()->create()));
+    }
+
+    public function test_units_linked_only_by_carton_are_counted_once_and_scrap_blocks_both_scans_and_confirmation(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->actingAs(User::factory()->create()->givePermissionTo(Execution::SHIP));
+        [$url, $payload, $shipment, $item] = $this->shipmentCommand('scan', null);
+        $carton = UnitCarton::factory()->closed()->create(['pallet_id' => $item->pallet_id, 'carton_no' => 'BOX-MIXED']);
+        $unit = SerialUnit::factory()->create(['carton_id' => $carton->id, 'pallet_id' => null]);
+        SerialUnit::factory()->create(['carton_id' => $carton->id, 'pallet_id' => $item->pallet_id]);
+        $this->getJson(dirname($url))->assertOk()->assertJsonPath('data.items.0.unit_count', 2);
+        $key = fn () => ['Idempotency-Key' => (string) Str::uuid()];
+        $unit->update(['status' => SerialUnit::STATUS_SCRAPPED]);
+        foreach ([$payload['code'], 'box-mixed'] as $code) {
+            $this->postJson($url, ['code' => $code], $key())->assertOk()
+                ->assertJsonPath('data.scan.result', 'blocked')->assertJsonPath('data.status', 'planned');
+        }
+        $unit->update(['status' => SerialUnit::STATUS_COMPLETED]);
+        $this->postJson($url, $payload, $key())->assertOk()->assertJsonPath('data.scan.result', 'loaded');
+        $unit->update(['status' => SerialUnit::STATUS_SCRAPPED]);
+        $this->postJson(dirname($url).'/confirm', [], $key())->assertUnprocessable()->assertJsonValidationErrors('shipment');
+        $this->assertNull($shipment->refresh()->confirmed_at);
     }
 
     private function shipmentCommand(string $command, ?int $tenantId): array

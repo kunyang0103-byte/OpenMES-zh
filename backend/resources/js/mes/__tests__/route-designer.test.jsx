@@ -7,8 +7,9 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ExcelImportModal from '../pages/engineering/ExcelImportModal.jsx';
 import InspectionSheetBuilder from '../pages/engineering/InspectionSheetBuilder.jsx';
+import RouteSopMediaSection from '../pages/engineering/RouteSopMediaSection.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
-import { connectionProblem, normalizeDesign } from '../pages/engineering/routeGraphHelper.js';
+import { connectionProblem, normalizeDesign, renameStepReferences } from '../pages/engineering/routeGraphHelper.js';
 import { AuthProvider } from '../lib/auth.jsx';
 
 const url = '/api/mes/v1/engineering/routes/34';
@@ -57,13 +58,13 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
-async function mountEditor(fetchDraft, readDraft = () => draftView, readPreset, mutate, permissions = session.permissions) {
+async function mountEditor(fetchDraft, readDraft = () => draftView, mutate, permissions = session.permissions) {
     const fetcher = vi.fn(async (path, options) => {
         if (path === '/api/mes/v1/me') return ok({ ...session, permissions });
         if (path === url && !options.method) return ok(await readDraft());
-        if (path === '/api/mes/v1/engineering/inspection-presets') return ok(await readPreset());
+        if (path === '/api/mes/v1/engineering/route-blueprints') return ok([{ id: 'cdu_125_full', name: '整机蓝图', step_count: 3 }]);
         if (path === url + '/draft' && options.method === 'PUT') return fetchDraft(JSON.parse(options.body));
-        if ([url + '/publish', url + '/approve'].includes(path) && options.method === 'POST') return mutate(path);
+        if ([url + '/publish', url + '/approve', url + '/apply-blueprint'].includes(path) && options.method === 'POST') return mutate(path);
         if (path.startsWith(operationTemplatesUrl + '/') && options.method === 'DELETE') return mutate(path);
         throw new Error('Unexpected request ' + path);
     });
@@ -154,7 +155,7 @@ it.each([
     ['publish', '发布新版本', '确认发布', 'SIGN_OFF_REQUIRED', 422, '此版本须由独立质量人员确认后，再由工艺人员发布。'],
     ['approve', '质量签核', '确认签核', 'INDEPENDENT_REVIEW_REQUIRED', 403, '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。'],
 ])('shows a Chinese error for the structured %s error code', async (command, action, confirm, code, status, message) => {
-    await mountEditor(undefined, () => ({ ...draftView, inspection: { valid: true, may_publish: true, may_approve: true } }), undefined,
+    await mountEditor(undefined, () => ({ ...draftView, inspection: { valid: true, may_publish: true, may_approve: true } }),
         (path) => {
             expect(path).toBe(url + '/' + command);
             return Response.json({ ok: false, code, message: 'A different server message.' }, { status });
@@ -220,9 +221,9 @@ it('keeps all four route configuration tabs usable below the operation templates
     expect(styleFor('.rd-fields').getPropertyValue('grid-template-columns')).toBe('minmax(0, 1fr)');
     expect(styleFor('.rd-panel-body').getPropertyValue('grid-auto-rows')).toBe('max-content');
     expect(styleFor('.rd-template-list').getPropertyValue('grid-auto-rows')).toBe('max-content');
-    expect(styleFor('.rd-palette .mes-tabs').getPropertyValue('flex-wrap')).toBe('wrap');
-    expect(styleFor('.rd-palette .mes-tabs').getPropertyValue('overflow')).toBe('visible');
-    expect(styleFor('.rd-palette .mes-tabs > button').getPropertyValue('white-space')).toBe('normal');
+    expect(styleFor('.rd-palette .mes-tabs').getPropertyValue('flex-wrap')).toBe('nowrap');
+    expect(styleFor('.rd-palette .mes-tabs').getPropertyValue('overflow-x')).toBe('auto');
+    expect(styleFor('.rd-palette .mes-tabs > button').getPropertyValue('white-space')).toBe('nowrap');
 
     const css = readFileSync(new NodeURL('../mes.css', import.meta.url), 'utf8');
     const sharedTabs = css.match(/^\s*\.mes-tabs\s*\{[^}]*\}/m)?.[0];
@@ -243,7 +244,7 @@ describe('operation template deletion', () => {
     const firstDelete = () => container.querySelector('.rd-template-list [aria-label="删除工序模板 作业前准备"]');
 
     it('cancels without deleting and preserves unsaved changes after confirming', async () => {
-        const fetcher = await mountEditor(undefined, readDraft, undefined, () => ok({ id: 101, deleted: true }));
+        const fetcher = await mountEditor(undefined, readDraft, () => ok({ id: 101, deleted: true }));
         const deleteRequests = () => fetcher.mock.calls.filter(([, options]) => options.method === 'DELETE');
 
         await act(async () => firstDelete().click());
@@ -269,7 +270,7 @@ describe('operation template deletion', () => {
         [403, 'FORBIDDEN', ['作业前准备', '作业前准备'], '您没有执行此工艺路线操作的权限。'],
         [404, 'NOT_FOUND', ['作业前准备'], '工序模板「作业前准备」不存在或已被删除。'],
     ])('updates the list and shows an alert after a %i response', async (status, code, remaining, message) => {
-        await mountEditor(undefined, readDraft, undefined, () => Response.json({ ok: false, code }, { status }));
+        await mountEditor(undefined, readDraft, () => Response.json({ ok: false, code }, { status }));
 
         await act(async () => firstDelete().click());
         await act(async () => button('删除模板').click());
@@ -309,18 +310,18 @@ describe('BOM 供料与绑定方式', () => {
         await mountBom([]);
         expect(container.textContent).not.toContain('按物料属性一键归类');
         await act(async () => button('添加试制物料').click());
-        expect(field('物料').textContent).toContain('PUMP · 循环泵（核心件·SN）');
+        expect(field('物料').textContent).toContain('PUMP · 循环泵（序列号 (SN)）');
         await select('物料', 12);
         expect(field('供料与绑定方式').value).toBe('factory_consumable');
-        expect(container.textContent).toContain('一般件 · 批次');
+        expect(container.textContent).toContain('批次追溯');
         await select('物料', 14);
         expect(field('供料与绑定方式').value).toBe('factory_consumable');
         await select('物料', 11);
         expect(field('供料与绑定方式').value).toBe('factory_bind');
-        expect(container.querySelector('.rd-palette .mes-badge--teal').textContent).toBe('核心件 · SN');
+        expect(container.querySelector('.rd-palette .mes-badge--teal').textContent).toBe('序列号 (SN)');
         await select('物料', 13);
         expect(field('供料与绑定方式').value).toBe('factory_consumable');
-        expect(container.textContent).toContain('一般件 · 免追溯');
+        expect(container.textContent).toContain('无需追溯');
         await select('供料与绑定方式', 'supplier_provided');
         await enter(field('供应商随件用量'), '3.5');
         await select('物料', 11);
@@ -359,9 +360,9 @@ describe('BOM 供料与绑定方式', () => {
             { key: 'kit', id: 13, code: 'KIT', qty: 1 },
         ]);
         expect(container.textContent).toContain('PUMP · 循环泵 · 1');
-        expect(container.textContent).toContain('核心件 · SN');
-        expect(container.textContent).toContain('一般件 · 批次');
-        expect(container.textContent).toContain('一般件 · 免追溯');
+        expect(container.textContent).toContain('序列号 (SN)');
+        expect(container.textContent).toContain('批次追溯');
+        expect(container.textContent).toContain('无需追溯');
         expect(container.textContent).toContain('逐台绑码 0 项 · 仅发料免绑码 3 项 · 供应商随件 1 项');
         expect(container.textContent).not.toContain('该物料为一般件，如无需工位扫码绑码');
         expect(container.textContent).toContain('该物料为序列号核心件，当前未要求工位逐件绑 SN。');
@@ -400,10 +401,19 @@ describe('BOM 供料与绑定方式', () => {
         ]);
     });
 
-    it('切回 ERP 来源时写入所有显式预设，未指定预设的行仍按属性判断', async () => {
+    it('已有 ERP 快照时禁止切为试制', async () => {
         const save = await mountBom([], presetRows);
         await act(async () => button('基础信息').click());
+        expect(field('BOM 来源').querySelector('option[value="trial"]').disabled).toBe(true);
         await select('BOM 来源', 'trial');
+        expect(field('BOM 来源').value).toBe('erp');
+        expect(button('保存草稿').disabled).toBe(true);
+        expect(save).not.toHaveBeenCalled();
+    });
+
+    it('试制转入 ERP 时写入所有显式预设', async () => {
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => ({ ...draftView, erp_rows: presetRows }));
         await select('BOM 来源', 'erp');
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom).toEqual([
@@ -467,10 +477,11 @@ describe('BOM 供料与绑定方式', () => {
 
     it('领料清单导入按匹配物料归类，保留供应商随件和独立的工序辅料', async () => {
         const items = [
-            { material_code: 'pump', qty: 1 },
+            { material_code: 'pump', qty: 1, supplier_qty: 2 },
             { material_code: 'SEAL', qty: 2, supply_mode: 'factory_bind' },
             { material_code: 'TAPE', qty: 3 },
             { material_code: 'SEAL', qty: 0, supply_mode: 'supplier_provided', supplier_qty: 4 },
+            { material_name: '擦拭布', qty_note: '每次一块', supply_mode: 'factory_consumable' },
             { material_name: '擦拭布', qty_note: '按需', supply_mode: 'factory_consumable' },
         ].map((item) => ({ ...item, step_name: '安装' }));
         vi.stubGlobal('fetch', vi.fn(async () => ok({ sheets: [{ name: '领料单', item_count: items.length, items }] })));
@@ -484,16 +495,115 @@ describe('BOM 供料与绑定方式', () => {
         await act(async () => input.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
         await act(async () => button('应用到当前草稿').click());
         expect(applied.bom).toEqual([
-            { id: 11, qty: '1', step_id: 'step_a', supply_mode: 'factory_bind' },
-            { id: 12, qty: '2', step_id: 'step_a', supply_mode: 'factory_consumable' },
-            { id: 13, qty: '3', step_id: 'step_a', supply_mode: 'factory_consumable' },
+            { id: 11, qty: '1', supplier_qty: '2', step_id: 'step_a', supply_mode: 'factory_bind' },
             { id: 12, qty: '0', step_id: 'step_a', supply_mode: 'supplier_provided', supplier_qty: '4' },
+            { id: 13, qty: '3', step_id: 'step_a', supply_mode: 'factory_consumable' },
         ]);
         expect(applied.steps[0].consumables).toEqual([{ name: '擦拭布', qty_note: '按需' }]);
     });
 });
 
 describe('route graph', () => {
+    it('选配项和值重命名或删除时同步处理嵌套条件，保留无关规则与匹配方式', async () => {
+        const options = ['color', 'speed'].map((id) => ({
+            id, label: id, values: [{ id: 'yes', label: '有' }, { id: 'no', label: '无' }], selected: 'yes',
+        }));
+        const rules = [
+            { option: 'color', equals: 'yes', operator: 'neq' }, { option: 'color', equals: 'no', operator: 'eq' },
+            { option: 'speed', equals: 'yes', operator: 'eq' },
+        ];
+        const current = { ...design, steps: [...design.steps, { id: 'step_b', name: '试压', number: 2 }],
+            graph: { options, conditions: [
+                { step_id: 'step_a', match: 'any', rules }, { step_id: 'step_b', option: 'color', equals: 'yes' },
+            ] } };
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => ({ ...draftView, design: current }));
+        await act(async () => button('产品选配项').click());
+        for (const [label, value] of [['选配项代码', 'paint'], ['选配值代码', 'red']]) {
+            const input = field(label);
+            await enter(input, value);
+            await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+        }
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.graph.conditions).toEqual([
+            { step_id: 'step_a', match: 'any', rules: [
+                { option: 'paint', equals: 'red', operator: 'neq' }, { option: 'paint', equals: 'no', operator: 'eq' }, rules[2],
+            ] }, { step_id: 'step_b', option: 'paint', equals: 'red' },
+        ]);
+        await act(async () => button('删除选配值').click());
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[1][0].design.graph.conditions).toEqual([
+            { step_id: 'step_a', match: 'any', rules: [{ option: 'paint', equals: 'no', operator: 'eq' }, rules[2]] },
+        ]);
+        await act(async () => button('删除选配项').click());
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[2][0].design.graph.conditions).toEqual([{ step_id: 'step_a', match: 'any', rules: [rules[2]] }]);
+        await act(async () => button('删除选配项').click());
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[3][0].design.graph.conditions).toEqual([]);
+    });
+
+    it('可移除没有对应选配项的条件，删除工序需要确认', async () => {
+        const current = { ...design, graph: { conditions: [{ step_id: 'step_a', option: 'old', equals: 'yes' }] } };
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => ({ ...draftView, design: current }));
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        await act(async () => button('移除此条件').click());
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.graph.conditions).toEqual([]);
+        await act(async () => button('删除工序').click());
+        expect(container.querySelector('.rd-node')).toBeTruthy();
+        await act(async () => button('确认删除工序').click());
+        expect(container.querySelector('.rd-node')).toBeNull();
+    });
+
+    it('保留本工序重检，工序代码变更时同步清理返工与复测引用', () => {
+        const current = normalizeDesign({ steps: [{ id: 'fit' }, {
+            id: 'test', failure_routing: { mode: 'route_back', target_step_id: 'fit', cascade_recheck_step_ids: ['test', 'missing'] },
+            quality_disposition: { mode: 'rework_retest', target_step_id: 'fit' },
+        }] });
+        expect(current.steps[1].failure_routing.cascade_recheck_step_ids).toEqual(['test']);
+        const renamed = renameStepReferences(current, 'fit', 'install');
+        expect(renamed.steps[1].quality_disposition.target_step_id).toBe('install');
+        const after = normalizeDesign({ ...renamed, steps: renamed.steps.slice(1) });
+        expect(after.steps[0].quality_disposition).toEqual({ mode: 'rework_retest', target_step_id: null });
+        expect(after.steps[0].failure_routing.target_step_id).toBeNull();
+    });
+
+    it('只允许回退到前置工序，切换处置方式清除级联，报告份数可先清空再填', async () => {
+        const current = { ...design, steps: [
+            { id: 'fit', name: '装配', number: 1 },
+            { id: 'test', name: '试压', number: 2,
+                actions: [{ id: 'test_a', action_version_id: 4, test_report: { mode: 'manual', min_reports: 1 } }],
+                quality_disposition: { mode: 'rework_retest', target_step_id: null },
+                failure_routing: { mode: 'route_back', target_step_id: 'fit', cascade_recheck_step_ids: ['test'] } },
+            { id: 'pack', name: '打包', number: 3 },
+        ] };
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => ({ ...draftView, design: current, actions: [{ id: 4, kind: 'device_test' }] }));
+        await act(async () => container.querySelector('[aria-label="工序 试压"]').click());
+        expect([...field('回退目标工序').options].map((row) => row.value)).toEqual(['', 'fit']);
+        expect([...container.querySelectorAll('.rd-check')].find((label) => label.textContent.includes('2 · 试压')).control.checked).toBe(true);
+        await enter(field('最少报告份数'), '');
+        expect(field('最少报告份数').value).toBe('');
+        await enter(field('最少报告份数'), '3');
+        const rework = field('返工后复测的返工工序');
+        await act(async () => {
+            rework.value = 'fit';
+            rework.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        const routing = field('NG 触发后处置路由');
+        await act(async () => {
+            routing.value = 'direct_recheck';
+            routing.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await act(async () => button('保存草稿').click());
+        const saved = save.mock.calls[0][0].design.steps[1];
+        expect(saved.failure_routing).toEqual({ mode: 'direct_recheck' });
+        expect(saved.quality_disposition).toEqual({ mode: 'rework_retest', target_step_id: 'fit' });
+        expect(saved.actions[0].test_report.min_reports).toBe(3);
+    });
+
     it('normalizes legacy dependencies and array-shaped empty positions', () => {
         const steps = [{ id: 'a' }, { id: 'b' }, { id: 'c', depends_on: ['a', 'b'] }];
         const legacy = normalizeDesign({ source: 'erp', steps, graph: { positions: [] } });
@@ -520,6 +630,26 @@ describe('route graph', () => {
 });
 
 describe('inspection sheet builder', () => {
+    it('清空合格枚举项时同时取消勾选，精度输入允许清空后重填', async () => {
+        let result;
+        function Sheet() {
+            const [value, setValue] = useState({ items: [
+                { id: 'choice', label: '外观', type: 'enum', options: ['合格', '不合格'], ok_values: ['合格'] },
+                { id: 'reading', label: '尺寸', type: 'numeric', precision: 2 },
+            ] });
+            return <InspectionSheetBuilder value={value} onChange={(next) => { result = next; setValue(next); }} />;
+        }
+        await act(async () => root.render(<Sheet />));
+        await enter(field('选项 1'), '');
+        expect(field('判为合格').disabled).toBe(true);
+        expect(field('判为合格').checked).toBe(false);
+        expect(result.items[0].ok_values).toEqual([]);
+        await enter(field('小数位数'), '');
+        expect(field('小数位数').value).toBe('');
+        await enter(field('小数位数'), '0');
+        expect(result.items[1].precision).toBe(0);
+    });
+
     it('loads the 补水单元安装 preset and preserves decimal-string bounds when editing or reordering', async () => {
         const items = Array.from({ length: 4 }, (_, i) => ({
             id: 'screw_' + (i + 1), label: '螺丝 ' + (i + 1) + ' 扭矩', type: 'numeric',
@@ -531,11 +661,12 @@ describe('inspection sheet builder', () => {
         let updated;
         function Sheet() {
             const [value, setValue] = useState({});
-            return <InspectionSheetBuilder value={value} onChange={(next) => { updated = next; setValue(next); }} />;
+            return <InspectionSheetBuilder value={value} presets={[{ id: 'water_refill_unit', name: preset.title, parameters: preset }]}
+                onChange={(next) => { updated = next; setValue(next); }} />;
         }
         await act(async () => root.render(<Sheet />));
         await act(async () => button('载入「补水单元安装」样板').click());
-        expect(fetcher.mock.calls[0][0]).toBe('/api/mes/v1/engineering/inspection-presets');
+        expect(fetcher).not.toHaveBeenCalled();
         expect(field('检验表标题').value).toBe('补水单元安装');
         expect(field('下限').value).toBe('18.000000');
         expect(container.querySelector('[aria-label="工位预览"]').textContent).toContain('互检签名 · 质检员');
@@ -547,31 +678,87 @@ describe('inspection sheet builder', () => {
     });
 });
 
+describe('作业指导图片', () => {
+    it('取消关联后仍保留图片，重新关联并确认才删除文件', async () => {
+        const media = { id: 12, caption: '示意图', download_url: '/sop/12' };
+        const fetcher = vi.fn(async (_path, options) => ok(options.method === 'DELETE' ? { deleted: true } : [media]));
+        vi.stubGlobal('fetch', fetcher);
+        function Editor() {
+            const [ids, setIds] = useState([12]);
+            return <RouteSopMediaSection revisionId={34} stepId="renamed" selectedIds={ids} onChangeIds={setIds} />;
+        }
+        await act(async () => root.render(<Editor />));
+        const params = new URL(fetcher.mock.calls[0][0], location.origin).searchParams;
+        expect(params.get('step_id')).toBe('renamed');
+        expect(params.getAll('media_ids[]')).toEqual(['12']);
+        await act(async () => button('取消关联').click());
+        expect(container.querySelector('img').alt).toBe('示意图');
+        await act(async () => button('关联本工序').click());
+        await act(async () => button('删除文件').click());
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        await act(async () => button('确认删除文件').click());
+        expect(fetcher.mock.calls[1][1].method).toBe('DELETE');
+        expect(container.querySelector('img')).toBeNull();
+    });
+});
+
 describe('draft save governance', () => {
-    it.each(['preset-first', 'refresh-first'])('keeps a pending preset when %s starts the request', async (ordering) => {
+    it('展开校验提示并保留服务端中文错误，禁用工具栏操作均有原因', async () => {
+        await mountEditor(() => Response.json({ code: 'STATE_CONFLICT', message: '产品版本关联的工艺模板已变更，请刷新后重试。' }, { status: 409 }));
+        expect(container.querySelector('.rd-review').open).toBe(true);
+        expect([...container.querySelectorAll('.rd-governance button:disabled')].every((node) => node.title)).toBe(true);
+        await enter(field('路线名称'), '修改');
+        await act(async () => button('保存草稿').click());
+        expect(container.textContent).toContain('产品版本关联的工艺模板已变更，请刷新后重试。');
+    });
+
+    it.each([['draft', true, { is_active: true }], ['released', true, null], ['released', false, { is_active: true }]])(
+        '新建草稿校验版本、模板和产品状态 %s %s %s', async (lifecycle_status, is_active, template) => {
+            await mountEditor(undefined, () => ({ ...draftView, draft: null, design: null, template,
+                product: { ...draftView.product, is_active }, revision: { ...draftView.revision, lifecycle_status } }));
+            expect(button('新建草稿').disabled).toBe(true);
+            expect(button('新建草稿').title).toBeTruthy();
+        },
+    );
+
+    it('从路线读取巡检样板，覆盖前确认，刷新中的旧响应不会覆盖新编辑', async () => {
         const action = { id: 'water', action_version_id: 4 };
         const local = { ...design, steps: [{ ...design.steps[0], actions: [action] }] };
-        const view = { ...draftView, design: local, actions: [{ id: 4, kind: 'inspection_sheet', parameters: { title: '初始检验表' } }] };
+        const view = {
+            ...draftView, design: local, actions: [{ id: 4, kind: 'inspection_sheet', parameters: { title: '初始检验表' } }],
+            inspection_presets: [{ id: 'water_refill_unit', name: '补水单元安装', parameters: { title: '补水单元安装', items: [] } }],
+        };
         let refreshDone;
-        let presetDone;
         const refresh = new Promise((resolve) => { refreshDone = resolve; });
-        const preset = new Promise((resolve) => { presetDone = resolve; });
         let reads = 0;
-        await mountEditor(undefined, () => reads++ === 0 ? view : refresh, () => preset);
+        const fetcher = await mountEditor(undefined, () => reads++ === 0 ? view : refresh);
         await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
-        const startPreset = () => button('载入「补水单元安装」样板').click();
-        const startRefresh = () => window.dispatchEvent(new Event('focus'));
-        await act(async () => ordering === 'preset-first' ? startPreset() : startRefresh());
-        await act(async () => ordering === 'preset-first' ? startRefresh() : startPreset());
-        expect(reads).toBe(2);
-
-        const finishPreset = () => presetDone([{ id: 'water_refill_unit', parameters: { title: '补水单元安装', items: [] } }]);
-        const finishRefresh = () => refreshDone({ ...view, draft_token: newerToken, design: { ...local, title: '远端草稿' } });
-        await act(async () => ordering === 'preset-first' ? finishRefresh() : finishPreset());
-        await act(async () => ordering === 'preset-first' ? finishPreset() : finishRefresh());
+        await act(async () => window.dispatchEvent(new Event('focus')));
+        await act(async () => button('载入「补水单元安装」样板').click());
+        expect(field('检验表标题').value).toBe('初始检验表');
+        await act(async () => refreshDone({ ...view, draft_token: newerToken, design: { ...local, title: '远端草稿' } }));
+        await act(async () => button('确认覆盖').click());
+        expect(fetcher.mock.calls.some(([path]) => path.includes('inspection-presets'))).toBe(false);
         expect(field('检验表标题').value).toBe('补水单元安装');
         expect(field('路线名称').value).toBe(design.title);
         expect(container.textContent).toContain('未保存修改');
+    });
+
+    it('套用蓝图请求期间不允许关闭弹窗，过期草稿在弹窗内展示错误并停止重试', async () => {
+        let respond;
+        await mountEditor(undefined, undefined, () => new Promise((resolve) => { respond = resolve; }));
+        await act(async () => button('套用工艺蓝图').click());
+        const modal = container.querySelector('dialog[open]');
+        await act(async () => button('确认套用并重载草稿').click());
+        expect(modal.querySelector('button[aria-label="关闭"]').disabled).toBe(true);
+        await act(async () => modal.dispatchEvent(new Event('cancel', { bubbles: true, cancelable: true })));
+        expect(modal.open).toBe(true);
+        await act(async () => respond(Response.json({
+            code: 'STALE_DRAFT', message: '草稿已由其他工程师更新，请加载最新工艺。',
+        }, { status: 409 })));
+        expect(modal.textContent).toContain('草稿已由其他工程师更新，请加载最新工艺。');
+        expect(button('确认套用并重载草稿').disabled).toBe(true);
+        expect(modal.querySelector('button[aria-label="关闭"]').disabled).toBe(false);
     });
 
     it('preserves unsaved changes after a 409 STALE_DRAFT', async () => {
@@ -628,18 +815,16 @@ describe('draft save governance', () => {
         let uploadedMedia = [];
         let currentView = {
             ...draftView,
+            inspection_presets: [{ id: 'electrical_safety_cdu', name: '安规耐压与绝缘测试', parameters: {
+                title: '安规耐压与绝缘测试', sign_policy: 'both', supervisor_sign: true,
+                items: [{ id: 'insul', label: '绝缘电阻', type: 'numeric', min: '2.0', min_inclusive: false, precision: 2, unit: 'MΩ', required: true, ipqc_verify: true, photo_policy: 'none', sign_policy: 'none' }],
+            } }],
             actions: [{ id: 4, kind: 'inspection_sheet', name: '过程检验表', parameters: { title: '过程检验表', items: [] } }],
             materials: [{ id: 55, code: 'PUMP-01', name: '循环泵', revision: 'A' }],
         };
         const fetcher = vi.fn(async (path, options = {}) => {
             if (path === '/api/mes/v1/me') return ok(session);
             if ((path === url || path === url + '?version=0') && !options.method) return ok(currentView);
-            if (path === '/api/mes/v1/engineering/inspection-presets') {
-                return ok([{ id: 'electrical_safety_cdu', name: '安规耐压与绝缘测试', parameters: {
-                    title: '安规耐压与绝缘测试', sign_policy: 'both', supervisor_sign: true,
-                    items: [{ id: 'insul', label: '绝缘电阻', type: 'numeric', min: '2.0', min_inclusive: false, precision: 2, unit: 'MΩ', required: true, ipqc_verify: true, photo_policy: 'none', sign_policy: 'none' }],
-                } }]);
-            }
             if (path === url + '/sop-media' && !options.method) return ok(uploadedMedia);
             if (path === url + '/sop-media' && options.method === 'POST') {
                 const created = { id: 91, caption: '接线参考', filename: 'wire.png', url: '/api/mes/v1/engineering/routes/34/sop-media/91' };
@@ -677,11 +862,12 @@ describe('draft save governance', () => {
             presetSelect.dispatchEvent(new Event('change', { bubbles: true }));
         });
         await act(async () => button('应用样板').click());
+        await act(async () => button('确认覆盖').click());
         expect(container.textContent).toContain('安规耐压与绝缘测试');
         expect([...container.querySelectorAll('label')].find((el) => el.textContent.includes('需主管三级签认'))?.querySelector('input')?.checked).toBe(true);
 
         await act(async () => button('导入 Excel').click());
-        const importModal = container.querySelector('dialog[open]');
+        const importModal = [...container.querySelectorAll('dialog[open]')].find((dialog) => dialog.querySelector('input[type="file"]'));
         const fileInput = importModal.querySelector('input[type="file"]');
         Object.defineProperty(fileInput, 'files', { value: [new File(['xlsx'], 'inspect.xlsx')] });
         await act(async () => fileInput.dispatchEvent(new Event('change', { bubbles: true })));
@@ -694,6 +880,10 @@ describe('draft save governance', () => {
         await act(async () => button('套用工艺蓝图').click());
         const bpModal = [...container.querySelectorAll('dialog[open]')].at(-1);
         await act(async () => [...bpModal.querySelectorAll('button')].find((b) => b.textContent.includes('确认套用并重载草稿')).click());
+        expect(fetcher.mock.calls.some(([path]) => path === url + '/apply-blueprint')).toBe(false);
+        await act(async () => button('放弃并继续').click());
+        const request = fetcher.mock.calls.find(([path]) => path === url + '/apply-blueprint');
+        expect(JSON.parse(request[1].body)).toMatchObject({ edit_token: initialToken });
         expect(field('SOP 文件编号').value).toBe('SOP-CDU-STD');
         expect(container.textContent).toContain('≥2人协同');
     });

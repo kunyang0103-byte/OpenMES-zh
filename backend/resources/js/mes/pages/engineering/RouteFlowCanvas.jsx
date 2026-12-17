@@ -90,10 +90,14 @@ export default function RouteFlowCanvas({
     const [flowNodes, setFlowNodes, onNodesChange] = useNodesState(nodes);
     useEffect(() => {
         setFlowNodes((current) => {
-            const measured = new Map(current.map((node) => [node.id, node.measured]));
-            return nodes.map((node) => ({ ...node, measured: measured.get(node.id) }));
+            const previous = new Map(current.map((node) => [node.id, node]));
+            return nodes.map((node) => {
+                const prior = previous.get(node.id);
+                return { ...node, measured: prior?.measured,
+                    ...(prior?.dragging && !readOnly ? { dragging: true, position: prior.position } : {}) };
+            });
         });
-    }, [nodes, setFlowNodes]);
+    }, [nodes, setFlowNodes, readOnly]);
     const handleNodesChange = useCallback((changes) => {
         // Selection belongs to the designer. Only user changes from the canvas
         // should update it, since React Flow also observes changes to the nodes prop.
@@ -162,6 +166,10 @@ export default function RouteFlowCanvas({
         }}>
         <ReactFlow nodes={flowNodes} edges={edges} nodeTypes={nodeTypes} onInit={(instance) => { flow.current = instance; }}
             onNodesChange={handleNodesChange}
+            onNodeDragStop={(_event, node, dragged) => {
+                // React Flow v12 can omit position in its final position change.
+                if (!readOnly) onMove((dragged?.length ? dragged : [node]).map(({ id, position }) => [id, position]));
+            }}
             onNodeClick={(_event, node) => onSelect(node.id)}
             onPaneClick={() => onSelect(null)}
             onEdgeClick={(_event, edge) => {

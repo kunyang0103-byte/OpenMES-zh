@@ -12,6 +12,13 @@ class OperationRequest extends EngineeringRequest
         $this->merge(RouteDesignInput::operation($this->all(), $this->user()->tenant_id));
     }
 
+    public function attributes(): array
+    {
+        return [
+            'name' => '模板名称', 'step' => '工序',
+        ];
+    }
+
     public function rules(): array
     {
         return ['name' => 'required|string|max:120', 'step' => 'required|array'];

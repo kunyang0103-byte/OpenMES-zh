@@ -31,7 +31,7 @@ const bomItems = [
         supply_mode: null, effective_supply_mode: 'factory_consumable' },
 ];
 const design = { title: '装配路线', source: 'trial', steps: [{ id: 'build', name: '总装', number: 10 }], bom: [] };
-const rows = [{ ...material, qty: 2, step: 10 }];
+const rows = [{ ...material, qty: 2, supplier_qty: 11, step: 10 }];
 const snapshots = {
     trial_route_boms: [
         { source: 'trial', revision_id: 44, revision_code: 'C', version: 0, rows },
@@ -183,7 +183,10 @@ it('从快照卡片预选对应的草稿，批次物料按属性展示，覆盖�
     expect(snapshotsRead).not.toHaveBeenCalled();
     await click('ERP / 试制路线 BOM 快照');
     expect(snapshotsRead).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('table[aria-label="ERP BOM 快照"]').textContent).toContain('一般件 · 发料免绑码');
+    const erp = container.querySelector('table[aria-label="ERP BOM 快照"]');
+    expect(erp.textContent).toContain('一般件 · 发料免绑码');
+    expect(erp.textContent).toContain('供应商随件用量');
+    expect([...erp.querySelectorAll('td')].some((cell) => cell.textContent === '11')).toBe(true);
     const cards = [...container.querySelectorAll('button')].filter((entry) => entry.textContent === '同步到模板 BOM');
     expect(cards).toHaveLength(3);
     const draft = container.querySelector('table[aria-label="试制路线 BOM"]').closest('.mes-form');
@@ -290,13 +293,73 @@ it('升级失败保留原追溯方式，路由内可直接前往物料主数据'
     expect(container.querySelector('h1').textContent).toBe('物料目录');
 });
 
-async function applyPicking() {
+async function previewWorkbook() {
     const input = container.querySelector('input[type="file"]');
     Object.defineProperty(input, 'files', { value: [new File(['xlsx'], '领料.xlsx')] });
     await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
     await act(async () => { input.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+}
+
+async function applyPicking() {
+    await previewWorkbook();
     await click('应用到当前草稿');
 }
+
+it('已有 ERP BOM 时领料单不可切换到试制', async () => {
+    const onApply = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async () => ok(picking)));
+    await act(async () => root.render(<ExcelImportModal open design={{ ...design, source: 'erp' }} onApply={onApply}
+        data={{ materials: [material], erp_ref: 'ERP-1' }} />));
+    await click('领料清单 (.xlsx)');
+    await previewWorkbook();
+    expect(container.textContent).toContain('不能切换为试制 BOM');
+    expect(button('应用到当前草稿').disabled).toBe(true);
+    expect(onApply).not.toHaveBeenCalled();
+});
+
+it('工序辅料按编码去重，保留最后的说明并限制在 40 条及每个名称 120 字以内', async () => {
+    const onApply = vi.fn();
+    const current = { ...design, steps: [{ ...design.steps[0], consumables: [
+        { code: 'WIPES', name: '擦拭纸' }, { code: 'wipes', name: '无尘纸' },
+    ] }] };
+    const items = ['wipes', 'WIPES', ...Array.from({ length: 40 }, (_, i) => 'cons_' + i)]
+        .map((code, i) => ({ material_code: code, material_name: '布'.repeat(121), step_name: '总装',
+            supply_mode: 'factory_consumable', qty_note: '序号' + i }));
+    vi.stubGlobal('fetch', vi.fn(async () => ok({ sheets: [{ name: '组装', items }] })));
+    await act(async () => root.render(<ExcelImportModal open design={current} onApply={onApply} data={{}} />));
+    await click('领料清单 (.xlsx)');
+    await applyPicking();
+    const list = onApply.mock.calls[0][0](current).steps[0].consumables;
+    expect(list).toHaveLength(40);
+    expect(list[0]).toEqual({ name: '布'.repeat(120), code: 'WIPES', qty_note: '序号1' });
+    expect(container.textContent).toContain('未匹配 1 项，写入辅料清单 40 项');
+});
+
+it('定岗导入跳过空岗位、合并证书，提交更新前正确显示匹配数', async () => {
+    const onApply = vi.fn();
+    const current = { ...design, steps: [{ ...design.steps[0], required_certifications: ['焊工证'], safety_notes: '佩戴护具' }] };
+    const posts = [{ post_name: ' ', min_operators: 9 },
+        { post_name: '总装', min_operators: 2, required_certifications: ['焊工证', '电工证'], safety_notes: '检查工具' }];
+    vi.stubGlobal('fetch', vi.fn(async () => ok({ sheets: [{ name: '总装车间', posts }] })));
+    await act(async () => root.render(<ExcelImportModal open design={current} onApply={onApply} data={{}} />));
+    await click('定员定岗表 (.xlsx)');
+    await applyPicking();
+    expect(container.textContent).toContain('已匹配并更新 1 道工序');
+    expect(onApply.mock.calls[0][0](current).steps[0]).toMatchObject({
+        required_certifications: ['焊工证', '电工证'], min_operators: 2, safety_notes: '佩戴护具\n检查工具',
+    });
+});
+
+it('合并后的安全注意事项超过 2000 字时保留原草稿', async () => {
+    const onApply = vi.fn();
+    const current = { ...design, steps: [{ ...design.steps[0], safety_notes: '安'.repeat(2000) }] };
+    vi.stubGlobal('fetch', vi.fn(async () => ok({ sheets: [{ posts: [{ post_name: '总装', safety_notes: '检查工具' }] }] })));
+    await act(async () => root.render(<ExcelImportModal open design={current} onApply={onApply} data={{}} />));
+    await click('定员定岗表 (.xlsx)');
+    await applyPicking();
+    expect(container.textContent).toContain('不得超过 2000 字');
+    expect(onApply).not.toHaveBeenCalled();
+});
 
 it.each([true, false])('模板为空时默认同步，已有明细时保留原模板，空模板为 %s', async (empty) => {
     const onApply = vi.fn();

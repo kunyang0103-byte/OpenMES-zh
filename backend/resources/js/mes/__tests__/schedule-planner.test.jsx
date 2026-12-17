@@ -6,9 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ScheduleGanttTab from '../pages/planning/ScheduleGanttTab.jsx';
 import CapacityLoadTab from '../pages/planning/CapacityLoadTab.jsx';
 
+const toast = vi.hoisted(() => vi.fn());
 const session = vi.hoisted(() => ({ user: null }));
 vi.mock('../lib/auth.jsx', () => ({ useAuth: () => session }));
-vi.mock('../components/ui/ToastProvider.jsx', () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock('../components/ui/ToastProvider.jsx', () => ({ useToast: () => ({ toast }) }));
 vi.mock('../components/MotionPrimitives.jsx', () => ({
     AnimatedDrawer: ({ open, children }) => open ? children : null,
     AnimatedModal: ({ open, children }) => open ? children : null,
@@ -36,6 +37,7 @@ let root;
 beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    toast.mockClear();
     session.user = { id: 1, tenant_id: 2 };
     container = document.createElement('div');
     document.body.append(container);
@@ -80,6 +82,33 @@ async function fill(label, value) {
 }
 
 describe('甘特排程', () => {
+    it('固定表头与行标签对齐，锁版工单跨产线拖放时提示原因并保留原排程', async () => {
+        const requests = await mount(<ScheduleGanttTab />, () => success({ ...board, lines: board.all_lines }));
+        expect(field('产线筛选').options).toHaveLength(3);
+        const labels = [...container.querySelectorAll('strong')];
+        const header = labels.find(node => node.textContent === '工单与维保窗口');
+        expect(header.style.background).toBe(header.parentElement.style.background);
+        const target = labels.find(node => node.textContent.startsWith('总装二线 ·'));
+        expect(target.style.position).toBe('sticky');
+        expect(target.getAttribute('style')).toContain('border-right');
+        const drop = new Event('drop', { bubbles: true, cancelable: true });
+        Object.defineProperty(drop, 'dataTransfer', { value: { getData: () => String(order.id) } });
+        await act(async () => target.nextElementSibling.dispatchEvent(drop));
+        expect(toast).toHaveBeenCalledWith(expect.stringContaining('不能跨产线拖动'), { tone: 'warning' });
+        expect(requests).toHaveBeenCalledTimes(1);
+    });
+
+    it('同一工单后续时间变更覆盖旧记录后禁止直接撤销旧记录', async () => {
+        await mount(<ScheduleGanttTab />, url => url.endsWith('/changes') ? success([
+            { id: 2, order_no: order.order_no, before: order, after: { ...order, planned_end_at: '2026-12-14T12:00:00+08:00' } },
+            { id: 1, order_no: order.order_no, before: order, after: order },
+        ]) : success(board));
+        await click('变更记录');
+        const actions = [...container.querySelectorAll('button')].filter(node => node.textContent === '撤销');
+        expect(actions.map(node => node.disabled)).toEqual([false, true]);
+        expect(actions[1].title).toContain('已有更新的排程变更');
+    });
+
     it('展示工单池、锁版和维保，修改时间仅在冲突确认后强制排入', async () => {
         const writes = [];
         await mount(<ScheduleGanttTab />, (url, method, body) => {
@@ -126,7 +155,8 @@ describe('甘特排程', () => {
         expect(writes[1]).toEqual({ url: `${base}/schedule/orders/11/resize`,
             body: { planned_start_at: '2026-12-14T08:00', planned_end_at: '2026-12-14T15:00' } });
         await click('排入排程');
-        session.user = { id: 1, tenant_id: null };
+        toast.mockClear();
+    session.user = { id: 1, tenant_id: null };
         await act(async () => root.render(<MemoryRouter><ScheduleGanttTab /></MemoryRouter>));
         expect(field('排程产线')).toBeUndefined();
     });
@@ -175,7 +205,8 @@ describe('产能负荷', () => {
         expect(requests.mock.calls.at(-1)[0]).toBe(`${base}/capacity/cell-orders?line_id=7&start=${date}&end=${date}`);
         expect(container.textContent).toContain('WO-011');
         expect(container.querySelector('a').getAttribute('href')).toBe('/orders/11');
-        session.user = { id: 9, tenant_id: 2 };
+        toast.mockClear();
+    session.user = { id: 9, tenant_id: 2 };
         await act(async () => root.render(<MemoryRouter><CapacityLoadTab /></MemoryRouter>));
         expect(container.querySelector('a')).toBeNull();
         await click('按周');

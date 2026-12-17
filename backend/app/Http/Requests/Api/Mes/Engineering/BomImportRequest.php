@@ -21,6 +21,16 @@ class BomImportRequest extends EngineeringRequest
         }
     }
 
+    public function attributes(): array
+    {
+        return BomItemRequest::FIELDS + [
+            'template_id' => '工艺模板', 'file' => '导入文件', 'token' => '预览凭证',
+            'idempotency_key' => '导入请求标识', 'material_code' => '物料编码',
+            'component_product_code' => '子产品编码', 'product_type_code' => '产品编码',
+            'process_template_version' => '工艺模板版本', 'step_number' => '工序编号',
+        ];
+    }
+
     public function rules(): array
     {
         $nested = $this->route('template') !== null;
@@ -53,7 +63,7 @@ class BomImportRequest extends EngineeringRequest
             }
             $parsed = $reader->read($path, limit: self::LIMIT);
         } catch (RuntimeException|SpreadsheetException) {
-            throw ValidationException::withMessages(['file' => 'The BOM import file could not be read.']);
+            throw ValidationException::withMessages(['file' => '无法读取物料清单导入文件。']);
         } finally {
             if ($spreadsheet && is_file($spreadsheet)) {
                 unlink($spreadsheet);
@@ -63,7 +73,7 @@ class BomImportRequest extends EngineeringRequest
             }
         }
         if ($parsed['total'] === 0 || $parsed['total'] > self::LIMIT) {
-            throw ValidationException::withMessages(['file' => 'The BOM import must have between 1 and 1000 rows.']);
+            throw ValidationException::withMessages(['file' => '物料清单须包含 1 至 1000 行。']);
         }
 
         $columns = [];
@@ -88,13 +98,13 @@ class BomImportRequest extends EngineeringRequest
                 default => $column,
             };
             if (! array_key_exists($column, $rowRules) || in_array($column, $columns, true)) {
-                throw ValidationException::withMessages(['file' => 'The import contains an unsupported or duplicated column: '.$header]);
+                throw ValidationException::withMessages(['file' => '存在不支持或重复的列：'.$header]);
             }
             $columns[$header] = $column;
         }
         if (! in_array('quantity_per_unit', $columns, true)
             || array_intersect(['material_code', 'component_product_code'], $columns) === []) {
-            throw ValidationException::withMessages(['file' => 'Include quantity_per_unit and at least one component code column.']);
+            throw ValidationException::withMessages(['file' => '请提供单台用量列以及物料编码或子产品编码列。']);
         }
 
         return array_map(function (array $row) use ($columns, $rowRules) {
@@ -104,7 +114,7 @@ class BomImportRequest extends EngineeringRequest
                     $input[$column] = $row[$header];
                 }
             }
-            $validator = Validator::make($input, $rowRules, BomItemRequest::MESSAGES);
+            $validator = Validator::make($input, $rowRules, BomItemRequest::MESSAGES, $this->attributes());
             $errors = $validator->errors()->toArray();
 
             return [

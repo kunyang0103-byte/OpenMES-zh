@@ -52,10 +52,10 @@ function Ready() {
     return useAuth().status === 'authenticated' ? <MaterialVouchersPage /> : null;
 }
 
-async function mount(lines = [line]) {
+async function mount(lines = [line], approvalNames) {
     const voucher = {
         id: 21, voucher_no: 'ISS-21', status: 'requested', voucher_type: 'auto_on_release', work_order_id: 12,
-        work_order: { id: 12, order_no: 'WO-12', planned_qty: 2 }, lines,
+        work_order: { id: 12, order_no: 'WO-12', planned_qty: 2 }, lines, approval_names: approvalNames,
     };
     vi.stubGlobal('fetch', async (url, options) => {
         const { pathname } = new URL(url, location.origin);
@@ -95,6 +95,31 @@ async function change(node, value) {
 }
 
 describe('仓库发料时补录零件序列号', () => {
+    it('批量发料读取单据全部可用替代批准名称，不受列表分页限制', async () => {
+        const replacement = { ...lot, material_id: 9, substitute_approval_ids: [251] };
+        await mount([{ ...line, available_lots: [replacement] }], { 251: '工序 1 · 水泵替代批准' });
+        await click('按 N 台套批量发料');
+        expect(dialog().querySelector('option[value="251"]').textContent).toBe('工序 1 · 水泵替代批准');
+        expect(dialog().textContent).not.toContain('批准 #251');
+        expect(dialog().querySelector('button[type="submit"]').disabled).toBe(true);
+    });
+
+    it('同一批次按勾选顺序抵减可用库存，取消首行后释放数量', async () => {
+        const shared = { ...lot, quantity_available: 3, free_serial_count: 3 };
+        await mount([31, 32].map((id, index) => ({ ...line, id, line_no: index + 1, available_lots: [shared] })));
+        await click('按 N 台套批量发料');
+        const [first, second] = dialog().querySelectorAll('.mes-batch-line');
+        const confirm = dialog().querySelector('button[type="submit"]');
+        expect(second.querySelector('input[type="number"]').max).toBe('1');
+        expect(second.textContent).toContain('批次库存不足，仅余 1 件');
+        expect(confirm.disabled).toBe(true);
+        expect(confirm.title).toContain('合计数量超过批次库存');
+        await click(first.querySelector('input[type="checkbox"]'));
+        expect(second.querySelector('input[type="number"]').max).toBe('3');
+        expect(confirm.disabled).toBe(false);
+        expect(writes).toHaveLength(0);
+    });
+
     it('上架已登记的可用序列号足够时无需补录，提交时省略序列号', async () => {
         await mount([{ ...line, available_lots: [{ ...lot, registered_serial_count: 4, free_serial_count: 2 }] }]);
         await click('仓库扫码发料');
