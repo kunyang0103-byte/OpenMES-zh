@@ -28,7 +28,49 @@ class RouteSopMedia
 
     public static function ids(array $steps): array
     {
-        return array_values(array_unique(array_merge(...array_column($steps, 'sop_media_ids'))));
+        $raw = array_merge(...array_values(array_filter(array_column($steps, 'sop_media_ids'), 'is_array')));
+
+        return array_values(array_unique(array_map('intval', $raw)));
+    }
+
+    public static function referencedIds(int $revision): array
+    {
+        $referenced = [];
+        foreach (RouteDesignService::versions($revision)->get(['version', 'definition', 'frozen']) as $route) {
+            $plan = (int) $route->version > 0 && $route->frozen !== null
+                ? RouteDesignService::frozen($route)
+                : RouteDesignService::definition($route);
+            $referenced += array_fill_keys(self::ids($plan['steps'] ?? []), true);
+        }
+        $releases = DB::table('execution_releases')->where('product_revision_id', $revision)->select('plan');
+        foreach ($releases->cursor() as $release) {
+            $plan = json_decode($release->plan, true, flags: JSON_THROW_ON_ERROR);
+            $referenced += array_fill_keys(self::ids($plan['steps'] ?? []), true);
+        }
+
+        return array_keys($referenced);
+    }
+
+    public static function pruneDetached(int $revision, ?int $tenantId): void
+    {
+        $detached = self::forRevision($revision, $tenantId)->where('step_id', '')->get(['id', 'disk', 'path']);
+        if ($detached->isEmpty()) {
+            return;
+        }
+
+        $referenced = array_flip(self::referencedIds($revision));
+        $unused = $detached->reject(fn ($row) => isset($referenced[(int) $row->id]));
+        if ($unused->isEmpty()) {
+            return;
+        }
+
+        DB::table('execution_route_sop_media')->whereIn('id', $unused->pluck('id'))->delete();
+        $files = $unused->map(fn ($row) => ['disk' => $row->disk, 'path' => $row->path])->uniqueStrict();
+        foreach ($files as $file) {
+            if (! DB::table('execution_route_sop_media')->where($file)->exists()) {
+                DB::afterCommit(fn () => Storage::disk($file['disk'])->delete($file['path']));
+            }
+        }
     }
 
     public static function forRelease(int $release, ?int $tenantId, array $steps): Collection

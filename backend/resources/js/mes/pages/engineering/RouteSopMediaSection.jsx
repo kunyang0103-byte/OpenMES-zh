@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ImagePlus, Trash2 } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
-import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
@@ -15,7 +14,12 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
     const [error, setError] = useState('');
 
     const request = useRef(null);
-    const [deleting, setDeleting] = useState(null);
+    const removedIdsRef = useRef(new Set());
+    const lastFetchKeyRef = useRef('');
+    const mediaById = new Map(media.map((row) => [row.id, row]));
+    const missing = selectedIds.some((id) => !mediaById.has(id));
+    const unlinked = media.filter((row) => !selectedIds.includes(row.id));
+
     const loadMedia = useCallback(async (ids) => {
         if (!revisionId || !stepId) return;
         request.current?.abort();
@@ -32,7 +36,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                 signal: controller.signal,
             });
             if (controller.signal.aborted) return;
-            setMedia(data ?? []);
+            setMedia((data ?? []).filter((entry) => !removedIdsRef.current.has(entry.id)));
             setLoaded(true);
         } catch (failure) {
             if (!controller.signal.aborted) setError(failure.message);
@@ -46,13 +50,20 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
         setLoaded(false);
         setLoading(false);
         setError('');
-        setDeleting(null);
+        removedIdsRef.current = new Set();
+        lastFetchKeyRef.current = '';
         return () => request.current?.abort();
     }, [revisionId, stepId]);
 
     useEffect(() => {
-        if (selectedIds.length && !loaded && !loading && !error && !busy) loadMedia(selectedIds);
-    }, [selectedIds, loaded, loading, error, busy, loadMedia]);
+        // Undo can restore a detached ID. Only retry missing metadata once per selection.
+        for (const id of selectedIds) removedIdsRef.current.delete(id);
+        if (!selectedIds.length || loading || busy || (loaded && !missing)) return;
+        const key = `${revisionId}:${stepId}:${selectedIds.join(',')}`;
+        if (lastFetchKeyRef.current === key) return;
+        lastFetchKeyRef.current = key;
+        loadMedia(selectedIds);
+    }, [revisionId, stepId, selectedIds, loaded, loading, busy, missing, loadMedia]);
 
     async function handleUpload(event) {
         const file = event.target.files?.[0];
@@ -70,12 +81,11 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                 method: 'POST',
                 body,
             });
+            removedIdsRef.current.delete(data.id);
             setMedia((current) => [...current, data]);
             setLoaded(true);
             setCaption('');
-            if (!selectedIds.includes(data.id)) {
-                onChangeIds([...selectedIds, data.id]);
-            }
+            onChangeIds((current) => current.includes(data.id) ? current : [...current, data.id]);
         } catch (failure) {
             setError(failure.message);
         } finally {
@@ -83,25 +93,43 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
         }
     }
 
-    async function removeMedia(item) {
-        if (busy || readOnly || !revisionId) return;
-        setBusy(true);
+    function removeMedia(id) {
+        if (readOnly) return;
+        removedIdsRef.current.add(id);
         setError('');
-        try {
-            await api(`${MES_API}/engineering/routes/${encodeURIComponent(revisionId)}/sop-media/${item.id}`, {
+        lastFetchKeyRef.current = '';
+        setMedia((current) => current.filter((entry) => entry.id !== id));
+        onChangeIds((current) => current.filter((entry) => entry !== id));
+        if (revisionId) {
+            api(`${MES_API}/engineering/routes/${encodeURIComponent(revisionId)}/sop-media/${id}`, {
                 method: 'DELETE',
-            });
-            setMedia((current) => current.filter((entry) => entry.id !== item.id));
-            onChangeIds(selectedIds.filter((id) => id !== item.id));
-        } catch (failure) {
-            setError(`删除文件失败，当前工序的图片关联保持不变。${failure.message}`);
-        } finally {
-            setBusy(false);
+            }).catch(() => {});
         }
     }
 
-    const mediaById = new Map(media.map((row) => [row.id, row]));
-    const displayedIds = [...new Set([...selectedIds, ...media.map((row) => row.id)])];
+    function mediaCard(id, linked) {
+        const row = mediaById.get(id);
+        return (
+            <div key={id} className="min-w-0 rounded border border-slate-200 p-2 text-xs grid gap-1">
+                {row?.thumb_url || row?.download_url
+                    ? <img src={row.thumb_url || row.download_url} alt={row.caption || row.original_name || `图 #${id}`}
+                        loading="lazy" decoding="async" className="h-20 w-full rounded object-cover" />
+                    : <span className="mes-muted">图片 #{id}</span>}
+                <span className="truncate">{row?.caption || row?.original_name || `#${id}`}</span>
+                {!readOnly && (
+                    <div className="mes-button-row">
+                        {!linked && <Button variant="secondary" disabled={busy || selectedIds.length >= 20}
+                            onClick={() => onChangeIds((current) => current.includes(id) || current.length >= 20 ? current : [...current, id])}>
+                            关联本工序
+                        </Button>}
+                        <Button variant="danger" onClick={() => removeMedia(id)}><Trash2 size={14} />删除</Button>
+                    </div>
+                )}
+            </div>
+        );
+    }
+
+    const gridClass = 'grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2';
 
     return (
         <div className="rd-box rd-fields">
@@ -113,34 +141,14 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
             </div>
             {loading && <p className="mes-muted" role="status">正在加载图片…</p>}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-            {displayedIds.length > 0 && (
-                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2">
-                    {displayedIds.map((id) => {
-                        const row = mediaById.get(id);
-                        const linked = selectedIds.includes(id);
-                        return (
-                            <div key={id} className="min-w-0 rounded border border-slate-200 p-2 text-xs grid gap-1">
-                                {row?.download_url
-                                    ? <img src={row.download_url} alt={row.caption || row.original_name || `图 #${id}`} className="h-20 w-full rounded object-cover" />
-                                    : <span className="mes-muted">图片 #{id}</span>}
-                                <span className="truncate">{row?.caption || row?.original_name || `#${id}`}</span>
-                                {!readOnly && (
-                                    <div className="mes-button-row">
-                                        {!linked
-                                            ? <Button variant="secondary" disabled={busy || selectedIds.length >= 20} onClick={() => onChangeIds([...selectedIds, id])}>关联本工序</Button>
-                                            : <>
-                                                <Button variant="secondary" disabled={busy} onClick={() => {
-                                                    setError('');
-                                                    onChangeIds(selectedIds.filter((entry) => entry !== id));
-                                                }}>取消关联</Button>
-                                                <Button variant="danger" disabled={busy || !row} onClick={() => setDeleting(row)}><Trash2 size={14} />删除文件</Button>
-                                            </>}
-                                    </div>
-                                )}
-                            </div>
-                        );
-                    })}
-                </div>
+            {selectedIds.length > 0 && (
+                <div className={gridClass}>{selectedIds.map((id) => mediaCard(id, true))}</div>
+            )}
+            {unlinked.length > 0 && (
+                <details className="rd-fields">
+                    <summary className="text-xs mes-muted cursor-pointer">本工序未关联的历史上传图片（{unlinked.length}）</summary>
+                    <div className={gridClass}>{unlinked.map(({ id }) => mediaCard(id, false))}</div>
+                </details>
             )}
             {!readOnly && revisionId && (
                 <div className="rd-fields">
@@ -151,11 +159,6 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                     </label>
                 </div>
             )}
-            <ConfirmDialog open={Boolean(deleting)} title="删除作业指导图片？" confirmLabel="确认删除文件" destructive busy={busy}
-                onCancel={() => setDeleting(null)} onConfirm={async () => {
-                    await removeMedia(deleting);
-                    setDeleting(null);
-                }}>将永久删除「{deleting?.caption || deleting?.original_name || '作业指导图片'}」并取消关联。</ConfirmDialog>
         </div>
     );
 }

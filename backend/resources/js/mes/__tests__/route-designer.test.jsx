@@ -795,26 +795,136 @@ describe('inspection sheet builder', () => {
 });
 
 describe('作业指导图片', () => {
-    it('取消关联后仍保留图片，重新关联并确认才删除文件', async () => {
-        const media = { id: 12, caption: '示意图', download_url: '/sop/12' };
-        const fetcher = vi.fn(async (_path, options) => ok(options.method === 'DELETE' ? { deleted: true } : [media]));
+    const photo = (id) => ({ id, caption: `示意图 ${id}`, download_url: `/sop/${id}`, thumb_url: `/sop/${id}?thumb=1` });
+    const deleteButtons = (scope) => [...scope.querySelectorAll('button')].filter((entry) => entry.textContent.trim() === '删除');
+
+    function Editor({ initialIds = [12] }) {
+        const [ids, setIds] = useState(initialIds);
+        return <RouteSopMediaSection revisionId={34} stepId="renamed" selectedIds={ids} onChangeIds={setIds} />;
+    }
+
+    it('一次查询 20 张关联图片，按工序顺序懒加载缩略图，缺少缩略图时使用原图', async () => {
+        const ids = Array.from({ length: 20 }, (_, index) => index + 1);
+        const rows = ids.map(photo);
+        delete rows[19].thumb_url;
+        const fetcher = vi.fn(async () => ok([...rows.reverse(), photo(21)]));
         vi.stubGlobal('fetch', fetcher);
-        function Editor() {
-            const [ids, setIds] = useState([12]);
-            return <RouteSopMediaSection revisionId={34} stepId="renamed" selectedIds={ids} onChangeIds={setIds} />;
-        }
-        await act(async () => root.render(<Editor />));
+        await act(async () => root.render(<Editor initialIds={ids} />));
+        expect(fetcher).toHaveBeenCalledTimes(1);
         const params = new URL(fetcher.mock.calls[0][0], location.origin).searchParams;
         expect(params.get('step_id')).toBe('renamed');
-        expect(params.getAll('media_ids[]')).toEqual(['12']);
-        await act(async () => button('取消关联').click());
-        expect(container.querySelector('img').alt).toBe('示意图');
-        await act(async () => button('关联本工序').click());
-        await act(async () => button('删除文件').click());
-        expect(fetcher).toHaveBeenCalledTimes(1);
-        await act(async () => button('确认删除文件').click());
-        expect(fetcher.mock.calls[1][1].method).toBe('DELETE');
+        expect(params.getAll('media_ids[]')).toEqual(ids.map(String));
+        const active = [...container.querySelectorAll('img')].filter((img) => !img.closest('details'));
+        expect(active.map((img) => img.getAttribute('src'))).toEqual(ids.map((id) => id === 20 ? '/sop/20' : photo(id).thumb_url));
+        expect(active.every((img) => img.getAttribute('loading') === 'lazy' && img.getAttribute('decoding') === 'async')).toBe(true);
+        expect(button('关联本工序').disabled).toBe(true);
+        expect(container.querySelector('input[type="file"]').disabled).toBe(true);
+    });
+
+    it('点击删除立即移除图片，不等待确认或后台请求，失败也不恢复', async () => {
+        let rejectDelete;
+        const fetcher = vi.fn(async (_path, { method }) => method === 'DELETE'
+            ? new Promise((_, reject) => { rejectDelete = reject; })
+            : ok([photo(12)]));
+        vi.stubGlobal('fetch', fetcher);
+        await act(async () => root.render(<Editor />));
+        expect(container.querySelector('img').alt).toBe('示意图 12');
+        expect(container.textContent).not.toContain('取消关联');
+        act(() => button('删除').click());
         expect(container.querySelector('img')).toBeNull();
+        expect(deleteButtons(container)).toHaveLength(0);
+        expect(document.querySelector('dialog[open]')).toBeNull();
+        expect(fetcher).toHaveBeenCalledWith(url + '/sop-media/12', expect.objectContaining({ method: 'DELETE' }));
+        await act(async () => rejectDelete(new Error('断网')));
+        expect(container.querySelector('img')).toBeNull();
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it('抽屉内快速连续删除到最后一张，撤销后按恢复的编号重新加载', async () => {
+        const local = { ...design, steps: [{ ...design.steps[0], sop_media_ids: [12, 13, 14] }] };
+        const fetcher = await mountEditor(undefined, () => ({ ...draftView, design: local, draft: { token: initialToken, design: local } }));
+        const reads = [];
+        fetcher.mockImplementation(async (path, { method }) => {
+            if (method === 'DELETE') return ok({ deleted: true });
+            const ids = new URL(path, location.origin).searchParams.getAll('media_ids[]').map(Number);
+            reads.push(ids);
+            return ok(ids.map(photo));
+        });
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        const section = container.querySelector('img[alt="示意图 12"]').closest('.rd-box');
+        const buttons = deleteButtons(section);
+        expect(buttons).toHaveLength(3);
+        act(() => buttons.forEach((entry) => entry.click()));
+        expect(deleteButtons(section)).toHaveLength(0);
+        expect(section.querySelector('img')).toBeNull();
+        expect(fetcher.mock.calls.filter(([, options]) => options.method === 'DELETE').map(([path]) => path))
+            .toEqual([12, 13, 14].map((id) => url + '/sop-media/' + id));
+        await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true })));
+        expect(reads).toEqual([[12, 13, 14], [14]]);
+        expect(section.querySelector('img').alt).toBe('示意图 14');
+    });
+
+    it('元数据返回前也能立即删除，迟到的列表不会把已删除图片放回历史区', async () => {
+        let resolveList;
+        const fetcher = vi.fn(async (_path, { method }) => method === 'DELETE'
+            ? ok({ deleted: true })
+            : new Promise((resolve) => { resolveList = resolve; }));
+        vi.stubGlobal('fetch', fetcher);
+        await act(async () => root.render(<Editor />));
+        expect(button('删除').disabled).toBe(false);
+        act(() => button('删除').click());
+        expect(container.textContent).not.toContain('图片 #12');
+        await act(async () => resolveList(ok([photo(12), photo(13)])));
+        expect(container.querySelector('img[alt="示意图 12"]')).toBeNull();
+        expect(container.querySelector('details img').alt).toBe('示意图 13');
+    });
+
+    it('找不到已关联图片时仅请求一次，仍可移除占位卡片', async () => {
+        const fetcher = vi.fn(async () => ok([]));
+        vi.stubGlobal('fetch', fetcher);
+        await act(async () => root.render(<Editor />));
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(container.textContent).toContain('图片 #12');
+        await act(async () => button('删除').click());
+        expect(container.textContent).not.toContain('图片 #12');
+    });
+
+    it('上传期间允许删除已有图片，上传完成时不会重新关联该图片', async () => {
+        let resolveUpload;
+        vi.stubGlobal('fetch', vi.fn(async (_path, { method }) => {
+            if (method === 'POST') return new Promise((resolve) => { resolveUpload = resolve; });
+            return method === 'DELETE' ? ok({ deleted: true }) : ok([photo(12)]);
+        }));
+        await act(async () => root.render(<Editor />));
+        const input = container.querySelector('input[type="file"]');
+        Object.defineProperty(input, 'files', { value: [new File(['image'], 'sop.png', { type: 'image/png' })] });
+        await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+        expect(input.disabled).toBe(true);
+        expect(button('删除').disabled).toBe(false);
+        act(() => button('删除').click());
+        expect(container.querySelector('img')).toBeNull();
+        await act(async () => resolveUpload(ok(photo(13))));
+        expect([...container.querySelectorAll('img')].map((img) => img.alt)).toEqual(['示意图 13']);
+        expect(deleteButtons(container)).toHaveLength(1);
+    });
+
+    it('历史图片收在独立折叠区，可以重新关联或直接删除', async () => {
+        const fetcher = vi.fn(async (_path, { method }) => method === 'DELETE' ? ok({ deleted: true }) : ok([12, 13, 14].map(photo)));
+        vi.stubGlobal('fetch', fetcher);
+        await act(async () => root.render(<Editor />));
+        const history = container.querySelector('details');
+        expect(history.open).toBe(false);
+        expect(history.querySelector('summary').textContent).toBe('本工序未关联的历史上传图片（2）');
+        expect([...history.querySelectorAll('img')].map((img) => img.alt)).toEqual(['示意图 13', '示意图 14']);
+        expect(container.querySelector('img[alt="示意图 12"]').closest('details')).toBeNull();
+        await act(async () => history.querySelector('summary').click());
+        await act(async () => button('关联本工序').click());
+        expect(container.querySelector('img[alt="示意图 13"]').closest('details')).toBeNull();
+        expect(history.querySelector('summary').textContent).toContain('（1）');
+        act(() => deleteButtons(history)[0].click());
+        expect(container.querySelector('details')).toBeNull();
+        expect([...container.querySelectorAll('img')].map((img) => img.alt)).toEqual(['示意图 12', '示意图 13']);
+        expect(fetcher).toHaveBeenCalledWith(url + '/sop-media/14', expect.objectContaining({ method: 'DELETE' }));
     });
 });
 
