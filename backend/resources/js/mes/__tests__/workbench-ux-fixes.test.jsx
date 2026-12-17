@@ -165,6 +165,7 @@ it.each([true, false])('切换来源须确认，仅上一份回执成功才使�
         return ok({ revision: { id: 34 }, product: {}, selected_version: 0, design: current,
             draft: { token: 'first', design: current }, erp_rows: [{ key: 'erp-1' }] });
     });
+    await click('基础与终检');
     await change(field('BOM 来源'), 'erp');
     expect(container.textContent).toContain('切换后将重置当前工序的物料映射。');
     await click('取消');
@@ -191,7 +192,7 @@ it.each([true, false])('切换来源须确认，仅上一份回执成功才使�
     expect(writes).toHaveLength(2);
     expect(writes[1].body).toMatchObject({ token: 'second', design: { title: '更新路线' } });
     await act(async () => writes[1].finish('third'));
-    expect(container.textContent).not.toContain('未保存修改');
+    expect(container.textContent).not.toContain('有未保存的更改');
 });
 
 it.each([

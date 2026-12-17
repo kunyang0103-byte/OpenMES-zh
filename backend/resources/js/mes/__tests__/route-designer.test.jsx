@@ -150,40 +150,85 @@ it('adds steps on v2 canvas, attaches categorized actions via picker modal, and 
     }
 });
 
-it.each([
-    ['publish', '发布新版本', '确认发布', 'SIGN_OFF_REQUIRED', 422, '此版本须由独立质量人员确认后，再由工艺人员发布。'],
-    ['approve', '质量签核', '确认签核', 'INDEPENDENT_REVIEW_REQUIRED', 403, '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。'],
-])('shows a Chinese error for the structured %s error code', async (command, action, confirm, code, status, message) => {
-    await mountEditor(undefined, () => ({ ...draftView, inspection: { valid: true, may_publish: true, may_approve: true, fingerprint: 'a'.repeat(64) } }),
-        (path) => {
-            expect(path).toBe(url + '/' + command);
-            return Response.json({ ok: false, code, message: 'A different server message.' }, { status });
-        }, ['execution.engineer', 'execution.quality']);
-    await act(async () => button(action).click());
-    await act(async () => button(confirm).click());
-    expect(container.querySelector('[role="alert"]').textContent).toContain(message);
+it('publishes directly without quality sign-off, auto-saving dirty changes and showing Chinese error on failure', async () => {
+    const validDesign = {
+        ...design,
+        line_id: 1,
+        steps: [{
+            id: 'step_a', number: 10, name: '安装', responsible: '装配员', station_id: 5,
+            actions: [
+                { id: 'act_label', action_version_id: 11 },
+                { id: 'act_finish', action_version_id: 12 },
+            ],
+        }],
+    };
+    const validActions = [
+        { id: 11, code: 'UNIT-LABEL', name: '机号确认', version: 1, kind: 'unit_label_confirm' },
+        { id: 12, code: 'FINISH', name: '完成工序', version: 1, kind: 'finish_step' },
+    ];
+    const validView = {
+        ...draftView,
+        design: validDesign,
+        draft: { token: initialToken, design: validDesign },
+        actions: validActions,
+        inspection: { valid: true, requires_quality: false, may_publish: true },
+    };
+
+    const fetcher = await mountEditor(
+        (body) => receipt(body, newerToken),
+        () => validView,
+        (path, body) => {
+            expect(path).toBe(url + '/publish');
+            expect(body).toEqual({ token: newerToken });
+            return Response.json({ ok: false, code: 'FORBIDDEN', message: 'A different server message.' }, { status: 403 });
+        },
+        ['execution.engineer', 'execution.quality'],
+    );
+    expect(container.textContent).not.toContain('质量签核');
+
+    await act(async () => button('发布 v1').click());
+    expect(container.querySelector('.rd2-modal').textContent).not.toContain('待质量签核');
+    await enter(container.querySelector('#rd2-pub-notes'), '首次正式发布');
+    await act(async () => button('保存并发布').click());
+
+    expect(fetcher.mock.calls.some(([path, opts]) => path === url + '/draft' && opts.method === 'PUT')).toBe(true);
+    expect(container.querySelector('.rd2-toast[role="alert"]').textContent).toContain('您没有执行此工艺路线操作的权限。');
     expect(container.textContent).not.toContain('A different server message.');
 });
 
-it('refreshes quality approval on focus or via more menu while the draft is clean', async () => {
-    let reviewed = false;
-    const fetcher = await mountEditor(undefined, () => ({
-        ...draftView, inspection: { ...draftView.inspection, may_publish: reviewed },
-    }));
+it('auto-dismisses toasts quickly and keeps the drawer mounted for smooth CSS slide transitions', async () => {
+    vi.useFakeTimers();
+    try {
+        await mountEditor((body) => receipt(body, newerToken));
+        const drawerBefore = container.querySelector('.rd2-drawer');
+        expect(drawerBefore).toBeTruthy();
+        expect(drawerBefore.classList.contains('open')).toBe(false);
+
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        const drawerOpen = container.querySelector('.rd2-drawer');
+        expect(drawerOpen).toBe(drawerBefore);
+        expect(drawerOpen.classList.contains('open')).toBe(true);
+
+        await act(async () => container.querySelector('[aria-label="关闭工序属性"]').click());
+        expect(container.querySelector('.rd2-drawer')).toBe(drawerBefore);
+        expect(container.querySelector('.rd2-drawer').classList.contains('open')).toBe(false);
+
+        await act(async () => button('新增工序').click());
+        expect(container.querySelectorAll('.rd2-toast').length).toBe(1);
+        await act(async () => { vi.advanceTimersByTime(4500); });
+        expect(container.querySelectorAll('.rd2-toast').length).toBe(0);
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+it('refreshes draft state on focus or via more menu while the draft is clean', async () => {
+    const fetcher = await mountEditor();
     const reads = () => fetcher.mock.calls.filter(([path]) => path === url).length;
 
-    await act(async () => button('发布新版本').click());
-    expect(button('确认发布').disabled).toBe(true);
-    await act(async () => button('取消').click());
-
-    reviewed = true;
     await act(async () => window.dispatchEvent(new Event('focus')));
     expect(reads()).toBe(2);
-    await act(async () => button('发布新版本').click());
-    expect(button('确认发布').disabled).toBe(false);
-    await act(async () => button('取消').click());
 
-    reviewed = false;
     await act(async () => container.querySelector('button[aria-label="更多操作"]').click());
     await act(async () => button('刷新状态').click());
     expect(reads()).toBe(3);
@@ -220,7 +265,7 @@ describe('路线草稿和工序模板保存校验', () => {
     const failure = (errors) => Response.json({
         ok: false, code: 'VALIDATION_FAILED', message: '提交数据有误。', errors,
     }, { status: 422 });
-    const topAlert = () => container.querySelector('.rd2-banners .mes-alert--danger[role="alert"]');
+    const toastAlert = () => container.querySelector('.rd2-toasts .rd2-toast[role="alert"]');
 
     function view(items, changes = {}, fqc = []) {
         const actions = [{ ...inspection, parameters: { items } }];
@@ -278,7 +323,8 @@ describe('路线草稿和工序模板保存校验', () => {
         await act(async () => button('基础与终检').click());
         await enter(field('路线名称'), '暂存含未勾选合格值的草稿');
         await act(async () => button('保存草稿').click());
-        expect(container.querySelector('.rd2-banners .mes-alert--ok').textContent).toBe('草稿已保存。');
+        expect(container.querySelector('.rd2-banners')).toBeNull();
+        expect(container.querySelector('.rd2-toasts .rd2-toast').textContent).toBe('草稿已保存');
 
         await act(async () => button('校验').click());
         expect(container.textContent).toContain(enumError);
@@ -287,7 +333,7 @@ describe('路线草稿和工序模板保存校验', () => {
         expect(container.querySelector('.rd-node--selected h3').textContent).toBe('过程检验');
     });
 
-    it('工序模板的 step 字段返回 422 时在顶部和当前工序抽屉中显示具体原因', async () => {
+    it('工序模板的 step 字段返回 422 时在浮层提示和当前工序抽屉中显示具体原因', async () => {
         const reason = '请填写检验项名称，或删除空的检验项。';
         const create = vi.fn(() => failure({ 'step.actions.0.parameters.items.0.label': [reason] }));
         await mountEditor(undefined, () => view([numeric]), create);
@@ -295,7 +341,7 @@ describe('路线草稿和工序模板保存校验', () => {
         await act(async () => container.querySelector('button[aria-label="工序更多操作"]').click());
         await act(async () => button('保存为工序模板').click());
         expect(create).toHaveBeenCalledTimes(1);
-        expect(topAlert().textContent).toBe('工序 20「过程检验」：' + reason);
+        expect(toastAlert().textContent).toBe('工序 20「过程检验」：' + reason);
         expect(container.querySelector('.rd-inspector [role="alert"]').textContent).toBe(reason);
     });
 });
@@ -331,7 +377,7 @@ describe('operation template deletion', () => {
         await act(async () => button('删除模板').click());
 
         expect(deleteRequests()).toEqual([[operationTemplatesUrl + '/101', expect.objectContaining({ method: 'DELETE' })]]);
-        expect(container.textContent).toContain('已删除工序模板「作业前准备」。');
+        expect(container.textContent).toContain('已删除工序模板「作业前准备」');
         await act(async () => button('基础与终检').click());
         expect(field('路线名称').value).toBe('尚未保存的工艺路线');
         expect(fetcher.mock.calls.filter(([path, options]) => path === url && !options.method)).toHaveLength(1);
@@ -339,7 +385,7 @@ describe('operation template deletion', () => {
 
     it.each([
         [403, 'FORBIDDEN', '您没有执行此工艺路线操作的权限。'],
-        [404, 'NOT_FOUND', '工序模板「作业前准备」不存在或已被删除。'],
+        [404, 'NOT_FOUND', '工序模板「作业前准备」不存在或已被删除'],
     ])('shows an alert after a %i response', async (status, code, message) => {
         await mountEditor(undefined, readDraft, () => Response.json({ ok: false, code }, { status }));
         await openTplMenu();

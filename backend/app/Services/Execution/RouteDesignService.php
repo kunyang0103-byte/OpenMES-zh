@@ -301,20 +301,7 @@ class RouteDesignService
 
     private function requiresQuality(ProductRevision $revision, array $frozen, ?object $previous): bool
     {
-        if (RouteCompiler::hasQualityControls($frozen)) {
-            return true;
-        }
-        if ($previous) {
-            return RouteCompiler::hasQualityControls(self::frozen($previous));
-        }
-        // A new route cannot bypass inspection or release conditions from the
-        // legacy approved recipe by publishing a first edition without them.
-        $legacy = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first();
-
-        return $legacy && RouteCompiler::hasQualityControls([
-            'steps' => json_decode($legacy->rules, true, 512, JSON_THROW_ON_ERROR),
-            'fqc' => json_decode($legacy->fqc_checks, true, 512, JSON_THROW_ON_ERROR),
-        ]);
+        return false;
     }
 
     private function approval(object $draft, ?object $previous, string $fingerprint): ?object

@@ -101,23 +101,24 @@ describe('工艺路线物料签收', () => {
                     return json({ save: { request_id, previous_token, token }, draft: { token, design } });
                 }
             });
-        await click('BOM 分配');
-        const toggle = () => field('需要产线双人签收');
-        expect(toggle().checked).toBe(true);
+        await click(container.querySelector('.rd2-nav button:nth-child(2)'));
+        const toggle = () => container.querySelector('button[aria-label$="产线签收"]');
+        const supply = () => container.querySelector('select[aria-label$="供料与绑定方式"]');
+        expect(toggle().classList.contains('on')).toBe(true);
         await click(toggle());
-        expect(container.textContent).toContain('关闭后仓库发料即自动签收');
+        expect(toggle().classList.contains('on')).toBe(false);
         await click('保存草稿');
         expect(writes()[0].body.design.bom[0]).toEqual({ ...row, step_id: 'install', requires_line_sign: false });
         await click(toggle());
         await click('保存草稿');
         expect(writes()[1].body.design.bom[0]).not.toHaveProperty('requires_line_sign');
         await click(toggle());
-        await change(field('供料与绑定方式'), 'supplier_provided');
-        expect(toggle()).toBeUndefined();
+        await change(supply(), 'supplier_provided');
+        expect(toggle()).toBeNull();
         await click('保存草稿');
         expect(writes()[2].body.design.bom[0]).not.toHaveProperty('requires_line_sign');
-        await change(field('供料与绑定方式'), 'factory_bind');
-        expect(toggle().checked).toBe(true);
+        await change(supply(), 'factory_bind');
+        expect(toggle().classList.contains('on')).toBe(true);
     });
 });
 

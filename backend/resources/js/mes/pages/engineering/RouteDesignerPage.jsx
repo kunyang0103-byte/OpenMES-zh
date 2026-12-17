@@ -19,7 +19,7 @@ import RouteSimulateModal from './RouteSimulateModal.jsx';
 import StandardActionsDrawer from './StandardActionsDrawer.jsx';
 import { useDebouncedSearch } from './useDebouncedSearch.js';
 import {
-    connectionProblem, edgeKey, localStepIssues, normalizeDesign,
+    connectionProblem, edgeKey, normalizeDesign,
     renameStepReferences, reusableStep, routeErrors, sanitizeDesignForSave, sanitizeStepForSave,
 } from './routeGraphHelper.js';
 import './route-designer/route-designer.css';
@@ -41,11 +41,8 @@ import {
 const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
 const routeEndpoint = MES_API + routesPath;
-const qualityLabels = { pending: '待质量签核', reviewed: '已签核', invalid: '待校验', not_required: '无需签核' };
 const routeErrorMessages = {
     STALE_DRAFT: '草稿已经变更，请刷新后重新操作。',
-    INDEPENDENT_REVIEW_REQUIRED: '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。',
-    SIGN_OFF_REQUIRED: '此版本须由独立质量人员确认后，再由工艺人员发布。',
     STALE_FINGERPRINT: '待审核路线已变更，请刷新状态后重新核对。',
     FORBIDDEN: '您没有执行此工艺路线操作的权限。',
     network_error: '网络连接失败，请重试。',
@@ -131,7 +128,7 @@ function RoutesIndex() {
         <PageTransition className="mes-stack">
             <header className="mes-page-heading">
                 <h1>工艺路线</h1>
-                <p>按已发布的产品版本编制路线、分配 BOM 物料、独立签核和发布快照。</p>
+                <p>按已发布的产品版本编制工艺路线、分配 BOM 物料并发布版本快照。</p>
             </header>
             <div className="mes-card rd-fields">
                 <form className="rd-search" onSubmit={(event) => event.preventDefault()}>
@@ -146,7 +143,7 @@ function RoutesIndex() {
                             <table>
                                 <thead>
                                     <tr>
-                                        {['产品', '产品版本', '最新发布', '草稿', '质量签核', '工艺模板', '操作'].map((label) => (
+                                        {['产品', '产品版本', '最新发布', '草稿', '工艺模板', '操作'].map((label) => (
                                             <th key={label} scope="col">{label}</th>
                                         ))}
                                     </tr>
@@ -158,7 +155,6 @@ function RoutesIndex() {
                                             <td>{row.revision_code}</td>
                                             <td>{row.published ? <span className="rd-pill">v{row.published.version}</span> : '—'}</td>
                                             <td>{row.has_draft ? <span className="rd-pill rd-pill--teal">v0 草稿中</span> : '—'}</td>
-                                            <td>{qualityLabels[row.quality_review_status] ?? '—'}</td>
                                             <td>{row.template?.name ?? '—'}</td>
                                             <td>
                                                 <Link className="mes-button mes-button--secondary" to={routesPath + '/' + row.id}>
@@ -167,7 +163,7 @@ function RoutesIndex() {
                                             </td>
                                         </tr>
                                     ))}
-                                    {!response.data.length && <tr><td colSpan={7}>没有匹配的产品版本。</td></tr>}
+                                    {!response.data.length && <tr><td colSpan={6}>没有匹配的产品版本。</td></tr>}
                                 </tbody>
                             </table>
                         </div>
@@ -191,7 +187,6 @@ function RouteEditor({ revisionId }) {
     const { role, can } = useAuth();
     const engineer = can('execution.engineer');
     const canManageDocuments = role === 'admin' || role === 'supervisor' || engineer || can('manage engineering documents');
-    const quality = can('execution.quality');
 
     const [data, setData] = useState(null);
     const [pendingView, setPendingView] = useState(false);
@@ -211,8 +206,7 @@ function RouteEditor({ revisionId }) {
     const [bomQuery, setBomQuery] = useState('');
 
     // Popovers, Modals, Notifications
-    const [error, setError] = useState('');
-    const [notice, setNotice] = useState('');
+    const [loadError, setLoadError] = useState('');
     const [errors, setErrors] = useState([]);
     const [, bumpReview] = useReducer((v) => v + 1, 0);
     const [conflict, setConflict] = useState(false);
@@ -244,7 +238,9 @@ function RouteEditor({ revisionId }) {
     const canvasActionsRef = useRef(null);
     const stepNameInputRef = useRef(null);
     const bomSearchRef = useRef(null);
+    const validateBtnRef = useRef(null);
     const toastUidRef = useRef(0);
+    const toastTimersRef = useRef(new Map());
 
     const { design, pendingTemplateSync } = history.present;
     const requestDesign = useMemo(() => sanitizeDesignForSave(design), [design]);
@@ -253,15 +249,49 @@ function RouteEditor({ revisionId }) {
     const draft = data?.selected_version === 0 && Boolean(data.draft);
     const readOnly = !engineer || !draft;
     const token = data?.draft_token ?? data?.draft?.token;
-    const inspection = data?.inspection;
     const busy = Boolean(command || pendingView);
+
+    const dismissToast = useCallback((id) => {
+        const entry = toastTimersRef.current.get(id);
+        if (entry) {
+            clearTimeout(entry.leave);
+            clearTimeout(entry.remove);
+            toastTimersRef.current.delete(id);
+        }
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, []);
 
     const pushToast = useCallback((msg, kind = 'ok', withUndo = false) => {
         const id = ++toastUidRef.current;
-        setToasts((prev) => [...prev.slice(-1), { id, msg, kind, withUndo }]);
-        setTimeout(() => {
+        const holdMs = withUndo ? 4200 : (kind === 'err' || kind === 'warn') ? 3000 : 2000;
+        setToasts((prev) => {
+            const evicted = prev.length >= 2 ? prev.slice(0, prev.length - 1) : [];
+            evicted.forEach((old) => {
+                const entry = toastTimersRef.current.get(old.id);
+                if (entry) {
+                    clearTimeout(entry.leave);
+                    clearTimeout(entry.remove);
+                    toastTimersRef.current.delete(old.id);
+                }
+            });
+            return [...prev.slice(-1), { id, msg, kind, withUndo, leaving: false }];
+        });
+        const leave = setTimeout(() => {
+            setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, leaving: true } : t)));
+        }, holdMs);
+        const remove = setTimeout(() => {
+            toastTimersRef.current.delete(id);
             setToasts((prev) => prev.filter((t) => t.id !== id));
-        }, withUndo ? 4800 : 2600);
+        }, holdMs + 200);
+        toastTimersRef.current.set(id, { leave, remove });
+    }, []);
+
+    useEffect(() => () => {
+        toastTimersRef.current.forEach(({ leave, remove }) => {
+            clearTimeout(leave);
+            clearTimeout(remove);
+        });
+        toastTimersRef.current.clear();
     }, []);
 
     const setInspectionErrors = useCallback((list) => {
@@ -278,7 +308,7 @@ function RouteEditor({ revisionId }) {
         const stale = () => controller.signal.aborted || (refresh && revision !== editRevisionRef.current);
         setRefreshing(refresh);
         setPendingView(!refresh);
-        setError('');
+        setLoadError('');
         try {
             const { data: view } = await api(endpoint + (version == null ? '' : '?version=' + version), { signal: controller.signal });
             if (stale()) return;
@@ -301,14 +331,18 @@ function RouteEditor({ revisionId }) {
             setInspectionErrors(next ? routeErrors(view.inspection?.errors, next) : []);
             setConflict(false);
         } catch (failure) {
-            if (!stale()) setError(routeErrorText(failure));
+            if (!stale()) {
+                const msg = routeErrorText(failure);
+                if (refresh) pushToast(msg, 'err');
+                else setLoadError(msg);
+            }
         } finally {
             if (!controller.signal.aborted) {
                 setPendingView(false);
                 setRefreshing(false);
             }
         }
-    }, [endpoint, setInspectionErrors]);
+    }, [endpoint, setInspectionErrors, pushToast]);
 
     useEffect(() => {
         load();
@@ -346,11 +380,12 @@ function RouteEditor({ revisionId }) {
             return { past: [...past.slice(-59), present], present: next, future: [] };
         });
         setErrors([]);
-        setNotice('');
     }, [readOnly, busy]);
 
     const travel = useCallback((forward) => {
         if (readOnly || busy) return;
+        const canMove = forward ? history.future.length > 0 : history.past.length > 0;
+        if (!canMove) return;
         editRevisionRef.current++;
         setHistory(({ past, present, future }) => {
             if (forward && future.length) return { past: [...past, present], present: future[0], future: future.slice(1) };
@@ -359,7 +394,8 @@ function RouteEditor({ revisionId }) {
         });
         setSelectedEdge(null);
         setErrors([]);
-    }, [readOnly, busy]);
+        pushToast(forward ? '已重做上一步' : '已撤销上一步', 'ok');
+    }, [readOnly, busy, history.future.length, history.past.length, pushToast]);
 
     useEffect(() => {
         if (!dirty) return;
@@ -376,15 +412,19 @@ function RouteEditor({ revisionId }) {
         else next();
     }
 
-    function reportFailure(failure, snapshot = design, contextStepId = null) {
+    function reportFailure(failure, snapshot = design, contextStepId = null, { openIssuesOnError = true } = {}) {
         if (failure.code === 'STALE_DRAFT') {
             setConflict(true);
+            pushToast(routeErrorMessages.STALE_DRAFT, 'err');
             return;
         }
         const mapped = snapshot ? routeErrors(failure.details?.errors, snapshot, contextStepId) : [];
         setErrors(mapped);
         if (mapped.length > 0) bumpReview();
-        setError(routeErrorText(failure, mapped));
+        pushToast(routeErrorText(failure, mapped), 'err');
+        if (openIssuesOnError && mapped.length > 0 && !contextStepId && validateBtnRef.current) {
+            setIssuesAnchor(rectFromElement(validateBtnRef.current, true));
+        }
     }
 
     const save = useCallback(() => {
@@ -404,12 +444,10 @@ function RouteEditor({ revisionId }) {
             });
     }, [readOnly, busy, conflict, dirty, token, serialized, pendingTemplateSync, requestDesign]);
 
-    async function persistDraft(draftToken, syncTemplateBom) {
+    async function persistDraft(draftToken, syncTemplateBom, { silent = false, openIssuesOnError = true } = {}) {
         const requestId = newOperationId();
         const snapshot = requestDesign;
         lastSave.current = requestId;
-        setError('');
-        setNotice('');
         try {
             let result;
             try {
@@ -434,9 +472,10 @@ function RouteEditor({ revisionId }) {
             setSavedAt(`${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`);
             setInspectionErrors(routeErrors(result.inspection?.errors, snapshot));
             const sync = result.template_bom_sync;
-            const msg = sync ? `草稿已保存，并已同步 ${sync.created + sync.updated} 项物料到模板 BOM。` : '草稿已保存。';
-            setNotice(msg);
-            pushToast(msg, 'ok');
+            if (!silent) {
+                const msg = sync ? `草稿已保存，并已同步 ${sync.created + sync.updated} 项物料到模板 BOM` : '草稿已保存';
+                pushToast(msg, 'ok');
+            }
             if (syncTemplateBom) {
                 const clearSync = (entry) => (entry.pendingTemplateSync ? { ...entry, pendingTemplateSync: false } : entry);
                 setHistory(({ past, present, future }) => ({
@@ -446,7 +485,7 @@ function RouteEditor({ revisionId }) {
             }
             return receipt.token;
         } catch (failure) {
-            if (lastSave.current === requestId) reportFailure(failure, snapshot);
+            if (lastSave.current === requestId) reportFailure(failure, snapshot, null, { openIssuesOnError });
         }
     }
 
@@ -457,26 +496,22 @@ function RouteEditor({ revisionId }) {
                 ...view, template_bom: options.template_bom ?? view.template_bom, erp_rows: options.erp_rows ?? view.erp_rows,
             }));
         } catch {
-            setError('模板 BOM 数据刷新失败，请点击「刷新状态」重试。');
+            pushToast('模板 BOM 数据刷新失败，请点击「刷新状态」重试', 'err');
         }
     }
 
     async function syncTemplate() {
         if (readOnly || dirty || busy || saving || refreshing || conflict || !data?.template?.id) return;
         setCommand('sync-template');
-        setError('');
-        setNotice('');
         try {
             const { data: result } = await api(`${engineeringApi}/templates/${data.template.id}/bom/sync-from-snapshot`, {
                 method: 'POST',
                 body: { source: design.source, revision_id: data.revision.id, version: data.selected_version ?? 0, mode: 'merge' },
             });
-            const msg = `已同步 ${result.created + result.updated} 项物料到模板 BOM。`;
-            setNotice(msg);
-            pushToast(msg, 'ok');
+            pushToast(`已同步 ${result.created + result.updated} 项物料到模板 BOM`, 'ok');
             await reloadBomOptions();
         } catch (failure) {
-            setError(Object.values(failure.details?.errors ?? {}).flat()[0] ?? routeErrorText(failure));
+            pushToast(Object.values(failure.details?.errors ?? {}).flat()[0] ?? routeErrorText(failure), 'err');
         } finally {
             setCommand('');
         }
@@ -485,8 +520,6 @@ function RouteEditor({ revisionId }) {
     async function upgradeMaterial(materialId) {
         if (readOnly || busy || saving || refreshing || conflict || !materialId) return;
         setCommand('upgrade-material');
-        setError('');
-        setNotice('');
         try {
             const { data: material } = await api(`${engineeringApi}/materials/${materialId}`, {
                 method: 'PATCH', body: { tracking_type: 'serial' },
@@ -499,11 +532,9 @@ function RouteEditor({ revisionId }) {
                 template_bom: view.template_bom?.map((row) => (Number(row.material_id) === Number(materialId)
                     ? { ...row, tracking_type: 'serial', effective_supply_mode: row.supply_mode ?? 'factory_bind' } : row)),
             }));
-            const msg = `已将物料 ${material.code ?? materialId} 的追溯方式设为序列号 (SN)。`;
-            setNotice(msg);
-            pushToast(msg, 'ok');
+            pushToast(`已将物料 ${material.code ?? materialId} 的追溯方式设为序列号 (SN)`, 'ok');
         } catch (failure) {
-            setError(Object.values(failure.details?.errors ?? {}).flat()[0] ?? failure.message ?? '设置序列号件失败，请重试。');
+            pushToast(Object.values(failure.details?.errors ?? {}).flat()[0] ?? failure.message ?? '设置序列号件失败，请重试', 'err');
         } finally {
             setCommand('');
         }
@@ -514,31 +545,45 @@ function RouteEditor({ revisionId }) {
         const requests = {
             start: ['/draft', 'POST', data.selected_version > 0 ? { version: data.selected_version } : {}],
             discard: ['/draft', 'DELETE', { token }],
-            approve: ['/approve', 'POST', { token, fingerprint: inspection?.fingerprint }],
             publish: ['/publish', 'POST', { token }],
         };
         const [path, method, body] = requests[kind];
         setCommand(kind);
-        setError('');
-        setNotice('');
         try {
             const { data: result } = await api(endpoint + path, { method, body });
-            if (kind === 'approve') {
-                setData((view) => ({ ...view, draft: result.draft, draft_token: result.draft.token, inspection: result.inspection }));
-                setNotice('质量签核已记录。');
-                pushToast('质量签核已记录');
-            } else {
-                setPublishOpen(false);
-                await load(kind === 'start' ? 0 : result.version);
-                if (kind === 'publish') {
-                    const msg = '已发布 v' + result.version + ' 只读快照。';
-                    setNotice(msg);
-                    pushToast(msg, 'ok');
-                }
+            setPublishOpen(false);
+            await load(kind === 'start' ? 0 : result.version);
+            if (kind === 'publish') {
+                pushToast(`v${result.version} 已发布，工位将在下一工单生效`, 'ok');
+            } else if (kind === 'discard') {
+                pushToast('已删除草稿', 'ok');
             }
         } catch (failure) {
+            reportFailure(failure, requestDesign, null, { openIssuesOnError: kind !== 'publish' });
+        } finally {
+            setCommand('');
+        }
+    }
+
+    async function handlePublish() {
+        if (busy || saving || conflict || !token) return;
+        setCommand('publish');
+        try {
+            let activeToken = token;
+            if (dirty) {
+                const fresh = await persistDraft(token, pendingTemplateSync, { silent: true, openIssuesOnError: false });
+                if (!fresh) return;
+                activeToken = fresh;
+            }
+            const { data: result } = await api(endpoint + '/publish', {
+                method: 'POST',
+                body: { token: activeToken },
+            });
             setPublishOpen(false);
-            reportFailure(failure);
+            await load(result.version);
+            pushToast(`v${result.version} 已发布，工位将在下一工单生效`, 'ok');
+        } catch (failure) {
+            reportFailure(failure, requestDesign, null, { openIssuesOnError: false });
         } finally {
             setCommand('');
         }
@@ -547,19 +592,15 @@ function RouteEditor({ revisionId }) {
     async function saveTemplate(stepToSave) {
         if (readOnly || busy) return;
         setCommand('template');
-        setError('');
-        setNotice('');
         try {
             const { data: template } = await api(engineeringApi + '/operation-templates', {
                 method: 'POST',
                 body: { name: stepToSave.name.trim(), step: sanitizeStepForSave(reusableStep(stepToSave)) },
             });
             setData((view) => ({ ...view, operation_templates: [...(view.operation_templates ?? []), template] }));
-            const msg = '已保存工序模板「' + template.name + '」。';
-            setNotice(msg);
-            pushToast(msg, 'ok');
+            pushToast(`已将「${template.name}」保存为工序模板`, 'ok');
         } catch (failure) {
-            reportFailure(failure, design, stepToSave.id);
+            reportFailure(failure, design, stepToSave.id, { openIssuesOnError: false });
         } finally {
             setCommand('');
         }
@@ -568,24 +609,20 @@ function RouteEditor({ revisionId }) {
     async function deleteTemplate(template) {
         if (readOnly || busy || !template?.id) return;
         setCommand('delete-template');
-        setError('');
-        setNotice('');
         try {
             await api(engineeringApi + '/operation-templates/' + encodeURIComponent(template.id), { method: 'DELETE' });
             setData((view) => (view ? {
                 ...view,
                 operation_templates: (view.operation_templates ?? []).filter(({ id }) => id !== template.id),
             } : view));
-            const msg = '已删除工序模板「' + template.name + '」。';
-            setNotice(msg);
-            pushToast(msg, 'ok');
+            pushToast(`已删除工序模板「${template.name}」`, 'ok');
         } catch (failure) {
             if (failure.status === 404 || failure.code === 'NOT_FOUND') {
                 setData((view) => (view ? {
                     ...view,
                     operation_templates: (view.operation_templates ?? []).filter(({ id }) => id !== template.id),
                 } : view));
-                setError('工序模板「' + template.name + '」不存在或已被删除。');
+                pushToast(`工序模板「${template.name}」不存在或已被删除`, 'err');
             } else {
                 reportFailure(failure);
             }
@@ -1101,8 +1138,6 @@ function RouteEditor({ revisionId }) {
         if (!blueprintId || !token || busy || saving || conflict) return;
         setBlueprintError('');
         setCommand('blueprint');
-        setError('');
-        setNotice('');
         try {
             await api(endpoint + '/apply-blueprint', {
                 method: 'POST',
@@ -1110,8 +1145,7 @@ function RouteEditor({ revisionId }) {
             });
             setBlueprintOpen(false);
             await load(0);
-            setNotice('已套用选定工艺蓝图到当前草稿。');
-            pushToast('已套用工艺蓝图');
+            pushToast('已套用选定工艺蓝图到当前草稿', 'ok');
         } catch (failure) {
             if (failure.code === 'STALE_DRAFT') setConflict(true);
             setBlueprintError(routeErrorText(failure));
@@ -1127,18 +1161,11 @@ function RouteEditor({ revisionId }) {
     const unassignedBomCount = bomRows.filter((b) => !b.stepId).length;
     const selectedStep = design?.steps?.find((s) => s.id === selectedStepId) ?? null;
 
-    const problemsByStep = useMemo(() => Object.fromEntries((design?.steps ?? []).map((s) => [s.id, [
-        ...new Set([
-            ...(readOnly ? [] : localStepIssues(design, s)),
-            ...errors.filter(({ stepId }) => stepId === s.id).map(({ message }) => message),
-        ]),
-    ]])), [design, errors, readOnly]);
+    const serverProblemsByStep = useMemo(() => Object.fromEntries((design?.steps ?? []).map((s) => [s.id, [
+        ...new Set(errors.filter(({ stepId }) => stepId === s.id).map(({ message }) => message)),
+    ]])), [design, errors]);
 
-    const reviewReason = dirty ? '保存修改后才能签核或发布。'
-        : !inspection?.valid ? '请校验并修正路线后再提交。'
-            : !inspection.requires_quality ? '当前路线无需质量签核。'
-                : inspection.reviewed ? (inspection.from_previous ? '已签核 · 沿用相同质量指纹的签核记录。' : '已签核')
-                    : '待质量签核 · 需由独立质量人员签核，草稿编辑人无法自签。';
+    const nextVersion = (Math.max(0, ...(data?.versions ?? []).map((v) => v.version)) || 0) + 1;
     const waitReason = busy ? '正在处理，请稍候。' : refreshing ? '正在刷新草稿状态，请稍候。' : '';
     const saveReason = saving ? '正在保存草稿，请稍候。' : '';
     const lockReason = waitReason || saveReason || (conflict ? '草稿版本已变化，请重新加载。' : '');
@@ -1148,9 +1175,6 @@ function RouteEditor({ revisionId }) {
                 : data?.product?.is_active === false ? '请先启用产品。' : '';
     const newDraftReason = waitReason || setupReason;
     const refreshReason = waitReason || saveReason || (dirty ? '请先保存或放弃当前修改。' : overlayOpen ? '请先关闭当前对话框。' : '');
-    const approvalReason = lockReason || (dirty ? reviewReason : '') || (inspection?.may_approve ? '' : setupReason || reviewReason);
-    const publishReason = lockReason || (dirty ? reviewReason : '') || (inspection?.may_publish ? ''
-        : setupReason || (inspection?.reviewed ? '签核人不能发布自己签核的草稿。' : reviewReason));
 
     const confirmMutation = (kind, title, message, label) => setConfirmation({
         title, message, label, destructive: kind === 'discard', action: () => mutate(kind),
@@ -1344,9 +1368,16 @@ function RouteEditor({ revisionId }) {
                         )}
                         {design && (
                             <button
+                                ref={validateBtnRef}
                                 type="button"
                                 className="rd2-btn rd2-btn-outline rd2-vbtn"
-                                onClick={(e) => setIssuesAnchor(rectFromElement(e.currentTarget, true))}
+                                onMouseDown={(e) => {
+                                    if (issuesAnchor) e.stopPropagation();
+                                }}
+                                onClick={(e) => {
+                                    const rect = rectFromElement(e.currentTarget, true);
+                                    setIssuesAnchor((prev) => (prev ? null : rect));
+                                }}
                             >
                                 <ShieldCheck size={15} />校验
                                 {allIssues.length > 0 && (
@@ -1365,17 +1396,6 @@ function RouteEditor({ revisionId }) {
                                 <Plus size={15} />新建草稿
                             </button>
                         )}
-                        {data && quality && draft && (
-                            <button
-                                type="button"
-                                className="rd2-btn rd2-btn-outline"
-                                disabled={Boolean(approvalReason)}
-                                title={approvalReason || undefined}
-                                onClick={() => confirmMutation('approve', '质量签核', '确认签核当前草稿的 SHA-256 指纹 ' + inspection.fingerprint + '？', '确认签核')}
-                            >
-                                <ShieldCheck size={15} />质量签核
-                            </button>
-                        )}
                         {data && engineer && draft && (
                             <>
                                 <div className="rd2-divider-v" />
@@ -1391,11 +1411,11 @@ function RouteEditor({ revisionId }) {
                                 <button
                                     type="button"
                                     className="rd2-btn rd2-btn-primary"
-                                    disabled={busy || Boolean(saving)}
-                                    title={publishReason || '发布新版本'}
+                                    disabled={busy || Boolean(saving) || conflict}
+                                    title={lockReason || setupReason || `发布为 v${nextVersion} 正式版本`}
                                     onClick={() => setPublishOpen(true)}
                                 >
-                                    <Send size={15} />发布新版本
+                                    <Send size={15} />发布 v{nextVersion}
                                 </button>
                             </>
                         )}
@@ -1413,14 +1433,13 @@ function RouteEditor({ revisionId }) {
                     </div>
                 </header>
 
-                {/* Status / Alert banners (only when needed) */}
-                {(pendingView || command === 'upgrade-material' || error || conflict || notice) && (
+                {/* Fatal Load / Conflict Banners ONLY (routine notices & errors use auto-dismissing toasts) */}
+                {((!data && (pendingView || loadError)) || conflict) && (
                     <div className="rd2-banners">
-                        {pendingView && <div className="rd2-callout info" role="status" style={{ margin: 0 }}>正在读取路线…</div>}
-                        {command === 'upgrade-material' && <div className="rd2-callout info" role="status" style={{ margin: 0 }}>正在更新物料追溯方式…</div>}
-                        {error && (
-                            <InlineAlert tone="danger" actions={!data && <Button variant="secondary" onClick={() => load()}>重试</Button>}>
-                                {error}
+                        {pendingView && !data && <div className="rd2-callout info" role="status" style={{ margin: 0 }}>正在读取路线…</div>}
+                        {loadError && !data && (
+                            <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => load()}>重试</Button>}>
+                                {loadError}
                             </InlineAlert>
                         )}
                         {conflict && (
@@ -1436,7 +1455,6 @@ function RouteEditor({ revisionId }) {
                                 当前画布中的未保存修改仍保留。重新加载前可检查或复制这些修改。
                             </InlineAlert>
                         )}
-                        {notice && !error && <InlineAlert tone="ok">{notice}</InlineAlert>}
                     </div>
                 )}
 
@@ -1489,7 +1507,7 @@ function RouteEditor({ revisionId }) {
                                 design={design}
                                 data={data}
                                 issues={allIssues}
-                                problems={problemsByStep[selectedStep?.id] ?? []}
+                                serverProblems={serverProblemsByStep[selectedStep?.id] ?? []}
                                 tab={drawerTab}
                                 readOnly={readOnly || busy}
                                 busy={busy}
@@ -1561,25 +1579,20 @@ function RouteEditor({ revisionId }) {
 
                 {/* Issues Popover */}
                 {issuesAnchor && (
-                    <PopoverBox anchorRect={issuesAnchor} width={390} onClose={() => setIssuesAnchor(null)}>
+                    <PopoverBox anchorRect={issuesAnchor} width={380} onClose={() => setIssuesAnchor(null)}>
                         <div style={{ padding: '14px 14px 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
                             <b style={{ fontSize: 14 }}>路线校验</b>
                             {blockingCount > 0
-                                ? <span className="rd2-badge rd2-b-red">{blockingCount} 个阻断问题</span>
-                                : <span className="rd2-badge rd2-b-green">无阻断</span>}
+                                ? <span className="rd2-badge rd2-b-red">{blockingCount} 个阻断发布</span>
+                                : <span className="rd2-badge rd2-b-green">可发布</span>}
                             <span className="rd2-grow" />
-                            <button type="button" className="rd2-btn rd2-btn-soft rd2-btn-xs" onClick={() => { setIssuesAnchor(null); setSimulate(true); }}>
-                                <Zap size={12} />试运行校验
-                            </button>
+                            <span className="rd2-faint" style={{ fontSize: 11.5 }}>实时</span>
                         </div>
-                        <div style={{ padding: '0 14px 8px', fontSize: 11.5, color: 'var(--rd-ink-3)', borderBottom: '1px solid var(--rd-line)' }}>
-                            {reviewReason}
-                        </div>
-                        <div style={{ padding: '6px 6px 8px', maxHeight: 400, overflow: 'auto' }}>
+                        <div style={{ padding: '0 6px 8px', maxHeight: 400, overflow: 'auto' }}>
                             {allIssues.length === 0 ? (
                                 <div className="rd2-empty-state" style={{ padding: 28 }}>
                                     <div className="ic" style={{ color: 'var(--rd-green)' }}><CheckCircle2 size={22} /></div>
-                                    全部检查通过
+                                    全部通过，可以发布
                                 </div>
                             ) : allIssues.map((it, idx) => (
                                 <div key={idx} className="rd2-issue" role="button" tabIndex={0} onClick={() => jumpToIssue(it)}>
@@ -1599,6 +1612,11 @@ function RouteEditor({ revisionId }) {
                                 </div>
                             ))}
                         </div>
+                        <div style={{ padding: '8px 12px', borderTop: '1px solid var(--rd-line)', background: 'var(--rd-surface-2)', display: 'flex', justifyContent: 'flex-end' }}>
+                            <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-xs" onClick={() => { setIssuesAnchor(null); setSimulate(true); }}>
+                                <Zap size={12} />试运行 / 选配模拟
+                            </button>
+                        </div>
                     </PopoverBox>
                 )}
 
@@ -1613,11 +1631,12 @@ function RouteEditor({ revisionId }) {
                     design={design}
                     data={data}
                     issues={allIssues}
-                    inspection={inspection}
-                    publishReason={publishReason}
-                    busy={busy}
+                    dirty={dirty}
+                    setupReason={setupReason}
+                    busy={busy || Boolean(saving)}
+                    onNotesChange={(notes) => update((curr) => ({ ...curr, notes }))}
                     onJumpIssue={jumpToIssue}
-                    onConfirm={() => mutate('publish')}
+                    onConfirm={handlePublish}
                     onClose={() => setPublishOpen(false)}
                 />
                 <DeleteStepModal
@@ -1725,20 +1744,25 @@ function RouteEditor({ revisionId }) {
                     {confirmation?.message}
                 </ConfirmDialog>
 
-                {/* Floating Dark Toasts with Undo */}
+                {/* Floating Dark Toasts with Undo & Auto-Dismiss */}
                 <div className="rd2-toasts">
                     {toasts.map((t) => (
-                        <div key={t.id} className="rd2-toast">
-                            {t.kind === 'warn' ? <AlertTriangle size={15} className="warn" />
-                                : t.kind === 'info' ? <Info size={15} className="info" />
-                                    : <CheckCircle2 size={15} className="ok" />}
+                        <div
+                            key={t.id}
+                            className={`rd2-toast ${t.leaving ? 'leaving' : ''}`}
+                            role={t.kind === 'err' ? 'alert' : 'status'}
+                        >
+                            {t.kind === 'err' ? <AlertCircle size={15} className="err" />
+                                : t.kind === 'warn' ? <AlertTriangle size={15} className="warn" />
+                                    : t.kind === 'info' ? <Info size={15} className="info" />
+                                        : <CheckCircle2 size={15} className="ok" />}
                             <span>{t.msg}</span>
                             {t.withUndo && history.past.length > 0 && (
                                 <button
                                     type="button"
                                     onClick={() => {
                                         travel(false);
-                                        setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                                        dismissToast(t.id);
                                     }}
                                 >撤销</button>
                             )}

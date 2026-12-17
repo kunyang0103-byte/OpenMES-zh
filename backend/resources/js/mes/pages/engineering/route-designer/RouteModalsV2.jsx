@@ -645,15 +645,17 @@ export function PublishModal({
     design,
     data,
     issues = [],
-    inspection,
-    publishReason,
-    busy,
+    dirty = false,
+    setupReason = '',
+    busy = false,
+    onNotesChange,
     onJumpIssue,
     onConfirm,
     onClose,
 }) {
     if (!open || !design) return null;
     const errs = issues.filter((i) => i.lv === 'err');
+    const warns = issues.filter((i) => i.lv === 'warn');
     const catalogMap = new Map((data?.actions ?? []).map((a) => [a.id, a]));
     const bomCount = resolvedBomRows(design, data).length;
     const inspCount = (design.steps ?? []).reduce((n, s) => n + (s.actions ?? []).reduce((m, a) => {
@@ -662,16 +664,17 @@ export function PublishModal({
         return m + (p.items?.length ?? 0);
     }, 0), 0);
     const nextVersion = (Math.max(0, ...(data?.versions ?? []).map((v) => v.version)) || 0) + 1;
+    const blocked = Boolean(setupReason) || errs.length > 0;
 
     return (
         <RouteModal open={open} size="narrow" busy={busy} onClose={onClose}>
             <div className="rd2-modal-h">
-                <span className={`rd2-ac-ic ${errs.length || publishReason ? 'amber' : 'teal'}`} style={{ width: 36, height: 36 }}>
-                    {errs.length || publishReason ? <AlertTriangle size={18} /> : <Send size={18} />}
+                <span className={`rd2-ac-ic ${blocked ? 'amber' : 'teal'}`} style={{ width: 36, height: 36 }}>
+                    {blocked ? <AlertTriangle size={18} /> : <Send size={18} />}
                 </span>
                 <div className="rd2-grow">
                     <h3>发布为 v{nextVersion} 正式版本</h3>
-                    <p>当前草稿将冻结为新的只读版本；在制工单继续使用原版本</p>
+                    <p>发布后工位将按新版本执行；在制工单继续使用原版本</p>
                 </div>
                 <ModalCloseButton busy={busy} onClose={onClose} />
             </div>
@@ -684,20 +687,23 @@ export function PublishModal({
                         </div>
                     ))}
                 </div>
-                {publishReason ? (
+                {setupReason ? (
                     <div className="rd2-callout err">
                         <AlertCircle size={16} />
-                        <div className="rd2-grow"><b>暂不可发布：</b>{publishReason}</div>
+                        <div className="rd2-grow"><b>暂不可发布：</b>{setupReason}</div>
+                    </div>
+                ) : errs.length > 0 ? (
+                    <div className="rd2-callout err">
+                        <AlertCircle size={16} />
+                        <div className="rd2-grow"><b>还有 {errs.length} 个阻断问题</b>，修复后才能发布。点击下方问题直接定位。</div>
                     </div>
                 ) : (
                     <div className="rd2-callout info">
                         <CheckCircle2 size={16} />
-                        <div className="rd2-grow">所有阻断检查与签核要求已通过{issues.length ? `，另有 ${issues.length} 条提醒不影响发布` : ''}。</div>
-                    </div>
-                )}
-                {inspection?.fingerprint && (
-                    <div style={{ fontSize: 11.5, color: 'var(--rd-ink-3)', marginBottom: 10 }}>
-                        质量指纹 SHA-256：<code className="rd2-mono" style={{ overflowWrap: 'anywhere' }}>{inspection.fingerprint}</code>
+                        <div className="rd2-grow">
+                            所有阻断检查已通过{warns.length ? `，另有 ${warns.length} 条提醒不影响发布` : ''}。
+                            {dirty ? '确认发布时将自动保存当前草稿。' : ''}
+                        </div>
                     </div>
                 )}
                 {issues.map((it, idx) => (
@@ -707,6 +713,21 @@ export function PublishModal({
                         <ChevronRight size={14} className="rd2-faint" />
                     </button>
                 ))}
+                {onNotesChange && (
+                    <div className="rd2-field" style={{ marginTop: 12 }}>
+                        <label htmlFor="rd2-pub-notes">版本说明</label>
+                        <textarea
+                            id="rd2-pub-notes"
+                            className="rd2-textarea"
+                            rows={2}
+                            maxLength={1500}
+                            disabled={busy}
+                            placeholder="例如：新增工序 22 补水单元检验表；调整 70 电控接线绑码件"
+                            value={design.notes ?? ''}
+                            onChange={(e) => onNotesChange(e.target.value)}
+                        />
+                    </div>
+                )}
             </div>
             <div className="rd2-modal-f">
                 <span className="rd2-faint" style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -714,8 +735,8 @@ export function PublishModal({
                 </span>
                 <span className="rd2-grow" />
                 <button type="button" className="rd2-btn rd2-btn-outline" disabled={busy} onClick={onClose}>取消</button>
-                <button type="button" className="rd2-btn rd2-btn-primary" disabled={Boolean(publishReason) || busy} onClick={onConfirm}>
-                    <Send size={14} />{busy ? '发布中…' : '确认发布'}
+                <button type="button" className="rd2-btn rd2-btn-primary" disabled={blocked || busy} onClick={onConfirm}>
+                    <Send size={14} />{busy ? '发布中…' : dirty ? '保存并发布' : '确认发布'}
                 </button>
             </div>
         </RouteModal>

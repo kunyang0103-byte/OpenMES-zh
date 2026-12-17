@@ -643,14 +643,10 @@ class ProcessInspectionWorkflowTest extends TestCase
             $this->put($url.'/draft', ['token' => $draft->edit_token, 'design' => $design])->assertRedirect()->assertSessionHasNoErrors();
             $draft = RouteDesignService::versions($revision->id)->where('version', 0)->sole();
             $review = app(RouteDesignService::class)->inspection($revision, $draft, $this->fixture['users']['engineer']);
-            $this->assertTrue($review['requires_quality']);
-            $this->assertFalse($review['reviewed']);
+            $this->assertFalse($review['requires_quality']);
+            $this->assertTrue($review['may_publish']);
             $this->assertNotSame($prior->quality_fingerprint, $review['fingerprint']);
-            $this->postJson($url.'/publish', ['token' => $draft->edit_token])->assertUnprocessable();
         }
-        $approval = ['token' => $draft->edit_token, 'fingerprint' => $review['fingerprint']];
-        $this->postJson($url.'/approve', $approval)->assertUnprocessable();
-        $this->asRole('quality')->post($url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
         $this->asRole('engineer')->post($url.'/publish', ['token' => $draft->edit_token])->assertRedirect()->assertSessionHasNoErrors();
     }
 

@@ -1,11 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlertTriangle, ArrowRight, Box, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+    AlertCircle, AlertTriangle, ArrowRight, Box, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
     GitBranch, HardHat, Hash, Image, Info, Layers, Link2, Lock, MapPin, Maximize2,
     MoreHorizontal, Package, Plus, RotateCcw, ScanLine, Search, Sparkles, Trash2, User,
     Users, X, Zap,
 } from 'lucide-react';
-import InlineAlert from '../../../components/ui/InlineAlert.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
 import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
 import {
@@ -213,12 +212,12 @@ function StepConditionCard({ step, design, readOnly, onCondition }) {
 
 /* ---------- Main Step Studio Drawer ---------- */
 export default function StepStudioDrawer({
-    step,
+    step: propStep,
     revisionId,
     design,
     data,
     issues = [],
-    problems = [],
+    serverProblems = [],
     tab = 'actions',
     readOnly = false,
     busy = false,
@@ -254,7 +253,25 @@ export default function StepStudioDrawer({
     const [dragActIdx, setDragActIdx] = useState(null);
     const [overActIdx, setOverActIdx] = useState(null);
     const [reportDrafts, setReportDrafts] = useState({});
+    const [closingStep, setClosingStep] = useState(null);
     const drawerRef = useRef(null);
+    const lastStepRef = useRef(null);
+    const closeTimerRef = useRef(null);
+
+    useEffect(() => {
+        clearTimeout(closeTimerRef.current);
+        if (propStep) {
+            lastStepRef.current = propStep;
+            setClosingStep(null);
+        } else if (lastStepRef.current) {
+            setClosingStep(lastStepRef.current);
+            closeTimerRef.current = setTimeout(() => {
+                setClosingStep(null);
+                lastStepRef.current = null;
+            }, 300);
+        }
+        return () => clearTimeout(closeTimerRef.current);
+    }, [propStep]);
 
     useEffect(() => {
         onOverlayChange?.(Boolean(pickerState.open || inspModalActId));
@@ -267,7 +284,7 @@ export default function StepStudioDrawer({
     const edges = design?.graph?.edges ?? [];
     const sortedSteps = useMemo(() => [...steps].sort((a, b) => (a.number ?? 9999) - (b.number ?? 9999)), [steps]);
     const bomRows = useMemo(() => resolvedBomRows(design, data), [design, data]);
-    const frozen = useMemo(() => data?.published?.steps?.find((s) => s.id === step?.id), [data?.published, step?.id]);
+    const frozen = useMemo(() => data?.published?.steps?.find((item) => item.id === propStep?.id), [data?.published, propStep?.id]);
 
     useEffect(() => {
         setCodeError('');
@@ -275,10 +292,10 @@ export default function StepStudioDrawer({
         setMenu(null);
         setCoopPop(null);
         setInspModalActId(null);
-        if (step) {
-            setSelActId((prev) => (step.actions?.some((a) => a.id === prev) ? prev : step.actions?.[0]?.id ?? null));
+        if (propStep) {
+            setSelActId((prev) => (propStep.actions?.some((a) => a.id === prev) ? prev : propStep.actions?.[0]?.id ?? null));
         }
-    }, [step?.id]);
+    }, [propStep?.id]);
 
     // Resize drawer left edge drag
     function startResize(e) {
@@ -301,11 +318,18 @@ export default function StepStudioDrawer({
         document.addEventListener('mouseup', onUp);
     }
 
+    const isOpen = Boolean(propStep);
+    const step = propStep ?? closingStep;
+
     if (!step) {
-        return <aside ref={drawerRef} className="rd2-drawer" aria-hidden="true" />;
+        return (
+            <>
+                <aside ref={drawerRef} className="rd2-drawer rd-inspector" aria-label="工序属性" aria-hidden="true" />
+            </>
+        );
     }
 
-    const stepIndex = sortedSteps.findIndex((s) => s.id === step.id);
+    const stepIndex = sortedSteps.findIndex((item) => item.id === step.id);
     const stepBom = bomRows.filter((b) => b.stepId === step.id);
     const bindBom = stepBom.filter((b) => b.mode === 'factory_bind');
     const stepIss = issues.filter((it) => it.go?.step === step.id);
@@ -606,7 +630,7 @@ export default function StepStudioDrawer({
 
     return (
         <>
-            <aside ref={drawerRef} className="rd2-drawer open rd-inspector" aria-label="工序属性">
+            <aside ref={drawerRef} className={`rd2-drawer ${isOpen ? 'open' : ''} rd-inspector`} aria-label="工序属性" aria-hidden={!isOpen}>
                 <div className="rd2-dr-resize" onMouseDown={startResize} title="拖动调整面板宽度" />
                 <div className="rd2-dr-head">
                     <div className="rd2-dr-row1">
@@ -699,11 +723,14 @@ export default function StepStudioDrawer({
                 </div>
 
                 <div className="rd2-dr-body">
-                    {problems.length > 0 && (
+                    {serverProblems.length > 0 && (
                         <div style={{ padding: '14px 18px 0' }}>
-                            <InlineAlert tone="danger">
-                                <ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul>
-                            </InlineAlert>
+                            <div className="rd2-callout err" role="alert" style={{ marginBottom: 0 }}>
+                                <AlertCircle size={16} style={{ flex: 'none' }} />
+                                <div className="rd2-grow">
+                                    {serverProblems.map((p, idx) => <div key={idx}>{p}</div>)}
+                                </div>
+                            </div>
                         </div>
                     )}
 
@@ -1390,11 +1417,15 @@ export default function StepStudioDrawer({
                                         <label htmlFor="rd2-f-no">工序编号</label>
                                         <input id="rd2-f-no" className="rd2-input rd2-mono" type="number" min={1} max={9999} disabled={readOnly}
                                             value={step.number ?? ''} onChange={(e) => patch({ number: e.target.value === '' ? null : Number(e.target.value) })} />
+                                        {(!step.number || steps.some((o) => o.id !== step.id && Number(o.number) === Number(step.number))) && !readOnly && (
+                                            <span className="rd2-err">请填写唯一的工序编号</span>
+                                        )}
                                     </div>
                                     <div className="rd2-field rd2-span-2">
                                         <label htmlFor="rd2-f-name">工序名称</label>
                                         <input id="rd2-f-name" className="rd2-input" maxLength={120} disabled={readOnly}
                                             value={step.name ?? ''} onChange={(e) => patch({ name: e.target.value })} />
+                                        {!step.name?.trim() && !readOnly && <span className="rd2-err">请填写工序名称</span>}
                                     </div>
                                     <div className="rd2-field">
                                         <label htmlFor="rd2-f-code">工序代码</label>
@@ -1423,6 +1454,7 @@ export default function StepStudioDrawer({
                                         <label htmlFor="rd2-f-role">责任岗位</label>
                                         <input id="rd2-f-role" className="rd2-input" maxLength={100} disabled={readOnly} placeholder="如 装配岗"
                                             value={step.responsible ?? ''} onChange={(e) => patch({ responsible: e.target.value })} />
+                                        {!step.responsible?.trim() && !readOnly && <span className="rd2-err">请填写责任岗位</span>}
                                     </div>
                                     <div className="rd2-field">
                                         <label htmlFor="rd2-f-class">工序类别</label>
@@ -1433,7 +1465,7 @@ export default function StepStudioDrawer({
                                     </div>
 
                                     <div className="rd2-field rd2-span-3">
-                                        <label>工位绑定方式 <span style={{ color: 'var(--rd-red)' }}>*</span></label>
+                                        <label>工位绑定方式</label>
                                         <div className="rd2-row" style={{ gap: 10, flexWrap: 'wrap' }}>
                                             <div className="rd2-seg">
                                                 <button type="button" disabled={readOnly} className={bindingMode === 'capability' ? 'on' : ''}
@@ -1840,7 +1872,7 @@ export default function StepStudioDrawer({
             </aside>
 
             {/* Cooperation popover */}
-            {coopPop && coopAction && (
+            {isOpen && coopPop && coopAction && (
                 <PopoverBox anchorRect={coopPop.anchorRect} width={300} onClose={() => setCoopPop(null)}>
                     <div style={{ padding: '14px 14px 6px' }}>
                         <b style={{ fontSize: 13 }}>协作设置</b>
@@ -1876,7 +1908,7 @@ export default function StepStudioDrawer({
             )}
 
             {/* Searchable combobox */}
-            {combo && (
+            {isOpen && combo && (
                 <SearchableCombo
                     anchorRect={combo.anchorRect}
                     width={combo.width}
@@ -1889,11 +1921,11 @@ export default function StepStudioDrawer({
             )}
 
             {/* Context menu */}
-            {menu && <ContextMenu anchorRect={menu.anchorRect} items={menu.items} onClose={() => setMenu(null)} />}
+            {isOpen && menu && <ContextMenu anchorRect={menu.anchorRect} items={menu.items} onClose={() => setMenu(null)} />}
 
             {/* Action Picker Modal */}
             <ActionPickerModal
-                open={pickerState.open}
+                open={isOpen && pickerState.open}
                 step={step}
                 design={design}
                 actions={actionsCatalog}
@@ -1903,7 +1935,7 @@ export default function StepStudioDrawer({
 
             {/* Full-Screen Inspection Sheet Modal */}
             <InspectionSheetModal
-                open={Boolean(inspModalActId && inspAct)}
+                open={isOpen && Boolean(inspModalActId && inspAct)}
                 step={step}
                 initialValue={inspActParams}
                 readOnly={readOnly}

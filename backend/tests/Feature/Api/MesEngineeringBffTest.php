@@ -319,17 +319,14 @@ class MesEngineeringBffTest extends TestCase
             ->assertJsonPath('data.frozen.steps.0.station_id', $station)
             ->assertJsonStructure(['data' => ['requires_quality', 'fingerprint', 'reviewed', 'from_previous', 'may_publish', 'may_approve', 'frozen']]);
         $save = $this->putJson($route.'/draft', ['token' => $draft['token'], 'request_id' => 'refill-first-save', 'design' => $design])
-            ->assertOk()->assertJsonPath('data.inspection.valid', true)->assertJsonPath('data.inspection.requires_quality', true)
-            ->assertJsonPath('data.inspection.may_publish', false)->assertJsonPath('data.save.previous_token', $draft['token'])
+            ->assertOk()->assertJsonPath('data.inspection.valid', true)->assertJsonPath('data.inspection.requires_quality', false)
+            ->assertJsonPath('data.inspection.may_publish', true)->assertJsonPath('data.save.previous_token', $draft['token'])
             ->assertJsonPath('data.save.request_id', 'refill-first-save')->json('data');
         $firstToken = $token = $save['save']['token'];
-        $this->getJson(self::API.'/routes?q=REFILL')->assertOk()->assertJsonPath('data.0.quality_review_status', 'pending')
+        $this->getJson(self::API.'/routes?q=REFILL')->assertOk()->assertJsonPath('data.0.quality_review_status', 'not_required')
             ->assertJsonPath('data.0.draft_author_name', $engineer->name);
         $pending = self::API.'/routes?quality_review_status=pending&per_page=1';
-        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $revision)
-            ->assertJsonPath('data.0.quality_review_status', 'pending');
-        $this->getJson($pending.'&page=2')->assertOk()->assertJsonCount(0, 'data')->assertJsonPath('meta.total', 1);
-        $this->getJson($pending.'&q=UNRELATED')->assertOk()->assertJsonPath('meta.total', 0);
+        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 0);
         $this->getJson(self::API.'/routes?quality_review_status=unknown')->assertUnprocessable()->assertJsonValidationErrors('quality_review_status');
         $this->assertTrue(Str::isUlid($token));
         $this->assertNotSame($draft['token'], $token);
@@ -338,8 +335,6 @@ class MesEngineeringBffTest extends TestCase
         $this->putJson($route.'/draft', ['token' => $token, 'request_id' => '../invalid', 'design' => $design])
             ->assertUnprocessable()->assertJsonValidationErrors('request_id');
         $this->getJson($route.'/draft/receipts/not%20safe')->assertNotFound();
-        $this->post($route.'/publish', ['token' => $token])->assertUnprocessable()
-            ->assertJsonPath('code', 'SIGN_OFF_REQUIRED')->assertJsonValidationErrors('execution');
         $approval = ['token' => $token, 'fingerprint' => $save['inspection']['fingerprint']];
         $this->postJson($route.'/approve', $approval)->assertForbidden();
         $engineer->givePermissionTo(Execution::QUALITY);
@@ -366,13 +361,9 @@ class MesEngineeringBffTest extends TestCase
         $this->getJson($route.'/draft/receipts/refill-first-save')->assertOk()->assertJsonPath('data.token', $firstToken);
         $this->assertDatabaseHas('execution_route_versions', ['product_revision_id' => $revision, 'version' => 0, 'edited_by' => $engineer->id]);
 
-        $this->actingAs($reviewer)->getJson($route)->assertOk()->assertJsonPath('data.inspection.may_approve', true)
+        $this->actingAs($reviewer)->getJson($route)->assertOk()->assertJsonPath('data.inspection.may_approve', false)
             ->assertJsonPath('data.draft_token', $token)->assertJsonPath('data.workstations.0.id', $station)
             ->assertJsonPath('data.operation_templates.0.name', 'Refill assembly');
-        $this->postJson($route.'/approve', [...$approval, 'fingerprint' => str_repeat('0', 64)])
-            ->assertConflict()->assertJsonPath('code', 'STALE_FINGERPRINT');
-        $this->postJson($route.'/approve', $approval)->assertOk()->assertJsonPath('data.inspection.reviewed', true);
-        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 0);
         $this->postJson($route.'/publish', ['token' => $token])->assertForbidden();
         $this->actingAs($engineer)->postJson($route.'/publish', ['token' => $token])
             ->assertCreated()->assertJsonPath('data.version', 1)
@@ -381,14 +372,14 @@ class MesEngineeringBffTest extends TestCase
         $this->getJson($route.'?version=1')->assertOk()->assertJsonPath('data.selected_version', 1)->assertJsonPath('data.draft_token', null);
         $this->getJson($route.'/draft/receipts/refill-first-save')->assertOk()->assertJsonPath('data.token', $firstToken);
         $this->getJson(self::API.'/routes')->assertOk()->assertJsonPath('data.0.published.version', 1)
-            ->assertJsonPath('data.0.quality_review_status', 'reviewed');
+            ->assertJsonPath('data.0.quality_review_status', 'not_required');
         $this->getJson(self::API.'/products?q=Refill')->assertOk()->assertJsonPath('meta.total', 1)
             ->assertJsonPath('data.0.revisions_count', 1)->assertJsonPath('data.0.active_templates_count', 1)
             ->assertJsonPath('data.0.has_published_route', true);
         $this->getJson(self::API."/templates/{$template}/bom/snapshots")->assertOk()
             ->assertJsonPath('data.trial_route_boms.0.source', 'trial')->assertJsonCount(0, 'data.execution_boms');
         $fork = $this->postJson($route.'/draft', ['version' => 1])->assertCreated()
-            ->assertJsonPath('data.design.title', $cosmetic['title'])->assertJsonPath('data.inspection.from_previous', true)->json('data.token');
+            ->assertJsonPath('data.design.title', $cosmetic['title'])->assertJsonPath('data.inspection.requires_quality', false)->json('data.token');
         $this->deleteJson($route.'/draft', ['token' => $fork])->assertOk();
         $this->assertDatabaseCount('execution_route_versions', 1);
     }

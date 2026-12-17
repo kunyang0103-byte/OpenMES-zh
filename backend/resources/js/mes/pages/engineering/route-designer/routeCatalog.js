@@ -315,6 +315,14 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
     const outEdges = (id) => edges.filter((e) => e.from === id);
 
     if (!readOnly) {
+        if (!design.title?.trim()) {
+            out.push({ lv: 'err', t: '未填写路线名称', d: '基础与终检 · 路线信息', go: { basics: true } });
+        }
+        if (!design.line_id) {
+            out.push({ lv: 'err', t: '未选择默认产线', d: '基础与终检 · 路线信息', go: { basics: true } });
+        }
+        let hasLabelOrFinalSn = false;
+        let hasPackToStock = false;
         for (const s of steps) {
             const label = `工序 ${s.number ?? '—'}`;
             const stepName = s.name?.trim() || s.id;
@@ -332,6 +340,8 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
             }
             const binds = bomRows.filter((b) => b.stepId === s.id && b.mode === 'factory_bind');
             const kinds = (s.actions ?? []).map((a) => resolveActionKind(a, catalogMap));
+            if (kinds.includes('unit_label_confirm') || kinds.includes('bind_final_sn')) hasLabelOrFinalSn = true;
+            if (kinds.includes('pack_to_stock')) hasPackToStock = true;
             if (binds.length && !kinds.includes('material_bind')) {
                 out.push({
                     lv: 'err',
@@ -339,6 +349,14 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
                     d: `${binds.length} 个逐台绑码件无法在工位扫码`,
                     go: { step: s.id, tab: 'actions' },
                     fixBindStepId: s.id,
+                });
+            }
+            if (!binds.length && kinds.includes('material_bind')) {
+                out.push({
+                    lv: 'err',
+                    t: `${label} 未分配逐台绑码物料`,
+                    d: '已配置「物料扫码安装」，请在本工序物料中添加绑码件或移除该动作',
+                    go: { step: s.id, tab: 'mats' },
                 });
             }
             (s.actions ?? []).forEach((a) => {
@@ -349,11 +367,30 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
                 }
             });
             if (!(s.actions?.length)) {
-                out.push({ lv: 'warn', t: `${label} 还没有作业动作`, d: stepName, go: { step: s.id, tab: 'actions' } });
+                out.push({ lv: 'err', t: `${label} 还没有作业动作`, d: `${stepName} · 作业动作`, go: { step: s.id, tab: 'actions' } });
             }
             if (kinds.includes('instruction') && !(s.sop_media_ids?.length)) {
                 out.push({ lv: 'warn', t: `${label} 作业指导缺少 SOP 图片`, d: '工位将只显示文字要点', go: { step: s.id, tab: 'sop' } });
             }
+        }
+        if (steps.length > 0 && !hasLabelOrFinalSn) {
+            out.push({
+                lv: 'err',
+                t: '缺少「首次贴码并回扫」或「贴最终 SN」',
+                d: '请在首道或对应工序中添加贴码动作',
+                go: { step: steps[0].id, tab: 'actions' },
+            });
+        }
+        const semiFinished = design.end_mode === 'semi_finished';
+        const needsFqc = hasPackToStock || (design.source === 'erp' && !semiFinished);
+        const fqcCount = (design.fqc ?? []).filter((x) => String(x ?? '').trim()).length;
+        if (needsFqc && fqcCount === 0) {
+            out.push({
+                lv: 'err',
+                t: '未设置 FQC 终检项目',
+                d: '正式生产或包装入库路线须至少配置 1 项终检项目',
+                go: { basics: true },
+            });
         }
         if (steps.length > 1) {
             for (const s of steps) {

@@ -129,7 +129,7 @@ export default function RouteCanvasV2({
 
     const [spaceDown, setSpaceDown] = useState(false);
     const [panning, setPanning] = useState(false);
-    const [animating, setAnimating] = useState(false);
+    const [animPositions, setAnimPositions] = useState(null);
     const [hideHint, setHideHint] = useState(false);
     const [draggingNode, setDraggingNode] = useState(null); // { id, x, y }
     const [connPreview, setConnPreview] = useState(null); // { sid, kind, end, target, why, clientX, clientY }
@@ -141,6 +141,7 @@ export default function RouteCanvasV2({
     const connRef = useRef(null);
     const mmDragRef = useRef(false);
     const rafAnimRef = useRef(null);
+    const layoutAnimRef = useRef(null);
     const fittedOnceRef = useRef(false);
 
     const steps = design?.steps ?? [];
@@ -152,11 +153,15 @@ export default function RouteCanvasV2({
     const positions = useMemo(() => {
         const map = {};
         for (const s of steps) {
-            const pos = design?.graph?.positions?.[s.id] ?? defaultPositions[s.id] ?? { x: 40, y: 200 };
-            map[s.id] = draggingNode?.id === s.id ? { x: draggingNode.x, y: draggingNode.y } : pos;
+            const basePos = design?.graph?.positions?.[s.id] ?? defaultPositions[s.id] ?? { x: 40, y: 200 };
+            map[s.id] = draggingNode?.id === s.id
+                ? { x: draggingNode.x, y: draggingNode.y }
+                : animPositions?.[s.id] ?? basePos;
         }
         return map;
-    }, [steps, design?.graph?.positions, defaultPositions, draggingNode]);
+    }, [steps, design?.graph?.positions, defaultPositions, draggingNode, animPositions]);
+    const positionsRef = useRef(positions);
+    positionsRef.current = positions;
 
     // Measure actual node heights for crisp edge anchor points
     useEffect(() => {
@@ -203,7 +208,7 @@ export default function RouteCanvasV2({
         }
         const from = viewRef.current;
         const t0 = performance.now();
-        const dur = 280;
+        const dur = 320;
         const tick = (now) => {
             const p = Math.min(1, (now - t0) / dur);
             const e = 1 - Math.pow(1 - p, 3);
@@ -263,21 +268,71 @@ export default function RouteCanvasV2({
         });
     }, []);
 
+    // Cleanup animation frames on unmount
+    useEffect(() => () => {
+        cancelAnimationFrame(rafAnimRef.current);
+        cancelAnimationFrame(layoutAnimRef.current);
+    }, []);
+
     // Expose fitView & triggerLayout to parent via ref
     useEffect(() => {
         if (!canvasActionsRef) return;
         canvasActionsRef.current = {
             fitView,
             triggerAnimatedLayout: () => {
-                setAnimating(true);
+                cancelAnimationFrame(layoutAnimRef.current);
+                const fromPos = { ...positionsRef.current };
+                const toPos = layoutRouteV2(steps, edges);
                 onAutoLayout?.();
-                setTimeout(() => {
-                    setAnimating(false);
-                    fitView(true);
-                }, 420);
+                const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+                if (reduced || !steps.length) {
+                    setAnimPositions(null);
+                    requestAnimationFrame(() => fitView(true));
+                    return;
+                }
+                const t0 = performance.now();
+                const dur = 400;
+                const tick = (now) => {
+                    const p = Math.min(1, (now - t0) / dur);
+                    const e = 1 - Math.pow(1 - p, 3);
+                    const frame = {};
+                    for (const s of steps) {
+                        const a = fromPos[s.id] ?? toPos[s.id] ?? { x: 40, y: 200 };
+                        const b = toPos[s.id] ?? a;
+                        frame[s.id] = { x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e };
+                    }
+                    setAnimPositions(frame);
+                    if (p < 1) {
+                        layoutAnimRef.current = requestAnimationFrame(tick);
+                    } else {
+                        setAnimPositions(null);
+                        requestAnimationFrame(() => fitView(true));
+                    }
+                };
+                layoutAnimRef.current = requestAnimationFrame(tick);
             },
         };
-    }, [canvasActionsRef, fitView, onAutoLayout]);
+    }, [canvasActionsRef, fitView, onAutoLayout, steps, edges]);
+
+    // Toggle .connecting classes on .rd2-studio for port highlight & crosshair cursor
+    useEffect(() => {
+        const studio = canvasRef.current?.closest?.('.rd2-studio');
+        if (!studio) return;
+        const kind = connPreview?.kind;
+        studio.classList.toggle('connecting', Boolean(kind));
+        studio.classList.toggle('connecting-flow', kind === 'out');
+        studio.classList.toggle('connecting-ng', kind === 'ng');
+        return () => {
+            studio.classList.remove('connecting', 'connecting-flow', 'connecting-ng');
+        };
+    }, [connPreview?.kind]);
+
+    // Smoothly pan selected node into view after drawer slides open (matches prototype 300ms)
+    useEffect(() => {
+        if (!selectedStepId) return;
+        const timer = setTimeout(() => ensureVisible(selectedStepId), 300);
+        return () => clearTimeout(timer);
+    }, [selectedStepId, ensureVisible]);
 
     // Initial fitView on first render with steps
     useEffect(() => {
@@ -662,7 +717,7 @@ export default function RouteCanvasV2({
                 onContextMenu={handleCanvasContextMenu}
             >
                 <div
-                    className={`rd2-stage ${animating ? 'animating' : ''}`}
+                    className="rd2-stage"
                     style={{
                         transform: `translate(${viewState.x}px, ${viewState.y}px) scale(${viewState.zoom})`,
                         '--inv': 1 / viewState.zoom,

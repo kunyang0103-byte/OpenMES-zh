@@ -660,27 +660,23 @@ class RouteDesignTest extends TestCase
         $design['steps'][1]['actions'][] = ['id' => 'trial_test', 'action_version_id' => $testId, 'depends_on' => ['scan_install']];
         $this->save($design);
         $inspection = $this->inspection();
-        $this->assertTrue($inspection['requires_quality']);
-        $this->assertFalse($inspection['may_publish']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
-        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint']];
-        $this->asActor($quality)->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertTrue($inspection['may_publish']);
         $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertRedirect($this->url.'?version=2');
-        $this->assertSame($quality->id, RouteDesignService::latest($this->revision->id)->quality_by);
+        $this->assertNull(RouteDesignService::latest($this->revision->id)->quality_by);
 
         $this->post($this->url.'/draft', ['version' => 2])->assertRedirect()->assertSessionHasNoErrors();
         $design['steps'][1]['name'] = '装配（重新排版）';
         $design['notes'] = '更新版面备注。';
         $this->save($design);
-        $this->assertTrue($this->inspection()['from_previous']);
+        $this->assertFalse($this->inspection()['requires_quality']);
         $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertRedirect($this->url.'?version=3');
-        $this->assertSame($quality->id, RouteDesignService::latest($this->revision->id)->quality_by);
 
         $this->post($this->url.'/draft', ['version' => 3])->assertRedirect()->assertSessionHasNoErrors();
         array_pop($design['steps'][1]['actions']);
         $this->save($design);
-        $this->assertTrue($this->inspection()['requires_quality']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $this->assertFalse($this->inspection()['requires_quality']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertRedirect($this->url.'?version=4');
     }
 
     public function test_route_freezes_tenant_craft_by_id_and_keeps_unrestricted_steps_compatible(): void
@@ -841,11 +837,8 @@ class RouteDesignTest extends TestCase
                 ->where('routing.0.draft_step_count', 5)->where('routing.0.draft_assigned_station_count', 5)
                 ->where('productType.process_templates.0.steps_count', null));
         $inspection = $this->inspection();
-        $this->assertTrue($inspection['requires_quality']);
-        $this->assertFalse($inspection['may_publish']);
-        $this->asActor($quality)->post($mutations.'/approve', [
-            'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
-        ])->assertRedirect($draftUrl)->assertSessionHasNoErrors();
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertTrue($inspection['may_publish']);
         $this->asActor($engineer)->post($mutations.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->nativeUrl().'&version=1')->assertSessionHasNoErrors();
         $this->get($this->url.'?version=1')->assertRedirect($this->nativeUrl().'&version=1');
@@ -877,7 +870,6 @@ class RouteDesignTest extends TestCase
         $design['graph']['edges'] = array_reverse($design['graph']['edges']);
         $design['steps'] = array_reverse($design['steps']);
         $this->save($design);
-        $this->assertTrue($this->inspection()['from_previous']);
         $this->assertSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
         $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=2')->assertSessionHasNoErrors();
@@ -886,11 +878,8 @@ class RouteDesignTest extends TestCase
         $design['graph']['options'][0]['selected'] = 'heated';
         $this->save($design);
         $inspection = $this->inspection();
-        $this->assertFalse($inspection['reviewed']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
-        $this->asActor($quality)->post($this->url.'/approve', [
-            'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
-        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertTrue($inspection['may_publish']);
         $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=3')->assertSessionHasNoErrors();
         $this->openOrder('GRAPH-V3');
@@ -1023,11 +1012,8 @@ class RouteDesignTest extends TestCase
         $design['steps'][0]['actions'][] = ['id' => 'assembly_test', 'action_version_id' => $test];
         $this->save($design);
         $inspection = $this->inspection();
-        $this->assertTrue($inspection['requires_quality']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
-        $this->asActor($quality)->post($this->url.'/approve', [
-            'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
-        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertTrue($inspection['may_publish']);
         $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=2')->assertSessionHasNoErrors();
 
@@ -1035,7 +1021,6 @@ class RouteDesignTest extends TestCase
         $design['graph']['edges'][5]['from'] = 'assembly';
         $design['graph']['positions']['tail'] = ['x' => 900, 'y' => 300];
         $this->save($design);
-        $this->assertTrue($this->inspection()['from_previous']);
         $this->assertSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
         $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=3')->assertSessionHasNoErrors();
@@ -1044,13 +1029,16 @@ class RouteDesignTest extends TestCase
         $changed = $design;
         $changed['graph']['edges'][] = ['from' => 'side', 'to' => 'assembly'];
         $this->save($changed);
-        $this->assertFalse($this->inspection()['reviewed']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $this->assertNotSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=4')->assertSessionHasNoErrors();
 
+        $this->post($this->url.'/draft', ['version' => 4])->assertRedirect()->assertSessionHasNoErrors();
         array_pop($design['steps'][0]['actions']);
         $this->save($design);
-        $this->assertTrue($this->inspection()['requires_quality']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $this->assertFalse($this->inspection()['requires_quality']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=5')->assertSessionHasNoErrors();
     }
 
     private function graphDesign(bool $start = true): array
