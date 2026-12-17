@@ -135,7 +135,8 @@ class PhaseOneFlowTest extends TestCase
 
         ProcessInspectionFixture::publish($fixture, $design);
         [$order] = ProcessInspectionFixture::order($fixture, 'B1-SOP');
-        $this->deleteJson($media['download_url'])->assertUnprocessable();
+        $this->deleteJson($media['download_url'])->assertOk()
+            ->assertJsonPath('data.deleted', true)->assertJsonPath('data.file_deleted', false);
         $this->asActor($fixture['users']['operator']);
         $url = "/api/mes/v1/orders/{$order->id}";
         $traveler = $this->getJson($url.'/traveler')->assertOk()->assertJsonPath('data.route.doc_code', 'SOP-012')

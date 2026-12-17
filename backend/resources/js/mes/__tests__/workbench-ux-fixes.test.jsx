@@ -113,24 +113,26 @@ it.each(['erp', 'trial'])('从 %s 来源导入领料清单，同一物料和工�
     expect(container.textContent).toContain(erp ? '新增 2 项，更新 0 项，未匹配 1 项' : '新增 1 项，更新 1 项，未匹配 1 项');
 });
 
-it.each([false, true])('删除图片结果为 %s 时仅成功后解绑，取消关联不删除文件', async (success) => {
+it.each([false, true])('点击删除图片直接从当前工序移除并后台请求清理，后台成功为 %s', async (success) => {
     const changeIds = vi.fn();
     const fetcher = vi.fn(async (url, options) => {
-        if (options.method === 'DELETE') return success ? ok({}) : Response.json({ message: '图片已被引用。' }, { status: 409 });
+        if (options.method === 'DELETE') return success ? ok({ id: 91, deleted: true, file_deleted: true }) : Response.json({ message: '图片已被引用。' }, { status: 409 });
         return ok([{ id: 91, caption: '接线图' }]);
     });
-    vi.stubGlobal('fetch', fetcher);
-    await act(async () => root.render(<RouteSopMediaSection revisionId={34} stepId="install" selectedIds={[91]} onChangeIds={changeIds} />));
-    await click('删除文件');
-    expect(fetcher.mock.calls.some(([, options]) => options.method === 'DELETE')).toBe(false);
-    await click('确认删除文件');
-    if (!success) {
-        expect(changeIds).not.toHaveBeenCalled();
-        expect(container.textContent).toContain('图片已被引用');
-        expect(container.textContent).toContain('接线图');
-        await click('取消关联');
+    function Holder() {
+        const [ids, setIds] = React.useState([91]);
+        return <RouteSopMediaSection revisionId={34} stepId="install" selectedIds={ids} onChangeIds={(next) => {
+            changeIds(next);
+            setIds(next);
+        }} />;
     }
-    expect(changeIds).toHaveBeenCalledExactlyOnceWith([]);
+    vi.stubGlobal('fetch', fetcher);
+    await act(async () => root.render(<Holder />));
+    await click('删除');
+    expect(changeIds).toHaveBeenCalledTimes(1);
+    const updater = changeIds.mock.calls[0][0];
+    expect(typeof updater === 'function' ? updater([91]) : updater).toEqual([]);
+    expect(container.textContent).not.toContain('接线图');
     expect(fetcher.mock.calls.filter(([, options]) => options.method === 'DELETE')).toHaveLength(1);
 });
 

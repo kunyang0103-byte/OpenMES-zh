@@ -174,6 +174,7 @@ class RouteDesignService
                 'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
                 'edit_token' => $savedToken, 'updated_at' => now(), ...$authorship,
             ]);
+            RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id);
 
             return $savedToken;
         });
@@ -216,6 +217,7 @@ class RouteDesignService
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
             DB::table('execution_route_versions')->where('id', $draft->id)->delete();
+            RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id);
         });
     }
 

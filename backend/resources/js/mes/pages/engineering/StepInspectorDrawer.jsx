@@ -376,7 +376,11 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
                             onClick={() => patchClean('consumables', [...consumables, { name: '' }])}>添加辅料</Button>
                     </div>
                     <RouteSopMediaSection revisionId={revisionId} stepId={step.id} selectedIds={step.sop_media_ids ?? []}
-                        readOnly={readOnly} onChangeIds={(ids) => patchClean('sop_media_ids', ids)} />
+                        readOnly={readOnly} onChangeIds={(next) => onChange((current) => omitEmpty(
+                            current,
+                            'sop_media_ids',
+                            typeof next === 'function' ? next(current.sop_media_ids ?? []) : next,
+                        ))} />
                 </details>
 
                 <details className="rd-box rd-fields">

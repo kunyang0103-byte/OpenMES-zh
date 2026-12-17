@@ -5,8 +5,6 @@ namespace App\Http\Controllers\Api\Mes\Engineering;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\RouteSopMediaRequest;
 use App\Models\ProductRevision;
-use App\Services\Execution\Execution;
-use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\RouteSopMedia;
 use App\Services\Media\ImageSanitizer;
 use Illuminate\Http\JsonResponse;
@@ -25,8 +23,13 @@ class RouteSopMediaController
     {
         $data = $request->validated();
         $rows = RouteSopMedia::forRevision($revision->id, $request->user()->tenant_id)
-            ->when(isset($data['step_id']), fn ($query) => $query->where(fn ($rows) => $rows
-                ->where('step_id', $data['step_id'])->orWhereIn('id', $data['media_ids'] ?? [])))
+            ->when(
+                isset($data['step_id']),
+                fn ($query) => $query->where(fn ($rows) => $rows
+                    ->where('step_id', $data['step_id'])
+                    ->when(! empty($data['media_ids']), fn ($q) => $q->orWhereIn('id', $data['media_ids']))),
+                fn ($query) => $query->where('step_id', '!=', ''),
+            )
             ->orderBy('sort_order')->orderBy('id')->get();
 
         return Api::ok($rows->map($this->metadata(...)));
@@ -67,28 +70,31 @@ class RouteSopMediaController
     {
         $row = RouteSopMedia::forRevision($revision->id, $request->user()->tenant_id)->where('id', $media)->firstOrFail();
 
-        return RouteSopMedia::stream($row);
+        return RouteSopMedia::stream($row, $request->boolean('thumb'));
     }
 
     public function destroy(Request $request, ProductRevision $revision, int $media): JsonResponse
     {
-        DB::transaction(function () use ($request, $revision, $media) {
+        $fileDeleted = DB::transaction(function () use ($request, $revision, $media): bool {
             ProductRevision::lockForUpdate()->findOrFail($revision->id);
             $query = RouteSopMedia::forRevision($revision->id, $request->user()->tenant_id)->where('id', $media);
             $row = (clone $query)->firstOrFail();
-            $published = RouteDesignService::versions($revision->id)->where('version', '>', 0)->select('frozen as plan');
-            $plans = DB::table('execution_releases')->where('product_revision_id', $revision->id)->select('plan')->unionAll($published);
-            foreach ($plans->cursor() as $record) {
-                $plan = json_decode($record->plan, true, flags: JSON_THROW_ON_ERROR);
-                Execution::require(! in_array($media, RouteSopMedia::ids($plan['steps']), true), '已发布路线或下达工单引用的作业指导图片不能删除。');
+            $referenced = in_array($media, RouteSopMedia::referencedIds($revision->id), true);
+            if ($referenced) {
+                $query->update(['step_id' => '', 'updated_at' => now()]);
+
+                return false;
             }
+
             $query->delete();
             if (! DB::table('execution_route_sop_media')->where(['disk' => $row->disk, 'path' => $row->path])->exists()) {
                 DB::afterCommit(fn () => Storage::disk($row->disk)->delete($row->path));
             }
+
+            return true;
         });
 
-        return Api::ok(['id' => $media, 'deleted' => true]);
+        return Api::ok(['id' => $media, 'deleted' => true, 'file_deleted' => $fileDeleted]);
     }
 
     private function metadata(object $row): array
@@ -96,8 +102,10 @@ class RouteSopMediaController
         $metadata = (array) $row;
         unset($metadata['disk'], $metadata['path'], $metadata['tenant_id']);
 
-        return $metadata + ['download_url' => route('mes.engineering.sop-media.show', [
+        $downloadUrl = route('mes.engineering.sop-media.show', [
             'revision' => $row->product_revision_id, 'media' => $row->id,
-        ], false)];
+        ], false);
+
+        return $metadata + ['download_url' => $downloadUrl, 'thumb_url' => $downloadUrl.'?thumb=1'];
     }
 }

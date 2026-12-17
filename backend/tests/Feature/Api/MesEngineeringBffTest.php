@@ -18,9 +18,11 @@ use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Erp\BomImportService;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationCrafts;
 use App\Services\Material\BomService;
+use App\Support\TenantContext;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -30,6 +32,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Support\ProcessInspectionFixture;
+use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
 class MesEngineeringBffTest extends TestCase
@@ -115,6 +119,111 @@ class MesEngineeringBffTest extends TestCase
         $this->getJson($path."&media_ids[]={$media->id}&media_ids[]={$otherMedia->id}")
             ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $media->id);
         $this->getJson($path.'&media_ids[]=0')->assertUnprocessable()->assertJsonValidationErrors('media_ids.0');
+    }
+
+    public function test_sop_media_ids_ignore_non_lists_and_normalize_duplicate_references(): void
+    {
+        $this->assertSame([12, 13], RouteSopMedia::ids([
+            ['sop_media_ids' => null], ['sop_media_ids' => 'invalid'], [],
+            ['sop_media_ids' => ['12', 12]], ['sop_media_ids' => [12, '13']],
+        ]));
+    }
+
+    public function test_deleting_sop_media_immediately_detaches_from_route_while_preserving_published_and_released_history(): void
+    {
+        Storage::fake('local');
+        $fixture = app(TenantContext::class)->within($this->tenant->id, fn () => SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD));
+        ProcessInspectionFixture::qualify($fixture);
+        $this->actingAs($fixture['users']['engineer']);
+        $revision = $fixture['revisions']['A']->id;
+        $route = self::API."/routes/{$revision}";
+        $media = $route.'/sop-media';
+        $unused = $this->uploadDraftSopPhoto($revision);
+        DB::transaction(function () use ($media, $unused) {
+            $this->deleteJson($media.'/'.$unused->id)->assertOk()->assertJsonPath('data.id', $unused->id)
+                ->assertJsonPath('data.deleted', true)->assertJsonPath('data.file_deleted', true);
+            $this->assertDatabaseMissing('execution_route_sop_media', ['id' => $unused->id]);
+            Storage::disk('local')->assertExists($unused->path);
+        });
+        Storage::disk('local')->assertMissing($unused->path);
+
+        $published = $this->post($media, [
+            'step_id' => 'operation_2', 'photo' => UploadedFile::fake()->image('published.jpg', 640, 320),
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data');
+        $id = $published['id'];
+        $download = $media.'/'.$id;
+        $path = DB::table('execution_route_sop_media')->where('id', $id)->value('path');
+        $this->assertSame($download, $published['download_url']);
+        $this->assertSame($download.'?thumb=1', $published['thumb_url']);
+        $design = ProcessInspectionFixture::design($fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
+            ['station' => 1, 'actions' => [['finish', 'finish_step', []]]],
+        ]);
+        $design['steps'][1]['sop_media_ids'] = [$id];
+        ProcessInspectionFixture::publish($fixture, $design);
+        [$order] = ProcessInspectionFixture::order($fixture, 'SOP-HISTORY');
+        $step = $media.'?step_id=operation_2';
+        $this->getJson($step)->assertOk()->assertJsonPath('data.0.thumb_url', $published['thumb_url']);
+        $this->deleteJson($download)->assertOk()->assertJsonPath('data.id', $id)
+            ->assertJsonPath('data.deleted', true)->assertJsonPath('data.file_deleted', false);
+        $this->assertDatabaseHas('execution_route_sop_media', ['id' => $id, 'step_id' => '']);
+        Storage::disk('local')->assertExists($path);
+        $this->getJson($step)->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson($media)->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson($step.'&media_ids[]='.$id)->assertOk()->assertJsonPath('data.0.id', $id);
+        $original = $this->get($download)->assertOk()->assertHeader('Content-Type', 'image/jpeg')
+            ->assertHeader('Cache-Control', 'no-store, private')->streamedContent();
+        $this->assertSame($published['sha256'], hash('sha256', $original));
+        $thumb = $this->get($published['thumb_url'])->assertOk()->assertHeader('Content-Type', 'image/png')
+            ->assertHeader('Cache-Control', 'no-store, private')->streamedContent();
+        $this->assertSame([320, 160], array_slice(getimagesizefromstring($thumb), 0, 2));
+
+        $draft = $this->postJson($route.'/draft', ['version' => 1])->assertCreated()->json('data');
+        $draftOnly = $this->uploadDraftSopPhoto($revision, 'operation_2');
+        $design = $draft['design'];
+        $design['steps'][1]['sop_media_ids'] = [$draftOnly->id];
+        $token = $this->putJson($route.'/draft', ['token' => $draft['token'], 'design' => $design])
+            ->assertOk()->json('data.save.token');
+        $this->deleteJson($media.'/'.$draftOnly->id)->assertOk()->assertJsonPath('data.deleted', true)
+            ->assertJsonPath('data.file_deleted', false);
+        $this->getJson($route)->assertOk()->assertJsonPath('data.draft.design.steps.1.sop_media_ids', [$draftOnly->id]);
+        $this->getJson($step.'&media_ids[]='.$draftOnly->id)->assertOk()->assertJsonPath('data.0.id', $draftOnly->id);
+        $this->assertDatabaseHas('execution_route_sop_media', ['id' => $draftOnly->id, 'step_id' => '']);
+        Storage::disk('local')->assertExists($draftOnly->path);
+        unset($design['steps'][1]['sop_media_ids']);
+        $this->putJson($route.'/draft', ['token' => $token, 'design' => $design])->assertOk();
+        $this->assertDatabaseMissing('execution_route_sop_media', ['id' => $draftOnly->id]);
+        Storage::disk('local')->assertMissing($draftOnly->path);
+
+        $this->flushSession();
+        $orderPhoto = $this->actingAs($fixture['users']['operator'])->get("/api/mes/v1/orders/{$order->id}/sop-media/{$id}")->assertOk();
+        $this->assertSame($original, $orderPhoto->streamedContent());
+        $this->flushSession();
+        $foreign = User::factory()->create(['tenant_id' => Tenant::factory()->create()->id])->givePermissionTo(Execution::ENGINEER);
+        $this->actingAs($foreign)->deleteJson($download)->assertNotFound();
+        $this->assertDatabaseHas('execution_route_sop_media', ['id' => $id, 'step_id' => '']);
+        Storage::disk('local')->assertExists($path);
+    }
+
+    public function test_discarding_a_draft_prunes_detached_sop_media_without_deleting_shared_files(): void
+    {
+        Storage::fake('local');
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('SOP-DISCARD')['route_revision_id'];
+        $other = $this->quickStartProduct('SOP-SHARED')['route_revision_id'];
+        $photo = $this->uploadDraftSopPhoto($revision);
+        $shared = (array) $photo;
+        unset($shared['id']);
+        $sharedId = DB::table('execution_route_sop_media')->insertGetId([...$shared, 'product_revision_id' => $other]);
+        $route = self::API."/routes/{$revision}";
+        $draft = $this->getJson($route)->assertOk()->json('data.draft');
+        $draft['design']['steps'] = [['id' => 'inspect', 'name' => '检查', 'number' => 1, 'actions' => [], 'sop_media_ids' => [(string) $photo->id]]];
+        $token = $this->putJson($route.'/draft', $draft)->assertOk()->json('data.save.token');
+        $this->deleteJson($route.'/sop-media/'.$photo->id)->assertOk()->assertJsonPath('data.file_deleted', false);
+        $this->deleteJson($route.'/draft', ['token' => $token])->assertOk();
+        $this->assertDatabaseMissing('execution_route_sop_media', ['id' => $photo->id]);
+        $this->assertDatabaseHas('execution_route_sop_media', ['id' => $sharedId]);
+        Storage::disk('local')->assertExists($photo->path);
     }
 
     public function test_second_product_and_line_can_publish_a_controlled_inspection_route_entirely_through_the_api(): void
@@ -1197,10 +1306,10 @@ class MesEngineeringBffTest extends TestCase
             ->assertCreated()->assertJsonPath('data.revision.lifecycle_status', 'released')->json('data');
     }
 
-    private function uploadDraftSopPhoto(int $revision): object
+    private function uploadDraftSopPhoto(int $revision, string $stepId = 'inspect'): object
     {
         $media = $this->post(self::API."/routes/{$revision}/sop-media", [
-            'step_id' => 'inspect', 'photo' => UploadedFile::fake()->image('reference.png'),
+            'step_id' => $stepId, 'photo' => UploadedFile::fake()->image('reference.png'),
         ], ['Accept' => 'application/json'])->assertCreated()->json('data.id');
 
         return DB::table('execution_route_sop_media')->where('id', $media)->firstOrFail();
