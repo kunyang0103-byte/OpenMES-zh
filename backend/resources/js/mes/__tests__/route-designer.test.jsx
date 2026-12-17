@@ -9,7 +9,7 @@ import ExcelImportModal from '../pages/engineering/ExcelImportModal.jsx';
 import InspectionSheetBuilder from '../pages/engineering/InspectionSheetBuilder.jsx';
 import RouteSopMediaSection from '../pages/engineering/RouteSopMediaSection.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
-import { connectionProblem, normalizeDesign, renameStepReferences } from '../pages/engineering/routeGraphHelper.js';
+import { connectionProblem, normalizeDesign, renameStepReferences, routeErrors, sanitizeDesignForSave } from '../pages/engineering/routeGraphHelper.js';
 import { AuthProvider } from '../lib/auth.jsx';
 
 const url = '/api/mes/v1/engineering/routes/34';
@@ -65,6 +65,7 @@ async function mountEditor(fetchDraft, readDraft = () => draftView, mutate, perm
         if (path === '/api/mes/v1/engineering/route-blueprints') return ok([{ id: 'cdu_125_full', name: '整机蓝图', step_count: 3 }]);
         if (path === url + '/draft' && options.method === 'PUT') return fetchDraft(JSON.parse(options.body));
         if ([url + '/publish', url + '/approve', url + '/apply-blueprint'].includes(path) && options.method === 'POST') return mutate(path);
+        if (path === operationTemplatesUrl && options.method === 'POST') return mutate(path, JSON.parse(options.body));
         if (path.startsWith(operationTemplatesUrl + '/') && options.method === 'DELETE') return mutate(path);
         throw new Error('Unexpected request ' + path);
     });
@@ -229,6 +230,95 @@ it('keeps all four route configuration tabs usable below the operation templates
     const sharedTabs = css.match(/^\s*\.mes-tabs\s*\{[^}]*\}/m)?.[0];
     expect(sharedTabs).toContain('flex-shrink: 0;');
     expect(sharedTabs).toContain('min-height: calc(var(--mes-touch) + .5rem);');
+});
+
+describe('路线草稿和工序模板保存校验', () => {
+    const step = { id: 'step_b', number: 20, name: '过程检验', responsible: '质检员', station_id: 5 };
+    const inspection = { id: 'inspect', action_version_id: 4 };
+    const numeric = { id: 'length', label: '长度', type: 'numeric', required: true };
+    const failure = (errors) => Response.json({
+        ok: false, code: 'VALIDATION_FAILED', message: '提交数据有误。', errors,
+    }, { status: 422 });
+    const topAlert = () => container.querySelector('.rd-editor > .mes-alert--danger[role="alert"]');
+
+    function view(items, changes = {}, fqc = []) {
+        const actions = [{ ...inspection, parameters: { items } }];
+        const current = { ...design, steps: [design.steps[0], { ...step, ...changes, actions }], fqc };
+        return {
+            ...draftView, design: current, draft: { ...draftView.draft, design: current }, inspection: { valid: true },
+            actions: [{ id: 4, kind: 'inspection_sheet', name: '过程检验表', version: 1 }],
+        };
+    }
+
+    it('保存草稿和工序模板时清理工具、辅料及枚举空行，终检清单只随草稿提交', async () => {
+        const item = { id: 'finish', label: '表面', type: 'enum', required: true };
+        const routeFields = {
+            sop_media_ids: [42],
+            failure_routing: { mode: 'route_back', target_step_id: 'step_a' },
+            quality_disposition: { mode: 'rework_retest', target_step_id: 'step_a' },
+        };
+        const local = view([{ ...item, options: [' 光滑 ', '  ', '粗糙'], ok_values: [' 光滑 ', '  ', '已移除'] }], {
+            ...routeFields,
+            tools: [{ name: ' 卡尺 ', model: ' A1 ', quantity: 2 }, { name: '  ' }],
+            consumables: [{ name: ' 擦拭布 ', code: ' C1 ', qty_note: ' 按需 ' }, { name: '' }],
+        }, [' 外观 ', '  ', '包装']);
+        const save = vi.fn((body) => receipt(body, newerToken));
+        const create = vi.fn((path, body) => ok({ id: 101, ...body }));
+        await mountEditor(save, () => local, create);
+        await act(async () => container.querySelector('[aria-label="工序 过程检验"]').click());
+        await enter(field('工序名称'), ' 过程检验 ');
+        await act(async () => button('保存草稿').click());
+        const templateStep = {
+            ...step, name: ' 过程检验 ', tools: [{ name: '卡尺', model: 'A1', quantity: 2 }],
+            consumables: [{ name: '擦拭布', code: 'C1', qty_note: '按需' }],
+            actions: [{ ...inspection, parameters: { items: [{ ...item, options: ['光滑', '粗糙'], ok_values: ['光滑'] }] } }],
+        };
+        expect(save.mock.calls[0][0].design.fqc).toEqual(['外观', '包装']);
+        expect(save.mock.calls[0][0].design.steps[1]).toEqual({ ...templateStep, ...routeFields });
+        await act(async () => button('保存为工序模板').click());
+        expect(create).toHaveBeenCalledExactlyOnceWith(operationTemplatesUrl, { name: '过程检验', step: templateStep });
+        expect(field('工具名称').value).toBe(' 卡尺 ');
+        expect(field('选项 2').value).toBe('  ');
+    });
+
+    it('工艺人员重试保存遇到相同的 422 时重新展开错误清单，点击后定位对应工序', async () => {
+        const reason = '数值型检验项的下限、上限、标称值与公差须填写纯数字（单位请填在“单位”栏）。';
+        const duplicate = 'FQC 终检清单存在重复项目，请删除重复项。';
+        const save = vi.fn(() => failure({
+            'design.steps.1.actions.0.parameters.items.0.min': [reason], 'design.fqc.1': [duplicate],
+        }));
+        await mountEditor(save, () => view([{ ...numeric, min: '20 mm' }], {}, [' 外观 ', '', '外观']));
+        await enter(field('路线名称'), '检验路线');
+        const review = () => container.querySelector('details.rd-review');
+        expect(review().open).toBe(false);
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.fqc).toEqual(['外观', '外观']);
+        expect(topAlert().textContent).toBe(`工序 20「过程检验」：${reason}（共 2 项校验未通过，详见下方错误清单）`);
+        expect(review().open).toBe(true);
+        expect(review().textContent).toContain('FQC 终检第 2 项：' + duplicate);
+        await act(async () => review().querySelector('summary').click());
+        expect(review().open).toBe(false);
+        await act(async () => button('保存草稿').click());
+        expect(save).toHaveBeenCalledTimes(2);
+        expect(review().open).toBe(true);
+        await act(async () => review().querySelector('button').click());
+        expect(field('工序名称').value).toBe('过程检验');
+        expect(field('下限').value).toBe('20 mm');
+        expect(container.querySelector('.rd-node--selected h3').textContent).toBe('过程检验');
+    });
+
+    it('工序模板的 step 字段返回 422 时在顶部和当前工序属性中显示具体原因', async () => {
+        const reason = '请填写检验项名称，或删除空的检验项。';
+        const create = vi.fn(() => failure({ 'step.actions.0.parameters.items.0.label': [reason] }));
+        await mountEditor(undefined, () => view([numeric]), create);
+        await act(async () => container.querySelector('[aria-label="工序 过程检验"]').click());
+        await enter(field('检验项名称'), '');
+        await act(async () => button('保存为工序模板').click());
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(topAlert().textContent).toBe('工序 20「过程检验」：' + reason);
+        expect(container.querySelector('.rd-inspector [role="alert"]').textContent).toBe(reason);
+        expect(container.querySelector('details.rd-review').open).toBe(true);
+    });
 });
 
 describe('operation template deletion', () => {
@@ -504,6 +594,32 @@ describe('BOM 供料与绑定方式', () => {
 });
 
 describe('route graph', () => {
+    it('省略全部为空的可选清单，保留检验项及编辑中的原始数据', () => {
+        const item = { id: 'surface', label: '表面', type: 'enum' };
+        const local = {
+            ...design, steps: [{
+                ...design.steps[0], tools: [{ name: ' ' }], consumables: [{ name: '' }],
+                actions: [{ id: 'check', parameters: { items: [{ ...item, options: [' '], ok_values: [' '] }] } }],
+            }],
+        };
+        const original = structuredClone(local);
+        expect(sanitizeDesignForSave(local).steps).toEqual([{
+            ...design.steps[0], actions: [{ id: 'check', parameters: { items: [item] } }],
+        }]);
+        expect(local).toEqual(original);
+    });
+
+    it('兼容带或不带 design 前缀的校验路径，行号只添加一次', () => {
+        const mapped = routeErrors({
+            'bom.0.qty': ['请核对用量。'], 'design.bom.1': ['BOM 第 2 项：请核对物料。'],
+            'fqc.2': ['FQC 终检第 3 项：请核对终检项目。'], 'steps.0': ['请核对工序。'],
+        }, design);
+        expect(mapped.map(({ message }) => message)).toEqual([
+            'BOM 第 1 项：请核对用量。', 'BOM 第 2 项：请核对物料。', 'FQC 终检第 3 项：请核对终检项目。', '请核对工序。',
+        ]);
+        expect(mapped[3]).toMatchObject({ stepId: 'step_a', stepLabel: '工序 1「安装」' });
+    });
+
     it('选配项和值重命名或删除时同步处理嵌套条件，保留无关规则与匹配方式', async () => {
         const options = ['color', 'speed'].map((id) => ({
             id, label: id, values: [{ id: 'yes', label: '有' }, { id: 'no', label: '无' }], selected: 'yes',

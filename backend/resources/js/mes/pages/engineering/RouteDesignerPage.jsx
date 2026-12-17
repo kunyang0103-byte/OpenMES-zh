@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ArrowLeft, FileSpreadsheet, GitBranch, Layers, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Trash2, Undo2 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
@@ -20,7 +20,10 @@ import RouteFlowCanvas, { layoutRoute, routePaletteType } from './RouteFlowCanva
 import RouteSimulateModal from './RouteSimulateModal.jsx';
 import StandardActionsDrawer from './StandardActionsDrawer.jsx';
 import StepInspectorDrawer from './StepInspectorDrawer.jsx';
-import { connectionProblem, edgeKey, hasErpBom, localStepIssues, mapConditionRules, normalizeDesign, renameStepReferences, reusableStep, routeErrors } from './routeGraphHelper.js';
+import {
+    connectionProblem, edgeKey, hasErpBom, localStepIssues, mapConditionRules, normalizeDesign,
+    renameStepReferences, reusableStep, routeErrors, sanitizeDesignForSave, sanitizeStepForSave,
+} from './routeGraphHelper.js';
 
 const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
@@ -40,13 +43,20 @@ const routeErrorMessages = {
     FORBIDDEN: '您没有执行此工艺路线操作的权限。',
     network_error: '网络连接失败，请重试。',
 };
-function routeErrorText(error) {
-    const errors = error.details?.errors ?? error.details?.error?.errors ?? {};
-    const localized = [...Object.values(errors).flat(), error.details?.message, error.details?.error?.message]
+const fieldErrorText = ({ stepLabel, message }) => stepLabel ? stepLabel + '：' + message : message;
+
+function routeErrorText(failure, mappedErrors = []) {
+    if (mappedErrors.length > 0) {
+        const first = fieldErrorText(mappedErrors[0]);
+        return mappedErrors.length > 1 ? `${first}（共 ${mappedErrors.length} 项校验未通过，详见下方错误清单）` : first;
+    }
+    const rawErrors = failure.details?.errors ?? failure.details?.error?.errors ?? {};
+    const localized = [...Object.values(rawErrors).flat(), failure.details?.message, failure.details?.error?.message]
         .find((message) => typeof message === 'string' && /[\u3400-\u9fff]/.test(message));
-    return localized ?? routeErrorMessages[error.code]
-        ?? (/[\u3400-\u9fff]/.test(error.message) ? error.message : '工艺路线操作失败，请核对当前状态后重试。');
+    return localized ?? routeErrorMessages[failure.code]
+        ?? (/[\u3400-\u9fff]/.test(failure.message ?? '') ? failure.message : '工艺路线操作失败，请核对当前状态后重试。');
 }
+
 const copyId = (prefix) => prefix + newOperationId().replaceAll('-', '');
 const emptyHistory = { past: [], present: { design: null, pendingTemplateSync: false }, future: [] };
 
@@ -435,6 +445,8 @@ function RouteEditor({ revisionId }) {
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
     const [errors, setErrors] = useState([]);
+    // 用户收起错误清单后，即使下次校验结果相同也要重新展开。
+    const [reviewVersion, bumpReview] = useReducer((version) => version + 1, 0);
     const [conflict, setConflict] = useState(false);
     const [saving, setSaving] = useState(null);
     const [command, setCommand] = useState('');
@@ -453,11 +465,7 @@ function RouteEditor({ revisionId }) {
     const editRevisionRef = useRef(0);
     const pendingPresets = useRef(0);
     const { design, pendingTemplateSync } = history.present;
-    // 模板用量保留四位小数，路线接口最多接受三位。仅移除多余的尾零，保留原值供核对。
-    const requestDesign = useMemo(() => design?.source === 'trial' ? {
-        ...design,
-        bom: design.bom.map((row) => typeof row.qty === 'string' ? { ...row, qty: row.qty.replace(/^(\d+\.\d{3})0+$/, '$1') } : row),
-    } : design, [design]);
+    const requestDesign = useMemo(() => sanitizeDesignForSave(design), [design]);
     const serialized = JSON.stringify(design);
     const dirty = Boolean(design && (serialized !== baseline || pendingTemplateSync));
     const draft = data?.selected_version === 0 && Boolean(data.draft);
@@ -465,6 +473,11 @@ function RouteEditor({ revisionId }) {
     const token = data?.draft_token ?? data?.draft?.token;
     const inspection = data?.inspection;
     const busy = Boolean(command || pendingView);
+
+    const setInspectionErrors = useCallback((issues) => {
+        setErrors(issues);
+        if (issues.length > 0) bumpReview();
+    }, []);
 
     const load = useCallback(async (version, currentDraftToken) => {
         viewRequest.current?.abort();
@@ -482,7 +495,7 @@ function RouteEditor({ revisionId }) {
             const next = view.design ? normalizeDesign(view.design) : null;
             if (currentDraftToken && view.selected_version === 0 && (view.draft_token ?? view.draft?.token) === currentDraftToken) {
                 setData(view);
-                setErrors(next ? routeErrors(view.inspection?.errors, next) : []);
+                setInspectionErrors(next ? routeErrors(view.inspection?.errors, next) : []);
                 setConflict(false);
                 return;
             }
@@ -494,7 +507,7 @@ function RouteEditor({ revisionId }) {
             setData(view);
             setSelected(null);
             setFocus(null);
-            setErrors(next ? routeErrors(view.inspection?.errors, next) : []);
+            setInspectionErrors(next ? routeErrors(view.inspection?.errors, next) : []);
             setConflict(false);
         } catch (failure) {
             if (!stale()) setError(routeErrorText(failure));
@@ -504,7 +517,7 @@ function RouteEditor({ revisionId }) {
                 setRefreshing(false);
             }
         }
-    }, [endpoint]);
+    }, [endpoint, setInspectionErrors]);
 
     useEffect(() => {
         load();
@@ -586,13 +599,15 @@ function RouteEditor({ revisionId }) {
         else next();
     }
 
-    function reportFailure(failure, snapshot = design) {
+    function reportFailure(failure, snapshot = design, contextStepId = null) {
         if (failure.code === 'STALE_DRAFT') {
             setConflict(true);
             return;
         }
-        setError(routeErrorText(failure));
-        if (snapshot) setErrors(routeErrors(failure.details?.errors, snapshot));
+        const mapped = snapshot ? routeErrors(failure.details?.errors, snapshot, contextStepId) : [];
+        setErrors(mapped);
+        if (mapped.length > 0) bumpReview();
+        setError(routeErrorText(failure, mapped));
     }
 
     function save() {
@@ -639,7 +654,7 @@ function RouteEditor({ revisionId }) {
             if (lastSave.current !== requestId || receipt?.request_id !== requestId || receipt.previous_token !== token) return;
             setData((view) => ({ ...view, draft: result.draft, draft_token: receipt.token, inspection: result.inspection }));
             setBaseline(serialized);
-            setErrors(routeErrors(result.inspection?.errors, snapshot));
+            setInspectionErrors(routeErrors(result.inspection?.errors, snapshot));
             const sync = result.template_bom_sync;
             setNotice(sync ? `草稿已保存，并已同步 ${sync.created + sync.updated} 项物料到模板 BOM。` : '草稿已保存。');
             if (syncTemplateBom) {
@@ -747,12 +762,12 @@ function RouteEditor({ revisionId }) {
         setNotice('');
         try {
             const { data: template } = await api(engineeringApi + '/operation-templates', {
-                method: 'POST', body: { name: step.name, step: reusableStep(step) },
+                method: 'POST', body: { name: step.name.trim(), step: sanitizeStepForSave(reusableStep(step)) },
             });
             setData((view) => ({ ...view, operation_templates: [...(view.operation_templates ?? []), template] }));
             setNotice('已保存工序模板「' + template.name + '」。');
         } catch (failure) {
-            reportFailure(failure);
+            reportFailure(failure, design, step.id);
         } finally {
             setCommand('');
         }
@@ -1019,11 +1034,14 @@ function RouteEditor({ revisionId }) {
             actions={<Button variant="secondary" disabled={busy || Boolean(saving)} title={waitReason || saveReason || undefined} onClick={() => guard(() => load())}>重新加载最新草稿</Button>}>
             当前画布中的未保存修改仍保留。重新加载前可检查或复制这些修改。
         </InlineAlert>}
-        {design && <details className="rd-review" open={errors.length > 0 || (quality && draft) ? true : undefined}>
+        {design && <details className="rd-review" key={reviewVersion} open={errors.length > 0 || (quality && draft) ? true : undefined}>
             <summary>{reviewReason}</summary>
             {inspection?.fingerprint && <p>SHA-256 <code>{inspection.fingerprint}</code></p>}
-            {errors.length > 0 && <ul className="rd-fields">{errors.map(({ message, field, stepId }, i) =>
-                <li key={field + i}>{stepId ? <Button variant="secondary" onClick={() => { setSelected(stepId); setFocus({ id: stepId }); }}>{message}</Button> : message}</li>)}</ul>}
+            {errors.length > 0 && <ul className="rd-fields">{errors.map((issue, i) =>
+                <li key={issue.field + i}>{issue.stepId ? <Button variant="secondary" onClick={() => {
+                    setSelected(issue.stepId);
+                    setFocus({ id: issue.stepId });
+                }}>{fieldErrorText(issue)}</Button> : issue.message}</li>)}</ul>}
         </details>}
         {data && !design && !pendingView && <div className="mes-card"><p>该产品版本暂无路线。{engineer && '新建草稿后即可编排工序。'}</p></div>}
         {design && <div className="rd-workbench">
@@ -1059,7 +1077,7 @@ function RouteEditor({ revisionId }) {
                 if (versions.some(({ id }) => id === action.id)) return view;
                 return { ...view, actions: [action, ...versions] };
             })} />}
-        {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={requestDesign} onErrors={setErrors}
+        {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={requestDesign} onErrors={setInspectionErrors}
             onSelect={(id) => { setSimulate(false); setSelected(id); setFocus({ id }); }} />}
         {design && excelOpen && <ExcelImportModal open design={design} data={data} onClose={() => setExcelOpen(false)} onApply={update} />}
         <AnimatedModal open={blueprintOpen} title="套用行业标准工艺蓝图" busy={busy} onClose={() => setBlueprintOpen(false)}>

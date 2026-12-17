@@ -67,7 +67,7 @@ class RouteDesignInput
             'bom.*.supply_mode' => 'nullable|in:factory_bind,factory_consumable,supplier_provided',
             'bom.*.supplier_qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999',
             'bom.*.requires_line_sign' => 'sometimes|nullable|boolean',
-        ], ['bom.*.requires_line_sign.boolean' => '请指定物料是否需要产线签收。'])->validate();
+        ], self::messages('steps.*'))->validate();
     }
 
     public static function operation(array $input, ?int $tenantId): array
@@ -75,7 +75,64 @@ class RouteDesignInput
         return Validator::make($input, [
             'name' => 'required|string|max:120',
             ...self::stepRules('step', $tenantId),
+        ], [
+            'name.required' => '请填写工序名称后再保存为工序模板。',
+            ...self::messages('step'),
         ])->validate();
+    }
+
+    private static function messages(string $stepPrefix): array
+    {
+        $qty = 'BOM 单台用量须为不小于 0 的数字，最多保留 3 位小数。';
+        $supplierQty = '供应商随件数量须为不小于 0 的数字，最多保留 3 位小数。';
+        $number = '工序编号须为 1 至 9999 之间的整数。';
+        $capability = '所选工位设备能力不存在或已停用，请重新选择。';
+        $frequency = 'IPQC 巡检频率须为 0 至 999999 之间的整数。';
+        $toolQuantity = '工具数量须为 1 至 999 之间的整数。';
+        $routingMode = '请选择有效的 NG 异常处置路由方式。';
+        $item = $stepPrefix.'.actions.*.parameters.items.*';
+        $numeric = '数值型检验项的下限、上限、标称值与公差须填写纯数字（单位请填在“单位”栏）。';
+        $precision = '小数位数须为 0 至 6 之间的整数。';
+
+        return [
+            'fqc.*.required' => '请填写终检项目内容，或删除空行。',
+            'fqc.*.distinct' => 'FQC 终检清单存在重复项目，请删除重复项。',
+            'bom.*.qty.numeric' => $qty,
+            'bom.*.qty.decimal' => $qty,
+            'bom.*.qty.gte' => $qty,
+            'bom.*.supplier_qty.numeric' => $supplierQty,
+            'bom.*.supplier_qty.decimal' => $supplierQty,
+            'bom.*.supplier_qty.gte' => $supplierQty,
+            'bom.*.requires_line_sign.boolean' => '请指定物料是否需要产线签收。',
+            $stepPrefix.'.id.regex' => '工序代码须以小写字母开头，仅允许小写字母、数字和下划线（不超过 40 位）。',
+            $stepPrefix.'.number.integer' => $number,
+            $stepPrefix.'.number.min' => $number,
+            $stepPrefix.'.number.max' => $number,
+            $stepPrefix.'.capability_id.integer' => $capability,
+            $stepPrefix.'.capability_id.exists' => $capability,
+            $stepPrefix.'.ipqc_every.integer' => $frequency,
+            $stepPrefix.'.ipqc_every.min' => $frequency,
+            $stepPrefix.'.ipqc_every.max' => $frequency,
+            $stepPrefix.'.tools.*.name.required' => '请填写工具名称，或删除空的工具行。',
+            $stepPrefix.'.tools.*.quantity.integer' => $toolQuantity,
+            $stepPrefix.'.tools.*.quantity.min' => $toolQuantity,
+            $stepPrefix.'.tools.*.quantity.max' => $toolQuantity,
+            $stepPrefix.'.consumables.*.name.required' => '请填写辅料名称，或删除空的辅料行。',
+            $stepPrefix.'.ppe.*.required' => '请填写防护用品名称，或删除空项。',
+            $stepPrefix.'.required_certifications.*.required' => '请填写上岗资质名称，或删除空项。',
+            $stepPrefix.'.failure_routing.mode.required_with' => $routingMode,
+            $stepPrefix.'.failure_routing.mode.in' => $routingMode,
+            $item.'.label.required' => '请填写检验项名称，或删除空的检验项。',
+            $item.'.min.numeric' => $numeric,
+            $item.'.max.numeric' => $numeric,
+            $item.'.nominal.numeric' => $numeric,
+            $item.'.tolerance.numeric' => $numeric,
+            $item.'.precision.integer' => $precision,
+            $item.'.precision.between' => $precision,
+            $item.'.options.*.required' => '请填写枚举选项内容，或删除空选项。',
+            $item.'.ok_values.min' => '请选择有效的枚举合格值。',
+            $item.'.ok_values.*.required' => '请选择有效的枚举合格值。',
+        ];
     }
 
     private static function stepRules(string $path, ?int $tenantId): array

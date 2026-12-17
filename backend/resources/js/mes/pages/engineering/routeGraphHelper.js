@@ -127,20 +127,82 @@ export function executionStages(steps) {
     return stages;
 }
 
-export function routeErrors(errors = {}, design) {
-    return Object.entries(errors).flatMap(([field, messages]) => [].concat(messages).flatMap((message) => {
+const trimmed = (value) => String(value ?? '').trim();
+const rowFields = { tools: ['model'], consumables: ['code', 'qty_note'] };
+
+function sanitizeInspectionItem(item) {
+    if (!Array.isArray(item?.options)) return item;
+    const options = item.options.map(trimmed).filter(Boolean);
+    const next = { ...item, options };
+    if (!options.length) {
+        delete next.options;
+        delete next.ok_values;
+    } else if (Array.isArray(item.ok_values)) {
+        next.ok_values = item.ok_values.map(trimmed).filter((value) => options.includes(value));
+    }
+    return next;
+}
+
+export function sanitizeStepForSave(step) {
+    const next = { ...step };
+    for (const [key, fields] of Object.entries(rowFields)) {
+        if (!Array.isArray(step[key])) continue;
+        const rows = step[key].flatMap((item) => {
+            const name = trimmed(item?.name);
+            if (!name) return [];
+            const row = { ...item, name };
+            for (const field of fields) {
+                if (typeof row[field] === 'string') row[field] = row[field].trim();
+            }
+            return [row];
+        });
+        if (rows.length) next[key] = rows;
+        else delete next[key];
+    }
+    if (Array.isArray(step.actions)) {
+        next.actions = step.actions.map((action) => {
+            if (!Array.isArray(action?.parameters?.items)) return action;
+            const items = action.parameters.items.map(sanitizeInspectionItem);
+            return { ...action, parameters: { ...action.parameters, items } };
+        });
+    }
+    return next;
+}
+
+export function sanitizeDesignForSave(design) {
+    if (!design) return design;
+    const next = { ...design };
+    if (Array.isArray(design.steps)) next.steps = design.steps.map(sanitizeStepForSave);
+    if (Array.isArray(design.fqc)) next.fqc = design.fqc.map(trimmed).filter(Boolean);
+    // 模板用量保留四位小数，路线接口最多接受三位。仅移除多余的尾零，保留原值供核对。
+    if (design.source === 'trial' && Array.isArray(design.bom)) {
+        next.bom = design.bom.map((row) => typeof row.qty === 'string' ? { ...row, qty: row.qty.replace(/^(\d+\.\d{3})0+$/, '$1') } : row);
+    }
+    return next;
+}
+
+export function routeErrors(errors = {}, design, contextStepId = null) {
+    const steps = design?.steps ?? [];
+    return Object.entries(errors ?? {}).flatMap(([field, messages]) => [].concat(messages).flatMap((raw) => {
+        const row = /^(?:design\.)?(bom|fqc)\.(\d+)(?:\.|$)/.exec(field);
+        const prefix = row ? `${row[1] === 'bom' ? 'BOM ' : 'FQC 终检'}第 ${Number(row[2]) + 1} 项：` : '';
+        const message = prefix && !raw.startsWith(prefix) ? prefix + raw : raw;
+        const forStep = ({ id, number, name }) => ({
+            field, message, stepId: id, stepLabel: `工序 ${number ?? '—'}「${name || id}」`,
+        });
         const index = /^(?:design\.)?steps\.(\d+)(?:\.|$)/.exec(field)?.[1];
         const edgeIndex = /^(?:design\.)?graph\.edges\.(\d+)(?:\.|$)/.exec(field)?.[1];
-        const direct = design.steps[index]?.id ?? design.graph.edges[edgeIndex]?.to;
-        if (direct) return [{ field, message, stepId: direct }];
-        const named = design.steps.filter(({ id, name, number }) => (
+        const stepId = /^step(?:\.|$)/.test(field) ? contextStepId : design?.graph?.edges?.[edgeIndex]?.to;
+        const direct = steps[index] ?? (stepId && steps.find(({ id }) => id === stepId));
+        if (direct) return [forStep(direct)];
+        const named = steps.filter(({ id, name, number }) => (
             (name && message.includes(`「${name}」`)) || message.includes(`「${id}」`)
             || new RegExp(`工序\\s*${Number(number)}(?!\\d)`).test(message)
         ));
-        if (named.length) return named.map(({ id }) => ({ field, message, stepId: id }));
+        if (named.length) return named.map(forStep);
         if (message.includes('每道工序需要名称、责任岗位和动作')) {
-            const incomplete = design.steps.filter((step) => !step.name?.trim() || !step.responsible?.trim() || !step.actions.length);
-            if (incomplete.length) return incomplete.map(({ id }) => ({ field, message, stepId: id }));
+            const incomplete = steps.filter((step) => !step.name?.trim() || !step.responsible?.trim() || !step.actions?.length);
+            if (incomplete.length) return incomplete.map(forStep);
         }
         return [{ field, message }];
     }));
