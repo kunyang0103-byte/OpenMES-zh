@@ -393,42 +393,187 @@ class MesEngineeringBffTest extends TestCase
         $this->assertDatabaseCount('execution_route_versions', 1);
     }
 
-    public function test_route_draft_and_operation_template_report_chinese_field_errors(): void
+    public function test_route_draft_preserves_incomplete_edits_while_publish_validate_and_standard_actions_enforce_chinese_rules(): void
     {
-        $this->actingAs($this->actor(Execution::ENGINEER));
+        $engineer = $this->actor(Execution::ENGINEER);
+        $this->actingAs($engineer);
+        $previousEnv = $_ENV['SESSION_LIFETIME'] ?? null;
+        $previousServer = $_SERVER['SESSION_LIFETIME'] ?? null;
+        $previousGetenv = getenv('SESSION_LIFETIME');
+        try {
+            unset($_ENV['SESSION_LIFETIME'], $_SERVER['SESSION_LIFETIME']);
+            putenv('SESSION_LIFETIME');
+            $sessionConfig = require base_path('config/session.php');
+            $this->assertSame(1440, $sessionConfig['lifetime']);
+        } finally {
+            if ($previousEnv !== null) {
+                $_ENV['SESSION_LIFETIME'] = $previousEnv;
+            }
+            if ($previousServer !== null) {
+                $_SERVER['SESSION_LIFETIME'] = $previousServer;
+            }
+            putenv($previousGetenv === false ? 'SESSION_LIFETIME' : 'SESSION_LIFETIME='.$previousGetenv);
+        }
+
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        $station = Workstation::factory()->create(['line_id' => $line->id, 'is_active' => true]);
+        $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'is_active' => true]);
+        $labelAction = $this->action('VAL-LABEL', 'unit_label_confirm');
+        $sheetAction = $this->action('VAL-SHEET', 'inspection_sheet', [
+            'title' => '过程检验',
+            'items' => [['id' => 'base_item', 'label' => '基础项', 'type' => 'boolean', 'required' => true]],
+        ]);
+        $testAction = $this->action('VAL-TEST', 'device_test');
+
+        // Standard actions remain strictly validated at creation time.
+        $this->postJson(self::API.'/standard-actions', [
+            'code' => 'EMPTY-ITEMS', 'name' => '空检验表动作', 'kind' => 'inspection_sheet',
+            'parameters' => ['title' => '空表', 'items' => []],
+        ])->assertUnprocessable()->assertJsonValidationErrors('parameters.items');
+        $this->postJson(self::API.'/standard-actions', [
+            'code' => 'EMPTY-OK', 'name' => '空合格值动作', 'kind' => 'inspection_sheet',
+            'parameters' => ['title' => '缺合格值', 'items' => [
+                ['id' => 'finish', 'type' => 'enum', 'label' => '表面', 'options' => ['光滑'], 'ok_values' => [], 'required' => true],
+            ]],
+        ])->assertUnprocessable()->assertJsonValidationErrors('parameters.items.0.ok_values');
+
         $revision = $this->quickStartProduct('ROUTE-VALIDATION')['revision']['id'];
         $route = self::API."/routes/{$revision}";
         $draft = $this->getJson($route)->assertOk()->json('data.draft');
-        $step = [
-            'id' => 'inspect', 'name' => '尺寸检验', 'number' => 10,
+
+        $incompleteStep = [
+            'id' => 'inspect', 'name' => '尺寸检验', 'number' => 20, 'responsible' => '质检员', 'station_id' => $station->id,
+            'ppe' => ['  '],
             'tools' => [['name' => ' ']],
+            'consumables' => [['name' => '']],
+            'actions' => [
+                [
+                    'id' => 'measure',
+                    'action_version_id' => $sheetAction,
+                    'parameters' => ['items' => [
+                        ['id' => 'length', 'type' => 'numeric', 'label' => '', 'min' => '20 mm', 'required' => true],
+                        ['id' => 'finish', 'type' => 'enum', 'label' => '表面', 'options' => ['光滑'], 'ok_values' => [], 'required' => true],
+                    ]],
+                ],
+                [
+                    'id' => 'dev_test',
+                    'action_version_id' => $testAction,
+                    'test_report' => ['mode' => 'manual', 'min_reports' => 1, 'measurements' => [['id' => '']]],
+                ],
+            ],
+        ];
+        $emptyItemsStep = [
+            'id' => 'empty_sheet_step', 'name' => '空检验表工序', 'number' => 30, 'responsible' => '质检员', 'station_id' => $station->id,
             'actions' => [[
-                'id' => 'measure',
-                'parameters' => ['items' => [
-                    ['id' => 'length', 'type' => 'numeric', 'label' => '', 'min' => '20 mm', 'required' => true],
-                    ['id' => 'finish', 'type' => 'enum', 'label' => '表面', 'options' => ['光滑'], 'ok_values' => [], 'required' => true],
-                ]],
+                'id' => 'empty_sheet',
+                'action_version_id' => $sheetAction,
+                'parameters' => ['title' => '已清空表', 'items' => []],
             ]],
         ];
+        $labelStep = [
+            'id' => 'label_step', 'name' => '首次贴码', 'number' => 10, 'responsible' => '装配员', 'station_id' => $station->id,
+            'actions' => [['id' => 'label_act', 'action_version_id' => $labelAction]],
+        ];
+        $designPayload = [
+            ...$draft['design'],
+            'title' => '带草稿校验的路线',
+            'line_id' => $line->id,
+            // Place inspect before label_step so graph topological sort reorders it and verifies original index mapping.
+            'steps' => [$incompleteStep, $emptyItemsStep, $labelStep],
+            'graph' => [
+                'version' => 1,
+                'edges' => [
+                    ['from' => 'label_step', 'to' => 'inspect'],
+                    ['from' => 'inspect', 'to' => 'empty_sheet_step'],
+                ],
+            ],
+            'fqc' => ['', '外观', '外观'],
+            'bom' => [['id' => $material->id, 'qty' => '1.0001', 'step_id' => 'label_step', 'supply_mode' => 'factory_consumable']],
+        ];
 
-        $draftErrors = $this->putJson($route.'/draft', [
-            'token' => $draft['token'],
-            'design' => [...$draft['design'], 'steps' => [$step], 'fqc' => ['外观', '外观']],
-        ])->assertUnprocessable()->assertJsonPath('code', 'VALIDATION_FAILED')->json('errors');
-        $templateErrors = $this->postJson(self::API.'/operation-templates', ['name' => '', 'step' => $step])
-            ->assertUnprocessable()->assertJsonPath('code', 'VALIDATION_FAILED')->json('errors');
+        $saved = $this->putJson($route.'/draft', ['token' => $draft['token'], 'design' => $designPayload])
+            ->assertOk()
+            ->assertJsonPath('data.inspection.valid', false)
+            ->json('data');
+        $expectedPersistedStep = $incompleteStep;
+        $expectedPersistedStep['ppe'] = [null];
+        $expectedPersistedStep['tools'] = [['name' => null]];
+        $expectedPersistedStep['consumables'] = [['name' => null]];
+        $expectedPersistedStep['actions'][0]['parameters']['items'][0]['label'] = null;
+        $expectedPersistedStep['actions'][1]['test_report']['measurements'] = [['id' => null]];
 
-        foreach ([
-            'tools.0.name' => '请填写工具名称，或删除空的工具行。',
-            'actions.0.parameters.items.0.label' => '请填写检验项名称，或删除空的检验项。',
-            'actions.0.parameters.items.0.min' => '数值型检验项的下限、上限、标称值与公差须填写纯数字（单位请填在“单位”栏）。',
-            'actions.0.parameters.items.1.ok_values' => '请选择有效的枚举合格值。',
-        ] as $field => $message) {
-            $this->assertSame([$message], $draftErrors['design.steps.0.'.$field]);
-            $this->assertSame([$message], $templateErrors['step.'.$field]);
-        }
-        $this->assertSame(['FQC 终检清单存在重复项目，请删除重复项。'], $draftErrors['design.fqc.1']);
-        $this->assertSame(['请填写工序名称后再保存为工序模板。'], $templateErrors['name']);
+        $this->assertSame($expectedPersistedStep, $saved['draft']['design']['steps'][0]);
+        $this->assertSame([], $saved['draft']['design']['steps'][1]['actions'][0]['parameters']['items']);
+        $this->assertSame([null, '外观', '外观'], $saved['draft']['design']['fqc']);
+        $this->assertSame('1.0001', $saved['draft']['design']['bom'][0]['qty']);
+
+        $reloaded = $this->getJson($route)->assertOk()->json('data');
+        $this->assertSame($expectedPersistedStep, $reloaded['design']['steps'][0]);
+        $this->assertSame([], $reloaded['design']['steps'][1]['actions'][0]['parameters']['items']);
+
+        // Operation template saves incomplete step when named, while blank template name returns Chinese 422.
+        $this->postJson(self::API.'/operation-templates', ['name' => '未填完检验工序', 'step' => $incompleteStep])
+            ->assertCreated();
+        $this->postJson(self::API.'/operation-templates', ['name' => '', 'step' => $incompleteStep])
+            ->assertUnprocessable()->assertJsonPath('code', 'VALIDATION_FAILED')
+            ->assertJsonPath('errors.name.0', '请填写工序名称后再保存为工序模板。');
+
+        // Publish is strictly blocked by RouteCompiler.
+        $this->postJson($route.'/publish', ['token' => $saved['save']['token']])
+            ->assertUnprocessable()->assertJsonPath('code', 'VALIDATION_FAILED');
+
+        // Validate pinpoints original step index even under graph topological reordering.
+        $validateItems = $this->postJson($route.'/validate', ['design' => $designPayload])
+            ->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertArrayHasKey('steps.0.ppe.0', $validateItems);
+
+        // Fix step 0 SOP & sheet, verify empty items[] on step 1 is still caught at compile time (not hidden by default action items).
+        $fixStep0 = $designPayload;
+        $fixStep0['steps'][0]['ppe'] = ['手套'];
+        $fixStep0['steps'][0]['tools'] = [['name' => '扭矩扳手']];
+        $fixStep0['steps'][0]['consumables'] = [['name' => '胶带']];
+        $emptySheetErrors = $this->postJson($route.'/validate', ['design' => [
+            ...$fixStep0,
+            'steps' => [$emptyItemsStep, $fixStep0['steps'][0], $labelStep],
+            'graph' => ['version' => 1, 'edges' => [['from' => 'label_step', 'to' => 'empty_sheet_step'], ['from' => 'empty_sheet_step', 'to' => 'inspect']]],
+        ]])->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertSame(['请至少添加一项过程检验项目。'], $emptySheetErrors['steps.0.actions.0.parameters.items']);
+
+        // Fix FQC & BOM only after testing item/test_report errors through compile().
+        $fixBothSteps = $fixStep0;
+        $fixBothSteps['steps'][1] = [
+            'id' => 'empty_sheet_step', 'name' => '完整检验', 'number' => 30, 'responsible' => '质检员', 'station_id' => $station->id,
+            'actions' => [['id' => 'empty_sheet', 'action_version_id' => $sheetAction]],
+        ];
+        $sheetCompileErrors = $this->postJson($route.'/validate', ['design' => $fixBothSteps])
+            ->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertSame(['请填写检验项名称，或删除空的检验项。'], $sheetCompileErrors['steps.0.actions.0.parameters.items.0.label']);
+        $this->assertSame(['数值型检验项的下限、上限、标称值与公差须填写纯数字（单位请填在“单位”栏）。'], $sheetCompileErrors['steps.0.actions.0.parameters.items.0.min']);
+        $this->assertSame(['请选择有效的枚举合格值。'], $sheetCompileErrors['steps.0.actions.0.parameters.items.1.ok_values']);
+
+        // Make inspection_sheet valid, verify test_report errors, FQC duplicate, and BOM 4-decimal errors trigger at compile time.
+        $fixBothSteps['steps'][0]['actions'][0]['parameters']['items'] = [
+            ['id' => 'length', 'type' => 'numeric', 'label' => '长度', 'min' => '20', 'required' => true],
+            ['id' => 'finish', 'type' => 'enum', 'label' => '表面', 'options' => ['光滑'], 'ok_values' => ['光滑'], 'required' => true],
+        ];
+        $testReportErrors = $this->postJson($route.'/validate', ['design' => $fixBothSteps])
+            ->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertSame(['请填写测试测项标识，或删除空测项。'], $testReportErrors['steps.0.actions.1.test_report.measurements.0.id']);
+
+        $fixBothSteps['steps'][0]['actions'][1]['test_report']['measurements'] = [['id' => 'leak']];
+        $fqcErrors = $this->postJson($route.'/validate', ['design' => $fixBothSteps])
+            ->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertSame(['请填写终检项目内容，或删除空行。'], $fqcErrors['fqc.0']);
+
+        $fixBothSteps['fqc'] = ['外观', '外观'];
+        $fqcDupErrors = $this->postJson($route.'/validate', ['design' => $fixBothSteps])
+            ->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertSame(['FQC 终检清单存在重复项目，请删除重复项。'], $fqcDupErrors['fqc.1']);
+
+        $fixBothSteps['fqc'] = ['外观'];
+        $bomErrors = $this->postJson($route.'/validate', ['design' => $fixBothSteps])
+            ->assertOk()->assertJsonPath('data.valid', false)->json('data.errors');
+        $this->assertSame(['BOM 单台用量须为不小于 0 的数字，最多保留 3 位小数。'], $bomErrors['bom.0.qty']);
     }
 
     public function test_operation_templates_can_be_deleted_with_tenant_and_permission_isolation(): void

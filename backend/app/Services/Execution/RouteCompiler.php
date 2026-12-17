@@ -13,6 +13,8 @@ use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Material\BomService;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class RouteCompiler
 {
@@ -27,6 +29,7 @@ class RouteCompiler
         Execution::require(Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->whereKey($lineId)->exists(), '请选择有效的生产线。');
         Execution::require(filled($design['title'] ?? null) && ! empty($design['steps']), '发布前须填写路线名称和工序。');
         $graph = isset($design['graph']) ? RouteGraph::compile($design['graph'], $design['steps']) : null;
+        $stepIndices = array_flip(array_column($design['steps'], 'id'));
         $designSteps = $graph?->steps ?? $design['steps'];
         $versions = $this->actions->versions($actor)->keyBy('id');
         $finalBindings = collect($designSteps)->flatMap(fn ($step) => $step['actions'] ?? [])
@@ -53,13 +56,23 @@ class RouteCompiler
             Execution::require(filled($step['name'] ?? null) && filled($step['responsible'] ?? null) && ! empty($step['actions']), '每道工序需要名称、责任岗位和动作。');
             $previous = $number;
             $seenSteps[$step['id']] = $number;
-            $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($designSteps), $graph !== null, $startsWithPsn);
+            $steps[] = $this->step($step, $actor, $lineId, $index, $stepIndices[$step['id']] ?? $index, $versions, $seenActions, $hasLabel, $hasPack, count($designSteps), $graph !== null, $startsWithPsn);
         }
         Execution::require($hasLabel || $startsWithPsn, '请在路线中指定一次首次贴码并回扫。');
         $graph?->validate($steps);
         $steps = QualityDispositionRule::freeze($designSteps, $steps, $graph?->design['conditions']);
         RouteSopMedia::validateSteps($revision->id, $actor->tenant_id, $steps);
         $fqc = array_values($design['fqc'] ?? []);
+        $seenFqc = [];
+        foreach ($fqc as $fqcIndex => $check) {
+            if (! filled($check)) {
+                throw ValidationException::withMessages(["fqc.{$fqcIndex}" => '请填写终检项目内容，或删除空行。']);
+            }
+            if (isset($seenFqc[(string) $check])) {
+                throw ValidationException::withMessages(["fqc.{$fqcIndex}" => 'FQC 终检清单存在重复项目，请删除重复项。']);
+            }
+            $seenFqc[(string) $check] = true;
+        }
         $semiFinished = ($design['end_mode'] ?? null) === 'semi_finished';
         Execution::require((! $hasPack && ($design['source'] === 'trial' || $semiFinished)) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
 
@@ -100,9 +113,34 @@ class RouteCompiler
         return $frozen;
     }
 
-    private function step(array $step, User $actor, int $lineId, int $index, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total, bool $graph, bool $startsWithPsn): array
+    private function step(array $step, User $actor, int $lineId, int $index, int $origIndex, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total, bool $graph, bool $startsWithPsn): array
     {
         $station = $this->station($step, $actor, $lineId);
+        foreach ($step['ppe'] ?? [] as $i => $entry) {
+            if (! filled($entry)) {
+                throw ValidationException::withMessages(["steps.{$origIndex}.ppe.{$i}" => '请填写防护用品名称，或删除空项。']);
+            }
+        }
+        foreach ($step['tools'] ?? [] as $i => $tool) {
+            if (! filled($tool['name'] ?? null)) {
+                throw ValidationException::withMessages(["steps.{$origIndex}.tools.{$i}.name" => '请填写工具名称，或删除空的工具行。']);
+            }
+        }
+        foreach ($step['consumables'] ?? [] as $i => $item) {
+            if (! filled($item['name'] ?? null)) {
+                throw ValidationException::withMessages(["steps.{$origIndex}.consumables.{$i}.name" => '请填写辅料名称，或删除空的辅料行。']);
+            }
+        }
+        foreach ($step['required_certifications'] ?? [] as $i => $entry) {
+            if (! filled($entry)) {
+                throw ValidationException::withMessages(["steps.{$origIndex}.required_certifications.{$i}" => '请填写上岗资质名称，或删除空项。']);
+            }
+        }
+        foreach ($step['cross_role_stations'] ?? [] as $i => $entry) {
+            if (! filled($entry)) {
+                throw ValidationException::withMessages(["steps.{$origIndex}.cross_role_stations.{$i}" => '请填写可交叉顶岗工位名称，或删除空项。']);
+            }
+        }
         $traveler = ['class' => $step['class'] ?? 'general', 'responsible' => $step['responsible']];
         $frozen = [
             'id' => $step['id'], 'number' => (int) $step['number'], 'name' => $step['name'],
@@ -124,7 +162,7 @@ class RouteCompiler
         $single = ['material_bind', 'timed_operation', 'device_test', 'finish_step'];
         $used = [];
         $labelInEarlierStep = $hasLabel;
-        foreach ($step['actions'] as $entry) {
+        foreach ($step['actions'] as $actionIndex => $entry) {
             $version = $versions->get($entry['action_version_id'] ?? 0);
             Execution::require($version && ! isset($seenActions[$entry['id']]), '请为每条动作选择本组织的动作版本，动作编号不得重复。');
             Execution::require(! array_diff($entry['depends_on'] ?? [], array_keys($seenActions)), '动作依赖须指向本路线中已排列的前置动作。');
@@ -133,7 +171,15 @@ class RouteCompiler
             Execution::require(! in_array($kind, $single, true) || ! isset($used[$kind]), '同一道工序只需一个「'.StandardActions::EXECUTORS[$kind]['label'].'」动作。');
             Execution::require(! isset($used['finish_step']), '扫码完工须排在本工序的最后。');
             $used[$kind] = true;
-            $parameters = $this->actions->parameters($kind, array_replace($version['parameters'], array_filter($entry['parameters'] ?? [], fn ($v) => filled($v))), true);
+            $rawParams = $entry['parameters'] ?? [];
+            $overrideParams = $kind === InspectionDefinition::KIND
+                ? array_filter($rawParams, fn ($v, $k) => $k === 'items' ? is_array($v) : filled($v), ARRAY_FILTER_USE_BOTH)
+                : array_filter($rawParams, fn ($v) => filled($v));
+            try {
+                $parameters = $this->actions->parameters($kind, array_replace($version['parameters'], $overrideParams), true);
+            } catch (ValidationException $exception) {
+                $this->remapValidationErrors($exception, 'sheet', "steps.{$origIndex}.actions.{$actionIndex}.parameters");
+            }
             $feeders = array_values($entry['parallel_preassembly'] ?? []);
             $signers = array_values($entry['dual_sign'] ?? []);
             Execution::require($signers === [] || count($signers) === 2, '双签需要两个责任岗位。');
@@ -174,7 +220,11 @@ class RouteCompiler
                 case 'device_test':
                     $frozen['test'] = true;
                     if (! empty($entry['test_report'])) {
-                        $frozen['test_report'] = TestReportPolicy::freeze($entry['test_report']);
+                        try {
+                            $frozen['test_report'] = TestReportPolicy::freeze($entry['test_report']);
+                        } catch (ValidationException $exception) {
+                            $this->remapValidationErrors($exception, 'policy', "steps.{$origIndex}.actions.{$actionIndex}.test_report");
+                        }
                     }
                     break;
                 case 'check_item':
@@ -291,7 +341,23 @@ class RouteCompiler
             $reference = $design['trial_ref'] ?? $revision->revision_code;
         }
 
-        foreach ($assignments as $assignment) {
+        foreach ($assignments as $bomIndex => $assignment) {
+            $qtyValidator = Validator::make(
+                ['qty' => $assignment['qty'] ?? null, 'supplier_qty' => $assignment['supplier_qty'] ?? null],
+                ['qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999', 'supplier_qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999'],
+                [
+                    'qty.*' => 'BOM 单台用量须为不小于 0 的数字，最多保留 3 位小数。',
+                    'supplier_qty.*' => '供应商随件数量须为不小于 0 的数字，最多保留 3 位小数。',
+                ],
+            );
+            if ($qtyValidator->fails()) {
+                $errors = [];
+                foreach ($qtyValidator->errors()->messages() as $field => $messages) {
+                    $errors["bom.{$bomIndex}.{$field}"] = $messages;
+                }
+
+                throw ValidationException::withMessages($errors);
+            }
             $mode = $assignment['supply_mode'] ?? null;
             $requiresLineSign = array_key_exists('requires_line_sign', $assignment) && $assignment['requires_line_sign'] !== null
                 ? (bool) $assignment['requires_line_sign'] : true;
@@ -308,7 +374,7 @@ class RouteCompiler
                 unset($row['key'], $row['requires_line_sign']);
             } else {
                 $material = $source->get($assignment['id'] ?? 0);
-                Execution::require($material && (isset($assignment['qty']) || ($mode === BomItem::SUPPLY_SUPPLIER_PROVIDED && $supplierQty > 0)), '请填写试制物料和每台数量。');
+                Execution::require($material && (filled($assignment['qty'] ?? null) || ($mode === BomItem::SUPPLY_SUPPLIER_PROVIDED && $supplierQty > 0)), '请填写试制物料和每台数量。');
                 $row = ['id' => $material->id, 'code' => $material->code, 'revision' => $assignment['revision'] ?? null, 'qty' => (float) ($assignment['qty'] ?? 0)];
             }
 
@@ -318,7 +384,7 @@ class RouteCompiler
             }
             Execution::require(in_array($mode, BomItem::SUPPLY_MODES, true), '请选择有效的供料方式。');
             $bind = $mode === BomItem::SUPPLY_FACTORY_BIND;
-            if ($erp && isset($assignment['qty'])) {
+            if ($erp && filled($assignment['qty'] ?? null)) {
                 Execution::require(! $bind || $assignment['qty'] > 0, '扫码安装物料的每台用量必须大于零。');
                 if (! $bind) {
                     $row['qty'] = (float) $assignment['qty'];
@@ -469,5 +535,20 @@ class RouteCompiler
     private static function normalizeText(?string $input): ?string
     {
         return $input === null ? null : trim(preg_replace('/\s+/u', ' ', $input));
+    }
+
+    private function remapValidationErrors(ValidationException $exception, string $fromPrefix, string $toPrefix): never
+    {
+        $mapped = [];
+        foreach ($exception->errors() as $key => $messages) {
+            $target = match (true) {
+                $key === $fromPrefix, $key === 'execution' => $toPrefix,
+                str_starts_with($key, $fromPrefix.'.') => $toPrefix.'.'.substr($key, strlen($fromPrefix) + 1),
+                default => $toPrefix.'.'.$key,
+            };
+            $mapped[$target] = $messages;
+        }
+
+        throw ValidationException::withMessages($mapped);
     }
 }

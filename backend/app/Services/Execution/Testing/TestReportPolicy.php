@@ -13,24 +13,43 @@ class TestReportPolicy
         return ! empty($step['test_report']);
     }
 
-    public static function rules(string $prefix): array
+    public static function rules(string $prefix, bool $draft = false): array
     {
+        $limit = $draft ? ['nullable', self::draftScalarRule(...)] : 'nullable|numeric';
+
         return [
             $prefix => 'nullable|array:mode,min_reports,measurements',
             $prefix.'.mode' => 'sometimes|required|in:device,manual',
             $prefix.'.min_reports' => 'sometimes|required|integer|min:1|max:20',
             $prefix.'.measurements' => 'sometimes|array|max:50',
             $prefix.'.measurements.*' => 'array:id,unit,min,max',
-            $prefix.'.measurements.*.id' => 'required|string|max:100',
+            $prefix.'.measurements.*.id' => ($draft ? 'nullable' : 'required').'|string|max:100',
             $prefix.'.measurements.*.unit' => 'nullable|string|max:30',
-            $prefix.'.measurements.*.min' => 'nullable|numeric',
-            $prefix.'.measurements.*.max' => 'nullable|numeric',
+            $prefix.'.measurements.*.min' => $limit,
+            $prefix.'.measurements.*.max' => $limit,
+        ];
+    }
+
+    public static function messages(string $prefix): array
+    {
+        $reports = '最少报告份数须为 1 至 20 之间的整数。';
+        $numeric = '测试下限与上限须填写纯数字。';
+
+        return [
+            $prefix.'.mode.required' => '请选择测试报告上报方式。',
+            $prefix.'.mode.in' => '请选择有效的测试报告上报方式。',
+            $prefix.'.min_reports.integer' => $reports,
+            $prefix.'.min_reports.min' => $reports,
+            $prefix.'.min_reports.max' => $reports,
+            $prefix.'.measurements.*.id.required' => '请填写测试测项标识，或删除空测项。',
+            $prefix.'.measurements.*.min.numeric' => $numeric,
+            $prefix.'.measurements.*.max.numeric' => $numeric,
         ];
     }
 
     public static function freeze(array $policy): array
     {
-        $value = Validator::make(['policy' => $policy], self::rules('policy'))->validate()['policy'];
+        $value = Validator::make(['policy' => $policy], self::rules('policy'), self::messages('policy'))->validate()['policy'];
         Execution::require(isset($value['mode']), '请指定设备上报或获准手录。');
         $measurements = [];
         foreach ($value['measurements'] ?? [] as $item) {
@@ -92,5 +111,12 @@ class TestReportPolicy
         }
 
         return ['reported_verdict' => $run->verdictDeclared ? $run->verdict : null, 'measurements' => $results, 'issues' => $issues];
+    }
+
+    private static function draftScalarRule(string $attribute, mixed $value, \Closure $fail): void
+    {
+        if (! is_int($value) && ! is_float($value) && ! (is_string($value) && mb_strlen($value) <= 64)) {
+            $fail('测试限值须为数字或不超过 64 个字符的文本。');
+        }
     }
 }

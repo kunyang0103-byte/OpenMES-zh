@@ -127,54 +127,14 @@ export function executionStages(steps) {
     return stages;
 }
 
-const trimmed = (value) => String(value ?? '').trim();
-const rowFields = { tools: ['model'], consumables: ['code', 'qty_note'] };
-
-function sanitizeInspectionItem(item) {
-    if (!Array.isArray(item?.options)) return item;
-    const options = item.options.map(trimmed).filter(Boolean);
-    const next = { ...item, options };
-    if (!options.length) {
-        delete next.options;
-        delete next.ok_values;
-    } else if (Array.isArray(item.ok_values)) {
-        next.ok_values = item.ok_values.map(trimmed).filter((value) => options.includes(value));
-    }
-    return next;
-}
-
 export function sanitizeStepForSave(step) {
-    const next = { ...step };
-    for (const [key, fields] of Object.entries(rowFields)) {
-        if (!Array.isArray(step[key])) continue;
-        const rows = step[key].flatMap((item) => {
-            const name = trimmed(item?.name);
-            if (!name) return [];
-            const row = { ...item, name };
-            for (const field of fields) {
-                if (typeof row[field] === 'string') row[field] = row[field].trim();
-            }
-            return [row];
-        });
-        if (rows.length) next[key] = rows;
-        else delete next[key];
-    }
-    if (Array.isArray(step.actions)) {
-        next.actions = step.actions.map((action) => {
-            if (!Array.isArray(action?.parameters?.items)) return action;
-            const items = action.parameters.items.map(sanitizeInspectionItem);
-            return { ...action, parameters: { ...action.parameters, items } };
-        });
-    }
-    return next;
+    return step;
 }
 
 export function sanitizeDesignForSave(design) {
     if (!design) return design;
     const next = { ...design };
-    if (Array.isArray(design.steps)) next.steps = design.steps.map(sanitizeStepForSave);
-    if (Array.isArray(design.fqc)) next.fqc = design.fqc.map(trimmed).filter(Boolean);
-    // 模板用量保留四位小数，路线接口最多接受三位。仅移除多余的尾零，保留原值供核对。
+    // 模板用量保留四位小数，路线发布校验最多接受三位。仅无损移除多余的尾零，保留编辑中的值与半成品行供草稿暂存。
     if (design.source === 'trial' && Array.isArray(design.bom)) {
         next.bom = design.bom.map((row) => typeof row.qty === 'string' ? { ...row, qty: row.qty.replace(/^(\d+\.\d{3})0+$/, '$1') } : row);
     }

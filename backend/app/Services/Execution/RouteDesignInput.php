@@ -13,6 +13,8 @@ class RouteDesignInput
 
     public static function route(array $input, ?int $tenantId): array
     {
+        $bomQty = ['nullable', self::draftScalarRule(...)];
+
         return Validator::make($input, [
             'title' => 'nullable|string|max:120',
             'notes' => 'nullable|string|max:1500',
@@ -24,7 +26,7 @@ class RouteDesignInput
             'source' => 'required|in:erp,trial',
             'trial_ref' => 'nullable|string|max:120',
             'fqc' => 'nullable|array|max:30',
-            'fqc.*' => 'required|string|max:200|distinct:strict',
+            'fqc.*' => 'nullable|string|max:200',
             'steps' => 'nullable|array|max:60',
             ...self::stepRules('steps.*', $tenantId),
             'graph' => 'sometimes|array:version,edges,positions,options,conditions',
@@ -62,10 +64,10 @@ class RouteDesignInput
             'bom.*.key' => ['nullable', self::KEY],
             'bom.*.id' => 'nullable|integer|min:1',
             'bom.*.revision' => 'nullable|string|max:80',
-            'bom.*.qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999',
+            'bom.*.qty' => $bomQty,
             'bom.*.step_id' => ['nullable', self::KEY],
             'bom.*.supply_mode' => 'nullable|in:factory_bind,factory_consumable,supplier_provided',
-            'bom.*.supplier_qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999',
+            'bom.*.supplier_qty' => $bomQty,
             'bom.*.requires_line_sign' => 'sometimes|nullable|boolean',
         ], self::messages('steps.*'))->validate();
     }
@@ -153,26 +155,26 @@ class RouteDesignInput
             $path.'.stage' => 'nullable|in:online,offline',
             $path.'.safety_notes' => 'nullable|string|max:2000',
             $path.'.ppe' => 'nullable|array|max:20',
-            $path.'.ppe.*' => 'required|string|max:80',
+            $path.'.ppe.*' => 'nullable|string|max:80',
             $path.'.tools' => 'nullable|array|max:30',
             $path.'.tools.*' => 'array:name,model,quantity',
-            $path.'.tools.*.name' => 'required|string|max:100',
+            $path.'.tools.*.name' => 'nullable|string|max:100',
             $path.'.tools.*.model' => 'nullable|string|max:100',
             $path.'.tools.*.quantity' => 'nullable|integer|min:1|max:999',
             $path.'.consumables' => 'nullable|array|max:40',
             $path.'.consumables.*' => 'array:code,name,qty_note',
             $path.'.consumables.*.code' => 'nullable|string|max:80',
-            $path.'.consumables.*.name' => 'required|string|max:120',
+            $path.'.consumables.*.name' => 'nullable|string|max:120',
             $path.'.consumables.*.qty_note' => 'nullable|string|max:80',
             $path.'.sop_media_ids' => 'nullable|array|max:20',
             $path.'.sop_media_ids.*' => 'required|integer|min:1',
             $path.'.join_mode' => 'nullable|in:all,any',
             $path.'.min_operators' => 'nullable|integer|min:1|max:10',
             $path.'.required_certifications' => 'nullable|array|max:10',
-            $path.'.required_certifications.*' => 'required|string|max:80',
+            $path.'.required_certifications.*' => 'nullable|string|max:80',
             $path.'.role_headcount' => 'nullable|integer|min:1|max:50',
             $path.'.cross_role_stations' => 'nullable|array|max:10',
-            $path.'.cross_role_stations.*' => 'required|string|max:100',
+            $path.'.cross_role_stations.*' => 'nullable|string|max:100',
             $path.'.failure_routing' => 'nullable|array:mode,target_step_id,cascade_recheck_step_ids,allow_concession',
             $path.'.failure_routing.mode' => 'required_with:'.$path.'.failure_routing|in:quality_review,direct_recheck,route_back',
             $path.'.failure_routing.target_step_id' => ['nullable', self::KEY],
@@ -186,14 +188,21 @@ class RouteDesignInput
             $path.'.actions.*.action_version_id' => 'nullable|integer|min:1',
             $path.'.actions.*.depends_on' => 'nullable|array|max:24',
             $path.'.actions.*.depends_on.*' => ['required', self::KEY],
-            ...StandardActions::parameterRules($path.'.actions.*.parameters'),
+            ...StandardActions::parameterRules($path.'.actions.*.parameters', draft: true),
             $path.'.actions.*.parameters.mutual_craft' => [
                 'nullable', 'integer', 'min:1', Rule::exists('execution_crafts', 'id')->where('tenant_key', $tenantId ?? 0),
             ],
-            ...TestReportPolicy::rules($path.'.actions.*.test_report'),
+            ...TestReportPolicy::rules($path.'.actions.*.test_report', draft: true),
             ...self::tasks($path.'.actions.*.parallel_preassembly', 1, $tenantId, true),
             ...self::tasks($path.'.actions.*.dual_sign', 2, $tenantId),
         ];
+    }
+
+    private static function draftScalarRule(string $attribute, mixed $value, \Closure $fail): void
+    {
+        if (! is_int($value) && ! is_float($value) && ! (is_string($value) && mb_strlen($value) <= 40)) {
+            $fail('用量须为数字或不超过 40 个字符的文本。');
+        }
     }
 
     private static function tasks(string $path, int $max, ?int $tenantId, bool $preassembly = false): array
