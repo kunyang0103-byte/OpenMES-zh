@@ -5,11 +5,13 @@ namespace App\Models;
 use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
 use App\Services\Lot\LotPatternFormatter;
+use App\Support\UnitSerialisation;
 use App\Traits\Auditable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class LotSequence extends Model
 {
@@ -26,6 +28,8 @@ class LotSequence extends Model
     public const PURPOSE_UNIT_SERIAL = 'unit_serial';
 
     public const PURPOSE_MATERIAL_SERIAL = 'material_serial';
+
+    public const MATERIAL_PROJECT_ERROR = '原料核心件序列号规则不能使用 [project]，请移除项目号变量。';
 
     public const PURPOSES = [
         self::PURPOSE_LOT,
@@ -49,6 +53,16 @@ class LotSequence extends Model
         'last_reset_key',
         'tenant_id',
     ];
+
+    protected static function booted(): void
+    {
+        // Cover merged PATCH payloads and writes through the legacy sequence editors.
+        static::saving(function (self $sequence) {
+            if ($sequence->purpose === self::PURPOSE_MATERIAL_SERIAL && LotPatternFormatter::usesToken((string) $sequence->pattern, 'project')) {
+                throw ValidationException::withMessages(['pattern' => self::MATERIAL_PROJECT_ERROR]);
+            }
+        });
+    }
 
     protected function casts(): array
     {
@@ -74,18 +88,28 @@ class LotSequence extends Model
      * Uses SELECT FOR UPDATE to prevent race conditions; when a reset period
      * is configured the counter restarts at 1 on period boundaries.
      */
-    public function generateNext(): string
+    public function generateNext(?string $projectCode = null): string
     {
-        return DB::transaction(function () {
-            $seq = DB::table('lot_sequences')
-                ->where('id', $this->id)
-                ->lockForUpdate()
-                ->first();
+        return DB::transaction(function () use ($projectCode) {
+            // Use the locked template as well as its counter if settings changed after lookup.
+            $seq = self::where('tenant_id', $this->tenant_id)->lockForUpdate()->findOrFail($this->id);
+            if ($seq->purpose !== ($this->purpose ?? self::PURPOSE_LOT)
+                || $seq->product_type_id != $this->product_type_id || $seq->material_id != $this->material_id) {
+                throw ValidationException::withMessages(['pattern' => '发号规则的适用范围已变更，请刷新后重试。']);
+            }
+            if (LotPatternFormatter::usesToken((string) $seq->pattern, 'project') && LotPatternFormatter::sanitizeProjectCode($projectCode) === null) {
+                throw ValidationException::withMessages(['project' => ['当前发号规则包含 [project]，工单须先填写有效的 ERP 项目号（仅支持字母、数字及 ._-）后再发号。']]);
+            }
 
-            $resetKey = $this->currentResetKey();
+            $resetKey = $seq->currentResetKey();
             $number = ($resetKey !== null && $seq->last_reset_key !== $resetKey)
                 ? 1
                 : $seq->next_number;
+            $candidate = $seq->formatLot($number, $projectCode);
+            $limit = $seq->purpose === self::PURPOSE_LOT ? 50 : UnitSerialisation::IDENTIFIER_MAX_LENGTH;
+            if (mb_strlen($candidate) > $limit) {
+                throw ValidationException::withMessages(['pattern' => "生成的编号超过 {$limit} 个字符，请缩短发号模板或项目号。"]);
+            }
 
             DB::table('lot_sequences')
                 ->where('id', $this->id)
@@ -95,21 +119,21 @@ class LotSequence extends Model
                     'updated_at' => now(),
                 ]);
 
-            return $this->formatLot($number);
+            return $candidate;
         });
     }
 
     /**
      * Preview the next LOT number without incrementing.
      */
-    public function previewNext(): string
+    public function previewNext(?string $projectCode = null): string
     {
         $resetKey = $this->currentResetKey();
         $number = ($resetKey !== null && $this->last_reset_key !== $resetKey)
             ? 1
             : $this->next_number;
 
-        return $this->formatLot($number);
+        return $this->formatLot($number, $projectCode);
     }
 
     /**
@@ -130,7 +154,7 @@ class LotSequence extends Model
     /**
      * Format a LOT number from sequence number.
      */
-    private function formatLot(int $number): string
+    private function formatLot(int $number, ?string $projectCode = null): string
     {
         // Pattern mode: token-based template (e.g. "test-[date]-[seq]-[hour]")
         if ($this->pattern) {
@@ -138,8 +162,9 @@ class LotSequence extends Model
                 $this->pattern,
                 $number,
                 $this->pad_size,
-                $this->productType?->code,
+                LotPatternFormatter::usesToken($this->pattern, 'product') ? $this->productType?->code : null,
                 now(),
+                $projectCode,
             );
         }
 

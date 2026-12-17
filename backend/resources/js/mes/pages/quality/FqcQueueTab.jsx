@@ -32,6 +32,7 @@ const dispositions = { scrapped: '报废', returned_to_supplier: '退回供应�
 
 export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
     const canViewOrders = can('view work orders');
+    const [status, setStatus] = useState('all');
     const [term, setTerm] = useState('');
     const [search, setSearch] = useState('');
     const [selected, setSelected] = useState(null);
@@ -43,7 +44,7 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
         const timer = setTimeout(() => { setSearch(term.trim()); setPage(1); }, 300);
         return () => clearTimeout(timer);
     }, [term, search]);
-    const params = new URLSearchParams({ page, per_page: 12 });
+    const params = new URLSearchParams({ page, per_page: 12, status });
     if (search) params.set('q', search);
     const queue = useQualityQuery(`${QUALITY_API}/fqc-queue?${params}`, revision);
     const rows = (queue.data ?? []).filter((row) => !queue.loading || row.unit_id !== receipt?.unitId);
@@ -91,6 +92,13 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
                 </div>
             </Card>}
             <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
+                <div className="mes-button-row" role="group" aria-label="终检放行状态">
+                    {[['all', '全部'], ['ready', '可放行'], ['shortage_blocked', '欠料拦截中']].map(([value, label]) =>
+                        <Button key={value} variant={value === status ? 'primary' : 'secondary'} aria-pressed={value === status}
+                            onClick={() => { setPage(1); setStatus(value); }}>
+                            {label}{queue.meta?.counts && `（${queue.meta.counts[value]}）`}
+                        </Button>)}
+                </div>
                 <Input type="search" label="搜索成品 SN / PSN / 工单号" maxLength={120} value={term} onChange={(event) => setTerm(event.target.value)} />
                 {queue.loading && <p role="status">正在读取待放行整机…</p>}
                 {queue.error && <InlineAlert tone="danger">{qualityError(queue.error)}</InlineAlert>}
@@ -127,10 +135,18 @@ function QueueRow({ row, onSelect, canViewOrders }) {
     return (
         <tr className="mes-numeric">
             <td>{canViewOrders ? <Link className="underline text-mes-teal-hover" to={travelerPath(row)}>{row.order_no ?? '查看工单'}</Link> : row.order_no}</td>
-            <td>{row.sn}</td>
+            <td>
+                {row.sn}
+                {row.fqc_blocked_by_shortage && <div>
+                    <Badge tone="danger">欠料拦截中（{row.open_shortages_count} 项）</Badge>
+                    {Array.isArray(row.open_shortages_summary) && row.open_shortages_summary.map((item) =>
+                        <p key={item.id}>{item.material_code} · 剩余 {item.remaining_qty}</p>)}
+                </div>}
+                {Number(row.historical_shortages_count) > 0 && <Badge tone="ok">曾欠料已补齐（{row.historical_shortages_count} 条）</Badge>}
+            </td>
             <td>{row.product_name ?? row.product_code ?? '—'} / {row.revision ?? '—'}</td>
             <td>{row.completed_steps ?? '—'} / {row.total_steps ?? '—'}</td>
-            <td><Button variant="secondary" onClick={() => onSelect(row)}>签署 FQC 放行</Button></td>
+            <td><Button variant="secondary" onClick={() => onSelect(row)}>{row.fqc_blocked_by_shortage ? '查看欠料与证据' : '签署 FQC 放行'}</Button></td>
         </tr>
     );
 }
@@ -229,7 +245,31 @@ function InspectionStep({ number, step, routeStep, inspection, checks, setLightb
     </article>;
 }
 
-function QualityOverview({ detail, routeSteps, workSteps }) {
+function ShortageHistory({ rows, blocked }) {
+    const statuses = { pending: '待主管审批', open: '待补齐', resolved: '已补齐', cancelled: '已撤销', rejected: '已驳回' };
+    const events = [['requested', '申请'], ['authorized', '放行'], ['resolved', '补齐'], ['cancelled', '撤销'], ['rejected', '驳回']];
+    return <OverviewPanel title="欠料放行与补齐记录" summary={`${rows.length} 条`} initiallyOpen={blocked}>
+        {!rows.length && <p className="mes-muted">暂无欠料记录</p>}
+        {rows.map((row) => <article key={row.id} className="grid gap-1 border-b border-mes-border pb-2">
+            <header className="mes-button-row">
+                <Badge tone={row.status === 'open' ? 'danger' : row.status === 'resolved' ? 'ok' : 'neutral'}>
+                    {statuses[row.status] ?? '待核对'}
+                </Badge>
+                <strong>工序 {row.step_no} · {row.step_name} · 第 {row.cycle} 轮</strong>
+            </header>
+            <p>{row.material_code} {row.material_name} {row.material_revision} · {row.kind === 'deferred_sn' ? '待补录 SN' : '欠料'} {row.qty_short}
+                {' '}· 已补齐 {row.qty_resolved}{row.status === 'open' && ` · 剩余 ${row.remaining_qty}`}</p>
+            <p>{row.reason}</p>
+            {events.map(([event, label]) => row[event + '_at'] && <p className="mes-muted" key={event}>
+                {label} · {row[event + '_by_name'] ?? '姓名未提供'} · {formatDateTime(row[event + '_at'])}
+            </p>)}
+            {row.cancel_reason && <p>撤销原因 · {row.cancel_reason}</p>}
+            {row.reject_reason && <p>驳回原因 · {row.reject_reason}</p>}
+        </article>)}
+    </OverviewPanel>;
+}
+
+function QualityOverview({ detail, routeSteps, workSteps, blocked }) {
     const [lightbox, setLightbox] = useState(null);
     const inspections = detail.inspections ?? [];
     const spotChecks = detail.ipqc_records ?? [];
@@ -262,6 +302,7 @@ function QualityOverview({ detail, routeSteps, workSteps }) {
                 <dt className="text-xs mes-muted">{label}</dt><dd className="font-semibold">{value}</dd>
             </div>)}
         </dl>
+        <ShortageHistory rows={detail.shortages ?? []} blocked={blocked} />
         {groups.size ? <OverviewPanel title="各工序过程检验、照片与巡检" initiallyOpen>
             {[...groups].sort(([a], [b]) => a - b).map(([number, group]) => <InspectionStep key={number} number={number}
                 step={steps.get(number)} routeStep={routeSteps.get(number)} {...group} setLightbox={setLightbox} />)}
@@ -317,13 +358,17 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
     }));
     const stations = finalStep?.station_choices ?? [];
     const [station, setStation] = useState('');
+    const [showReject, setShowReject] = useState(false);
+    const blocked = Boolean(row.detail.fqc_blocked_by_shortage ?? row.fqc_blocked_by_shortage)
+        || Number(row.detail.open_shortages_count ?? row.open_shortages_count) > 0
+        || Boolean(row.detail.shortages?.some((item) => item.status === 'open'));
     const [rejecting, setRejecting] = useState(false);
     const [limitWarning, setLimitWarning] = useState('');
     const [error, setError] = useState('');
 
     async function reject(event) {
         event.preventDefault();
-        if (rejecting || signing) return;
+        if (blocked || rejecting || signing) return;
         const form = new FormData(event.currentTarget);
         const override = form.get('max_rework_override_reason')?.trim();
         if (!form.get('target_step') || (limitWarning && !override)) return;
@@ -354,10 +399,13 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
 
     return (
         <div className="grid gap-4">
+            {blocked && <InlineAlert tone="danger" title="欠料拦截中">
+                本台仍有未关闭的欠料记录。请先在工位扫码补齐，再刷新终检队列。补齐前无法签署放行或打回返工。
+            </InlineAlert>}
             <p className="mes-numeric">工单 {row.detail.order?.order_no ?? row.work_order_id} · SN {row.sn}</p>
             {canViewOrders && <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>查看整机流转卡</Link>}
-            <QualityOverview detail={row.detail} routeSteps={routeSteps} workSteps={workSteps} />
-            <fieldset className="grid gap-2">
+            <QualityOverview detail={row.detail} routeSteps={routeSteps} workSteps={workSteps} blocked={blocked} />
+            <fieldset className="grid gap-2" disabled={blocked}>
                 <legend className="mb-2 font-semibold">逐项确认成品检验要求</legend>
                 {!checks.length && <p className="text-sm mes-muted">此版本没有额外的终检勾选项。</p>}
                 {checks.map((item) => (
@@ -369,14 +417,15 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
                     </label>
                 ))}
             </fieldset>
-            {stations.length > 0 && <Select id={selectId} label="终检工位（可选）" value={station} onChange={(event) => setStation(event.target.value)}
+            {stations.length > 0 && <Select id={selectId} disabled={blocked} label="终检工位（可选）" value={station} onChange={(event) => setStation(event.target.value)}
                 options={[{ value: '', label: '无需指定工位（独立 FQC 放行）' }, ...stations.map((id) => ({ value: id, label: stationLabel(id) }))]} />}
-            <Button disabled={rejecting || checked.length !== checks.length}
+            <Button disabled={blocked || rejecting || checked.length !== checks.length}
                 onClick={() => setSigning({ unit_id: row.unit_id, checks: checked, ...(station ? { station_id: Number(station) } : {}) })}>
                 确认清单并进入签署
             </Button>
-            <details className="rounded-lg border border-mes-border p-3">
-                <summary className="cursor-pointer font-semibold">FQC 不合格 / 打回返工</summary>
+            <div className="rounded-lg border border-mes-border p-3">
+                <Button variant="secondary" disabled={blocked} aria-expanded={showReject} onClick={() => setShowReject(!showReject)}>FQC 不合格 / 打回返工</Button>
+                <div hidden={!showReject}>
                 {targets.length ? <form className="mt-3 grid gap-3" onSubmit={reject}>
                     <Select name="target_step" label="返工工序" options={[{ value: '', label: '请选择返工工序' }, ...targets]} required />
                     <Input name="reason" label="打回原因" required pattern=".*\S.*" maxLength={1500} />
@@ -385,9 +434,10 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
                         <Input name="max_rework_override_reason" label="超限返工原因" required pattern=".*\S.*" maxLength={1500} />
                     </>}
                     {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-                    <Button type="submit" variant="danger" disabled={rejecting || Boolean(signing)}>确认打回返工</Button>
+                    <Button type="submit" variant="danger" disabled={blocked || rejecting || Boolean(signing)}>确认打回返工</Button>
                 </form> : <p className="mes-muted">暂无可返工的已完成工序。</p>}
-            </details>
+                </div>
+            </div>
             <SecondaryAuthModal open={Boolean(signing)} title="签署 FQC 放行" endpoint={`${QUALITY_API}/fqc`} payload={signing}
                 summary={<div><p className="mes-numeric">成品 SN <strong>{row.sn}</strong></p><p>已确认 {checked.length} 项终检要求</p></div>}
                 onClose={() => setSigning(null)} onVerified={onVerified} />

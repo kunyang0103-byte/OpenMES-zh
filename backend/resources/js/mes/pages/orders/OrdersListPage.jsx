@@ -94,13 +94,34 @@ const readinessColumns = [
     } },
 ];
 
+const consumableColumns = [
+    ...readinessColumns.filter(({ key }) => ['step_no', 'material_code', 'required_qty'].includes(key)),
+    { key: 'issued_qty', label: '已发料', numeric: true },
+    { key: 'signed_qty', label: '已签收', numeric: true },
+    ...readinessColumns.filter(({ key }) => ['warehouse_available_qty', 'status'].includes(key)),
+];
+
+function readinessGroups(items) {
+    const groups = new Map();
+    for (const item of items) {
+        const key = item.step_no;
+        if (!groups.has(key)) groups.set(key, { step_no: key, step_name: item.step_name, items: [] });
+        groups.get(key).items.push(item);
+    }
+    return [...groups.values()].sort((a, b) => a.step_no - b.step_no);
+}
+
 export function OrderReadiness({ orderId, collapsible = false, revision = 0 }) {
     const auth = useAuth();
     const [expanded, setExpanded] = useState(!collapsible);
     const resource = usePolledResource(({ signal }) => api(`${MES_API}/orders/${orderId}/readiness`, { signal }), {
         deps: [orderId, revision], intervalMs: 0,
     });
-    const items = resource.data?.data?.items ?? [];
+    const data = resource.data?.data;
+    const items = data?.items ?? data?.steps?.flatMap((step) => step.items) ?? [];
+    const steps = data?.steps?.length ? data.steps : readinessGroups(items);
+    const consumables = data?.consumables ?? [];
+    const rowKey = (row) => [row.release_id, row.step_no, row.material_id ?? row.material_code, row.material_revision].join(':');
     const pending = items.filter((item) => item.status !== 'ready').length;
     return <div className="mes-form">
         <div className="mes-button-row">
@@ -113,8 +134,16 @@ export function OrderReadiness({ orderId, collapsible = false, revision = 0 }) {
             <Button variant="ghost" disabled={resource.loading} onClick={resource.refresh}>刷新诊断</Button>
         </div>
         {resource.error && <InlineAlert tone="danger">读取齐套诊断失败，请刷新诊断后重试。</InlineAlert>}
-        {expanded && resource.data && <DataTable label="工单齐套诊断" rows={items} columns={readinessColumns}
-            searchable={false} rowKey={(row) => [row.release_id, row.step_no, row.material_id ?? row.material_code, row.material_revision].join(':')} />}
+        {expanded && resource.data && <>
+            {!steps.length && <p className="mes-muted">本工单无扫码安装件。</p>}
+            {steps.map((step) => <Card key={`${step.release_id ?? ''}:${step.step_no}`}
+                title={`工序 ${step.step_no} · ${step.step_name || '未命名工序'}`}>
+                <DataTable label="工单齐套诊断" rows={step.items} columns={readinessColumns} searchable={false} rowKey={rowKey} />
+            </Card>)}
+            {consumables.length > 0 && <Card title="一般件齐套情况">
+                <DataTable label="一般件齐套诊断" rows={consumables} columns={consumableColumns} searchable={false} rowKey={rowKey} />
+            </Card>}
+        </>}
     </div>;
 }
 

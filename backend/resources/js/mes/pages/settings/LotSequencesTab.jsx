@@ -41,6 +41,7 @@ function initialDraft({ editing, scopeId = '', purpose }) {
         purpose: editing?.purpose ?? purpose,
         mode: editing?.mode ?? 'pattern',
         pattern: editing?.pattern ?? '',
+        projectCode: 'PRJ-01',
         prefix: editing?.prefix ?? '',
         suffix: editing?.suffix ?? '',
         year_prefix: editing?.year_prefix ?? false,
@@ -51,7 +52,7 @@ function initialDraft({ editing, scopeId = '', purpose }) {
 }
 
 function useSequencePreview(draft) {
-    const { mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, scopeId, purpose } = draft;
+    const { mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, scopeId, purpose, projectCode } = draft;
     const [result, setResult] = useState(null);
 
     useEffect(() => {
@@ -70,6 +71,7 @@ function useSequencePreview(draft) {
                 pad_size: Number(pad_size),
                 next_number: Number(next_number),
                 ...(isMaterial ? { purpose } : {}),
+                ...(!isMaterial && mode === 'pattern' && pattern.includes('[project]') ? { project_code: projectCode.trim() || null } : {}),
                 [scopeKey(purpose)]: scopeId ? Number(scopeId) : null,
             };
             try {
@@ -87,7 +89,7 @@ function useSequencePreview(draft) {
             clearTimeout(timer);
             controller.abort();
         };
-    }, [mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, scopeId, purpose]);
+    }, [mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, scopeId, purpose, projectCode]);
 
     return result;
 }
@@ -105,7 +107,7 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
     const scopeField = scopeKey(draft.purpose);
     const scopeName = isMaterial ? '物料' : '产品';
     const scopes = scopeChoices(options, isMaterial);
-    const tokens = (options?.pattern_tokens ?? []).filter(({ token }) => !isMaterial || token !== 'product');
+    const tokens = (options?.pattern_tokens ?? []).filter(({ token }) => !isMaterial || !['product', 'project'].includes(token));
     const selected = isMaterial ? editing?.material : editing?.product_type;
 
     if (draft.scopeId && !scopes.some(({ value }) => value === draft.scopeId)) {
@@ -220,6 +222,8 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
                             <dd className="mes-muted">{label} · <code>{example}</code></dd>
                         </div>)}
                     </dl>}
+                    {!isMaterial && draft.pattern.includes('[project]') && <Input label="预览项目号" value={draft.projectCode}
+                        maxLength={100} placeholder="PRJ-01" onChange={(event) => update('projectCode', event.target.value)} />}
                 </> : <>
                     <Input label="前缀" required maxLength={20} value={draft.prefix}
                         onChange={(event) => update('prefix', event.target.value)} error={errorFor('prefix')} />

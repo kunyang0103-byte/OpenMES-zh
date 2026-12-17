@@ -57,6 +57,7 @@ class PurchaseReceivingService
                 }
 
                 if (\App\Models\PurchaseIntakeStandard::where('material_id', $line->material_id)->where('revision', $line->revision ?? '')->exists()
+                    || $line->material?->default_intake_mode !== null
                     || \App\Models\PurchaseDeliveryLine::where('tenant_key', $actor->tenant_id ?? 0)->where('supplier_code', $data['supplier_code'])
                         ->where('delivery_no', $data['delivery_no'])->exists()) {
                     throw ValidationException::withMessages(['purchase_line_id' => '请使用逐行交付收货入口，核对送货信息和收货标准。']);

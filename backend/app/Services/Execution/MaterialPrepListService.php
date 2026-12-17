@@ -247,7 +247,7 @@ class MaterialPrepListService
         ];
     }
 
-    private function availableStock(?int $tenant, array $materials): array
+    public function availableStock(?int $tenant, array $materials): array
     {
         $lots = MaterialLot::query()
             ->join('warehouse_stocks as s', 's.material_lot_id', '=', 'material_lots.id')

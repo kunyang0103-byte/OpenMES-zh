@@ -5837,6 +5837,7 @@
     "Line code": "Mã dây chuyền",
     "Must match an existing production line code.": "Phải khớp với mã dây chuyền sản xuất hiện có.",
     "Product type code": "Mã loại sản phẩm",
+    "Work order ERP project number": "Mã dự án ERP của lệnh sản xuất",
     "Must match an existing product type code.": "Phải khớp với mã loại sản phẩm hiện có.",
     "Customer order number": "Số đơn hàng khách hàng",
     "Orders whose product type has an active process template get that process attached; the rest are created without one.": "Lệnh có loại sản phẩm với mẫu quy trình đang hoạt động sẽ được gắn quy trình đó; các lệnh còn lại được tạo mà không có quy trình.",

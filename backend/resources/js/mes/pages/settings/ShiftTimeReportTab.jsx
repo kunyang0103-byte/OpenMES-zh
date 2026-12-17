@@ -183,11 +183,12 @@ function ShiftTimeReport({ user, can }) {
     const lines = board.data?.lines?.map((row) => row.line) ?? user?.assigned_lines ?? [];
     const lineId = selectedLine || lines[0]?.id || '';
     const businessDate = date || board.data?.business_date || '';
+    const query = new URLSearchParams({ line_id: lineId, business_date: businessDate });
+    if (shift) query.set('shift', shift);
+    const canQuery = Boolean(lineId && businessDate);
     const report = usePolledResource(async ({ signal }) => {
-        const query = new URLSearchParams({ line_id: lineId, business_date: businessDate });
-        if (shift) query.set('shift', shift);
         return (await api(`${endpoint}?${query}`, { signal, cache: 'no-store' })).data;
-    }, { deps: [user?.id, user?.tenant_id, lineId, businessDate, shift], enabled: Boolean(lineId && businessDate), intervalMs: 0 });
+    }, { deps: [user?.id, user?.tenant_id, lineId, businessDate, shift], enabled: canQuery, intervalMs: 0 });
     const data = report.data;
     const canReview = can('execution.supervise');
     const canCorrect = Boolean(lineId && (canReview || can('execution.operate')));
@@ -213,7 +214,11 @@ function ShiftTimeReport({ user, can }) {
                 <Input label="班次" list={shiftId} maxLength={64} placeholder="全部班次" value={shiftInput} onChange={(event) => setShiftInput(event.target.value)} />
                 <datalist id={shiftId}>{shiftOptions.map((name) => <option key={name} value={name} />)}</datalist>
                 <Button type="submit" variant="secondary">应用班次</Button>
-                <Button variant="secondary" disabled={!lineId || !businessDate} onClick={report.refresh}>刷新班报</Button>
+                <Button variant="secondary" disabled={!canQuery} onClick={report.refresh}>刷新班报</Button>
+                {['xlsx', 'csv'].map((format) => <a key={format} className="mes-button mes-button--secondary aria-disabled:opacity-50"
+                    download aria-disabled={!canQuery} href={canQuery ? `${endpoint}/export?${query}&format=${format}` : undefined}>
+                    {format === 'xlsx' ? '导出 Excel' : '导出 CSV'}
+                </a>)}
             </form>
         </Card>
         {board.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={board.refresh}>重试</Button>}>{validationMessage(board.error)}</InlineAlert>}

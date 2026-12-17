@@ -317,7 +317,7 @@ describe('冻结与返工', () => {
                 : Response.json({ code: 'MAX_REWORK_LIMIT_REACHED' }, { status: 422 }),
         });
         await click('签署 FQC 放行');
-        await act(async () => find('details summary').click());
+        await click('FQC 不合格 / 打回返工');
         await change('target_step', '2');
         await change('reason', '铭牌不符');
         await click('确认打回返工');
@@ -354,6 +354,22 @@ describe('冻结与返工', () => {
         await click(find('dialog button[type="submit"]'));
         expect(calls(path)[0].body).toEqual({ unit_id: 15, rework_id: 9, reason: '换班交接', ...extra });
         expect(calls('GET /quality/holds')).toHaveLength(2);
+    });
+
+    it.each(['电脑', '平板'])('%s端普通抽检既可直接解冻，也可按当前工序发起返工', async (device) => {
+        await mount(device === '电脑' ? <HoldsReworkTab /> : <IpqcReworkVerifyPanel onBusyChange={vi.fn()} />, {
+            'GET /quality/holds': [{ ...hold, guidance_stage: 'ready_to_clear', can_open_rework: true,
+                can_standard_clear: true, route_steps: [{ number: 1, name: '装配' }],
+                defect_code: { ...defect, severity: 'critical' } }],
+        }, '/quality?tab=holds&severity=severe');
+        if (device === '电脑') {
+            expect(calls('GET /quality/holds')[0].query.severity).toBe('severe');
+            expect(container.textContent).toContain('致命');
+        }
+        expect(button('签字解冻').disabled).toBe(false);
+        await click('发起返工');
+        expect(find('[name="step"]').value).toBe('1');
+        expect(find('[name="test_step"]').value).toBe('1');
     });
 
     it('达到次数上限时保留原返工表单，补填超限原因后再提交', async () => {

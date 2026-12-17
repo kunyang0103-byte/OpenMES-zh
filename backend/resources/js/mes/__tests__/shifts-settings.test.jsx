@@ -224,6 +224,33 @@ describe('班次时段设置', () => {
         expect(fetcher.mock.calls.slice(-2).map(([path]) => path)).toEqual(['/api/mes/v1/wallboard', '/api/mes/v1/wallboard?line_id=7']);
     });
 
+    it('班报下载链接与已应用的产线、生产日期和班次一致', async () => {
+        const directory = { ...board, lines: [...board.lines, { line: { ...line, id: 8 } }] };
+        vi.stubGlobal('fetch', vi.fn(async (path) => ok(path.endsWith('/wallboard') ? directory : { line, shifts: [] })));
+        await show(<ShiftTimeReportTab />);
+        const links = () => [...container.querySelectorAll('a[download]')];
+        expect(links().map((item) => item.textContent.trim())).toEqual(['导出 Excel', '导出 CSV']);
+        await change('班次', ' 夜班 & 组装 ');
+        const path = '/api/mes/v1/reports/shift-time/export?';
+        expect(links()[0].getAttribute('href')).toBe(path + 'line_id=7&business_date=2026-12-17&format=xlsx');
+        await click('应用班次');
+        await change('产线', '8');
+        await change('生产日期', '2026-12-18');
+        await change('班次', '早班');
+        for (const [index, format] of ['xlsx', 'csv'].entries()) {
+            const params = new URLSearchParams({ line_id: 8, business_date: '2026-12-18', shift: '夜班 & 组装', format });
+            expect(links()[index].getAttribute('href')).toBe(path + params);
+        }
+    });
+
+    it('缺少可用产线或生产日期时不提供下载地址', async () => {
+        for (const directory of [{ ...board, lines: [] }, { ...board, business_date: null }]) {
+            vi.stubGlobal('fetch', vi.fn(async () => ok(directory)));
+            await show(<ShiftTimeReportTab key={directory.lines.length} />);
+            expect(container.querySelectorAll('a[download][aria-disabled="true"]:not([href])')).toHaveLength(2);
+        }
+    });
+
     it('独立主管须填写驳回原因，校验错误可直接修改重试，切换租户重置表单', async () => {
         const pending = { id: 21, user_id: 7, requested_by: 8, user_name: '李工', requested_by_name: '王工',
             workstation_code: 'WS-01', work_order_no: 'WO-2', serial_no: 'SN-2', reason: '漏记' };

@@ -7,6 +7,8 @@ use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Traceability\SerialTraceService;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection as ModelCollection;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -15,51 +17,152 @@ class UnitShortageService
     public static function canAuthorize(User $actor): bool
     {
         return ! $actor->isWorkstationAccount() && ! $actor->force_password_change
-            && ($actor->hasRole('Admin') || Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::QUALITY));
+            && ($actor->hasAnyRole(['Admin', 'Supervisor']) || Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::QUALITY));
     }
 
     public function authorize(SerialUnit $unit, int $stepNo, int $materialId, ?string $revision, float $qty, string $kind, string $reason, User $authorizer): ExecutionUnitShortage
     {
         abort_unless(self::canAuthorize($authorizer), 403);
 
-        return DB::transaction(function () use ($unit, $stepNo, $materialId, $revision, $qty, $kind, $reason, $authorizer) {
-            $unit = $this->lockUnit((int) $unit->work_order_id, $unit->id, $authorizer);
+        return $this->create($unit, $stepNo, $materialId, $revision, $qty, $kind, $reason, $authorizer, false);
+    }
+
+    public function request(SerialUnit $unit, int $stepNo, int $materialId, ?string $revision, float $qty, string $kind, string $reason, User $actor): ExecutionUnitShortage
+    {
+        Execution::authorize($actor, Execution::OPERATE);
+
+        return $this->create($unit, $stepNo, $materialId, $revision, $qty, $kind, $reason, $actor, true);
+    }
+
+    private function create(SerialUnit $unit, int $stepNo, int $materialId, ?string $revision, float $qty, string $kind, string $reason, User $actor, bool $pending): ExecutionUnitShortage
+    {
+        return DB::transaction(function () use ($unit, $stepNo, $materialId, $revision, $qty, $kind, $reason, $actor, $pending) {
+            $unit = $this->lockUnit($unit->work_order_id, $unit->id, $actor);
             $order = $unit->workOrder;
-            Execution::require(! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单已结束，不能授权欠料放行。');
-            $this->assertUnpacked($unit);
-            Execution::require(in_array($kind, [ExecutionUnitShortage::KIND_MISSING_MATERIAL, ExecutionUnitShortage::KIND_DEFERRED_SN], true),
-                '请选择欠料或待补录 SN。');
-            Execution::require(trim($reason) !== '', '请填写欠料放行原因。');
             $card = Execution::card($unit);
-            $plan = Execution::plan($card->release_id);
-            Execution::unitStep($plan, $stepNo);
-            $materials = app(StepMaterials::class);
-            $item = collect($materials->progress($plan, $stepNo, $unit->id, $materials->forOrder($order)))
-                ->first(fn (array $row) => (int) $row['id'] === $materialId && $row['revision'] === $revision);
-            Execution::require($item !== null, '该物料或版本不属于本台锁定工序的扫码安装物料。');
-            // An authorization on an invalidated pass cannot release this pass,
-            // but it must still count towards the cap until explicitly cancelled.
-            $existing = $this->openForUnit($unit)->filter(fn ($row) => (int) $row->step_no === $stepNo
-                && (int) $row->material_id === $materialId && $row->material_revision === $revision);
-            $remaining = round($item['required'] - $item['installed'] - $existing->sum(self::remaining(...)), 4);
-            $this->requireQuantity($qty, $remaining);
-            if ($kind === ExecutionUnitShortage::KIND_DEFERRED_SN) {
-                Execution::require($item['tracking_type'] === 'serial' && $qty >= 1 && floor($qty) === $qty && $qty <= $remaining,
-                    '待补录 SN 仅适用于序列号追溯物料，数量须为剩余范围内的正整数。');
+            Execution::require(trim($reason) !== '', '请填写欠料放行原因。');
+            if ($pending) {
+                Execution::eligible($unit, $card);
+                Execution::require(! $card->fqc_at && empty($unit->extra_data['hold']), '本台已终检放行或仍在冻结中，不能申请欠料放行。');
             }
+            $item = $this->checkDemand($unit, $card, $stepNo, $materialId, $revision, $qty, $kind, $pending);
             $shortage = ExecutionUnitShortage::create([
                 'tenant_id' => $order->tenant_id, 'work_order_id' => $order->id, 'serial_unit_id' => $unit->id,
                 'card_id' => $card->id, 'step_no' => $stepNo, 'cycle' => Execution::stepCycle($card, $stepNo),
                 'material_id' => $materialId, 'material_code' => $item['code'], 'material_revision' => $revision,
-                'kind' => $kind, 'qty_short' => $qty, 'reason' => trim($reason), 'status' => ExecutionUnitShortage::STATUS_OPEN,
-                'authorized_by' => $authorizer->id, 'authorized_at' => now(),
+                'kind' => $kind, 'qty_short' => $qty, 'reason' => trim($reason),
+                ...($pending
+                    ? ['status' => ExecutionUnitShortage::STATUS_PENDING, 'requested_by' => $actor->id, 'requested_at' => now()]
+                    : ['status' => ExecutionUnitShortage::STATUS_OPEN, 'authorized_by' => $actor->id, 'authorized_at' => now()]),
             ]);
-            Execution::event($unit, $authorizer, 'unit_shortage_authorized', [
+            Execution::event($unit, $actor, $pending ? 'unit_shortage_requested' : 'unit_shortage_authorized', [
                 ...$this->eventData($shortage), 'reason' => $shortage->reason,
             ]);
 
             return $shortage;
         }, 3);
+    }
+
+    private function checkDemand(SerialUnit $unit, object $card, int $stepNo, int $materialId, ?string $revision, float $qty, string $kind, bool $reservePending): array
+    {
+        $order = $unit->workOrder;
+        Execution::require(! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单已结束，不能授权欠料放行。');
+        $this->assertUnpacked($unit);
+        Execution::require(in_array($kind, [ExecutionUnitShortage::KIND_MISSING_MATERIAL, ExecutionUnitShortage::KIND_DEFERRED_SN], true),
+            '请选择欠料或待补录 SN。');
+        $plan = Execution::plan($card->release_id);
+        Execution::unitStep($plan, $stepNo);
+        $materials = app(StepMaterials::class);
+        $item = collect($materials->progress($plan, $stepNo, $unit->id, $materials->forOrder($order)))
+            ->first(fn (array $row) => (int) $row['id'] === $materialId && $row['revision'] === $revision);
+        Execution::require($item !== null, '该物料或版本不属于本台锁定工序的扫码安装物料。');
+        // An invalidated authorization has no credit but still counts towards the cap until cancelled.
+        $existing = $this->openForUnit($unit)->filter(fn ($row) => (int) $row->step_no === $stepNo
+            && (int) $row->material_id === $materialId && $row->material_revision === $revision);
+        $pending = $reservePending ? collect($item['pending_shortages'])->sum('qty_short') : 0;
+        $remaining = round($item['required'] - $item['installed'] - $existing->sum(self::remaining(...)) - $pending, 4);
+        $this->requireQuantity($qty, $remaining);
+        if ($kind === ExecutionUnitShortage::KIND_DEFERRED_SN) {
+            Execution::require($item['tracking_type'] === 'serial' && $qty >= 1 && floor($qty) === $qty && $qty <= $remaining,
+                '待补录 SN 仅适用于序列号追溯物料，数量须为剩余范围内的正整数。');
+        }
+
+        return $item;
+    }
+
+    public function approve(ExecutionUnitShortage $shortage, User $actor): ExecutionUnitShortage
+    {
+        return DB::transaction(function () use ($shortage, $actor) {
+            [$unit, $row, $card] = $this->lockPending($shortage, $actor);
+            Execution::require((int) $row->cycle === Execution::stepCycle($card, $row->step_no), '工序轮次已变更，请驳回原申请并重新核对。');
+            Execution::eligible($unit, $card);
+            Execution::require(! $card->fqc_at && empty($unit->extra_data['hold']), '本台已终检放行或仍在冻结中，不能批准欠料放行。');
+            $this->checkDemand($unit, $card, $row->step_no, $row->material_id, $row->material_revision, (float) $row->qty_short, $row->kind, false);
+            $row->update(['status' => ExecutionUnitShortage::STATUS_OPEN, 'authorized_by' => $actor->id, 'authorized_at' => now()]);
+            Execution::event($unit, $actor, 'unit_shortage_approved', [...$this->eventData($row), 'requested_by' => $row->requested_by]);
+
+            return $row;
+        }, 3);
+    }
+
+    public function reject(ExecutionUnitShortage $shortage, string $reason, User $actor): ExecutionUnitShortage
+    {
+        return DB::transaction(function () use ($shortage, $reason, $actor) {
+            [$unit, $row] = $this->lockPending($shortage, $actor);
+            Execution::require(trim($reason) !== '', '请填写驳回原因。');
+            $row->update(['status' => ExecutionUnitShortage::STATUS_REJECTED, 'rejected_by' => $actor->id,
+                'rejected_at' => now(), 'reject_reason' => trim($reason)]);
+            Execution::event($unit, $actor, 'unit_shortage_rejected', [...$this->eventData($row), 'reason' => $row->reject_reason]);
+
+            return $row;
+        }, 3);
+    }
+
+    private function lockPending(ExecutionUnitShortage $shortage, User $actor): array
+    {
+        abort_unless(self::canAuthorize($actor), 403);
+        $unit = $this->lockUnit($shortage->work_order_id, $shortage->serial_unit_id, $actor, shiftSupport: false);
+        $card = Execution::card($unit);
+        $row = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)
+            ->where('serial_unit_id', $unit->id)->where('card_id', $card->id)->lockForUpdate()->findOrFail($shortage->id);
+        Execution::require($row->status === ExecutionUnitShortage::STATUS_PENDING, '该欠料申请已处理，请刷新后核对。');
+
+        return [$unit, $row, $card];
+    }
+
+    public static function pendingQuery(User $actor): Builder
+    {
+        abort_unless(self::canAuthorize($actor), 403);
+
+        return ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('status', ExecutionUnitShortage::STATUS_PENDING)
+            ->whereIn('work_order_id', WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id'))
+            ->latest('requested_at')->latest('id');
+    }
+
+    public static function details(ModelCollection $rows, User $actor): Collection
+    {
+        if ($rows->isEmpty()) {
+            return collect();
+        }
+        $rows->load([
+            'workOrder.line' => fn ($q) => $q->where('tenant_id', $actor->tenant_id)->select('id', 'name', 'code'),
+            'serialUnit' => fn ($q) => $q->where('tenant_id', $actor->tenant_id)->select('id', 'serial_no', 'psn'),
+            'material' => fn ($q) => $q->withTrashed()->where('tenant_id', $actor->tenant_id)->select('id', 'name'),
+            'requester' => fn ($q) => $q->withTrashed()->where('tenant_id', $actor->tenant_id)->select('id', 'name'),
+        ]);
+        $names = DB::table('execution_cards as c')->join('execution_releases as r', 'r.id', '=', 'c.release_id')
+            ->whereIn('c.id', $rows->pluck('card_id'))->whereIn('c.work_order_id', $rows->pluck('work_order_id'))
+            ->whereColumn('r.work_order_id', 'c.work_order_id')->pluck('r.plan', 'c.id')
+            ->map(fn ($plan) => array_column(json_decode($plan, true, flags: JSON_THROW_ON_ERROR)['steps'], 'name', 'number'));
+
+        return $rows->map(fn ($row) => [
+            ...self::present($row), 'order_no' => $row->workOrder?->order_no, 'line_id' => $row->workOrder?->line_id,
+            'line_name' => $row->workOrder?->line?->name, 'line_code' => $row->workOrder?->line?->code,
+            'sn' => $row->serialUnit?->serial_no, 'psn' => $row->serialUnit?->psn,
+            'unit_label' => $row->serialUnit?->serial_no ?? $row->serialUnit?->psn,
+            'step_name' => $names[$row->card_id][$row->step_no] ?? null, 'material_name' => $row->material?->name,
+            'requested_by_name' => $row->requester?->name,
+        ]);
     }
 
     public function resolve(ExecutionUnitShortage $shortage, string $scannedIdentifier, float $quantity, ?int $stationId, User $actor, ?int $substituteApprovalId = null): ExecutionUnitShortage
@@ -139,9 +242,9 @@ class UnitShortageService
         }, 3);
     }
 
-    private function lockUnit(int $orderId, int $unitId, User $actor): SerialUnit
+    private function lockUnit(int $orderId, int $unitId, User $actor, bool $shiftSupport = true): SerialUnit
     {
-        $order = Execution::order($orderId, $actor, lock: true, shiftSupport: true);
+        $order = Execution::order($orderId, $actor, lock: true, shiftSupport: $shiftSupport);
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
             ->lockForUpdate()->findOrFail($unitId);
         Execution::require((bool) $order->execution_release_id, '请先下达逐台工单。');
@@ -196,6 +299,7 @@ class UnitShortageService
         return [
             ...$shortage->only(['id', 'work_order_id', 'serial_unit_id', 'card_id', 'step_no', 'cycle',
                 'material_id', 'material_code', 'material_revision', 'kind', 'reason', 'status',
+                'requested_by', 'requested_at', 'rejected_by', 'rejected_at', 'reject_reason',
                 'authorized_by', 'authorized_at', 'resolved_by', 'resolved_at', 'cancelled_by', 'cancelled_at', 'cancel_reason']),
             'qty_short' => (float) $shortage->qty_short, 'qty_resolved' => (float) $shortage->qty_resolved,
             'remaining_qty' => max(0, self::remaining($shortage)), 'resolution_binding_ids' => $shortage->resolution_binding_ids ?? [],
@@ -218,6 +322,22 @@ class UnitShortageService
         return ExecutionUnitShortage::whereIn('serial_unit_id', $unitIds)->where('status', ExecutionUnitShortage::STATUS_OPEN)
             ->groupBy('serial_unit_id')->selectRaw('serial_unit_id, count(*) as total')->pluck('total', 'serial_unit_id')
             ->map(fn ($total) => (int) $total)->all();
+    }
+
+    public function pendingQtyMapForCards(array $cardIds): array
+    {
+        if ($cardIds === []) {
+            return [];
+        }
+        $map = [];
+        $rows = ExecutionUnitShortage::whereIn('card_id', $cardIds)->where('status', ExecutionUnitShortage::STATUS_PENDING)
+            ->orderBy('id')->get(['id', 'card_id', 'cycle', 'step_no', 'material_id', 'material_revision', 'kind', 'qty_short']);
+        foreach ($rows as $row) {
+            $key = Execution::json([$row->cycle, $row->step_no, $row->material_id, $row->material_revision]);
+            $map[$row->card_id][$key][] = ['id' => $row->id, 'kind' => $row->kind, 'qty_short' => (float) $row->qty_short];
+        }
+
+        return $map;
     }
 
     /** Only the authorizing cycle may claim credit. Final gates check every open cycle. */

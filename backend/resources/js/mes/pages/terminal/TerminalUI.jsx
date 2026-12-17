@@ -75,7 +75,8 @@ export function DefectCodeField({ resource }) {
 
 // Older station sessions do not expose the authorization flags. In that case
 // the worker may request self-approval, which the server must still verify.
-export function ApprovalFields({ worker, permission, forceSecondary = false }) {
+export function ApprovalFields({ worker, permission, forceSecondary = false, allowUsername = false }) {
+    const [identity, setIdentity] = useState('badge');
     const [self, setSelf] = useState(false);
     const [method, setMethod] = useState('pin');
     const permitted = worker?.[permission] ?? (worker?.can_supervise || worker?.can_quality);
@@ -86,14 +87,25 @@ export function ApprovalFields({ worker, permission, forceSecondary = false }) {
         {optional && <label className="st-check"><input type="checkbox" checked={self}
             onChange={(event) => setSelf(event.target.checked)} />本人有主管或质量权限，使用当前工牌授权</label>}
         {(!optional || !self) && <>
-            <label className="st-field">主管或质量员工牌
-                <input name="badge_code" type="password" required autoComplete="off" maxLength={100}
+            {allowUsername && <label className="st-field">次签身份
+                <select name="auth_method" value={identity} onChange={(event) => {
+                    setIdentity(event.target.value);
+                    setMethod(event.target.value === 'username' ? 'password' : 'pin');
+                }}>
+                    <option value="badge">刷工牌</option>
+                    <option value="username">主管账号或邮箱</option>
+                </select>
+            </label>}
+            {allowUsername && identity === 'username' ? <label className="st-field">主管账号或邮箱
+                <input key="username" name="username" required autoComplete="off" maxLength={255} />
+            </label> : <label className="st-field">主管或质量员工牌
+                <input key="badge" name="badge_code" type="password" required autoComplete="off" maxLength={100}
                     onKeyDown={(event) => {
                         if (event.key !== 'Enter') return;
                         event.preventDefault();
                         event.currentTarget.form.elements.quality_credential.focus();
                     }} />
-            </label>
+            </label>}
             <div className="st-fields">
                 <label className="st-field">核验方式
                     <select name="quality_method" value={method} onChange={(event) => setMethod(event.target.value)}>
@@ -101,7 +113,7 @@ export function ApprovalFields({ worker, permission, forceSecondary = false }) {
                     </select>
                 </label>
                 <label className="st-field">{method === 'pin' ? '车间签名 PIN（4–8 位数字）' : '个人密码'}
-                    <input key={method} type="password" name="quality_credential" autoComplete="off" required
+                    <input key={identity + method} type="password" name="quality_credential" autoComplete="off" required
                         maxLength={method === 'pin' ? 8 : 512} inputMode={method === 'pin' ? 'numeric' : undefined}
                         pattern={method === 'pin' ? '[0-9]{4,8}' : undefined} />
                 </label>
@@ -111,7 +123,14 @@ export function ApprovalFields({ worker, permission, forceSecondary = false }) {
 }
 
 export function takeApproval(form) {
-    const { badge_code, quality_method, quality_credential } = form.elements;
+    const { auth_method, username, badge_code, quality_method, quality_credential } = form.elements;
+    if (auth_method?.value === 'username' && username) {
+        const credentials = { auth_method: 'username', username: username.value.trim(),
+            quality_method: quality_method.value, quality_credential: quality_credential.value };
+        username.value = '';
+        quality_credential.value = '';
+        return credentials;
+    }
     if (!badge_code) return {};
     const credentials = { badge_code: badge_code.value.trim(), quality_method: quality_method.value, quality_credential: quality_credential.value };
     badge_code.value = '';

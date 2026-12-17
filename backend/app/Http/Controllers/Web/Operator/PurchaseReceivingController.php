@@ -16,11 +16,11 @@ use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Warehouse\PurchaseDeliveryIntakeService;
 use App\Services\Warehouse\PurchaseReceivingService;
 use App\Support\InspectionPermissions;
-use Illuminate\Support\Arr;
-use Illuminate\Support\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Collection;
 use Illuminate\View\View;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -50,8 +50,8 @@ class PurchaseReceivingController extends Controller
 
         $deliveryView = isset($filter['supplier_code'], $filter['delivery_no']);
         $receipts = PurchaseReceipt::where('tenant_id', $actor->tenant_id)
-            ->with('inspection:id,lot_number,status,disposition,material_id', 'inspection.material:id,code,name,tracking_type',
-                'purchaseOrderLine.material:id,code,name,tracking_type', 'intakeStandard', 'stockDocument', 'location:id,code')
+            ->with('inspection:id,lot_number,status,disposition,material_id', 'inspection.material:id,code,name,tracking_type,default_intake_mode',
+                'purchaseOrderLine.material:id,code,name,tracking_type,default_intake_mode', 'intakeStandard', 'stockDocument', 'location:id,code')
             ->when($deliveryView, fn ($query) => $query->where('supplier_code', $filter['supplier_code'])->where('delivery_no', $filter['delivery_no']))
             ->when(isset($filter['lot_code']), function ($rows) use ($filter) {
                 $code = $filter['lot_code'];
@@ -77,6 +77,7 @@ class PurchaseReceivingController extends Controller
                 'material' => $receipt->inspection?->material ?? $receipt->purchaseOrderLine?->material,
                 'purchase_line' => $receipt->purchaseOrderLine?->only('order_no', 'line_no', 'organization_code'),
                 'certificate_name' => $receipt->intakeStandard?->certificate_name,
+                'intake_mode' => $receipt->intakeStandard?->mode ?? $receipt->intake_mode,
                 'putaway_batches' => array_values($receipt->putAwayBatches()),
                 'can_put_away' => $receipt->canPutAway(), 'putaway_lot' => $receipt->putAwayLotNumber(),
                 'receiving_state' => $receipt->receivingState(),
@@ -166,7 +167,7 @@ class PurchaseReceivingController extends Controller
             ->where('order_no', $filter['order_no'])
             ->when(isset($filter['supplier_code']), fn ($rows) => $rows->where('supplier_code', $filter['supplier_code']))
             ->whereHas('material', fn ($query) => $query->where('code', $filter['material_code']))
-            ->with('material:id,code,name,unit_of_measure,is_active')
+            ->with('material:id,code,name,unit_of_measure,is_active,default_intake_mode')
             ->withSum('receipts as received_total', 'received_qty')
             ->orderBy('organization_code')->orderBy('line_no')->get()
             ->map(fn (PurchaseOrderLine $line) => [

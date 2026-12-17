@@ -27,6 +27,8 @@ class UnitShortageRequest extends FormRequest
         return match ($this->route()->getActionMethod()) {
             'readiness', 'index' => $operate || $supervise || (! $terminal && ($actor->can('view work orders')
                 || Execution::can($actor, Execution::FINAL) || Execution::can($actor, Execution::MATERIAL_SIGN))),
+            'request' => $terminal && $operate,
+            'pending', 'approve', 'reject' => ! $terminal && $supervise,
             'resolve' => $operate || (! $terminal && $supervise),
             'authorize', 'cancel' => $supervise || ($terminal && $operate),
             default => false,
@@ -36,7 +38,7 @@ class UnitShortageRequest extends FormRequest
     protected function prepareForValidation(): void
     {
         $aliases = ['step_no' => $this->input('step')] + match ($this->route()->getActionMethod()) {
-            'authorize' => [
+            'authorize', 'request' => [
                 'material_revision' => $this->input('revision'),
                 'qty_short' => $this->input('qty', $this->input('quantity')),
             ],
@@ -54,9 +56,12 @@ class UnitShortageRequest extends FormRequest
         $id = 'integer|min:1|max:9007199254740991';
         $quantity = 'required|numeric|decimal:0,4|min:0.0001|max:999999999';
         $reason = 'required|string|max:1500';
-        $unitId = ($terminal && in_array($method, ['authorize', 'index'], true) ? 'required|' : 'sometimes|').$id;
+        $unitId = ($terminal && in_array($method, ['authorize', 'request', 'index'], true) ? 'required|' : 'sometimes|').$id;
         if ($method === 'readiness') {
             return [];
+        }
+        if ($method === 'pending') {
+            return ['page' => 'sometimes|integer|min:1|max:1000000', 'per_page' => 'sometimes|integer|min:1|max:100'];
         }
         if ($method === 'index') {
             return ['unit_id' => $unitId, 'status' => $terminal ? 'sometimes|in:open' : 'sometimes|in:open,all'];
@@ -66,13 +71,16 @@ class UnitShortageRequest extends FormRequest
 
         return [
             'unit_id' => $unitId, 'station_id' => 'nullable|'.$id, 'operation' => 'sometimes|uuid',
-            'step_no' => ($method === 'authorize' ? 'required|' : 'sometimes|').$id,
+            'step_no' => (in_array($method, ['authorize', 'request'], true) ? 'required|' : 'sometimes|').$id,
             'cycle' => 'sometimes|'.$id, 'release' => 'sometimes|'.$id,
-            'badge_code' => [$credential, ...StationBadgeAccess::CODE_RULES],
+            'auth_method' => $secondary ? 'sometimes|in:badge,username' : 'prohibited',
+            'badge_code' => $secondary && $this->input('auth_method', 'badge') === 'badge'
+                ? ['required', ...StationBadgeAccess::CODE_RULES] : 'prohibited',
+            'username' => $secondary && $this->input('auth_method', 'badge') === 'username' ? 'required|string|max:255' : 'prohibited',
             'quality_method' => $credential.'|in:pin,password',
             'quality_credential' => $credential.'|string|max:512',
             ...match ($method) {
-                'authorize' => [
+                'authorize', 'request' => [
                     'material_id' => 'required|'.$id, 'material_revision' => 'nullable|string|max:80',
                     'qty_short' => $quantity, 'kind' => 'required|in:missing_material,deferred_sn', 'reason' => $reason,
                 ],
@@ -80,7 +88,8 @@ class UnitShortageRequest extends FormRequest
                     'scanned_identifier' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH,
                     'quantity' => $quantity, 'substitute_approval_id' => 'nullable|'.$id,
                 ],
-                'cancel' => ['reason' => $reason],
+                'cancel', 'reject' => ['reason' => $reason],
+                'approve' => [],
             },
         ];
     }
@@ -88,8 +97,8 @@ class UnitShortageRequest extends FormRequest
     public function after(): array
     {
         return [function (Validator $validator) {
-            if (array_intersect(['badge_code', 'signer_badge', 'quality_credential'], array_keys($this->query()))) {
-                $validator->errors()->add('badge_code', '工牌和个人凭据只能通过请求正文提交。');
+            if (array_intersect(['badge_code', 'username', 'signer_badge', 'quality_credential'], array_keys($this->query()))) {
+                $validator->errors()->add('badge_code', '账号、工牌和个人凭据只能通过请求正文提交。');
             }
         }];
     }
@@ -105,6 +114,8 @@ class UnitShortageRequest extends FormRequest
             'kind.*' => '请选择欠料或待补录 SN。', 'reason.*' => '请填写原因，最多 1500 字。',
             'scanned_identifier.*' => '请扫描有效的物料批次或零件 SN。', 'substitute_approval_id.*' => '请选择有效的替代批准。',
             'status.*' => '请选择有效的欠料查询范围。',
+            'auth_method.*' => '请选择工牌或账号核验。', 'username.*' => '请输入有效的主管或质量员账号或邮箱。',
+            'page.*' => '请填写有效页码。', 'per_page.*' => '每页条数须在 1 至 100 之间。',
             'badge_code.*' => '请刷主管或质量人员的有效工牌。', 'quality_method.*' => '请选择个人 PIN 或密码。',
             'quality_credential.*' => '请输入次签人的个人 PIN 或密码。', 'prohibited' => '本操作不接受次签凭据。',
         ];

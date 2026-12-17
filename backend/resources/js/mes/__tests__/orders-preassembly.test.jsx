@@ -79,14 +79,14 @@ function traveler(url, inspection) {
     });
 }
 
-async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator', badgeAssigned = false) {
+async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator', badgeAssigned = false, fixtures = {}) {
     window.history.replaceState(null, '', path);
     vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
         const url = new URL(request, 'http://localhost');
         if (url.pathname === `${base}/me`) return json({ user: { id: 7, badge_assigned: badgeAssigned }, tenant_id: 1, roles: [role], permissions });
         if (!options.method || options.method === 'GET') {
-            if (url.pathname === `${base}/orders/18/readiness`) return json({ items: [], pending_sign_count: 0 });
-            if (/^\/api\/mes\/v1\/orders\/units\/\d+\/shortages$/.test(url.pathname)) return json([]);
+            if (url.pathname === `${base}/orders/18/readiness`) return json(fixtures.readiness ?? { items: [], pending_sign_count: 0 });
+            if (/^\/api\/mes\/v1\/orders\/units\/\d+\/shortages$/.test(url.pathname)) return json(fixtures.shortages ?? []);
         }
         return handle(url, options);
     }));
@@ -147,6 +147,35 @@ async function submit(fields = {}) {
 }
 
 describe('电子流转卡', () => {
+    it.each(['approve', 'reject'])('分工序显示齐套情况，一般件单列并可审批待批欠料 %s', async (action) => {
+        const writes = [];
+        const item = { step_no: 20, step_name: '尺寸检验', material_code: 'PUMP', required_qty: 2, status: 'ready' };
+        const pending = { id: 23, step_no: 20, cycle: 2, material_code: 'PUMP', qty_short: 1, status: 'pending', reason: '缺一件' };
+        await mount('/mes/orders/18?unit=101&step=20', (url, options) => {
+            if (options.method === 'POST') {
+                writes.push({ path: url.pathname, body: JSON.parse(options.body), headers: new Headers(options.headers) });
+                return json({});
+            }
+            return traveler(url);
+        }, ['execution.supervise', 'view work orders'], 'supervisor', false, {
+            readiness: { items: [item], ...(action === 'approve' && { steps: [{ ...item, items: [item] }] }),
+                consumables: [{ ...item, material_code: 'TAPE', status: 'warehouse_shortage' }] },
+            shortages: [pending, { ...pending, id: 24, status: 'rejected', reject_reason: '已调拨' }],
+        });
+        await click('齐套诊断');
+        for (const text of ['工序 20 · 尺寸检验', '已齐套 1 / 1 项', '一般件齐套情况', 'TAPE', '待主管审批', '已驳回', '已调拨']) {
+            expect(container.textContent).toContain(text);
+        }
+        expect(button('扫码补齐')).toBeUndefined();
+        await click(action === 'approve' ? '批准放行' : '驳回');
+        const body = action === 'approve' ? {} : { reason: '先盘点' };
+        await submit(body);
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toMatchObject({ path: `${base}/orders/units/shortages/23/${action}`, body });
+        expect(writes[0].headers.has('Idempotency-Key')).toBe(true);
+    });
+
+
     it.each([
         ['admin', ['execution.operate'], true, 'unit_serial'],
         ['Engineer', ['execution.operate', 'execution.engineer'], false, 'process_serial'],

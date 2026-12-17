@@ -18,6 +18,8 @@ class Material extends Model
     use HasCustomFields, HasFactory, HasTenant;
     use SoftDeletesWithAudit;
 
+    public const INTAKE_MODES = ['ordinary', 'quality'];
+
     protected $fillable = [
         'code',
         'name',
@@ -25,6 +27,7 @@ class Material extends Model
         'material_type_id',
         'unit_of_measure',
         'tracking_type',
+        'default_intake_mode',
         'is_manufactured',
         'producing_process_template_id',
         'default_scrap_percentage',

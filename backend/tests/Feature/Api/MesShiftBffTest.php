@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Exports\ShiftTimeReportSheet;
 use App\Models\Batch;
 use App\Models\Line;
 use App\Models\ProductRevision;
@@ -15,6 +16,8 @@ use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -215,6 +218,102 @@ class MesShiftBffTest extends TestCase
         $this->getJson($path.$other->id.'&shift=DAY')->assertNotFound();
     }
 
+    public function test_shift_exports_share_scoped_data_and_escape_spreadsheet_cells(): void
+    {
+        $tenant = Tenant::factory()->create()->id;
+        $worker = $this->actor('Supervisor', $tenant);
+        $worker->update(['name' => '=1+2']);
+        [$line, $station, $order, $unit, $day, $pass] = $this->timeFixture($tenant);
+        $line->update(['code' => 'L/01', 'name' => '@产线']);
+        $serial = '1234567890123456789';
+        DB::table('serial_units')->where('id', $unit->id)->update(['serial_no' => $serial]);
+        $shift = Shift::create([...self::DAY, 'line_id' => $line->id]);
+        $window = ['shift_started_at' => "$day 08:00:00", 'shift_ends_at' => "$day 20:00:00"];
+        $run = DB::table('execution_time_runs')->insertGetId([
+            ...$window, 'pass_id' => $pass, 'workstation_id' => $station->id, 'coordinator_id' => $worker->id, 'state' => 'active',
+        ]);
+        $segment = [...$window, 'run_id' => $run, 'business_date' => $day, 'shift_id' => $shift->id, 'shift_name' => $shift->name];
+        DB::table('execution_time_segments')->insert([
+            ...$segment, 'user_id' => $worker->id, 'started_at' => "$day 09:00:00", 'ended_at' => "$day 10:00:00",
+            'source' => 'correction', 'end_reason' => 'correction',
+        ]);
+        DB::table('execution_time_segments')->insert([...$segment, 'started_at' => "$day 11:00:00", 'source' => 'scan']);
+
+        $path = "/api/mes/v1/reports/shift-time/export?line_id=$line->id";
+        $name = "shift-time-L_01-$day";
+        $download = $this->actingAs($worker)->get("$path&business_date=$day&shift_id=$shift->id")->assertOk()->assertDownload("$name.xlsx");
+        $file = $download->baseResponse->getFile()->getPathname();
+        try {
+            $book = IOFactory::createReader('Xlsx')->load($file);
+            $this->assertSame(['班次汇总', '人员工时汇总', '扫码工时段明细'], $book->getSheetNames());
+            foreach ($book->getWorksheetIterator() as $sheet) {
+                $this->assertSame('A2', $sheet->getFreezePane());
+                $this->assertTrue($sheet->getStyle('A1')->getFont()->getBold());
+            }
+            $this->assertSame('产线编码', $book->getSheet(0)->getCell('A1')->getValue());
+            $this->assertSame("'@产线", $book->getSheet(0)->getCell('B2')->getValue());
+            $this->assertEquals(1, $book->getSheet(0)->getCell('J2')->getValue());
+            $this->assertEquals(1, $book->getSheet(0)->getCell('L2')->getValue());
+            $this->assertSame('累计秒数', $book->getSheet(1)->getCell('E1')->getValue());
+            $this->assertSame("'=1+2", $book->getSheet(1)->getCell('D2')->getValue());
+            $this->assertEquals(3600, $book->getSheet(1)->getCell('E2')->getValue());
+            $this->assertSame('整机 SN/PSN', $book->getSheet(2)->getCell('E1')->getValue());
+            $this->assertSame(DataType::TYPE_STRING, $book->getSheet(2)->getCell('E2')->getDataType());
+            $this->assertSame($serial, $book->getSheet(2)->getCell('E2')->getValue());
+            $this->assertSame(DataType::TYPE_STRING, $book->getSheet(2)->getCell('I2')->getDataType());
+            $book->disconnectWorksheets();
+        } finally {
+            unlink($file);
+        }
+
+        $csv = $this->get("$path&date=$day&format=csv&shift=".rawurlencode($shift->name))
+            ->assertOk()->assertDownload("$name.csv")->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+        foreach ([$download, $csv] as $response) {
+            $this->assertTrue($response->baseResponse->headers->hasCacheControlDirective('private'));
+            $this->assertTrue($response->baseResponse->headers->hasCacheControlDirective('no-store'));
+        }
+        $body = $csv->streamedContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $body);
+        $rows = array_map(fn ($row) => str_getcsv($row, ',', '"', ''), explode("\n", trim(substr($body, 3))));
+        $this->assertCount(3, $rows);
+        $person = array_combine($rows[0], $rows[1]);
+        $this->assertSame($order->order_no, $person['工单号']);
+        $this->assertSame($serial, $person['整机 SN/PSN']);
+        $this->assertSame("'=1+2", $person['操作人/设备']);
+        $this->assertSame('补正', $person['来源']);
+        $this->assertSame('设备时段', $rows[2][8]);
+        $this->assertSame('扫码', $rows[2][11]);
+        $this->assertSame('缺结束时间', $rows[2][13]);
+        $empty = $this->get("$path&date=$day&format=csv&shift=".rawurlencode('夜班'))->assertOk()->streamedContent();
+        $this->assertSame(explode("\n", $body)[0]."\n", $empty);
+    }
+
+    public function test_all_report_text_columns_escape_formula_prefixes_without_converting_numbers(): void
+    {
+        $values = ['=1', '+2', '-3', '@SUM', "\t4", "\r5", "\n6", '  =7'];
+        $escaped = array_map(fn ($value) => "'".$value, $values);
+        $sheet = new ShiftTimeReportSheet('工时', $values, [[...$values, 0, 1.25, null]]);
+        $this->assertSame($escaped, $sheet->headings());
+        $this->assertSame([[...$escaped, 0, 1.25, null]], $sheet->array());
+    }
+
+    public function test_shift_export_validates_filters_and_enforces_line_and_tenant_scope(): void
+    {
+        $line = Line::factory()->create();
+        $other = Line::factory()->create();
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $shift = Shift::create([...self::DAY, 'line_id' => $other->id]);
+        $base = '/api/mes/v1/reports/shift-time/export?date=2026-12-16&line_id=';
+        $path = $base.$line->id;
+        $this->getJson($path)->assertUnauthorized();
+        $this->actingAs($this->actor('Operator'))->getJson($path)->assertForbidden();
+        $this->actingAs($this->actor('Admin'))->getJson($base.$foreign->id)->assertNotFound();
+        $this->getJson("$path&shift_id=$shift->id")->assertNotFound();
+        $this->getJson("$path&format=pdf")->assertUnprocessable()->assertJsonValidationErrors('format');
+        $this->getJson("$path&shift_id=1&shift=DAY&business_date=2026-12-16")->assertUnprocessable()->assertJsonValidationErrors(['shift', 'date']);
+        $this->getJson('/api/mes/v1/reports/shift-time/export')->assertUnprocessable()->assertJsonValidationErrors(['line_id', 'business_date']);
+    }
+
     public function test_rejection_requires_independent_supervisor_and_reason_and_cannot_be_overwritten(): void
     {
         $base = '/api/mes/v1/reports/shift-time';
@@ -225,22 +324,7 @@ class MesShiftBffTest extends TestCase
         $reviewer = $this->actor('Supervisor', $tenant)->givePermissionTo($permission);
         $worker = $this->actor('Supervisor', $tenant)->givePermissionTo($permission);
         $foreign = $this->actor('Supervisor')->givePermissionTo($permission);
-        $line = Line::factory()->create(['tenant_id' => $tenant]);
-        $station = Workstation::factory()->for($line)->create();
-        $order = WorkOrder::factory()->create(['line_id' => $line->id, 'tenant_id' => $tenant]);
-        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
-        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant]);
-        $day = now()->subDay()->toDateString();
-        $release = DB::table('execution_releases')->insertGetId([
-            'work_order_id' => $order->id, 'product_revision_id' => ProductRevision::factory()->create()->id, 'version' => 1,
-            'plan' => Execution::json(['steps' => [['number' => 1, 'station' => $station->id]]]), 'created_at' => "$day 06:00:00",
-        ]);
-        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
-        $card = DB::table('execution_cards')->insertGetId([
-            'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
-            'release_id' => $release, 'ordinal' => 1, 'created_at' => "$day 08:00:00",
-        ]);
-        $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card, 'step_no' => 1, 'cycle' => 1]);
+        [$line, $station, $order, $unit, $day, $pass] = $this->timeFixture($tenant);
         $id = $this->actingAs($requester)->postJson($base.'/corrections', [
             'serial_unit_id' => $unit->id, 'pass_id' => $pass, 'kind' => 'person', 'user_id' => $worker->id,
             'started_at' => "$day 09:00:00", 'ended_at' => "$day 10:00:00", 'reason' => '漏记工时',
@@ -264,6 +348,28 @@ class MesShiftBffTest extends TestCase
         $this->postJson("$base/corrections/$id/approve")->assertConflict()->assertJsonPath('message', '该工时补正已被驳回。');
         $this->assertDatabaseCount('execution_time_segments', 0);
         $this->getJson($report)->assertOk()->assertJsonCount(0, 'data.pending_corrections');
+    }
+
+    private function timeFixture(int $tenant): array
+    {
+        $line = Line::factory()->create(['tenant_id' => $tenant]);
+        $station = Workstation::factory()->for($line)->create();
+        $order = WorkOrder::factory()->create(['line_id' => $line->id, 'tenant_id' => $tenant]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant]);
+        $day = now()->subDay()->toDateString();
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => ProductRevision::factory()->create()->id, 'version' => 1,
+            'plan' => Execution::json(['steps' => [['number' => 1, 'station' => $station->id]]]), 'created_at' => "$day 06:00:00",
+        ]);
+        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+        $card = DB::table('execution_cards')->insertGetId([
+            'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+            'release_id' => $release, 'ordinal' => 1, 'created_at' => "$day 08:00:00",
+        ]);
+        $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card, 'step_no' => 1, 'cycle' => 1]);
+
+        return [$line, $station, $order, $unit, $day, $pass];
     }
 
     private function actor(string $role, ?int $tenantId = null, string $accountType = 'user'): User

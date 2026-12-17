@@ -22,6 +22,7 @@ Route::prefix('api/mes/v1')
     ->group(function () {
         Route::prefix('planning')->controller(PlanningController::class)->group(function () {
             Route::get('options', 'options');
+            Route::get('readiness-preview', 'readinessPreview');
             Route::get('sales-lines', 'salesLines');
             Route::get('orders', 'orders');
             Route::post('orders', 'store');

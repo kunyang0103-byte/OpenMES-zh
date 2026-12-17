@@ -17,6 +17,9 @@ $shortageWeb = [EnsurePasswordChanged::class, EnsureAfterSalesScope::class, Hand
 Route::prefix('api/mes/v1')->where($shortageIds)->withoutMiddleware($shortageWeb)
     ->middleware([ExecutionJson::class.':personal', ExecutionCsrf::class, ExecutionReceipt::class])
     ->name('mes-execution.')->controller(UnitShortageController::class)->group(function () {
+        Route::get('shortages/pending', 'pending')->name('shortages-pending');
+        Route::post('orders/units/shortages/{shortage}/approve', 'approve')->name('shortage-approve');
+        Route::post('orders/units/shortages/{shortage}/reject', 'reject')->name('shortage-reject');
         Route::get('orders/{workOrder}/readiness', 'readiness')->name('order-readiness');
         Route::get('orders/units/{serialUnit}/shortages', 'index')->name('shortages');
         Route::post('orders/units/{serialUnit}/shortages', 'authorize')->name('shortage-authorize');

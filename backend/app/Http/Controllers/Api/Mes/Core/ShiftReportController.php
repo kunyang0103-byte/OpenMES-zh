@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Mes\Core;
 
+use App\Exports\ShiftTimeReportExport;
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\ShiftReportRequest;
@@ -15,12 +16,15 @@ use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProductionShiftReport;
 use App\Services\Execution\ProductionTimeCorrections;
+use App\Support\DownloadName;
 use App\Support\ShiftWindow;
 use Carbon\Carbon;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Maatwebsite\Excel\Facades\Excel;
+use Symfony\Component\HttpFoundation\Response;
 
 class ShiftReportController extends Controller
 {
@@ -28,8 +32,33 @@ class ShiftReportController extends Controller
 
     public function index(ShiftReportRequest $request, ProductionShiftReport $reports): JsonResponse
     {
-        $data = $request->validated();
-        $actor = $request->user();
+        return $this->ok($this->buildReport($request->user(), $request->validated(), $reports));
+    }
+
+    public function export(ShiftReportRequest $request, ProductionShiftReport $reports): Response
+    {
+        $report = $this->buildReport($request->user(), $request->validated(), $reports);
+        $export = new ShiftTimeReportExport($report);
+        $name = DownloadName::safe("shift-time-{$report['line']['code']}-{$report['business_date']}");
+        $headers = ['Cache-Control' => 'private, no-store'];
+        if ($request->validated('format', 'xlsx') === 'csv') {
+            return response()->streamDownload(function () use ($export) {
+                $stream = fopen('php://output', 'wb');
+                fwrite($stream, "\xEF\xBB\xBF");
+                $sheet = $export->segmentsSheet();
+                fputcsv($stream, $sheet->headings(), ',', '"', '');
+                foreach ($sheet->array() as $row) {
+                    fputcsv($stream, $row, ',', '"', '');
+                }
+                fclose($stream);
+            }, $name.'.csv', [...$headers, 'Content-Type' => 'text/csv; charset=UTF-8']);
+        }
+
+        return Excel::download($export, $name.'.xlsx', null, $headers)->setPrivate();
+    }
+
+    private function buildReport(User $actor, array $data, ProductionShiftReport $reports): array
+    {
         $line = Line::where('tenant_id', $actor->tenant_id)->findOrFail($data['line_id']);
         $this->authorize('view', $line);
         $day = $data['business_date'] ?? $data['date'];
@@ -97,13 +126,13 @@ class ShiftReportController extends Controller
             ...(array) $row, 'started_at' => $this->iso(((array) $row)['started_at']), 'ended_at' => $this->iso(((array) $row)['ended_at']),
         ])->values();
 
-        return $this->ok([
+        return [
             'line' => $line->only('id', 'code', 'name'), 'business_date' => $day, 'shifts' => $rows,
             'recorded_man_hours' => round($rows->sum('labor_seconds') / 3600, 2),
             'crew_adjusted_man_hours' => round($rows->sum('crew_adjusted_labor_seconds') / 3600, 2),
             'issues' => $alerts($report['issues']), 'holds' => $alerts($report['holds']),
             'pending_corrections' => $visiblePending->map(fn ($row) => $this->present($row)),
-        ]);
+        ];
     }
 
     public function store(ShiftReportRequest $request, ProductionTimeCorrections $corrections): JsonResponse

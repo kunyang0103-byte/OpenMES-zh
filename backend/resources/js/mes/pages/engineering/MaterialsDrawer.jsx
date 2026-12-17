@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { trackingLabels, trackingOptions } from './tracking.js';
 import { api, MES_API } from '../../lib/api.js';
+import { intakeModeLabel, intakeModeOptions } from '../../lib/intakeMode.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { AnimatedDrawer, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
@@ -163,6 +164,10 @@ export function TrackingBadge({ type }) {
     return trackingLabels[type] ? <Badge tone={type === 'serial' ? 'teal' : 'neutral'}>{trackingLabels[type]}</Badge> : null;
 }
 
+export function IntakeModeBadge({ mode }) {
+    return <Badge tone={mode === 'quality' ? 'warning' : mode === 'ordinary' ? 'info' : 'neutral'}>{intakeModeLabel(mode)}</Badge>;
+}
+
 const tabs = [
     { value: 'catalog', label: '物料目录' },
     { value: 'types', label: '物料分类' },
@@ -212,6 +217,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
         if (!canWrite || editing) return;
         const form = event.currentTarget;
         const fields = Object.fromEntries(new FormData(form));
+        fields.default_intake_mode = fields.default_intake_mode || null;
         if (fields.material_type_id) fields.material_type_id = Number(fields.material_type_id);
         else delete fields.material_type_id;
         setNotice('');
@@ -260,6 +266,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                         </Select>
                         <Input label="计量单位" name="unit_of_measure" defaultValue="pcs" maxLength={20} />
                         <Select label="追溯方式" name="tracking_type" options={trackingOptions} defaultValue="none" />
+                        <Select label="默认来料质检" name="default_intake_mode" options={intakeModeOptions} defaultValue="" />
                         <Input label="说明" name="description" />
                     </fieldset>
                     <SaveActions busy={mutation.busy && !editing} disabled={Boolean(editing)} onCancel={onClose} label="创建物料" />
@@ -279,6 +286,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                                             : typeNames.get(material.material_type_id) ?? `分类 #${material.material_type_id}`}
                                     </small></span>
                                     <TrackingBadge type={material.tracking_type ?? 'none'} />
+                                    <IntakeModeBadge mode={material.default_intake_mode} />
                                     <ActiveBadge active={material.is_active} />
                                     {canWrite && !editing && <div className="mes-button-row">
                                         <Button variant="secondary" aria-label={`编辑物料 ${material.code}`}

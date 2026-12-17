@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import { Activity, ArrowRight, CircleAlert, ClipboardList, GitBranch, PackageOpen, RefreshCw, ShieldCheck, TriangleAlert, Wrench } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedNumber, AnimatedProgressBar, PageTransition, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
@@ -7,7 +7,8 @@ import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
-import { api, MES_API } from '../../lib/api.js';
+import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { formatDateTime } from '../../lib/format.js';
 import { roleLabel, useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -29,6 +30,87 @@ function LoadingRows() {
     return <div className="grid gap-5 py-3" aria-hidden="true">
         <span className="mes-skeleton" /><span className="mes-skeleton w-full" /><span className="mes-skeleton" />
     </div>;
+}
+
+function UrgentNotices({ data, auth, refresh }) {
+    const canAuthorize = ['admin', 'supervisor'].includes(auth.role) || auth.can('execution.supervise') || auth.can('execution.quality');
+    const canViewSevereHolds = canAccessPage(pages.quality, auth) && canAuthorize;
+    const severeCounts = `致命 ${data?.critical_quality_holds_count ?? 0} · 严重 ${data?.major_quality_holds_count ?? 0}`;
+    const [expanded, setExpanded] = useState(false);
+    const [rejectId, setRejectId] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+    const last = useRef(null);
+    const pending = useRef(false);
+
+    async function decide(row, reason = null) {
+        if (!canAuthorize || pending.current) return;
+        if (reason === '') return;
+        const action = reason === null ? 'approve' : 'reject';
+        const key = JSON.stringify([row.id, action, reason]);
+        if (last.current?.key !== key) last.current = { key, id: newOperationId() };
+        pending.current = true;
+        setBusy(true);
+        setError('');
+        setNotice('');
+        try {
+            await api(`${MES_API}/orders/units/shortages/${row.id}/${action}`, {
+                method: 'POST', body: reason === null ? {} : { reason }, headers: { 'Idempotency-Key': last.current.id },
+            });
+            setRejectId(null);
+            setNotice(`${row.material_code} · ${reason === null ? '已批准放行' : '已驳回欠料申请'}`);
+            refresh();
+        } catch (failure) {
+            const firstError = Object.values(failure.details?.errors ?? {}).flat()[0];
+            const message = [firstError, failure.message].find((text) => typeof text === 'string' && /\p{Script=Han}/u.test(text));
+            setError(message ?? '审批未完成，请刷新总览后核对。');
+        } finally {
+            pending.current = false;
+            setBusy(false);
+        }
+    }
+
+    if (!data?.severe_quality_holds_count && !data?.pending_shortage_requests_count && !notice && !error) return null;
+    return <Card title="紧急通知" className="grid gap-3">
+        {Number(data?.severe_quality_holds_count) > 0 && <InlineAlert tone="danger" title="严重或致命质量异常">
+            {canViewSevereHolds ? <Link className="font-semibold underline" to="/quality?tab=holds&severity=severe">
+                {severeCounts} · 查看活动冻结
+            </Link> : severeCounts}
+            {canViewSevereHolds && data.severe_quality_holds?.map((row) => <p className="mt-2 break-words" key={row.id}>
+                <strong>{row.severity === 'critical' ? '致命' : '严重'}</strong> · {row.order_no} · {row.unit_label ?? '整批'} · 工序 {row.step_no}
+                {' '}· {row.defect_code} {row.defect_name} · {row.reason}
+            </p>)}
+        </InlineAlert>}
+        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+        {Number(data?.pending_shortage_requests_count) > 0 && <InlineAlert tone="warning" title="待批欠料放行申请">
+            <Button variant="secondary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+                {expanded ? '收起申请明细' : '展开申请明细'}（{data.pending_shortage_requests_count}）
+            </Button>
+            {expanded && data.pending_shortage_requests_count > 10 && <p>显示最新 10 条，审批后自动刷新。</p>}
+            {expanded && data.pending_shortage_requests?.map((row) => <article key={row.id} className="mt-3 grid gap-2 border-t pt-2 break-words">
+                <strong>{row.order_no} · {row.unit_label ?? row.sn ?? row.psn} · {row.line_name}</strong>
+                <p>工序 {row.step_no} · {row.step_name} · {row.material_code} {row.material_name} {row.material_revision}</p>
+                <p>{row.kind === 'deferred_sn' ? '待补录 SN' : '欠料'} {row.qty_short} · {row.reason}</p>
+                <p>{row.requested_by_name} · {formatDateTime(row.requested_at)}</p>
+                <div className="mes-button-row">
+                    {canAuthorize && <>
+                        <Button disabled={busy} onClick={() => decide(row)}>批准放行</Button>
+                        <Button variant="danger" disabled={busy} onClick={() => setRejectId(rejectId === row.id ? null : row.id)}>驳回</Button>
+                    </>}
+                    {canAccessPage(pages.order, auth) && <Link className="underline" to={`/orders/${row.work_order_id}?unit_id=${row.serial_unit_id}`}>查看流转卡</Link>}
+                </div>
+                {canAuthorize && rejectId === row.id && <form className="mes-form" onSubmit={(event) => {
+                    event.preventDefault();
+                    decide(row, event.currentTarget.elements.reason.value.trim());
+                }}>
+                    <label>驳回原因<input name="reason" className="mes-input" required maxLength={1500} pattern=".*\S.*" /></label>
+                    <Button type="submit" variant="danger" disabled={busy}>确认驳回</Button>
+                </form>}
+            </article>)}
+        </InlineAlert>}
+    </Card>;
 }
 
 export default function HomeOverviewPage() {
@@ -59,6 +141,7 @@ export default function HomeOverviewPage() {
         </header>
         {overview.error && <InlineAlert tone="danger" title="生产总览读取失败" actions={<Button variant="secondary" onClick={overview.refresh}>重试</Button>}>{overview.error.message}</InlineAlert>}
         {loading && <span className="sr-only" role="status">正在读取生产总览</span>}
+        <UrgentNotices key={`${user?.tenant_id ?? 'g'}:${user?.id ?? 'anon'}`} data={data} auth={auth} refresh={overview.refresh} />
         <StaggerList className="mes-kpi-grid mes-home-kpis">
             {metrics.map(({ key, label, icon: Icon, tone, to }) => <StaggerItem key={key}>
                 <Card {...(to ? { as: Link, to } : {})} className={`mes-kpi mes-kpi--${tone}`}>
@@ -94,13 +177,13 @@ export default function HomeOverviewPage() {
                     </li>)}
                 </ul> : <EmptyState title={data ? '暂无在制工单' : '工单数据暂不可用'} />}
             </Card>
-            <Card title="紧急通知">
+            <Card title="待办通知">
                 {loading ? <LoadingRows /> : pending.length ? <ul className="divide-y divide-slate-200">
                     {pending.map(({ key, notice, to, tone }) => <li className="flex items-center justify-between gap-3 py-3" key={key}>
                         <div className="flex min-w-0 items-center gap-2"><Badge tone={tone} className="tabular-nums">{data[key]}</Badge><span>{notice}</span></div>
                         {to && <Link to={to} className="mes-button mes-button--ghost shrink-0 whitespace-nowrap" aria-label={`查看${notice}`}>查看 <ArrowRight size={16} aria-hidden="true" /></Link>}
                     </li>)}
-                </ul> : <EmptyState title={data ? '暂无紧急通知' : '通知数据暂不可用'} />}
+                </ul> : <EmptyState title={data ? '暂无待办通知' : '通知数据暂不可用'} />}
             </Card>
         </div>
     </PageTransition>;

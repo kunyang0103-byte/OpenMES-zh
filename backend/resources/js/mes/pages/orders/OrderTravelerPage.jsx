@@ -699,7 +699,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     );
 }
 
-const shortageStates = { open: ['待补齐', 'warning'], resolved: ['已补齐', 'ok'], cancelled: ['已撤销', 'neutral'] };
+const shortageStates = { pending: ['待主管审批', 'info'], rejected: ['已驳回', 'danger'], open: ['待补齐', 'warning'], resolved: ['已补齐', 'ok'], cancelled: ['已撤销', 'neutral'] };
 const remainingQty = (row) => Number(row.remaining_qty ?? (Number(row.qty_short) - Number(row.qty_resolved ?? 0)).toFixed(4));
 
 function shortageOptions(data, rows, step) {
@@ -740,7 +740,7 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
         deps: [unit.id, revision], intervalMs: 0,
     });
     const rows = Array.isArray(resource.data?.data) ? resource.data.data : [];
-    const canAuthorize = auth.role === 'admin' || auth.can('execution.supervise') || auth.can('execution.quality');
+    const canAuthorize = ['admin', 'supervisor'].includes(auth.role) || auth.can('execution.supervise') || auth.can('execution.quality');
     const canResolve = canAuthorize || auth.can('execution.operate');
     const unavailable = loading || resource.loading || Boolean(resource.error);
     const editable = !['completed', 'scrapped', 'shipped'].includes(unit.status) && !data.packing?.packed_at;
@@ -762,6 +762,18 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
                 };
             },
             success: '欠料放行已登记。',
+        });
+    }
+
+    function decide(row, approve) {
+        setAction({
+            title: approve ? '批准放行' : '驳回欠料申请', receipt: true,
+            path: `${orders}/units/shortages/${row.id}/${approve ? 'approve' : 'reject'}`,
+            context: `${serial(unit)} · 工序 ${row.step_no} · ${row.material_code} · 申请数量 ${row.qty_short}`,
+            fields: approve ? <p>确认批准本次欠料放行？批准后须在终检前补齐。申请原因 · {row.reason}</p>
+                : <Input name="reason" label="驳回原因" required maxLength={1500} pattern=".*\S.*" />,
+            body: (values) => approve ? {} : { reason: values.reason.trim() },
+            success: approve ? '已批准欠料放行。' : '已驳回欠料申请。',
         });
     }
 
@@ -812,8 +824,13 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
                 const [label, tone] = shortageStates[row.status] ?? ['待核对', 'neutral'];
                 return <Badge tone={tone}>{label}</Badge>;
             } },
-            { key: 'reason', label: '原因', render: (row) => <>{row.reason}{row.cancel_reason && <p>撤销原因 · {row.cancel_reason}</p>}</> },
-            { key: 'actions', label: '操作', sortable: false, render: (row) => row.status === 'open' && canResolve
+            { key: 'reason', label: '原因', render: (row) => <>{row.reason}{row.reject_reason && <p>驳回原因 · {row.reject_reason}</p>}{row.cancel_reason && <p>撤销原因 · {row.cancel_reason}</p>}</> },
+            { key: 'actions', label: '操作', sortable: false, render: (row) => row.status === 'pending' && canAuthorize
+                ? <div className="mes-button-row">
+                    <Button disabled={unavailable || !editable || previousCycle(row)} onClick={() => decide(row, true)}>批准放行</Button>
+                    <Button variant="danger" disabled={unavailable} onClick={() => decide(row, false)}>驳回</Button>
+                </div>
+                : row.status === 'open' && canResolve
                 ? <div className="mes-button-row">
                     {previousCycle(row) ? <span>第 {row.cycle} 轮放行已失效，请联系主管撤销。</span>
                         : editable && <Button disabled={unavailable} onClick={() => change(row, true)}>扫码补齐</Button>}

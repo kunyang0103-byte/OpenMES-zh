@@ -77,8 +77,8 @@ class UnitLabelService
     {
         if ($entered === null) {
             $purpose = LotSequence::PURPOSE_UNIT_SERIAL;
-            Execution::require($this->lots->previewNext($order->productType, $purpose) !== null, '请配置成品 SN 发号规则，或登记已分配的最终 SN。');
-            $entered = $this->lots->generate($order->productType, $purpose);
+            Execution::require($this->lots->previewNext($order->productType, $purpose, $order->erp_project_no) !== null, '请配置成品 SN 发号规则，或登记已分配的最终 SN。');
+            $entered = $this->lots->generate($order->productType, $purpose, $order->erp_project_no);
         }
         $serial = $this->serials->normalize($entered);
         Validator::make(['sn' => $serial], ['sn' => $this->serials->serialRules()])->validate();

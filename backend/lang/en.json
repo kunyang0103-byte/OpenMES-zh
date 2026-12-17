@@ -5835,6 +5835,7 @@
     "Line code": "Line code",
     "Must match an existing production line code.": "Must match an existing production line code.",
     "Product type code": "Product type code",
+    "Work order ERP project number": "Work order ERP project number",
     "Must match an existing product type code.": "Must match an existing product type code.",
     "Customer order number": "Customer order number",
     "Orders whose product type has an active process template get that process attached; the rest are created without one.": "Orders whose product type has an active process template get that process attached; the rest are created without one.",

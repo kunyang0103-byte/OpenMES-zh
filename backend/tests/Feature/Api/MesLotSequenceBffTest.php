@@ -2,18 +2,28 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\Batch;
 use App\Models\LotSequence;
 use App\Models\Material;
+use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\UnitLabelService;
+use App\Services\Execution\UnitProductionService;
 use App\Services\Lot\LotService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\TabRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -41,10 +51,11 @@ class MesLotSequenceBffTest extends TestCase
         $options = $this->withSession(['locale' => 'en'])->getJson(self::API.'/options')->assertOk()
             ->assertJsonCount(1, 'data.products')->assertJsonPath('data.products.0.code', 'CDU125')
             ->assertJsonPath('data.pattern_tokens.0.label', '流水号，按设置位数补零')
-            ->assertJsonCount(12, 'data.pattern_tokens')->assertJsonCount(4, 'data.purposes')
+            ->assertJsonCount(13, 'data.pattern_tokens')->assertJsonCount(4, 'data.purposes')
+            ->assertJsonPath('data.pattern_tokens.12.label', '工单 ERP 项目号')->assertJsonPath('data.pattern_tokens.12.example', 'PRJ-01')
             ->assertJsonCount(5, 'data.reset_periods')->json('data');
         $this->assertEqualsCanonicalizing(['lot', 'unit_serial', 'process_serial', 'material_serial'], array_keys($options['purposes']));
-        $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date'],
+        $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project'],
             array_column($options['pattern_tokens'], 'token'));
 
         $pattern = 'CDU125-[year2][month]-[seq]';
@@ -150,6 +161,141 @@ class MesLotSequenceBffTest extends TestCase
         $this->patchJson($path, ['tenant_id' => null, 'purpose' => null, 'reset_period' => null])
             ->assertUnprocessable()->assertJsonValidationErrors(['tenant_id', 'purpose', 'reset_period']);
         $this->assertDatabaseCount('lot_sequences', 2);
+    }
+
+    public function test_project_previews_are_examples_only_and_material_rules_reject_the_token_even_on_partial_updates(): void
+    {
+        $this->actingAs($this->actor('Admin'));
+        $rule = ['purpose' => 'unit_serial', 'pattern' => 'SN-[project]-[seq]'];
+        $this->postJson(self::API.'/preview', $rule)->assertOk()->assertJsonPath('data.preview', 'SN-PRJ-01-0001');
+        $this->postJson(self::API.'/preview', [...$rule, 'project_code' => '  a-b.2_3  '])
+            ->assertOk()->assertJsonPath('data.preview', 'SN-A-B.2_3-0001');
+        foreach (['A/B', '项目', 'A B', str_repeat('A', 101)] as $invalid) {
+            $this->postJson(self::API.'/preview', [...$rule, 'project_code' => $invalid])->assertUnprocessable()->assertJsonValidationErrors('project_code');
+        }
+        $id = $this->postJson(self::API, [...$rule, 'name' => '项目成品'])->assertCreated()
+            ->assertJsonPath('data.next_preview', 'SN-PRJ-01-0001')->json('data.id');
+        $this->getJson(self::API)->assertOk()->assertJsonPath('data.0.next_preview', 'SN-PRJ-01-0001');
+        $this->patchJson(self::API.'/'.$id, ['purpose' => 'material_serial'])->assertUnprocessable()->assertJsonValidationErrors('pattern');
+        $material = [...$rule, 'purpose' => 'material_serial'];
+        $this->postJson(self::API.'/preview', $material)->assertUnprocessable()->assertJsonValidationErrors('pattern');
+        $this->postJson(self::API, [...$material, 'name' => '原料'])->assertUnprocessable()->assertJsonValidationErrors('pattern');
+        $msn = $this->postJson(self::API, [...$material, 'pattern' => 'M-[seq]', 'name' => '原料'])->assertCreated()->json('data.id');
+        $this->patchJson(self::API.'/'.$msn, ['pattern' => $rule['pattern']])->assertUnprocessable()->assertJsonValidationErrors('pattern');
+        $this->assertDatabaseHas('lot_sequences', ['id' => $id, 'next_number' => 1, 'purpose' => 'unit_serial']);
+    }
+
+    public function test_generation_checks_the_locked_template_and_candidate_before_increment_or_period_reset(): void
+    {
+        $sequence = LotSequence::factory()->create(['pattern' => 'SN-[seq]', 'purpose' => 'unit_serial',
+            'next_number' => 42, 'reset_period' => 'daily', 'last_reset_key' => '2020-01-01']);
+        $sequence->fresh()->update(['pattern' => 'SN-[project]-[seq]']);
+        foreach ([null, ' ', 'x/y', '甲', 'x y'] as $project) {
+            try {
+                $sequence->generateNext($project);
+                $this->fail('缺少合法项目号时不应发号。');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('project', $exception->errors());
+            }
+            $this->assertDatabaseHas('lot_sequences', ['id' => $sequence->id, 'next_number' => 42, 'last_reset_key' => '2020-01-01']);
+        }
+        $this->assertSame('SN-PRJ-02-0001', $sequence->generateNext(' prj-02 '));
+        foreach (LotSequence::PURPOSES as $purpose) {
+            $limit = $purpose === 'lot' ? 50 : 128;
+            $rule = LotSequence::factory()->create([
+                'purpose' => $purpose, 'pattern' => str_repeat('[date:c]', $limit === 50 ? 2 : 5).'[seq]',
+            ]);
+            try {
+                $rule->generateNext();
+                $this->fail('超长编号不应发号。');
+            } catch (ValidationException $exception) {
+                $this->assertStringContainsString((string) $limit, $exception->errors()['pattern'][0]);
+            }
+            $this->assertSame(1, $rule->fresh()->next_number);
+        }
+    }
+
+    public function test_project_numbers_are_limited_to_the_operators_line_and_tenant(): void
+    {
+        $order = WorkOrder::factory()->create(['erp_project_no' => 'prj7', 'tenant_id' => null]);
+        $foreign = WorkOrder::factory()->create(['tenant_id' => Tenant::factory()->create()->id, 'erp_project_no' => 'foreign']);
+        $sequence = LotSequence::factory()->create(['purpose' => 'process_serial', 'pattern' => '[project]-[seq]']);
+        $actor = $this->actor('Operator', ['tenant_id' => null]);
+        $url = route('operator.unit-labels.issue');
+        $body = ['work_order_id' => $order->id, 'purpose' => 'process_serial'];
+        $this->actingAs($actor)->withSession(['selected_line_id' => $order->line_id + 1])->postJson($url, $body)->assertForbidden();
+        $this->postJson($url, [...$body, 'work_order_id' => $foreign->id])->assertNotFound();
+        $this->assertSame(1, $sequence->fresh()->next_number);
+        $this->withSession(['selected_line_id' => $order->line_id])->postJson($url, $body)->assertOk()->assertJsonPath('identifier', 'PRJ7-0001');
+    }
+
+    public function test_lot_assignment_uses_the_work_order_project_and_accepts_exactly_fifty_characters(): void
+    {
+        $order = WorkOrder::factory()->create(['erp_project_no' => str_repeat('p', 46)]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $sequence = LotSequence::factory()->create(['purpose' => 'lot', 'pattern' => '[project]-[seq]']);
+        $lots = app(LotService::class);
+        try {
+            $lots->generateLot($order->productType, $order->erp_project_no);
+            $this->fail('批次号超长时不应递增序号。');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('pattern', $exception->errors());
+        }
+        $this->assertSame(1, $sequence->fresh()->next_number);
+        $order->update(['erp_project_no' => str_repeat('p', 45)]);
+        $expected = str_repeat('P', 45).'-0001';
+        $this->assertSame($expected, $lots->previewNext($order->productType, 'lot', $order->erp_project_no));
+        $this->assertSame($expected, $lots->assignLotOnStart($batch->fresh(), $order->productType)->lot_number);
+        $this->assertSame($expected, $lots->assignLotOnRelease($batch->fresh(), $order->productType)->lot_number);
+        $this->assertSame(2, $sequence->fresh()->next_number);
+    }
+
+    public function test_batch_issues_both_serials_from_the_order_project_and_rolls_back_on_invalid_project(): void
+    {
+        $order = WorkOrder::factory()->inProgress()->create(['tenant_id' => null, 'erp_project_no' => 'a/b']);
+        $this->actingAs($this->actor('Admin', ['tenant_id' => null]));
+        foreach (['unit_serial' => 'SN', 'process_serial' => 'PSN'] as $purpose => $prefix) {
+            $this->postJson(self::API, ['name' => $prefix, 'purpose' => $purpose, 'product_type_id' => $order->product_type_id,
+                'pattern' => $prefix.'-[project]-[seq]'])->assertCreated();
+        }
+        $url = route('operator.unit-labels.issue-batch');
+        $body = ['work_order_id' => $order->id, 'quantity' => 2];
+        $this->postJson($url, $body)->assertUnprocessable()->assertJsonValidationErrors('project');
+        $this->assertDatabaseCount('serial_units', 0);
+        $this->assertSame([1, 1], LotSequence::pluck('next_number')->all());
+        $order->update(['erp_project_no' => 'prj-09']);
+        $this->postJson($url, $body)->assertCreated()
+            ->assertJsonPath('units.0.serial_no', 'SN-PRJ-09-0001')->assertJsonPath('units.1.psn', 'PSN-PRJ-09-0002');
+        $this->assertSame([3, 3], LotSequence::pluck('next_number')->all());
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_controlled_batch_launch_replays_the_original_project_serials_without_consuming_numbers(bool $label): void
+    {
+        $actor = $this->actor('Supervisor', ['tenant_id' => null])->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        $this->actingAs($actor);
+        $order = WorkOrder::factory()->create(['planned_qty' => 2, 'erp_project_no' => 'ab-01']);
+        $station = Workstation::factory()->create(['line_id' => $order->line_id]);
+        $revision = ProductRevision::factory()->released()->create(['product_type_id' => $order->product_type_id]);
+        $step = ['number' => 1, 'station' => $station->id, 'actions' => $label ? [['id' => 'label', 'kind' => UnitLabelService::KIND]] : []];
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1, 'created_at' => now(),
+            'plan' => Execution::json(['version' => 1, 'steps' => [$step], 'bom' => [], 'fqc' => []]),
+        ]);
+        $order->forceFill(['execution_release_id' => $release, 'status' => WorkOrder::STATUS_ACCEPTED])->saveQuietly();
+        Batch::factory()->create(['work_order_id' => $order->id, 'snapshot_version' => 1, 'target_qty' => 2]);
+        $rule = LotSequence::factory()->create([
+            'purpose' => $label ? 'unit_serial' : 'process_serial', 'pattern' => '[project]-[seq]',
+        ]);
+        $production = app(UnitProductionService::class);
+        $key = (string) Str::uuid();
+        $issued = $production->batchLaunch($order, 2, $actor, requestKey: $key);
+        $this->assertSame(['AB-01-0001', 'AB-01-0002'], $issued->pluck($label ? 'serial_no' : 'psn')->all());
+        $order->update(['erp_project_no' => 'next']);
+        $replayed = $production->batchLaunch($order, 2, $actor, requestKey: $key);
+        $this->assertSame($issued->pluck('id')->all(), $replayed->pluck('id')->all());
+        $this->assertSame(3, $rule->fresh()->next_number);
     }
 
     public function test_material_rules_are_unique_within_their_own_tenant_and_material(): void

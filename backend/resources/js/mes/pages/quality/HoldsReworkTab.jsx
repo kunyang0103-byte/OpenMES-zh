@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -63,8 +63,8 @@ function openRework(context) {
         value: number, label: `工序 ${number} · ${name}`,
     }));
     function stepField(name, label) {
-        if (!options) return { name, label: `${label}号`, type: 'number', defaultValue: context.step_no };
-        const selected = options.find((option) => option.value === context.step_no);
+        if (!options?.length) return { name, label: `${label}号`, type: 'number', defaultValue: context.step_no };
+        const selected = options.find((option) => Number(option.value) === Number(context.step_no));
         return {
             name, label, type: 'select', defaultValue: selected?.value ?? '',
             options: selected ? options : [{ value: '', label: options.length ? '请选择工序' : '暂无可选工序' }, ...options],
@@ -123,7 +123,7 @@ function clearHold(row, concessionOnly = false) {
 }
 
 function HoldActions({ row, start, refresh, can }) {
-    switch (row.guidance_stage) {
+    switch (row.guidance_stage ?? row.stage) {
         case 'open_rework':
             return <div className="mes-button-row">
                 <Button onClick={() => start(openRework(row))}>发起返工</Button>
@@ -139,7 +139,10 @@ function HoldActions({ row, start, refresh, can }) {
                 <Button variant="secondary" onClick={refresh}>刷新状态</Button>
             </div>;
         case 'ready_to_clear':
-            return <Button onClick={() => start(clearHold(row))}>签字解冻</Button>;
+            return <>
+                <Button onClick={() => start(clearHold(row))}>签字解冻</Button>
+                {row.can_open_rework && <Button variant="secondary" onClick={() => start(openRework(row))}>发起返工</Button>}
+            </>;
         case 'authorize_retest':
             return <div className="mes-button-row">
                 {row.kind === 'test' && row.failed_report?.id && row.failed_report.step && !row.failed_report.reviewed_at &&
@@ -237,7 +240,12 @@ function RecoveryTable({ materials, bins = [], start, can }) {
     ]} />;
 }
 
+const severityLabels = { critical: '致命', major: '严重', minor: '轻微' };
+
 export default function HoldsReworkTab({ onChange = () => {}, can = () => true, userId }) {
+    const [params, setParams] = useSearchParams();
+    const selectedSeverity = params.get('severity');
+    const severity = selectedSeverity === 'severe' || Object.hasOwn(severityLabels, selectedSeverity) ? selectedSeverity : '';
     const [action, setAction] = useState(null);
     const [lotOpen, setLotOpen] = useState(false);
     const [page, setPage] = useState(1);
@@ -250,7 +258,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
     const trace = useQualityQuery(canViewOrders && lookup ? `${MES_API}/trace/search?type=serial&q=${encodeURIComponent(lookup)}` : null, unitRevision);
     const unit = trace.data?.unit;
     const traveler = useQualityQuery(unit ? `${MES_API}/orders/${unit.order_id}/traveler?unit_id=${unit.id}` : null, unitRevision);
-    const holds = useQualityQuery(`${QUALITY_API}/holds?active=1&page=${page}&per_page=20`, revision);
+    const holds = useQualityQuery(`${QUALITY_API}/holds?active=1&page=${page}&per_page=20${severity ? '&severity=' + severity : ''}`, revision);
     const transfers = {
         operators: holds.meta?.rework_operators ?? [], can, userId,
         onDone: (title) => { setNotice(`${title}完成`); refresh(); },
@@ -303,11 +311,14 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
             {row.step_no != null && ` · 工序 ${row.step_no}${row.step_name ? ' ' + row.step_name : ''}`}
         </> },
         { key: 'reason', label: '冻结原因', render: (row) => <>
+            {severityLabels[row.defect_code?.severity] && <Badge tone={row.defect_code.severity === 'critical' ? 'danger' : row.defect_code.severity === 'major' ? 'warning' : 'info'}>
+                {severityLabels[row.defect_code.severity]}
+            </Badge>}
             {row.defect_code && <Badge tone="danger">{row.defect_code.code} · {row.defect_code.name}</Badge>}
             <p>{row.reason}</p>
         </> },
         { key: 'guidance_stage', label: '当前进度与指引', render: (row) => <>
-            <Badge tone={row.guidance_stage === 'ready_to_clear' ? 'ok' : 'warning'}>{stageLabels[row.guidance_stage] ?? '冻结中'}</Badge>
+            <Badge tone={(row.guidance_stage ?? row.stage) === 'ready_to_clear' ? 'ok' : 'warning'}>{stageLabels[row.guidance_stage ?? row.stage] ?? '冻结中'}</Badge>
             {row.guidance_text && <p className="mt-1 text-sm mes-muted whitespace-normal">{row.guidance_text}</p>}
             <ReworkHistory work={row.rework} />
         </> },
@@ -321,6 +332,14 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
         <div className="grid gap-4">
             {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
             <Card title="活动冻结" actions={<div className="mes-button-row">
+                <Select label="缺陷严重度" value={severity} onChange={(event) => {
+                    const next = new URLSearchParams(params);
+                    if (event.target.value) next.set('severity', event.target.value);
+                    else next.delete('severity');
+                    setPage(1);
+                    setParams(next);
+                }} options={[{ value: '', label: '全部' }, { value: 'severe', label: '严重及致命' },
+                    ...Object.entries(severityLabels).map(([value, label]) => ({ value, label }))]} />
                 <Button variant="secondary" disabled={holds.loading} onClick={refresh}>刷新</Button>
                 <Button onClick={() => setLotOpen(true)}>批次停用与影响范围追查</Button>
             </div>}>

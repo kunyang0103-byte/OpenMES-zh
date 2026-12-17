@@ -211,6 +211,11 @@ describe('生产计划与仓库', () => {
                 lines: [order.line],
                 revisions: [{ id: 42, label: 'CDU / B', bom_status: 'published', line_ids: [5], product: order.product }],
             });
+            if (url.pathname.endsWith('/readiness-preview')) {
+                expect(Object.fromEntries(url.searchParams)).toEqual({ revision_id: '42', quantity: '10', line_id: '5' });
+                return json({ is_ready: false, shortage_items_count: 1, binding_shortage_count: 1, consumable_shortage_count: 0,
+                    steps: [{ step_no: 1, step_name: '装泵', items: [{ material_code: 'PUMP', required_qty: 10, warehouse_available_qty: 7, shortage_qty: 3 }] }] });
+            }
             if (url.pathname.endsWith('/sales-lines')) {
                 expect(url.searchParams.get('order_no')).toBe('SO-15');
                 expect(url.searchParams.get('revision_id')).toBe('42');
@@ -230,6 +235,8 @@ describe('生产计划与仓库', () => {
         await change('已发布产品版本', '42', drawer);
         expect(field('生产线', drawer).value).toBe('5');
         await change('计划数量', '10', drawer);
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+        for (const text of ['齐套预检发现 1 项缺料', '工序 1 · 装泵', 'PUMP', '缺 3']) expect(drawer.textContent).toContain(text);
         await change('ERP 销售单号（选填）', 'SO-15', drawer);
         await click('查询销售行', drawer);
         expect(drawer.textContent).toContain('超销售余量提醒');
@@ -815,7 +822,7 @@ describe('生产计划与仓库', () => {
                     {
                         id: 101, receivable: true, order_no: 'PO-SCAN-1', line_no: '1', supplier_code: 'SUP-AUTO',
                         organization_code: 'ORG-1', project_no: 'PRJ-A', ordered_qty: '3.000', remaining_qty: '3.000',
-                        material: { code: 'MAT-01', name: '开关电源', unit_of_measure: 'EA' },
+                        material: { code: 'MAT-01', name: '开关电源', unit_of_measure: 'EA', default_intake_mode: 'quality' },
                     },
                     {
                         id: 102, receivable: true, order_no: 'PO-SCAN-1', line_no: '2', supplier_code: 'SUP-AUTO',
@@ -836,7 +843,8 @@ describe('生产计划与仓库', () => {
                     put_away_at: '2026-12-10T07:45:00Z',
                     received_at: '2026-12-10T07:45:00Z',
                     row: { order_no: 'PO-SCAN-1', material_code: 'MAT-01' },
-                    material: { code: 'MAT-01', name: '开关电源', unit_of_measure: 'EA' },
+                    material: { code: 'MAT-01', name: '开关电源', unit_of_measure: 'EA', default_intake_mode: 'quality' },
+                    intake_mode: 'ordinary',
                     location: { code: 'RM-A01' },
                     stock_document_no: 'MR/2026/0001',
                 }];
@@ -852,6 +860,7 @@ describe('生产计划与仓库', () => {
         await click('查单');
 
         expect(field('供应商编码').value).toBe('SUP-AUTO');
+        expect(container.textContent).toContain('物料默认质检 必检（IQC） · 版本标准优先');
         expect(container.textContent).toContain('MAT-01');
         expect(container.textContent).toContain('开关电源');
         expect(container.textContent).toContain('MAT-02');
@@ -888,11 +897,13 @@ describe('生产计划与仓库', () => {
         expect(submitted.header.location_code).toBe('RM-A01');
         expect(submitted.rows).toHaveLength(1);
         expect(submitted.rows[0].material_code).toBe('MAT-01');
+        expect(submitted.rows[0]).not.toHaveProperty('default_intake_mode');
 
         const todayTable = container.querySelector('table[aria-label="今日收货与入库记录"]');
         expect(todayTable.textContent).toContain('MR/2026/0001');
         expect(todayTable.textContent).toContain('RM-A01');
         expect(todayTable.textContent).toContain('已上架入库');
+        expect(todayTable.textContent).toContain('物料默认质检 必检（IQC） · 本行生效 免检');
     });
 
     it('支持直扫 SHD 电子送货单与台账今日汇总，上架弹窗支持一键填入条码', async () => {

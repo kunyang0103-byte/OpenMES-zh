@@ -570,7 +570,7 @@ class BatchController extends Controller
                 $lotNumber = $request->input('lot_number');
 
                 if ($request->boolean('auto_lot') && ! $lotNumber) {
-                    $lotNumber = $this->lotService->generateLot($workOrder->productType);
+                    $lotNumber = $this->lotService->generateLot($workOrder->productType, $workOrder->erp_project_no);
                 }
 
                 $this->workOrderService->createBatch(

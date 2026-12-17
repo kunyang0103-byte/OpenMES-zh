@@ -100,7 +100,12 @@ class LotSequenceController
         ]);
         $sequence->setRelation('productType', $product)->setRelation('material', $material);
 
-        return $this->ok(['preview' => $sequence->previewNext()]);
+        $projectCode = $data['project_code'] ?? LotPatternFormatter::PROJECT_EXAMPLE;
+        if (LotPatternFormatter::sanitizeProjectCode($projectCode) === null) {
+            throw ValidationException::withMessages(['project_code' => '预览项目号仅支持字母、数字及 ._-。']);
+        }
+
+        return $this->ok(['preview' => $sequence->previewNext($projectCode)]);
     }
 
     public function store(LotSequenceRequest $request): JsonResponse
@@ -283,7 +288,7 @@ class LotSequenceController
             'year_prefix' => (bool) $sequence->year_prefix,
             'reset_period' => $sequence->reset_period ?? 'none',
             'last_reset_key' => $sequence->last_reset_key,
-            'next_preview' => $sequence->previewNext(),
+            'next_preview' => $sequence->previewNext(LotPatternFormatter::PROJECT_EXAMPLE),
             'updated_at' => $sequence->updated_at?->toIso8601String(),
         ];
     }

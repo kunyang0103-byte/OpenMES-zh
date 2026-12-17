@@ -12,7 +12,7 @@ const shared = { id: 5, code: 'METAL', name: '金属', read_only: true };
 const alias = { id: 9, alias: 'Stück', unit: 'pcs' };
 const material = {
     id: 7, code: 'PLATE', name: '薄板', description: '厚度 3 毫米', unit_of_measure: 'kg',
-    material_type_id: 4, tracking_type: 'batch', default_scrap_percentage: '2.50', is_active: true,
+    material_type_id: 4, tracking_type: 'batch', default_scrap_percentage: '2.50', default_intake_mode: 'quality', is_active: true,
 };
 const pump = { ...material, id: 8, code: 'PUMP', name: '循环泵', tracking_type: 'serial', unit_of_measure: '台' };
 const tape = { ...material, id: 9, code: 'TAPE', name: '胶带', tracking_type: 'none', material_type_id: null, is_active: false };
@@ -118,7 +118,8 @@ describe('物料主数据页面', () => {
             .toEqual(['物料目录', '物料分类', '计量单位别名']);
         expect(button('物料目录').getAttribute('aria-selected')).toBe('true');
         expect([...catalog().querySelectorAll('th')].map((cell) => cell.textContent))
-            .toEqual(['', '物料编码与名称', '物料分类', '计量单位', '追溯方式', '状态', '操作']);
+            .toEqual(['', '物料编码与名称', '物料分类', '计量单位', '追溯方式', '来料质检', '状态', '操作']);
+        expect(catalog().textContent).toContain('必检（IQC）');
         expect(catalog().textContent).toContain('批次追溯');
         expect(catalog().querySelector('.mes-badge--teal').textContent).toBe('序列号 (SN)');
         expect(catalog().textContent).toContain('无需追溯');
@@ -222,6 +223,29 @@ describe('物料主数据页面', () => {
         expect(catalogQueries()).toHaveLength(2);
     });
 
+    it('按默认来料质检筛选，编辑可设免检或清空后恢复按检验计划', async () => {
+        await renderPage();
+        for (const mode of ['default', 'ordinary', 'quality']) {
+            await filter('default_intake_mode', mode);
+            expect(catalogQueries().at(-1).params).toEqual({ page: '1', default_intake_mode: mode });
+        }
+        await click('清空筛选');
+        expect(catalogQueries().at(-1).params).toEqual({ page: '1' });
+        reply = (body) => {
+            materials = [{ ...material, ...body }];
+            return Response.json({ data: materials[0] });
+        };
+        await click('编辑');
+        expect(dialog().querySelector('form').elements.default_intake_mode.value).toBe('quality');
+        await submit(dialog().querySelector('form'), { default_intake_mode: 'ordinary' });
+        expect(writes[0].body.default_intake_mode).toBe('ordinary');
+        expect(catalog().textContent).toContain('免检');
+        await click('编辑');
+        await submit(dialog().querySelector('form'), { default_intake_mode: '' });
+        expect(writes[1].body.default_intake_mode).toBeNull();
+        expect(catalog().textContent).toContain('按检验计划');
+    });
+
     it('新建弹窗使用完整物料字段，校验失败后重试只发送创建请求', async () => {
         await renderPage();
         await click('新建物料');
@@ -239,13 +263,14 @@ describe('物料主数据页面', () => {
             materials = [...materials, saved];
             return Response.json({ data: saved }, { status: 201 });
         };
-        await submit(form, { code: 'NUT', default_scrap_percentage: '2.15' });
+        expect(writes[0].body.default_intake_mode).toBeNull();
+        await submit(form, { code: 'NUT', default_scrap_percentage: '2.15', default_intake_mode: 'quality' });
         expect(writes.map(({ method, pathname }) => [method, pathname])).toEqual([
             ['POST', base + '/materials'], ['POST', base + '/materials'],
         ]);
         expect(writes[1].body).toEqual({
             code: 'NUT', name: '螺母', material_type_id: 4, tracking_type: 'serial', unit_of_measure: 'pcs',
-            description: '', default_scrap_percentage: '2.15', is_active: true,
+            description: '', default_scrap_percentage: '2.15', default_intake_mode: 'quality', is_active: true,
         });
         expect(dialog()).toBeNull();
         expect(catalog().textContent).toContain('NUT');
@@ -335,7 +360,7 @@ describe('物料主数据', () => {
         await submit(form, { code: 'STEEL', default_scrap_percentage: '3.25' });
         const body = {
             code: 'STEEL', name: '钢板', description: material.description, unit_of_measure: 'kg', tracking_type: 'serial',
-            material_type_id: 5, is_active: false, default_scrap_percentage: '3.25',
+            material_type_id: 5, is_active: false, default_scrap_percentage: '3.25', default_intake_mode: 'quality',
         };
         expect(writes.at(-1)).toEqual({ method: 'PUT', pathname: base + '/materials/7', body });
         expect(onSaved).toHaveBeenCalledWith({ id: 7, ...body });
@@ -344,9 +369,10 @@ describe('物料主数据', () => {
     });
 
     it('不覆盖旧列表未返回的损耗率，分类列表加载前保留已有分类', async () => {
-        await render(<MaterialEditForm material={{ ...material, default_scrap_percentage: undefined }} />);
+        await render(<MaterialEditForm material={{ ...material, default_scrap_percentage: undefined, default_intake_mode: undefined }} />);
         await submit(container.querySelector('form'), { name: '钢板' });
         expect(writes[0].body).not.toHaveProperty('default_scrap_percentage');
+        expect(writes[0].body).not.toHaveProperty('default_intake_mode');
         expect(writes[0].body.material_type_id).toBe(4);
     });
 

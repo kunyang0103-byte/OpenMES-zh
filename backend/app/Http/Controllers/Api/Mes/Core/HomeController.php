@@ -13,6 +13,7 @@ use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProductionShiftReport;
 use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\UnitShortageService;
 use App\Support\ShiftWindow;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -54,7 +55,24 @@ class HomeController extends Controller
             return ($inspection['requires_quality'] ?? false) && ! $inspection['reviewed'];
         })->count();
 
+        $pending = UnitShortageService::canAuthorize($actor) ? UnitShortageService::pendingQuery($actor) : null;
+        $severe = ProductionShiftReport::holdsForTenant($tenant)->whereNull('h.cleared_at')
+            ->whereIn('w.id', WorkOrder::where('tenant_id', $tenant)->forUser($actor)->select('id'))
+            ->join('execution_defect_codes as d', 'd.id', '=', 'h.defect_code_id')
+            ->where('d.tenant_id', $tenant)->whereIn('d.severity', ['major', 'critical']);
+        $counts = (clone $severe)->groupBy('d.severity')->selectRaw('d.severity, count(*) as total')->pluck('total', 'severity');
+
         return $this->ok([
+            'pending_shortage_requests_count' => $pending ? (clone $pending)->count() : 0,
+            'pending_shortage_requests' => $pending ? UnitShortageService::details($pending->limit(10)->get(), $actor) : [],
+            'severe_quality_holds_count' => (int) $counts->sum(),
+            'critical_quality_holds_count' => (int) $counts->get('critical', 0),
+            'major_quality_holds_count' => (int) $counts->get('major', 0),
+            'severe_quality_holds' => $severe->leftJoin('execution_cards as card', 'card.id', '=', 'h.card_id')
+                ->leftJoin('serial_units as unit', 'unit.id', '=', 'card.serial_unit_id')
+                ->latest('h.created_at')->latest('h.id')->limit(5)
+                ->get(['h.id', 'w.order_no', DB::raw('COALESCE(unit.serial_no, unit.psn) as unit_label'), 'h.step_no',
+                    'd.code as defect_code', 'd.name as defect_name', 'd.severity', 'h.reason', 'h.created_at']),
             'active_work_orders_count' => (clone $orders)->count(),
             'good_output_today' => $output->get($businessDate, 0),
             'pending_material_vouchers_count' => Voucher::where('tenant_id', $tenant)

@@ -281,7 +281,7 @@ class StationAssignments
             ->where('step_no', $key['step_no'])->where('cycle', $key['cycle'])
             ->when(! $includeResolvedExceptions, fn ($q) => $q->where('status', ExecutionStationException::STATUS_OPEN))->exists()
             || ExecutionUnitShortage::where('tenant_id', $unit->tenant_id)->where($key)
-                ->where('status', '!=', ExecutionUnitShortage::STATUS_CANCELLED)->exists();
+                ->whereIn('status', [ExecutionUnitShortage::STATUS_PENDING, ExecutionUnitShortage::STATUS_OPEN, ExecutionUnitShortage::STATUS_RESOLVED])->exists();
     }
 
     public function returnBlocker(SerialUnit $unit, object $card, array $step, object $claim): ?string

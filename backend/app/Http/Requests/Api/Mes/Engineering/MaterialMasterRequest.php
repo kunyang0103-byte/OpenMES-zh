@@ -43,6 +43,7 @@ class MaterialMasterRequest extends ListRequest
             'description' => 'nullable|string',
             'unit_of_measure' => 'sometimes|nullable|string|max:20',
             'tracking_type' => 'sometimes|string|in:none,batch,serial',
+            'default_intake_mode' => 'sometimes|nullable|string|in:ordinary,quality',
             'default_scrap_percentage' => 'bail|sometimes|numeric|decimal:0,2|between:0,100',
             'material_type_id' => ['bail', 'nullable', 'integer', 'min:1', MaterialType::referenceRule($this->user()->tenant_id)],
             'is_active' => 'sometimes|boolean',
@@ -55,6 +56,7 @@ class MaterialMasterRequest extends ListRequest
             'q' => '搜索内容', 'page' => '页码', 'per_page' => '每页条数',
             'code' => '编码', 'name' => '名称', 'description' => '规格说明',
             'unit_of_measure' => '计量单位', 'tracking_type' => '追踪方式',
+            'default_intake_mode' => '默认来料质检',
             'default_scrap_percentage' => '默认损耗率', 'material_type_id' => '物料分类',
             'is_active' => '启用状态', 'alias' => '单位别名', 'unit' => '标准单位',
         ];

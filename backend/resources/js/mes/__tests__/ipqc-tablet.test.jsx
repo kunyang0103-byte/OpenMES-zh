@@ -190,12 +190,13 @@ describe('平板过程巡检', () => {
         expect(container.textContent).toContain('实物复查合格');
         await click(button('抽检不合格并冻结'));
         expect(field('冻结范围').value).toBe('unit');
+        await change(field('缺陷代码（选填）'), '4');
         await change(field('冻结范围'), 'batch');
         await change(field('现场抽检说明'), '  同批存在裂纹  ');
         await click(button('提交现场抽检'));
         expect(writes()).toHaveLength(2);
         expect(writes()[1]).toMatchObject({ method: 'POST', path: quality + '/ipqc', body: {
-            unit_id: 17, step: 3, station_id: 8, passed: false, batch_scope: true, notes: '同批存在裂纹',
+            unit_id: 17, step: 3, station_id: 8, passed: false, batch_scope: true, notes: '同批存在裂纹', defect_code_id: 4,
         } });
         expect(find('a[href="/quality?tab=holds"]').textContent).toBe('前往冻结与返工');
         expect(container.textContent).toContain('当前工序暂停抽检');

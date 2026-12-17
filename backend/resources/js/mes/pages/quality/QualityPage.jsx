@@ -67,6 +67,24 @@ export function QualityPager({ meta, onPage }) {
     );
 }
 
+// Supervisors without inspection rights can follow the alert without fetching the quality team's work queue.
+function SevereHoldSummary() {
+    const [revision, setRevision] = useState(0);
+    const overview = useQualityQuery(`${MES_API}/home`, revision);
+    const rows = overview.data?.severe_quality_holds ?? [];
+    return <Card title="严重及致命质量异常" actions={<Button variant="secondary" disabled={overview.loading}
+        onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
+        {overview.loading && <p role="status">正在读取异常记录…</p>}
+        {overview.error && <InlineAlert tone="danger">{qualityError(overview.error)}</InlineAlert>}
+        {overview.data && <p>共 {overview.data.severe_quality_holds_count} 条，显示最新 {rows.length} 条。请联系质量人员处理冻结。</p>}
+        {rows.map((row) => <article className="grid gap-2 border-b py-3" key={row.id}>
+            <strong><Badge tone={row.severity === 'critical' ? 'danger' : 'warning'}>{row.severity === 'critical' ? '致命' : '严重'}</Badge>
+                {' '}{row.order_no} · {row.unit_label ?? '整批'} · 工序 {row.step_no}</strong>
+            <p>{row.defect_code} {row.defect_name} · {row.reason}</p>
+        </article>)}
+    </Card>;
+}
+
 export default function QualityPage() {
     const { user, role, can, hasAny } = useAuth();
     const [params, setParams] = useSearchParams();
@@ -86,6 +104,10 @@ export default function QualityPage() {
             || hasAny(['execution.quality', 'execution.fqc', 'execution.supervise', 'inspections.perform', 'inspections.disposition']),
     })[value]);
     const requested = params.get('tab');
+    if (requested === 'holds' && params.get('severity') === 'severe' && !can('execution.quality')
+        && (can('execution.supervise') || ['admin', 'supervisor'].includes(role))) {
+        available.push({ value: 'holds', label: '严重及致命异常', Component: SevereHoldSummary });
+    }
     const selected = requested === null ? available[0] : available.find(({ value }) => value === requested);
 
     useEffect(() => {
@@ -116,6 +138,9 @@ export default function QualityPage() {
                         {countLabel} <strong className="ml-1">{summary.data?.[kpi] ?? '—'}</strong>
                     </Badge>
                 ))}
+                {can('execution.fqc') && Number(summary.data?.shortage_blocked_fqc) > 0 && <Badge tone="warning" className="mes-numeric">
+                    欠料拦截中 {summary.data.shortage_blocked_fqc}
+                </Badge>}
                 {available.some((item) => item.value === 'holds') && <Badge tone={summary.data?.rework_queue ? 'warning' : 'info'} className="mes-numeric">
                     进行中返工 <strong className="ml-1">{summary.data?.rework_queue ?? '—'}</strong>
                 </Badge>}

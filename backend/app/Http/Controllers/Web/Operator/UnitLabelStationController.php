@@ -150,11 +150,15 @@ class UnitLabelStationController extends Controller
             return $denied;
         }
         $data = $request->validated();
-        $workOrder = isset($data['work_order_id']) ? WorkOrder::find($data['work_order_id']) : null;
+        $workOrder = isset($data['work_order_id']) ? WorkOrder::findOrFail($data['work_order_id']) : null;
+        // A project-based identifier exposes order data that belongs to the selected line.
+        if ($workOrder?->erp_project_no !== null && ($denied = $this->unlessOnLine($request, $workOrder))) {
+            return $denied;
+        }
         $productType = $workOrder?->productType;
 
         try {
-            $identifier = $lots->generate($productType, $data['purpose']);
+            $identifier = $lots->generate($productType, $data['purpose'], $workOrder?->erp_project_no);
         } catch (\RuntimeException) {
             $kind = $data['purpose'] === LotSequence::PURPOSE_PROCESS_SERIAL ? __('process serial') : __('unit serial');
 
@@ -181,14 +185,14 @@ class UnitLabelStationController extends Controller
     public function start(StartUnitRequest $request, LotService $lots): JsonResponse
     {
         $data = $request->validated();
-        $workOrder = isset($data['work_order_id']) ? WorkOrder::find($data['work_order_id']) : null;
+        $workOrder = isset($data['work_order_id']) ? WorkOrder::findOrFail($data['work_order_id']) : null;
         if ($denied = $this->unlessAllowed($request, UnitLabelActions::START) ?? $this->unlessOnLine($request, $workOrder)) {
             return $denied;
         }
         $psn = $data['psn'] ?? null;
         if ($psn === null) {
             try {
-                $psn = $lots->generate($workOrder?->productType, LotSequence::PURPOSE_PROCESS_SERIAL);
+                $psn = $lots->generate($workOrder?->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $workOrder?->erp_project_no);
             } catch (\RuntimeException) {
                 return response()->json(['message' => __('Product :product has no :kind sequence. Add one under LOT sequences ("Numbers").', ['product' => $workOrder?->productType?->name ?? $workOrder?->order_no, 'kind' => __('process serial')])], 422);
             }
@@ -427,10 +431,10 @@ class UnitLabelStationController extends Controller
         // PSN only: the units start on their process serial, the SN comes later
         // with the product label.
         $psnOnly = (bool) ($data['psn_only'] ?? false);
-        $withPsn = $lots->previewNext($productType, LotSequence::PURPOSE_PROCESS_SERIAL) !== null;
+        $withPsn = $lots->previewNext($productType, LotSequence::PURPOSE_PROCESS_SERIAL, $workOrder->erp_project_no) !== null;
         $missing = match (true) {
             $psnOnly && ! $withPsn => __('process serial'),
-            ! $psnOnly && $lots->previewNext($productType, LotSequence::PURPOSE_UNIT_SERIAL) === null => __('unit serial'),
+            ! $psnOnly && $lots->previewNext($productType, LotSequence::PURPOSE_UNIT_SERIAL, $workOrder->erp_project_no) === null => __('unit serial'),
             ! $withPsn && $settings->get('unit_psn_required') => __('process serial'),
             default => null,
         };
@@ -444,7 +448,7 @@ class UnitLabelStationController extends Controller
                 $made = [];
                 for ($i = 0; $i < $data['quantity']; $i++) {
                     if ($psnOnly) {
-                        $made[] = $this->serials->startUnit($lots->generate($productType, LotSequence::PURPOSE_PROCESS_SERIAL), $request->user(), [
+                        $made[] = $this->serials->startUnit($lots->generate($productType, LotSequence::PURPOSE_PROCESS_SERIAL, $workOrder->erp_project_no), $request->user(), [
                             'work_order_id' => $workOrder->id,
                             'workstation_id' => $workstationId,
                         ]);
@@ -453,7 +457,7 @@ class UnitLabelStationController extends Controller
                     }
                     // Stored the way a scan of the printed label will arrive (the
                     // pattern may space its groups for the eye; the scan drops them).
-                    $serialNo = $settings->normalize($lots->generate($productType, LotSequence::PURPOSE_UNIT_SERIAL));
+                    $serialNo = $settings->normalize($lots->generate($productType, LotSequence::PURPOSE_UNIT_SERIAL, $workOrder->erp_project_no));
                     // A sequence that hands out a number already on a product
                     // (a reset counter, a pattern without a date) must not quietly
                     // re-label that product: the whole batch is refused.
@@ -461,7 +465,7 @@ class UnitLabelStationController extends Controller
                         throw new BindingException(__('Serial :sn already exists - check the sequence before issuing more numbers.', ['sn' => $serialNo]));
                     }
                     $unit = $this->serials->registerUnit($serialNo, [
-                        'psn' => $withPsn ? $settings->normalize($lots->generate($productType, LotSequence::PURPOSE_PROCESS_SERIAL)) : null,
+                        'psn' => $withPsn ? $settings->normalize($lots->generate($productType, LotSequence::PURPOSE_PROCESS_SERIAL, $workOrder->erp_project_no)) : null,
                         'work_order_id' => $workOrder->id,
                     ]);
                     $this->serials->recordStep($unit, $request->user(), null, [

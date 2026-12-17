@@ -4,8 +4,11 @@ namespace Tests\Feature\Api;
 
 use App\Models\AuditLog;
 use App\Models\Batch;
+use App\Models\ExecutionDefectCode;
 use App\Models\ExecutionShiftStaffing;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
+use App\Models\Material;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
 use App\Models\Shift;
@@ -883,10 +886,35 @@ class MesCoreBffTest extends TestCase
             'reason' => 'Torque NG', 'opened_by' => $admin->id, 'created_at' => now(),
         ]);
 
+        $defect = ExecutionDefectCode::create(['tenant_id' => $tenant, 'code' => 'ISOLATION', 'name' => '绝缘损伤',
+            'category' => 'electrical', 'severity' => 'critical']);
+        DB::table('execution_holds')->insert(['batch_id' => $batch->id, 'card_id' => $reworkCard,
+            'kind' => 'ipqc', 'step_no' => 1, 'reason' => '绝缘损伤', 'defect_code_id' => $defect->id,
+            'raised_by' => $admin->id, 'created_at' => now()]);
+        $staff = $this->actor('Operator', ['tenant_id' => $tenant]);
+        $staff->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        $this->actingAs($staff)->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 0)
+            ->assertJsonCount(0, 'data.severe_quality_holds');
+        $staff->lines()->attach($line);
+        $this->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 1);
         $this->actingAs($admin)->getJson(self::API.'/home')
-            ->assertOk()
+            ->assertOk()->assertJsonPath('data.critical_quality_holds_count', 1)->assertJsonPath('data.major_quality_holds_count', 0)
+            ->assertJsonPath('data.severe_quality_holds.0.defect_code', 'ISOLATION')
+            ->assertJsonPath('data.pending_shortage_requests_count', 0)->assertJsonCount(0, 'data.pending_shortage_requests')
             ->assertJsonPath('data.good_output_today', 1)
             ->assertJsonPath('data.open_reworks_count', 1);
+
+        $material = Material::factory()->create(['tenant_id' => $tenant]);
+        $pending = ExecutionUnitShortage::create(['tenant_id' => $tenant, 'card_id' => $reworkCard,
+            'work_order_id' => $order->id, 'serial_unit_id' => $reworkUnit->id, 'step_no' => 1,
+            'material_id' => $material->id, 'material_code' => $material->code, 'qty_short' => 1, 'kind' => 'missing_material',
+            'requested_by' => $staff->id, 'requested_at' => now(), 'reason' => '等待补料', 'status' => 'pending']);
+        $this->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.pending_shortage_requests_count', 1)
+            ->assertJsonPath('data.pending_shortage_requests.0.id', $pending->id);
+        $staff->syncRoles([]);
+        $staff->syncPermissions([Permission::findOrCreate('manage system settings', 'web')]);
+        $this->actingAs($staff)->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 1)
+            ->assertJsonPath('data.pending_shortage_requests_count', 0)->assertJsonPath('data.pending_shortage_requests', []);
     }
 
     public function test_mes_json_error_responses_honor_zh_cn_locale(): void

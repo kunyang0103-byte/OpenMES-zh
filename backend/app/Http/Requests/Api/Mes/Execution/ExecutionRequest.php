@@ -320,7 +320,7 @@ class ExecutionRequest extends FormRequest
             'ipqc-queue' => [...$page, 'line_id' => $optionalId, 'status' => 'sometimes|in:actionable,ready,ng,waiting_self,held,all'],
             'ipqc-spot-units' => [...$page, 'line_id' => $optionalId],
             'ipqc-lookup' => ['q' => 'required|'.$identifier, 'all_steps' => 'sometimes|boolean'],
-            'ipqc-record' => ['unit_id' => $requiredId, 'step' => $requiredId, 'passed' => 'required|boolean', 'notes' => $reason,
+            'ipqc-record' => ['defect_code_id' => $optionalId, 'unit_id' => $requiredId, 'step' => $requiredId, 'passed' => 'required|boolean', 'notes' => $reason,
                 'batch_scope' => 'sometimes|boolean', 'station_id' => $optionalId],
             'ipqc-unit' => ['step' => $optionalId, 'cycle' => $optionalId, 'all_steps' => 'sometimes|boolean'],
             'iqc', 'plans' => [...$page, 'material_id' => $optionalId, 'status' => 'sometimes|string|max:32',
@@ -345,7 +345,7 @@ class ExecutionRequest extends FormRequest
             'approve-resolution' => ['receipt_id' => $requiredId, 'side' => 'required|in:engineering,purchasing'],
             'allow-return' => ['receipt_id' => $requiredId],
             'supplier-return' => ['receipt_id' => $requiredId, 'reference' => $text, 'quantity' => $decimal, 'reason' => $reason, 'supplier_batch' => 'nullable|string|max:100'],
-            'holds' => [...$page, 'unit_id' => $optionalId, 'batch_id' => $optionalId, 'active' => 'sometimes|boolean'],
+            'holds' => [...$page, 'severity' => 'sometimes|in:minor,major,critical,severe', 'unit_id' => $optionalId, 'batch_id' => $optionalId, 'active' => 'sometimes|boolean'],
             'lot-stop' => ['lot_id' => $requiredId, 'reason' => 'required|string|max:1000'],
             'hold-impact' => [
                 'lot_id' => 'required_without_all:lot_number,q|'.$id,
@@ -372,7 +372,7 @@ class ExecutionRequest extends FormRequest
             'salvage-release', 'salvage-reject', 'salvage-release-prepare', 'salvage-reject-prepare' => [
                 'location' => (str_starts_with($this->command(), 'salvage-release') ? 'required' : 'nullable').'|string|max:100',
                 'reason' => 'required|string|max:1000', ...(str_ends_with($this->command(), '-prepare') ? [] : $credentials)],
-            'fqc-queue' => $page,
+            'fqc-queue' => [...$page, 'status' => 'sometimes|in:ready,shortage_blocked,all'],
             'fqc-reject' => ['unit_id' => $requiredId, 'target_step' => $requiredId, 'reason' => $reason, 'retest_step' => $optionalId, ...$override],
             'fqc-prepare', 'fqc' => [...$qualityUnit, ...$checks, ...($this->command() === 'fqc' ? $credentials : [])],
             default => [],
@@ -384,7 +384,7 @@ class ExecutionRequest extends FormRequest
     public function messages(): array
     {
         return match ($this->command()) {
-            'bad-part-register', 'bad-part-inline', 'bad-part-options', 'ng-hold' => [
+            'bad-part-register', 'bad-part-inline', 'bad-part-options', 'ng-hold', 'ipqc-record' => [
                 'defect_code_id.*' => '请选择有效的缺陷代码。',
                 'work_order_id.*' => '请选择有效的工单。',
                 'material_id.*' => '请选择有效的物料。',

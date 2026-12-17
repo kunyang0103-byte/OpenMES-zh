@@ -1,4 +1,4 @@
-import React, { useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
@@ -99,6 +99,44 @@ function ErpBindingModal({ order, onClose, onSaved }) {
             <Button type="submit" disabled={busy}>{busy ? '正在保存…' : '保存关联'}</Button>
         </form>
     </AnimatedModal>;
+}
+
+function ReadinessPreview({ revisionId, quantity, lineId }) {
+    const [result, setResult] = useState(null);
+    useEffect(() => {
+        setResult(null);
+        if (!revisionId || !Number.isInteger(quantity) || quantity < 1 || quantity > 999999) return;
+        const controller = new AbortController();
+        const timer = setTimeout(async () => {
+            const params = new URLSearchParams({ revision_id: revisionId, quantity });
+            if (lineId) params.set('line_id', lineId);
+            try {
+                const { data } = await api(`${planning}/readiness-preview?${params}`, { signal: controller.signal });
+                if (!controller.signal.aborted) setResult(data);
+            } catch {
+                if (!controller.signal.aborted) setResult({ failed: true });
+            }
+        }, 300);
+        return () => { clearTimeout(timer); controller.abort(); };
+    }, [revisionId, quantity, lineId]);
+
+    if (!result || result.is_ready) return null;
+    if (result.failed) return <InlineAlert tone="info">暂时无法预检物料齐套情况，仍可下达工单。请在下达后核对齐套诊断。</InlineAlert>;
+    return <InlineAlert tone="warning" title={`齐套预检发现 ${result.shortage_items_count} 项缺料`}>
+        <p>按全厂当前库存估算，扫码安装件缺 {result.binding_shortage_count} 项，一般件缺 {result.consumable_shortage_count} 项。仍可确认下达。</p>
+        {result.steps?.map((step) => {
+            const missing = step.items.filter((item) => Number(item.shortage_qty) > 0 || item.status === 'warehouse_shortage');
+            if (!missing.length) return null;
+            return <section key={step.step_no} className="mt-3 grid gap-1">
+                <strong>工序 {step.step_no} · {step.step_name || '未命名工序'}</strong>
+                {missing.map((item) => <p className="mes-numeric" key={`${step.step_no}:${item.material_id ?? item.material_code}:${item.material_revision ?? ''}:${item.supply_mode}`}>
+                    {item.material_code} {item.material_name} {item.material_revision}
+                    {' '}· {item.supply_mode === 'factory_consumable' ? '一般件' : '扫码安装件'} · 需求 {item.required_qty}
+                    {' '}· 可用 {item.warehouse_available_qty} · 缺 {item.shortage_qty}
+                </p>)}
+            </section>;
+        })}
+    </InlineAlert>;
 }
 
 function ReleaseForm({ options, onReleased }) {
@@ -218,6 +256,7 @@ function ReleaseForm({ options, onReleased }) {
                 <Input label="计划数量" type="number" min="1" max="999999" step="1" value={quantity} required
                     onChange={(event) => setQuantity(event.target.value)} />
             </>}
+            <ReadinessPreview revisionId={revision?.id} quantity={total} lineId={split ? null : lineId} />
             <Input label="计划开始时间（选填）" hint="请按工厂当地时间填写。" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} />
             <Card title="ERP 协同关联（可选）" className="mes-form">
                 <Input label="ERP 项目号" placeholder="如：PRJ-2026-001" maxLength={100} value={project} onChange={(event) => setProject(event.target.value)} />

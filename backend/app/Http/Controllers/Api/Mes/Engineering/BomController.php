@@ -43,6 +43,12 @@ class BomController extends Controller
         if (in_array($trackingType, ['none', 'batch', 'serial'], true)) {
             $query->where('tracking_type', $trackingType);
         }
+        $intakeMode = $request->validated('default_intake_mode');
+        if ($intakeMode === 'default') {
+            $query->whereNull('default_intake_mode');
+        } elseif (in_array($intakeMode, Material::INTAKE_MODES, true)) {
+            $query->where('default_intake_mode', $intakeMode);
+        }
         $typeId = $request->query('material_type_id');
         if ($typeId === '0' || $typeId === 0) {
             $query->whereNull('material_type_id');
@@ -403,7 +409,7 @@ class BomController extends Controller
 
     private function material(Material $material): array
     {
-        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'is_active')
+        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'default_intake_mode', 'is_active')
             + ['default_scrap_percentage' => (float) $material->default_scrap_percentage];
     }
 }

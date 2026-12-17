@@ -109,10 +109,11 @@ export default function IpqcReworkVerifyPanel({ onChange, onBusyChange }) {
 }
 
 function HoldCard({ row, disabled, start }) {
-    const { rework, guidance_stage: stage, failed_report: report, defect_code: defect } = row;
+    const { rework, failed_report: report, defect_code: defect } = row;
+    const stage = row.guidance_stage ?? row.stage;
     const claimed = rework?.status === 'claimed';
     const manual = !stage && !rework && ['ipqc', 'process_inspection', 'manual'].includes(row.kind);
-    const canClear = row.can_standard_clear ?? (stage === 'ready_to_clear' || manual);
+    const canClear = row.can_standard_clear ?? row.can_clear ?? (stage === 'ready_to_clear' || manual);
     const canRetest = stage === 'authorize_retest' && report?.id && report.step && !report.reviewed_at;
     const code = typeof defect === 'string' ? defect : describe(defect?.code, defect?.name);
 
@@ -140,7 +141,7 @@ function HoldCard({ row, disabled, start }) {
         {row.guidance_text && <p className="mes-muted">{row.guidance_text}</p>}
         {stage === 'authorize_retest' && !canRetest && <InlineAlert tone="warning">缺少可授权的失败报告，请刷新后核对。</InlineAlert>}
         <div className="ipqc-controls">
-            {stage === 'open_rework' && <Button disabled={disabled} onClick={() => start('open', row)}>发起返工</Button>}
+            {(stage === 'open_rework' || (stage === 'ready_to_clear' && row.can_open_rework)) && <Button disabled={disabled} onClick={() => start('open', row)}>发起返工</Button>}
             {claimed && <>
                 <Button disabled={disabled} onClick={() => start('reassign', row)}>改派操作员</Button>
                 <Button variant="secondary" disabled={disabled} onClick={() => start('unclaim', row)}>释放签收</Button>

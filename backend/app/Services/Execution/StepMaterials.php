@@ -86,6 +86,7 @@ class StepMaterials
         // Cards at the same step share the lookup only within this order snapshot.
         $inventory['materialMeta'] = collect();
         $inventory['cards'] = $cards->keyBy('unit_id');
+        $inventory['pending_shortages'] = app(UnitShortageService::class)->pendingQtyMapForCards($cards->keys()->all());
         $inventory['shortages'] = app(UnitShortageService::class)->openQtyMapForCards($cards->keys()->all());
         $inventory['units'] = $cards->pluck('unit_id', 'id');
         $inventory['releases'] = $cards->pluck('release_id', 'id');
@@ -236,7 +237,7 @@ class StepMaterials
             if ($short > 0) {
                 $missing[] = [
                     'code' => $item['code'], 'revision' => $item['revision'], 'short' => $short / 10000,
-                    'authorized_short_qty' => $item['authorized_short_qty'], 'open_shortages' => $item['open_shortages'],
+                    'authorized_short_qty' => $item['authorized_short_qty'], 'open_shortages' => $item['open_shortages'], 'pending_shortages' => $item['pending_shortages'],
                 ];
             }
         }
@@ -259,7 +260,18 @@ class StepMaterials
     {
         Execution::require((bool) $order->execution_release_id, '工单尚未下达，无法核对锁定 BOM 的齐套情况。');
 
-        return $this->diagnoseStepShortages($order, Execution::plan($order->execution_release_id), null);
+        $diagnosis = $this->diagnoseStepShortages($order, Execution::plan($order->execution_release_id), null);
+        $groups = [];
+        foreach ($diagnosis['items'] as $item) {
+            $key = $item['step_no'].':'.$item['release_id'];
+            $groups[$key] ??= ['step_no' => $item['step_no'], 'step_name' => $item['step_name'], 'step_stage' => $item['step_stage'],
+                'release_id' => $item['release_id'], 'ready_count' => 0, 'shortage_count' => 0, 'items' => []];
+            $groups[$key][$item['status'] === 'ready' ? 'ready_count' : 'shortage_count']++;
+            $groups[$key]['items'][] = $item;
+        }
+        $diagnosis['steps'] = collect($groups)->sortBy('step_no')->values()->all();
+
+        return $diagnosis;
     }
 
     /** A step is for one unit or the next launch. A null step covers the full order. */
@@ -268,17 +280,18 @@ class StepMaterials
         $inventory = $this->forOrder($order);
         $card = $unit ? $inventory['cards']->get($unit->id) : null;
         abort_if($unit && (! $card || $unit->tenant_id !== $order->tenant_id || $unit->work_order_id !== $order->id), 404);
+        $consumables = [];
         if ($step !== null) {
             $releaseId = $card?->release_id ?? $order->execution_release_id;
             $lines = $this->progress($plan, $step['number'], $unit?->id, $inventory);
-            $lines = array_map(fn ($item) => $item + ['step_no' => $step['number'], 'release_id' => $releaseId], $lines);
+            $frozen = $inventory['plans']->get($releaseId, $plan);
+            $meta = collect($frozen['steps'])->firstWhere('number', $step['number']);
+            $lines = array_map(fn ($item) => $item + ['step_no' => $step['number'], 'release_id' => $releaseId,
+                'step_name' => $meta['name'] ?? null, 'step_stage' => $meta['stage'] ?? null], $lines);
         } else {
-            $lines = $this->orderDemand($order, $plan, $inventory);
+            [$lines, $consumables] = $this->orderDemand($order, $plan, $inventory);
         }
-        if (! $lines) {
-            return ['has_pending_sign' => false, 'pending_sign_count' => 0, 'items' => []];
-        }
-        [$unsigned, $warehouse, $pending] = $this->incomingStock($order, $lines);
+        [$unsigned, $warehouse, $pending] = $lines ? $this->incomingStock($order, $lines) : [[], [], 0];
         $signed = $inventory['available'];
         if ($step !== null) {
             foreach ($signed as $key => $balance) {
@@ -297,6 +310,7 @@ class StepMaterials
             $onHand = $this->drawForDiagnosis($warehouse, $key, $pool, $toIssue);
             $items[] = [
                 'step_no' => $line['step_no'], 'release_id' => $line['release_id'],
+                'step_name' => $line['step_name'], 'step_stage' => $line['step_stage'],
                 'material_id' => $line['id'], 'material_code' => $line['code'], 'material_name' => $line['name'],
                 'material_revision' => $line['revision'], 'tracking_type' => $line['tracking_type'],
                 'required_qty' => $line['required'], 'installed_qty' => $line['installed'],
@@ -312,7 +326,12 @@ class StepMaterials
             ];
         }
 
-        return ['has_pending_sign' => $pending > 0, 'pending_sign_count' => $pending, 'items' => $items];
+        $result = ['has_pending_sign' => $pending > 0, 'pending_sign_count' => $pending, 'items' => $items];
+        if ($step === null) {
+            $result['consumables'] = $this->consumableReadiness($order, $consumables);
+        }
+
+        return $result;
     }
 
     // Repeated material/version lines share direct stock. Use step-specific substitutes
@@ -331,18 +350,30 @@ class StepMaterials
         $cards = $inventory['cards']->where('status', '!=', SerialUnit::STATUS_SCRAPPED)->groupBy('release_id');
         $unlaunched = app(WorkOrderPlanService::class)->launchCapacity($order);
         $plans = $inventory['plans']->put($order->execution_release_id, $plan);
-        $lines = [];
+        $lines = $consumables = [];
         foreach ($plans as $releaseId => $frozen) {
             $members = $cards->get($releaseId, collect());
             $count = $members->count() + ($releaseId === (int) $order->execution_release_id ? $unlaunched : 0);
             if ($count === 0) {
                 continue;
             }
-            $steps = collect(Execution::directBom($frozen))->filter(Execution::requiresMaterialBinding(...))->pluck('step')->unique();
+            $metadata = collect($frozen['steps'])->keyBy('number');
+            $bom = collect(Execution::directBom($frozen));
+            foreach ($bom->where('supply_mode', 'factory_consumable')->where('qty', '>', 0) as $item) {
+                $number = $item['step'];
+                $pool = $this->pool($item['id'], $item['revision'], $releaseId, $number);
+                $consumables[$pool] ??= ['release_id' => $releaseId, 'step_no' => $number,
+                    'step_name' => $metadata[$number]['name'] ?? null, 'step_stage' => $metadata[$number]['stage'] ?? null,
+                    'material_id' => $item['id'], 'material_code' => $item['code'], 'material_revision' => $item['revision'],
+                    'supply_mode' => 'factory_consumable', 'required_qty' => 0];
+                $consumables[$pool]['required_qty'] = round($consumables[$pool]['required_qty'] + round($item['qty'] * $count, 4), 4);
+            }
+            $steps = $bom->filter(Execution::requiresMaterialBinding(...))->pluck('step')->unique();
             foreach ($steps as $number) {
                 foreach ($this->progress($frozen, $number, null, $inventory) as $item) {
                     $pool = $this->pool($item['id'], $item['revision'], $releaseId, $number);
-                    $lines[$pool] = [...$item, 'step_no' => $number, 'release_id' => $releaseId, 'required' => round($item['required'] * $count, 4)];
+                    $lines[$pool] = [...$item, 'step_no' => $number, 'step_name' => $metadata[$number]['name'] ?? null,
+                        'step_stage' => $metadata[$number]['stage'] ?? null, 'release_id' => $releaseId, 'required' => round($item['required'] * $count, 4)];
                 }
                 foreach ($members as $card) {
                     if (! $inventory['installed']->has($card->unit_id) && ! isset($inventory['shortages'][$card->id])) {
@@ -358,7 +389,56 @@ class StepMaterials
             }
         }
 
-        return $lines;
+        return [$lines, $consumables];
+    }
+
+    private function consumableReadiness(WorkOrder $order, array $demand): array
+    {
+        if (! $demand) {
+            return [];
+        }
+        $ids = array_unique(array_column($demand, 'material_id'));
+        $names = Material::withTrashed()->where('tenant_id', $order->tenant_id)->whereIn('id', $ids)->pluck('name', 'id');
+        $stock = app(MaterialPrepListService::class)->availableStock($order->tenant_id, $ids);
+        $transfers = DB::table('execution_transfers as t')
+            ->join('execution_material_voucher_lines as l', 'l.id', '=', 't.voucher_line_id')
+            ->join('execution_material_vouchers as v', 'v.id', '=', 'l.voucher_id')
+            ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
+            ->where('d.tenant_id', $order->tenant_id)->where('d.status', StockDocument::STATUS_POSTED)->whereNull('d.deleted_at')
+            ->where('t.work_order_id', $order->id)->where('v.work_order_id', $order->id)
+            ->where('v.tenant_id', $order->tenant_id)->where('l.tenant_id', $order->tenant_id)
+            ->where('l.is_consumable', true)->whereNotNull('l.step_no')->whereNull('v.deleted_at')->whereNull('l.deleted_at')
+            ->where('v.status', '!=', ExecutionMaterialVoucher::CANCELLED)
+            ->get(['t.release_id', 't.quantity', 't.signed_at', 't.received_qty', 't.supplemented_qty', 't.returned_qty',
+                't.written_off_qty', 'l.material_id', 'l.material_revision', 'l.step_no']);
+        $issued = $signed = [];
+        foreach ($transfers as $transfer) {
+            $pool = $this->pool($transfer->material_id, $transfer->material_revision, $transfer->release_id, $transfer->step_no);
+            $qty = $this->handoff->transferDecimilliunits($transfer);
+            $issued[$pool] = ($issued[$pool] ?? 0) + $qty['issued'] - $qty['written_off'] - $qty['returned'];
+            $signed[$pool] = ($signed[$pool] ?? 0) + $qty['net_received'];
+        }
+        $items = $balances = [];
+        foreach ($demand as $pool => $row) {
+            $key = Execution::json([$row['material_id'], $row['material_revision']]);
+            $available = $balances[$key] ??= isset($stock[$key]) ? $this->units($stock[$key]['total']->toFloat()) : 0;
+            $required = $this->units($row['required_qty']);
+            $sent = $issued[$pool] ?? 0;
+            $received = $signed[$pool] ?? 0;
+            $toIssue = max(0, $required - $sent);
+            $balances[$key] = max(0, $available - $toIssue);
+            $items[] = [...$row, 'material_name' => $names->get($row['material_id']),
+                'issued_qty' => $sent / 10000, 'signed_qty' => $received / 10000, 'warehouse_available_qty' => $available / 10000,
+                'shortage_qty' => max(0, $required - $received) / 10000, 'warehouse_short_qty' => max(0, $toIssue - $available) / 10000,
+                'status' => match (true) {
+                    $received >= $required => 'ready',
+                    $toIssue === 0 => 'awaiting_line_sign',
+                    $toIssue <= $available => 'awaiting_warehouse_issue',
+                    default => 'warehouse_shortage',
+                }];
+        }
+
+        return $items;
     }
 
     private function incomingStock(WorkOrder $order, array $lines): array
@@ -493,9 +573,11 @@ class StepMaterials
                 return $approval ? $this->substitutes->project($approval, (float) $part->quantity) : (float) $part->quantity;
             });
             $material = $materialMeta->get($item['id']);
-            $shortage = $card ? ($inventory['shortages'][$card->id][Execution::json([$cycle, $number, $item['id'], $item['revision']])] ?? null) : null;
+            $key = Execution::json([$cycle, $number, $item['id'], $item['revision']]);
+            $shortage = $card ? ($inventory['shortages'][$card->id][$key] ?? null) : null;
             $row = ['id' => $item['id'], 'code' => $item['code'], 'name' => $material?->name, 'tracking_type' => $material?->tracking_type,
                 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 4),
+                'pending_shortages' => $card ? ($inventory['pending_shortages'][$card->id][$key] ?? []) : [],
                 'authorized_short_qty' => $shortage['authorized_short_qty'] ?? 0.0, 'open_shortages' => $shortage['open_shortages'] ?? [],
                 'installed' => round($quantity, 4), 'invalid' => $matches->count() - $valid->count()];
             if ($includeIdentifiers) {

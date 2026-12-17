@@ -38,6 +38,39 @@ class UnitShortageController
         return ExecutionJson::success($rows->map(UnitShortageService::present(...)));
     }
 
+    public function request(UnitShortageRequest $request): JsonResponse
+    {
+        $data = $request->validated();
+        $unit = $this->unit($request, (int) $data['unit_id'], (int) $data['step_no']);
+        $row = $this->shortages->request($unit, (int) $data['step_no'], (int) $data['material_id'],
+            $data['material_revision'] ?? null, (float) $data['qty_short'], $data['kind'], $data['reason'], $request->user());
+
+        return ExecutionJson::success(UnitShortageService::present($row), 201);
+    }
+
+    public function pending(UnitShortageRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $page = UnitShortageService::pendingQuery($actor)->paginate((int) $request->validated('per_page', 20));
+        $page->setCollection(UnitShortageService::details($page->getCollection(), $actor));
+
+        return ExecutionJson::page($page);
+    }
+
+    public function approve(UnitShortageRequest $request, int $shortage): JsonResponse
+    {
+        [$row] = $this->target($request, $shortage);
+
+        return ExecutionJson::success(UnitShortageService::present($this->shortages->approve($row, $request->user())));
+    }
+
+    public function reject(UnitShortageRequest $request, int $shortage): JsonResponse
+    {
+        [$row] = $this->target($request, $shortage);
+
+        return ExecutionJson::success(UnitShortageService::present($this->shortages->reject($row, $request->validated('reason'), $request->user())));
+    }
+
     public function authorize(UnitShortageRequest $request, ?int $serialUnit = null): JsonResponse
     {
         $data = $request->validated();
@@ -81,6 +114,9 @@ class UnitShortageController
             abort_unless($terminal->tenant_id === $actor->tenant_id && $terminal->active_user_id === $actor->id
                 && filled($terminal->session_id) && $terminal->session_id === $request->header('X-Station-Session'), 403);
         }
+        abort_unless(in_array($request->command(), $terminal
+            ? ['shortage-request', 'shortage-authorize', 'shortage-resolve', 'shortage-cancel']
+            : ['shortage-authorize', 'shortage-approve', 'shortage-reject', 'shortage-resolve', 'shortage-cancel'], true), 403);
         // Recheck the command's current permissions and station without signing or applying it again.
         $context = app(UnitShortageRequest::class);
         $id = (int) ($request->route('shortage') ?? $saved['id'] ?? 0);
@@ -146,6 +182,19 @@ class UnitShortageController
         abort_unless($terminal && Execution::can($actor, Execution::OPERATE), 403);
         $data = $request->validated();
         $badges = app(StationBadgeAccess::class);
+        if (($data['auth_method'] ?? 'badge') === 'username') {
+            $badges->countSecondaryIdentification($terminal);
+            $matches = User::where('tenant_id', $terminal->tenant_id)->where('account_type', 'user')
+                ->where(fn ($q) => $q->where('username', $data['username'])->orWhere('email', $data['username']))
+                ->where(fn ($q) => $q->whereNull('worker_id')->orWhereHas('worker',
+                    fn ($worker) => $worker->where('tenant_id', $terminal->tenant_id)->where('is_active', true)))
+                ->limit(2)->get();
+            $signer = $matches->first();
+            abort_unless($matches->count() === 1 && $signer->id !== $actor->id && UnitShortageService::canAuthorize($signer)
+                && $badges->hasLineAccess($signer, $terminal), 403, '次签账号不可用或未获本产线欠料放行权限。');
+
+            return app(UnitQualitySignature::class)->verifyInspectionCredential($actor, $signer->id, $data['quality_method'], $data['quality_credential']);
+        }
         $candidate = $badges->signingUser($terminal->tenant_id, $data['badge_code'], secondary: true);
         $signer = $badges->secondarySigner($terminal, [
             'method' => 'badge', 'badge_code' => $data['badge_code'],
@@ -162,6 +211,7 @@ class UnitShortageController
             $terminal = $request->attributes->get('stationTerminal');
             Execution::event($unit, $authorizer, 'unit_shortage_secondary_signed', [
                 'shortage_id' => $shortage->id, 'status' => $shortage->status, 'terminal_id' => $terminal->id,
+                'identity_method' => $request->validated('auth_method', 'badge'),
                 'primary_operator_id' => $request->user()->id, 'method' => $request->validated('quality_method'),
             ], $terminal->workstation_id);
         }

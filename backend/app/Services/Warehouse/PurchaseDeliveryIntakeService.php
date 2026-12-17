@@ -199,22 +199,26 @@ class PurchaseDeliveryIntakeService
 
     private function prepareInspection(PurchaseReceipt $receipt, PurchaseOrderLine $line, User $actor): void
     {
+        $line->loadMissing('material');
         $standard = $receipt->intakeStandard ?? PurchaseIntakeStandard::where('material_id', $line->material_id)
             ->where('revision', $line->revision ?? '')->latest('id')->first();
+        $effectiveMode = $standard?->mode ?? $line->material?->default_intake_mode;
+        $receipt->setRelation('intakeStandard', $standard);
         $receipt->intake_standard_id = $standard?->id;
+        $receipt->intake_mode = $effectiveMode;
         $receipt->intake_hold = null;
         if ($standard?->certificate_name && ! $receipt->certificate_recorded_at) {
             $receipt->intake_hold = 'certificate_pending';
 
             return;
         }
-        if ($standard?->mode !== PurchaseIntakeStandard::MODE_ORDINARY) {
+        if ($effectiveMode !== PurchaseIntakeStandard::MODE_ORDINARY) {
             try {
                 $inspection = $this->receiving->startInspection($line, (float) $receipt->received_qty, $actor,
                     $receipt->intake_code, count($receipt->supplier_lots) === 1 ? $receipt->supplier_lots[0]['reference'] : null);
                 $receipt->inspection_id = $inspection->id;
             } catch (ValidationException) {
-                if ($standard !== null) {
+                if ($standard !== null || $effectiveMode === PurchaseIntakeStandard::MODE_QUALITY) {
                     $receipt->intake_hold = 'standard_pending';
                 }
             }

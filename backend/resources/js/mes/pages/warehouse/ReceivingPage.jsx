@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Lock, RefreshCw, ScanLine } from 'lucide-react';
 import { motion } from 'motion/react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { intakeModeLabel } from '../../lib/intakeMode.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal, AnimatedTabs, PageTransition, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
@@ -108,6 +109,16 @@ function receiptStatusLabel(row) {
     return holdLabels[row.receiving_state] ?? holdLabels[row.intake_hold] ?? '待处理';
 }
 
+function ReceiptIntakeMode({ receipt }) {
+    if (receipt.intake_mode === undefined && receipt.material?.default_intake_mode === undefined) return null;
+    const awaitingMatch = !receipt.purchase_line_id || ['short', 'over', 'no_arrival', 'purchase_unavailable'].includes(receipt.intake_hold);
+    const effective = receipt.intake_mode == null && awaitingMatch ? '待确认' : intakeModeLabel(receipt.intake_mode);
+    return <div className="mes-muted text-sm">
+        {receipt.material?.default_intake_mode !== undefined && <>物料默认质检 {intakeModeLabel(receipt.material.default_intake_mode)} · </>}
+        本行生效 {effective}
+    </div>;
+}
+
 function stageData(row) {
     const clean = Object.fromEntries(rowKeys.map((key) => [key, row[key] ?? emptyRow[key]]));
     return {
@@ -131,6 +142,7 @@ function buildChecklistRowFromPo(item, index) {
         organization_code: item.organization_code ?? '',
         material_code: item.material?.code ?? '',
         material_name: item.material?.name ?? '',
+        default_intake_mode: item.material?.default_intake_mode,
         unit_of_measure: item.material?.unit_of_measure ?? '',
         material_revision: item.revision ?? '',
         project_no: item.project_no ?? '',
@@ -157,6 +169,7 @@ function buildChecklistRowFromDelivery(item, index) {
         organization_code: item.organization_code ?? '',
         material_code: item.material_code ?? item.material?.code ?? '',
         material_name: item.material_name ?? item.material?.name ?? '',
+        default_intake_mode: item.material?.default_intake_mode,
         unit_of_measure: item.unit_of_measure ?? item.material?.unit_of_measure ?? '',
         material_revision: item.material_revision ?? '',
         project_no: item.project_no ?? '',
@@ -314,6 +327,7 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
 
     return <form className="mes-form" onSubmit={save}>
         <p>{receipt.delivery_no} / {receipt.delivery_line_no} · {row.material_code ?? receipt.material?.code ?? '收货明细'}{receipt.material?.name ? `（${receipt.material.name}）` : ''}</p>
+        <ReceiptIntakeMode receipt={receipt} />
         {action === 'review' && <>
             {poLines.error && <InlineAlert tone="danger" title="无法查询采购行">{errorText(poLines.error)}</InlineAlert>}
             {eligible.length > 0 && receipt.intake_hold !== 'short' && <Select label="匹配采购行" value={matchId}
@@ -408,6 +422,7 @@ function TodayReceiptsCard({ resource, onActionDone, onViewLedger }) {
         { key: 'material', label: '采购单 / 物料', sortable: false, render: (row) => <>
             {row.row?.order_no ?? '—'}{row.project_no ? ` · 项目 ${row.project_no}` : ''}
             <br />{row.row?.material_code ?? row.material?.code ?? '—'}{row.material?.name ? `（${row.material.name}）` : ''}
+            <ReceiptIntakeMode receipt={row} />
         </> },
         { key: 'received_qty', label: '实收', numeric: true, nowrap: true, render: (row) => <span className="whitespace-nowrap">{qty(row.received_qty)} {row.material?.unit_of_measure ?? ''}</span> },
         { key: 'status', label: '状态', render: (row) => <Badge tone={receiptStatusTone(row)} className="whitespace-nowrap">{receiptStatusLabel(row)}</Badge> },
@@ -1067,6 +1082,9 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                                             <td>
                                                 <strong>{row.material_code}</strong>{row.material_revision ? ` / ${row.material_revision}` : ''}
                                                 {row.material_name && <><br /><span className="mes-muted">{row.material_name}</span></>}
+                                                {row.default_intake_mode !== undefined && <div className="mes-muted text-sm">
+                                                    物料默认质检 {intakeModeLabel(row.default_intake_mode)} · 版本标准优先
+                                                </div>}
                                                 {errors && <div className="mes-field__error">{errors.join('；')}</div>}
                                             </td>
                                             <td className="mes-table__number">
@@ -1206,6 +1224,7 @@ function ReceiptQueue({ version, onChanged }) {
             {row.row?.order_no ?? '—'}{row.project_no ? ` · 项目 ${row.project_no}` : ''}
             <br />{row.row?.material_code ?? row.material?.code ?? '—'} {row.row?.material_revision ?? ''}
             {row.material?.name ? `（${row.material.name}）` : ''}
+            <ReceiptIntakeMode receipt={row} />
         </> },
         { key: 'received_qty', label: '实收', numeric: true, nowrap: true, render: (row) => <span className="whitespace-nowrap">{qty(row.received_qty)} {row.material?.unit_of_measure ?? ''}</span> },
         { key: 'status', label: '状态', render: (row) => <Badge tone={receiptStatusTone(row)} className="whitespace-nowrap">{receiptStatusLabel(row)}</Badge> },

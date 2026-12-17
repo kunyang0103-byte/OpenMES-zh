@@ -197,7 +197,7 @@ class MaterialMasterController extends Controller
     {
         return $material->only(
             'id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure',
-            'tracking_type', 'default_scrap_percentage', 'is_active',
+            'tracking_type', 'default_intake_mode', 'default_scrap_percentage', 'is_active',
         );
     }
 

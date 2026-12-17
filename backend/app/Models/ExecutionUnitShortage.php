@@ -14,13 +14,22 @@ class ExecutionUnitShortage extends Model
 
     public const KIND_DEFERRED_SN = 'deferred_sn';
 
+    public const STATUS_PENDING = 'pending';
+
+    public const STATUS_REJECTED = 'rejected';
+
     public const STATUS_OPEN = 'open';
 
     public const STATUS_RESOLVED = 'resolved';
 
     public const STATUS_CANCELLED = 'cancelled';
 
-    protected $guarded = ['id'];
+    protected $fillable = [
+        'tenant_id', 'work_order_id', 'serial_unit_id', 'card_id', 'step_no', 'cycle', 'kind',
+        'material_id', 'material_code', 'material_revision', 'qty_short', 'qty_resolved', 'reason', 'status',
+        'authorized_by', 'authorized_at', 'resolved_by', 'resolved_at', 'resolution_binding_ids',
+        'cancelled_by', 'cancelled_at', 'cancel_reason', 'requested_by', 'requested_at', 'rejected_by', 'rejected_at', 'reject_reason',
+    ];
 
     protected $attributes = [
         'cycle' => 1,
@@ -34,6 +43,8 @@ class ExecutionUnitShortage extends Model
             'qty_short' => 'decimal:4',
             'qty_resolved' => 'decimal:4',
             'resolution_binding_ids' => 'array',
+            'requested_by' => 'integer', 'requested_at' => 'datetime',
+            'rejected_by' => 'integer', 'rejected_at' => 'datetime', 'reject_reason' => 'string',
             'authorized_at' => 'datetime',
             'resolved_at' => 'datetime',
             'cancelled_at' => 'datetime',
@@ -58,6 +69,21 @@ class ExecutionUnitShortage extends Model
     public function authorizer(): BelongsTo
     {
         return $this->belongsTo(User::class, 'authorized_by');
+    }
+
+    public function requester(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'requested_by');
+    }
+
+    public function rejector(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'rejected_by');
+    }
+
+    public function canceller(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'cancelled_by');
     }
 
     public function resolver(): BelongsTo

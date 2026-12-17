@@ -27,6 +27,7 @@ class ListRequest extends EngineeringRequest
             'q' => 'sometimes|nullable|string|max:120',
             'is_active' => 'sometimes|boolean',
             'tracking_type' => 'sometimes|nullable|string|in:none,batch,serial',
+            'default_intake_mode' => 'sometimes|nullable|string|in:default,ordinary,quality',
             'material_type_id' => 'sometimes|nullable|integer|min:0',
             'lifecycle_status' => 'sometimes|in:draft,released,obsolete',
             'template_step_id' => 'sometimes|integer|min:1',
@@ -42,6 +43,7 @@ class ListRequest extends EngineeringRequest
         return [
             'page' => '页码', 'per_page' => '每页条数', 'q' => '搜索内容', 'is_active' => '启用状态',
             'tracking_type' => '追溯方式', 'material_type_id' => '物料分类', 'lifecycle_status' => '生命周期状态',
+            'default_intake_mode' => '默认来料质检',
             'template_step_id' => '模板工序', 'line_id' => '产线', 'capability_id' => '工位能力',
             'segment_id' => '标准动作', 'kind' => '动作类型', 'quality_review_status' => '质量签核状态',
         ];

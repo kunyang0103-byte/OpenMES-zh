@@ -1,10 +1,24 @@
 <?php
 
 use App\Http\Controllers\Api\Mes\Execution\TerminalInlineController;
+use App\Http\Controllers\Api\Mes\Execution\UnitShortageController;
 use App\Http\Controllers\Web\Operator\MobileInspectionPhotoController;
 use App\Http\Controllers\Web\Operator\StationMaterialSignController;
 use App\Http\Controllers\Web\Operator\StationTerminalWorkController;
+use App\Http\Middleware\EnsureAfterSalesScope;
+use App\Http\Middleware\EnsurePasswordChanged;
+use App\Http\Middleware\HandleInertiaRequests;
+use App\Http\Requests\Api\Mes\Execution\ExecutionCsrf;
+use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
+use App\Http\Requests\Api\Mes\Execution\ExecutionReceipt;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Support\Facades\Route;
+
+Route::post('station-terminal/inline/shortages/request', [UnitShortageController::class, 'request'])
+    ->withoutMiddleware([EnsurePasswordChanged::class, EnsureAfterSalesScope::class, HandleInertiaRequests::class, ValidateCsrfToken::class, AuthenticateSession::class])
+    ->middleware([ExecutionJson::class.':terminal', ExecutionCsrf::class, 'station.badge', ExecutionReceipt::class])
+    ->name('mes-inline.shortage-request');
 
 Route::prefix('station-terminal')->name('station-terminal.')->controller(StationTerminalWorkController::class)->group(function () {
     Route::get('/', 'page')->name('page');

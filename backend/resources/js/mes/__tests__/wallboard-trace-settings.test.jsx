@@ -111,11 +111,47 @@ describe('发号规则设置', () => {
             { token: 'year2', label: '两位年份', example: '26' },
             { token: 'month', label: '两位月份', example: '12' },
             { token: 'seq', label: '流水号', example: '0001' },
+            { token: 'product', label: '产品型号编码', example: 'PT-01' },
+            { token: 'project', label: '工单 ERP 项目号', example: 'PRJ-01' },
         ],
-        purposes: { unit_serial: '成品序列号（SN）', process_serial: '过程序列号（PSN）', lot: '生产批次号（LOT）' },
+        purposes: { unit_serial: '成品序列号（SN）', process_serial: '过程序列号（PSN）', lot: '生产批次号（LOT）', material_serial: '原料核心件序列号（MSN）' },
         reset_periods: { none: '不重置', monthly: '按月重置' },
     };
     const drawer = () => container.querySelector('dialog[open]');
+
+    it('预览项目号只用于预览，原料发号不展示产品或项目变量', async () => {
+        vi.useFakeTimers();
+        const previews = [];
+        let saved;
+        await mount(<SettingsPage />, (url, request) => {
+            if (url === `${endpoint}/options`) return ok(options);
+            if (url === `${endpoint}/preview`) {
+                const input = JSON.parse(request.body);
+                previews.push(input);
+                return ok({ preview: `${input.project_code?.toUpperCase()}-0001` });
+            }
+            if (url === endpoint) saved = JSON.parse(request.body);
+            return ok([]);
+        }, { path: '/settings?tab=lot-sequences&purpose=unit_serial&create=1', roles: ['Admin'], permissions: [] });
+        await change(field('规则名称', drawer()), '项目规则');
+        await change(field('编码模板', drawer()), '[project]-[seq]');
+        expect(field('预览项目号', drawer()).value).toBe('PRJ-01');
+        await act(() => vi.advanceTimersByTimeAsync(250));
+        expect(previews.at(-1).project_code).toBe('PRJ-01');
+        await change(field('预览项目号', drawer()), ' p-02 ');
+        await act(() => vi.advanceTimersByTimeAsync(250));
+        expect(previews.at(-1).project_code).toBe('p-02');
+        expect(drawer().textContent).toContain('P-02-0001');
+        await change(field('发号类型', drawer()), 'material_serial');
+        expect(drawer().textContent).not.toContain('预览项目号');
+        const labels = [...drawer().querySelectorAll('button')].map((element) => element.textContent);
+        expect(labels).not.toContain('[product]');
+        expect(labels).not.toContain('[project]');
+        await change(field('发号类型', drawer()), 'unit_serial');
+        await click('保存规则', drawer());
+        expect(saved.pattern).toBe('[project]-[seq]');
+        expect(saved).not.toHaveProperty('project_code');
+    });
 
     it('honors an Admin deep link, previews adjacent tokens, and creates the rule without re-opening the drawer', async () => {
         vi.useFakeTimers();
@@ -1780,6 +1816,73 @@ describe('系统设置与总览', () => {
             [{ current_password: 'current-password', pin: '87654321' }],
             [{ current_password: 'current-password', pin: null }],
         ]);
+    });
+
+    it.each(['approve', 'reject'])('紧急通知展示致命冻结并可审批欠料申请 %s', async (action) => {
+        const writes = [];
+        await mount(<HomeOverviewPage />, (url, options = {}) => {
+            if (url === `${apiRoot}/home`) return ok({
+                severe_quality_holds_count: 1, critical_quality_holds_count: 1, major_quality_holds_count: 0,
+                severe_quality_holds: [{ id: 2, order_no: 'WO-2', severity: 'critical', defect_name: '绝缘不良' }],
+                pending_shortage_requests_count: 1, pending_shortage_requests: [{ id: 7, order_no: 'WO-7',
+                    material_code: 'PUMP', requested_by_name: '小张', reason: '来料途中', step_no: 1, qty_short: 1 }],
+            });
+            writes.push({ url, method: options.method, body: JSON.parse(options.body), headers: new Headers(options.headers) });
+            return ok({});
+        }, { path: '/' });
+        expect(container.textContent).toContain('绝缘不良');
+        expect(container.querySelector('a[href="/quality?tab=holds&severity=severe"]')).toBeTruthy();
+        await click('展开申请明细（1）');
+        expect(container.textContent).toContain('来料途中');
+        if (action === 'reject') {
+            await click('驳回');
+            await change(field('驳回原因'), '请先调拨');
+            await click('确认驳回');
+        } else {
+            const approve = button('批准放行');
+            await act(async () => {
+                approve.click();
+                approve.click();
+            });
+        }
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toMatchObject({ url: `${apiRoot}/orders/units/shortages/7/${action}`, method: 'POST',
+            body: action === 'reject' ? { reason: '请先调拨' } : {} });
+        expect(writes[0].headers.has('Idempotency-Key')).toBe(true);
+    });
+
+    it('仅有系统设置权限时展示严重冻结计数，隐藏质量链接和欠料审批操作', async () => {
+        await mount(<HomeOverviewPage />, () => ok({
+            severe_quality_holds_count: 3, critical_quality_holds_count: 1, major_quality_holds_count: 2,
+            pending_shortage_requests_count: 1,
+            pending_shortage_requests: [{ id: 7, order_no: 'WO-7', reason: '来料途中', step_no: 1, qty_short: 1 }],
+        }), { path: '/', roles: [], permissions: ['manage system settings'] });
+        expect(container.textContent).toContain('致命 1 · 严重 2');
+        expect(container.querySelector('a[href="/quality?tab=holds&severity=severe"]')).toBeNull();
+        await click('展开申请明细（1）');
+        expect(container.textContent).toContain('来料途中');
+        expect(container.textContent).not.toContain('批准放行');
+        expect(container.textContent).not.toContain('驳回');
+        expect(container.querySelector('form input[name="reason"]')).toBeNull();
+    });
+
+    it('欠料审批失败优先提示字段错误，允许重试并对非中文错误显示兜底提示', async () => {
+        const failures = [
+            { message: '审批数据无效', errors: { shortage: ['欠料数量已变化。'] } },
+            { message: '该欠料申请已处理。' },
+            { message: 'Unexpected response' },
+        ];
+        await mount(<HomeOverviewPage />, (url) => {
+            if (url === `${apiRoot}/home`) return ok({
+                pending_shortage_requests_count: 1, pending_shortage_requests: [{ id: 7, material_code: 'PUMP' }],
+            });
+            return Response.json(failures.shift(), { status: 422 });
+        }, { path: '/', roles: [], permissions: ['manage system settings', 'execution.quality'] });
+        await click('展开申请明细（1）');
+        for (const message of ['欠料数量已变化。', '该欠料申请已处理。', '审批未完成，请刷新总览后核对。']) {
+            await click('批准放行');
+            expect(container.textContent).toContain(message);
+        }
     });
 
     it('loads the home overview and links directly to a permitted workflow stage', async () => {

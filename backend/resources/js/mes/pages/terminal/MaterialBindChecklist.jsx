@@ -12,6 +12,10 @@ export function remainingToBind(row, allowShortage = true) {
     return (units(row.required) - units(credited)) / 10000;
 }
 
+export function pendingShortQty(row) {
+    return (row.pending_shortages ?? []).reduce((sum, item) => sum + units(item.qty_short), 0) / 10000;
+}
+
 export function materialBindingStatus(materials, allowShortage = true) {
     const pending = materials.filter((row) => remainingToBind(row, allowShortage) !== 0 || row.invalid);
     return {
@@ -100,6 +104,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                 </span>
                 <span className="mes-numeric">{row.installed} / {row.required}</span>
                 <ShortageBadges material={row} />
+                {pendingShortQty(row) > 0 && <Badge tone="info">待主管审批 {pendingShortQty(row)}</Badge>}
                 <Badge tone={row.invalid ? 'danger' : complete ? 'ok' : 'warning'}>
                     {row.invalid ? '核对批次 / 版本' : complete && released ? '已放行' : complete ? <motion.span
                         initial={reduced ? false : { opacity: 0, scale: 0.8 }}

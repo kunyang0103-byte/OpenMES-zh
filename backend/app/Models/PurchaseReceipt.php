@@ -13,7 +13,7 @@ class PurchaseReceipt extends Model
     protected $fillable = [
         'tenant_id', 'purchase_order_line_id', 'inspection_id', 'supplier_code', 'delivery_no',
         'delivery_line_no', 'delivery_date', 'material_revision', 'received_qty', 'received_by_id',
-        'intake_code', 'source_line', 'supplier_lots', 'expected_qty', 'intake_hold', 'intake_standard_id',
+        'intake_code', 'source_line', 'supplier_lots', 'expected_qty', 'intake_hold', 'intake_standard_id', 'intake_mode',
         'purchase_reviewed_by_id', 'purchase_reviewed_at', 'purchase_review_note', 'certificate_ref',
         'certificate_recorded_by_id', 'certificate_recorded_at',
         'receiving_location_id', 'stock_document_id', 'put_away_by_id', 'put_away_at',
@@ -104,8 +104,9 @@ class PurchaseReceipt extends Model
             return false;
         }
         if (! $this->inspection) {
-            return $this->intakeStandard === null
-                || $this->intakeStandard->mode === PurchaseIntakeStandard::MODE_ORDINARY;
+            $mode = $this->intakeStandard?->mode ?? $this->intake_mode;
+
+            return $mode === null || $mode === PurchaseIntakeStandard::MODE_ORDINARY;
         }
         if ($resolution = $this->resolution()) {
             return ! $this->inspection->isRejected() && $resolution->accepted_qty > 0

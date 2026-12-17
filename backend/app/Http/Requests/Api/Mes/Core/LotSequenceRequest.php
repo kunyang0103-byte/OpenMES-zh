@@ -5,6 +5,7 @@ namespace App\Http\Requests\Api\Mes\Core;
 use App\Models\LotSequence;
 use App\Rules\ValidLotPattern;
 use App\Services\Execution\Execution;
+use App\Services\Lot\LotPatternFormatter;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\TabRegistry;
 use Illuminate\Validation\Rule;
@@ -49,6 +50,7 @@ class LotSequenceRequest extends CoreRequest
                 'scope' => ['sometimes', 'nullable', Rule::in(['all', 'global', 'product', 'material'])],
             ],
             'mes.core.settings.lot-sequences.preview' => [
+                'project_code' => 'sometimes|nullable|string|max:100',
                 'pattern' => $pattern,
                 'prefix' => ['required_without:pattern', ...$prefix],
                 'suffix' => $suffix,
@@ -101,6 +103,7 @@ class LotSequenceRequest extends CoreRequest
             'material_id.prohibits' => '不能同时指定产品和物料。',
             'pattern.string' => '编码模板必须为文本。',
             'pattern.max' => '编码模板不能超过 100 个字符。',
+            'project_code.*' => '预览项目号必须为 100 个字符以内的文本。',
             'prefix.required_without' => '请填写前缀，或输入包含 [seq] 的编码模板。',
             'prefix.string' => '前缀必须为文本。',
             'prefix.max' => '前缀不能超过 20 个字符。',
@@ -123,6 +126,11 @@ class LotSequenceRequest extends CoreRequest
     public function withValidator(Validator $validator): void
     {
         parent::withValidator($validator);
+
+        if ($this->input('purpose') === LotSequence::PURPOSE_MATERIAL_SERIAL && is_string($this->input('pattern'))
+            && LotPatternFormatter::usesToken($this->input('pattern'), 'project')) {
+            $validator->after(fn (Validator $validator) => $validator->errors()->add('pattern', LotSequence::MATERIAL_PROJECT_ERROR));
+        }
 
         if ($this->routeIs('mes.core.settings.lot-sequences.update')
             && array_diff_key($this->all(), array_flip($this->transportFields())) === []) {

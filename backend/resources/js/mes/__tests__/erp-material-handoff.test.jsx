@@ -112,6 +112,9 @@ async function change(label, value, scope) {
 }
 
 function planning({ path, method }, split = false) {
+    if (path.startsWith('/api/mes/v1/planning/readiness-preview?')) {
+        return split ? Response.json({ message: '暂时无法估算' }, { status: 422 }) : json({ is_ready: true, steps: [] });
+    }
     if (path === '/api/mes/v1/planning/options') return json({
         lines: [{ id: 1, code: 'A', name: '一线' }, { id: 2, code: 'B', name: '二线' }],
         revisions: [{ id: 8, label: '演示版本', bom_status: 'published', line_ids: split ? [1, 2] : [1] }],
@@ -191,6 +194,10 @@ describe('计划排产与 ERP 关联', () => {
         expect(container.textContent).toContain('请为已填写 ERP 任务号的产线补充计划数量');
         expect(button('确认下达').disabled).toBe(true);
         await change('A · 一线 计划数量', '2');
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+        const preview = requests.filter(({ path }) => path.includes('/readiness-preview?')).at(-1);
+        expect(Object.fromEntries(new URL(preview.path, location.origin).searchParams)).toEqual({ revision_id: '8', quantity: '3' });
+        expect(container.textContent).toContain('暂时无法预检物料齐套情况，仍可下达工单');
         await change(jobsLabel, '，； ', container.querySelector('[aria-label="二线"]'));
         await click('确认下达');
         expect(requests.find(({ method }) => method === 'POST').body).toEqual({

@@ -12,9 +12,9 @@ class LotService
      * Generate a new LOT number for the given product type.
      * Uses the product-type-specific sequence, or falls back to the default (null product_type_id).
      */
-    public function generateLot(?ProductType $productType = null): string
+    public function generateLot(?ProductType $productType = null, ?string $projectCode = null): string
     {
-        return $this->generate($productType, LotSequence::PURPOSE_LOT);
+        return $this->generate($productType, LotSequence::PURPOSE_LOT, $projectCode);
     }
 
     /**
@@ -23,7 +23,7 @@ class LotService
      *
      * @throws \RuntimeException when no sequence serves the purpose
      */
-    public function generate(?ProductType $productType, string $purpose): string
+    public function generate(?ProductType $productType, string $purpose, ?string $projectCode = null): string
     {
         $sequence = $this->findSequence($productType, $purpose);
 
@@ -33,15 +33,15 @@ class LotService
             );
         }
 
-        return $sequence->generateNext();
+        return $sequence->generateNext($projectCode);
     }
 
     /**
      * Preview the next number without incrementing.
      */
-    public function previewNext(?ProductType $productType = null, string $purpose = LotSequence::PURPOSE_LOT): ?string
+    public function previewNext(?ProductType $productType = null, string $purpose = LotSequence::PURPOSE_LOT, ?string $projectCode = null): ?string
     {
-        return $this->findSequence($productType, $purpose)?->previewNext();
+        return $this->findSequence($productType, $purpose)?->previewNext($projectCode);
     }
 
     public static function purposeLabel(string $purpose): string
@@ -58,7 +58,7 @@ class LotService
      */
     public function assignLotOnStart(Batch $batch, ?ProductType $productType = null): Batch
     {
-        $lot = $this->generateLot($productType);
+        $lot = $this->generateLot($productType, $batch->workOrder?->erp_project_no);
 
         $batch->update([
             'lot_number' => $lot,
@@ -77,7 +77,7 @@ class LotService
             return $batch; // Already has LOT
         }
 
-        $lot = $this->generateLot($productType);
+        $lot = $this->generateLot($productType, $batch->workOrder?->erp_project_no);
 
         $batch->update([
             'lot_number' => $lot,

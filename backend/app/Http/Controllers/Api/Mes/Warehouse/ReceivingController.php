@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Warehouse\ReceivingRequest;
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
 use App\Models\Inspection;
+use App\Models\Material;
 use App\Models\PurchaseDeliveryLine;
 use App\Models\PurchaseIntakeStandard;
 use App\Models\PurchaseOrderLine;
@@ -31,7 +32,7 @@ class ReceivingController extends Controller
         $tenant = $request->user()->tenant_id;
         $query = PurchaseOrderLine::where('tenant_id', $tenant)
             ->whereHas('material', fn ($q) => $q->where('tenant_id', $tenant))
-            ->with('material:id,code,name,unit_of_measure,is_active')
+            ->with('material:id,code,name,unit_of_measure,is_active,default_intake_mode')
             ->withSum(['receipts as received_total' => fn ($q) => $q->where('tenant_id', $tenant)], 'received_qty');
         foreach (['supplier_code', 'order_no', 'revision'] as $field) {
             $query->when(isset($filters[$field]), fn ($q) => $q->where($field, $filters[$field]));
@@ -91,12 +92,15 @@ class ReceivingController extends Controller
 
         $rows = $this->intake->electronicLines($actor->tenant_id, $filter['supplier_code'], $filter['delivery_no'])
             ->orderBy('delivery_line_no')->orderBy('id')->get();
+        $materials = Material::where('tenant_id', $actor->tenant_id)->whereIn('code', $rows->pluck('source_line.material_code')->unique())
+            ->get(['code', 'name', 'unit_of_measure', 'default_intake_mode'])->keyBy('code');
         $recorded = $receipts->where('supplier_code', $filter['supplier_code'])->where('delivery_no', $filter['delivery_no'])
             ->orderBy('delivery_line_no')->orderBy('id')->get();
 
         return Json::success([
             'header' => Arr::only($filter, ['supplier_code', 'delivery_no']) + ['delivery_date' => $recorded->first()?->delivery_date],
             'rows' => $rows->map(fn ($row) => [...$row->source_line, 'delivery_line_no' => $row->delivery_line_no,
+                'material' => $materials->get($row->source_line['material_code'] ?? null)?->only('code', 'name', 'unit_of_measure', 'default_intake_mode'),
                 'snapshot_at' => $row->snapshot_at?->toIso8601String()]),
             'recorded' => $recorded->pluck('delivery_line_no'),
             'receipts' => $recorded->map($this->presentReceipt(...)),
@@ -477,7 +481,8 @@ class ReceivingController extends Controller
         return $query->whereNull('put_away_at')->whereNull('intake_hold')->whereNotNull('purchase_order_line_id')
             ->where(function ($q) {
                 $q->where(fn ($ordinary) => $ordinary->whereNull('inspection_id')->where(fn ($std) => $std
-                    ->whereNull('intake_standard_id')
+                    ->where(fn ($fallback) => $fallback->whereNull('intake_standard_id')
+                        ->where(fn ($mode) => $mode->whereNull('intake_mode')->orWhere('intake_mode', PurchaseIntakeStandard::MODE_ORDINARY)))
                     ->orWhereHas('intakeStandard', fn ($s) => $s->where('mode', PurchaseIntakeStandard::MODE_ORDINARY))))
                     ->orWhereHas('inspection', function ($inspection) {
                         $resolution = fn ($r) => $r->from('receiving_resolutions')->whereColumn('purchase_receipt_id', 'purchase_receipts.id');
@@ -499,7 +504,7 @@ class ReceivingController extends Controller
         return [
             ...$line->only('id', 'organization_code', 'order_no', 'line_no', 'supplier_code', 'project_no', 'revision',
                 'ordered_qty', 'closed_at', 'close_reason', 'snapshot_at'),
-            'material' => $line->material?->only('id', 'code', 'name', 'unit_of_measure'),
+            'material' => $line->material?->only('id', 'code', 'name', 'unit_of_measure', 'default_intake_mode'),
             'remaining_qty' => PurchaseDeliveryIntakeService::decimal($line->remainingQuantity($line->received_total)),
             'receivable' => $line->erp_receivable && ! $line->closed_at && (bool) $line->material?->is_active,
         ];
@@ -523,10 +528,11 @@ class ReceivingController extends Controller
             'row' => [...($receipt->source_line ?? []), ...$receipt->only('delivery_line_no', 'received_qty', 'supplier_lots')],
             'purchase_line_id' => $receipt->purchase_order_line_id, 'received_at' => $receipt->created_at?->toIso8601String(),
             'certificate_name' => $receipt->intakeStandard?->certificate_name,
+            'intake_mode' => $receipt->intakeStandard?->mode ?? $receipt->intake_mode,
             'lot_code' => $lot, 'label_url' => $lot ? '/operator/receiving/'.$receipt->id.'/label' : null,
             'status' => $status, 'receiving_state' => $state, 'can_put_away' => $status === 'pending_putaway',
             'putaway_batches' => array_values($receipt->putAwayBatches()), 'erp_reference' => $receipt->stockDocument?->erp_reference,
-            'material' => $receipt->purchaseOrderLine?->material?->only('id', 'code', 'name', 'unit_of_measure', 'tracking_type'),
+            'material' => $receipt->purchaseOrderLine?->material?->only('id', 'code', 'name', 'unit_of_measure', 'tracking_type', 'default_intake_mode'),
             'project_no' => $receipt->purchaseOrderLine?->project_no,
             'purchase_line_closed' => $receipt->purchaseOrderLine?->closed_at !== null,
             'location' => $receipt->location ? [

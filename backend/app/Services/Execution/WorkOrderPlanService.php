@@ -372,7 +372,7 @@ class WorkOrderPlanService
             DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')
                 ->update(['status' => 'cancelled', 'closed_at' => now(), 'updated_at' => now()]);
             ExecutionUnitShortage::where('tenant_id', $order->tenant_id)->where('card_id', $card->id)
-                ->where('status', ExecutionUnitShortage::STATUS_OPEN)->update([
+                ->whereIn('status', [ExecutionUnitShortage::STATUS_PENDING, ExecutionUnitShortage::STATUS_OPEN])->update([
                     'status' => ExecutionUnitShortage::STATUS_CANCELLED, 'cancelled_by' => $actor->id,
                     'cancelled_at' => now(), 'cancel_reason' => '整机已报废',
                 ]);

@@ -121,6 +121,7 @@ describe('#12a 生产计划页投产显性入口', () => {
         };
 
         await renderApp(<PlanningPage />, { path: '/planning' }, (url, options) => {
+            if (url.pathname === `${API}/planning/readiness-preview`) return json({ is_ready: true, steps: [] });
             if (url.pathname === `${API}/planning/options`) return json({ lines: [], revisions: [] });
             if (url.pathname === `${API}/planning/orders`) return json([acceptedOrder, inProgressOrder, readOnlyAcceptedOrder]);
             if (url.pathname === `${API}/orders/31/units/batch-launch` && options.method === 'POST') {

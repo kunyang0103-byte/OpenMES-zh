@@ -15,6 +15,7 @@ use Carbon\CarbonInterface;
  *   [week]       2-digit ISO week        [weekday] 1-7, Monday = 1
  *   [hour]       2-digit hour (24h)
  *   [product]    product type code (empty string when no product type)
+ *   [project]    uppercase ERP project number of the work order
  *   [date]       date as Ymd (e.g. 20260606)
  *   [date:FMT]   advanced: any PHP date format (e.g. [date:y-m-d]); aliases
  *                y1 = last digit of the year, o1 = last digit of the ISO year
@@ -23,16 +24,32 @@ use Carbon\CarbonInterface;
  */
 class LotPatternFormatter
 {
-    public const TOKENS = ['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date'];
+    public const TOKENS = ['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project'];
+
+    public const PROJECT_EXAMPLE = 'PRJ-01';
 
     private const TOKEN_REGEX = '/\[([a-z][a-z0-9]*)(?::([^\]]+))?\]/';
+
+    public static function usesToken(string $pattern, string $token): bool
+    {
+        preg_match_all(self::TOKEN_REGEX, $pattern, $matches);
+
+        return in_array($token, $matches[1], true);
+    }
+
+    public static function sanitizeProjectCode(?string $project): ?string
+    {
+        $trimmed = trim((string) $project);
+
+        return preg_match('/^[A-Za-z0-9._-]+$/', $trimmed) === 1 ? strtoupper($trimmed) : null;
+    }
 
     /**
      * Render a pattern into a LOT number.
      */
-    public function format(string $pattern, int $number, int $padSize, ?string $productCode, CarbonInterface $now): string
+    public function format(string $pattern, int $number, int $padSize, ?string $productCode, CarbonInterface $now, ?string $projectCode = null): string
     {
-        return preg_replace_callback(self::TOKEN_REGEX, function (array $m) use ($number, $padSize, $productCode, $now) {
+        return preg_replace_callback(self::TOKEN_REGEX, function (array $m) use ($number, $padSize, $productCode, $now, $projectCode) {
             return match ($m[1]) {
                 'seq' => str_pad((string) $number, $padSize, '0', STR_PAD_LEFT),
                 // A plain [date] has no format group at all, so read it defensively.
@@ -51,6 +68,7 @@ class LotPatternFormatter
                 'weekday' => $now->format('N'),
                 'hour' => $now->format('H'),
                 'product' => $productCode ?? '',
+                'project' => self::sanitizeProjectCode($projectCode) ?? '',
                 default => $m[0], // unreachable for validated patterns
             };
         }, $pattern);
@@ -78,12 +96,13 @@ class LotPatternFormatter
             'hour' => __('Hour, 24h', locale: $locale),
             'product' => __('Product type code', locale: $locale),
             'date' => __('Date as YYYYMMDD', locale: $locale),
+            'project' => __('Work order ERP project number', locale: $locale),
         ];
 
         return array_map(fn (string $token) => [
             'token' => $token,
             'label' => $labels[$token],
-            'example' => $token === 'product' ? __('e.g. :code', ['code' => 'PT-01'], locale: $locale) : $this->format("[{$token}]", 1, $padSize, null, $now),
+            'example' => $token === 'product' ? __('e.g. :code', ['code' => 'PT-01'], locale: $locale) : $this->format("[{$token}]", 1, $padSize, null, $now, self::PROJECT_EXAMPLE),
         ], self::TOKENS);
     }
 

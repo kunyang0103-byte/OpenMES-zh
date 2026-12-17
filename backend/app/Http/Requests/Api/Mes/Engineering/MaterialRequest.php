@@ -11,6 +11,7 @@ class MaterialRequest extends EngineeringRequest
         return [
             'code' => '物料编码', 'name' => '物料名称', 'description' => '规格说明',
             'unit_of_measure' => '计量单位', 'tracking_type' => '追溯方式',
+            'default_intake_mode' => '默认来料质检',
             'default_scrap_percentage' => '默认损耗率', 'is_active' => '启用状态',
             'material_type_id' => '物料分类',
         ];
@@ -24,6 +25,7 @@ class MaterialRequest extends EngineeringRequest
             'description' => 'nullable|string',
             'unit_of_measure' => 'nullable|string|max:20',
             'tracking_type' => 'sometimes|in:none,batch,serial',
+            'default_intake_mode' => 'sometimes|nullable|string|in:ordinary,quality',
             'default_scrap_percentage' => 'sometimes|numeric|decimal:0,2|between:0,100',
             'is_active' => 'sometimes|boolean',
             'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($this->user()->tenant_id)],

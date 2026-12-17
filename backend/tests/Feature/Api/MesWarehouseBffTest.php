@@ -6,6 +6,7 @@ use App\Enums\ApiScope;
 use App\Models\ApiKey;
 use App\Models\AuditLog;
 use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\InspectionPlan;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialLot;
@@ -23,7 +24,10 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StationBadgeAccess;
+use App\Services\Execution\StepMaterials;
+use App\Services\Execution\SubstituteApprovals;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Services\Warehouse\PurchaseReceivingService;
 use App\Support\InspectionPermissions;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
@@ -31,6 +35,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Permission;
 use Tests\Support\MaterialVoucherFixture;
 use Tests\Support\ProcessInspectionFixture;
@@ -202,6 +207,91 @@ class MesWarehouseBffTest extends TestCase
             ->assertJsonCount(3, 'data.workstations')->json('data.workstations');
         $this->assertEquals([...$offlineData, 'line_id' => $offlineLine->id], collect($traveler)->firstWhere('id', $offlineStation->id));
         $this->assertEquals([...$secondData, 'line_id' => $line->id], collect($traveler)->firstWhere('id', $second->id));
+    }
+
+    public function test_readiness_preview_is_read_only_scoped_and_consumes_shared_stock_once_across_steps(): void
+    {
+        $revision = $this->fixture['revisions']['A']->id;
+        $line = $this->fixture['line'];
+        $path = self::PLANNING.'/readiness-preview';
+        $url = "$path?revision_id=$revision&quantity=2";
+        $this->getJson($url)->assertUnauthorized();
+        $this->useFixtureRole('operator')->getJson($url)->assertForbidden();
+        $this->useFixtureRole('pmc')->getJson($path.'?quantity=0')->assertUnprocessable()->assertJsonValidationErrors(['revision_id', 'quantity']);
+        $this->getJson("$path?revision_id=$revision&quantity=1000000")->assertUnprocessable();
+        $this->getJson($path.'?revision_id=99999999&quantity=1')->assertNotFound();
+        $wrong = Line::factory()->create(['tenant_id' => $line->tenant_id, 'code' => 'A-FIRST', 'is_active' => true]);
+        $this->getJson("$url&line_id=$wrong->id")->assertUnprocessable();
+        $this->fixture['users']['pmc']->lines()->attach($wrong);
+        $this->getJson("$url&line_id=$wrong->id")->assertUnprocessable();
+        $this->stockLot('PREVIEW-WRONG', revision: 'B', stockQuantity: 30);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.line_id', $line->id)
+            ->assertJsonPath('data.is_ready', false)->assertJsonPath('data.steps.0.items.0.shortage_qty', 2);
+        $this->stockLot('PREVIEW-PRIMARY', stockQuantity: 3);
+        $this->getJson("$url&line_id=$line->id")->assertOk()->assertJsonPath('data.is_ready', true);
+
+        $bom = DB::table('execution_boms')->where('product_revision_id', $revision);
+        $item = json_decode($bom->value('materials'), true, flags: JSON_THROW_ON_ERROR)[0];
+        $bom->update(['materials' => Execution::json([$item, ['step' => 2] + $item,
+            ['step' => 2, 'supply_mode' => 'factory_consumable', 'revision' => 'C'] + $item,
+            ['supply_mode' => 'factory_consumable', 'qty' => 0] + $item, ['supply_mode' => 'supplier_provided'] + $item])]);
+        $data = $this->getJson($url)->assertOk()->assertJsonPath('data.total_items', 3)
+            ->assertJsonPath('data.binding_shortage_count', 1)->assertJsonPath('data.consumable_shortage_count', 1)
+            ->assertJsonPath('data.steps.1.items.0.shortage_qty', 1)->assertJsonPath('data.is_ready', false)->json('data');
+        $this->getJson($url)->assertOk()->assertJsonPath('data', $data);
+        $this->assertDatabaseCount('work_orders', 0);
+        $this->assertDatabaseCount('execution_releases', 0);
+        $this->assertDatabaseCount('execution_material_vouchers', 0);
+    }
+
+    public function test_preview_requires_a_current_permanent_substitute_and_converts_its_signed_ratio(): void
+    {
+        $order = $this->releaseOrder(1);
+        $revision = $order->product_revision_id;
+        $path = self::PLANNING."/readiness-preview?revision_id=$revision&quantity=2";
+        $actual = Material::where('code', 'CDU-WRONG')->sole();
+        $this->stockLot('PREVIEW-ALT', $actual, stockQuantity: 4);
+        $service = app(SubstituteApprovals::class);
+        $service->register($order, ['scope' => 'permanent', 'step_no' => 1,
+            'primary_material_id' => $this->fixture['material']->id, 'primary_revision' => 'A',
+            'actual_material_code' => $actual->code, 'actual_revision' => 'A', 'primary_quantity' => 1, 'actual_quantity' => 2,
+            'valid_from' => today()->toDateString(), 'requires_quality' => true, 'reason' => '替代试用', 'engineering_reference' => 'ALT-1',
+        ], $this->fixture['users']['engineer']);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.is_ready', false);
+        $id = DB::table('execution_substitute_approvals')->sole()->id;
+        $service->confirmQuality($order, $id, 'ALT-Q', $this->fixture['users']['quality']);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.is_ready', true)->assertJsonPath('data.steps.0.items.0.substitute_qty', 2);
+        DB::table('execution_substitute_approvals')->where('id', $id)->update(['temporary_release_id' => $order->execution_release_id]);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.is_ready', false);
+    }
+
+    public function test_consumables_are_diagnosed_separately_from_binding_progress_on_the_frozen_step(): void
+    {
+        $revision = $this->fixture['revisions']['A']->id;
+        $other = Material::where('code', 'CDU-WRONG')->sole();
+        $bom = DB::table('execution_boms')->where('product_revision_id', $revision);
+        $rows = json_decode($bom->value('materials'), true, flags: JSON_THROW_ON_ERROR);
+        $rows[] = ['id' => $other->id, 'code' => $other->code, 'revision' => 'A', 'qty' => 2, 'step' => 2, 'supply_mode' => 'factory_consumable'];
+        $bom->update(['materials' => Execution::json($rows)]);
+        $order = $this->releaseOrder(1);
+        $plan = Execution::plan($order->execution_release_id);
+        $materials = app(StepMaterials::class);
+        $this->assertSame([], $materials->progress($plan, 2, null, $materials->forOrder($order)));
+        $lot = $this->stockLot('CONSUMABLE', $other, stockQuantity: 2);
+        $path = "/api/mes/v1/orders/$order->id/readiness";
+        $this->useFixtureRole('operator')->getJson($path)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonCount(1, 'data.steps')
+            ->assertJsonPath('data.steps.0.step_name', $plan['steps'][0]['name'])->assertJsonPath('data.items.0.step_name', $plan['steps'][0]['name'])
+            ->assertJsonPath('data.consumables.0.step_name', $plan['steps'][1]['name'])->assertJsonPath('data.consumables.0.required_qty', 2)
+            ->assertJsonPath('data.consumables.0.status', 'awaiting_warehouse_issue');
+        $service = app(MaterialVoucherService::class);
+        $voucher = $service->ensureReleaseVoucher($order);
+        $line = $voucher->lines()->where('is_consumable', true)->sole();
+        $input = ['lot' => $lot->lot_number, 'quantity' => 2];
+        $service->issueLine($voucher, $line, $input, $this->fixture['users']['receiving']);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.consumables.0.issued_qty', 2)
+            ->assertJsonPath('data.consumables.0.status', 'awaiting_line_sign');
+        $service->receiveLine($voucher, $line, $input, $this->fixture['users']['operator']);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.consumables.0.signed_qty', 2)->assertJsonPath('data.consumables.0.status', 'ready');
     }
 
     public function test_work_order_plan_options_encode_only_the_second_sorted_line_as_a_list(): void
@@ -650,6 +740,9 @@ class MesWarehouseBffTest extends TestCase
             ->assertJsonCount(1, 'meta.electronic_deliveries')
             ->assertJsonPath('meta.electronic_deliveries.0.delivery_no', 'SHD-00000001')
             ->assertJsonPath('meta.electronic_deliveries.0.pending_lines', 1);
+        $this->fixture['material']->update(['default_intake_mode' => 'quality']);
+        $warehouse->getJson(self::WAREHOUSE.'/receiving/delivery?barcode=SHD-00000001')
+            ->assertOk()->assertJsonPath('data.rows.0.material.default_intake_mode', 'quality');
         $warehouse->postJson(self::WAREHOUSE."/receiving/receipts/{$rows[0]['id']}/put-away", [
             'lot_code' => $rows[0]['lot_code'], 'location_code' => 'CDU-R01',
         ])->assertOk()->assertJsonPath('data.receipt.status', 'put_away');
@@ -706,6 +799,111 @@ class MesWarehouseBffTest extends TestCase
         $this->getJson(self::WAREHOUSE.'/bins?q=BFF-BIN')->assertOk()->assertJsonPath('data.0.is_quarantine', false)
             ->assertJsonPath('data.0.warehouse_id', $this->fixture['line']->warehouse_id)
             ->assertJsonFragment($otherWarehouse->only('id', 'code', 'name'));
+    }
+
+    private function intakePayload(string $delivery, bool $direct = false): array
+    {
+        return [
+            'header' => ['supplier_code' => 'CDU-SUP', 'delivery_no' => $delivery, ...($direct ? ['location_code' => 'CDU-R01'] : [])],
+            'rows' => [[
+                'delivery_line_no' => '1', 'order_no' => 'CDU-PO', 'purchase_line_no' => '10', 'material_code' => 'CDU-PUMP',
+                'material_revision' => 'A', 'expected_qty' => '1.000', 'received_qty' => '1.000',
+            ]],
+        ];
+    }
+
+    public function test_ordinary_default_skips_even_a_generic_plan_and_preserves_the_original_decision_on_replay(): void
+    {
+        $path = self::WAREHOUSE.'/receiving';
+        $material = $this->fixture['material'];
+        $material->update(['default_intake_mode' => 'ordinary']);
+        InspectionPlan::factory()->create(['material_id' => null, 'material_type_id' => null, 'tenant_id' => $material->tenant_id]);
+        $this->useFixtureRole('receiving')->getJson("$path/purchase-lines?order_no=CDU-PO")->assertOk()
+            ->assertJsonPath('data.0.material.default_intake_mode', 'ordinary');
+        $this->postJson("$path/intake-delivery", $this->intakePayload('IQC-DIRECT', true))->assertCreated()
+            ->assertJsonPath('data.receipts.0.status', 'put_away')->assertJsonPath('data.receipts.0.intake_mode', 'ordinary')
+            ->assertJsonPath('data.receipts.0.inspection_id', null)->assertJsonPath('data.summary.put_away', 1);
+        $payload = $this->intakePayload('IQC-REPLAY');
+        $receipt = $this->postJson("$path/intake-delivery", $payload)->assertCreated()->assertJsonPath('data.receipts.0.can_put_away', true)
+            ->json('data.receipts.0');
+        $material->update(['default_intake_mode' => 'quality']);
+        $this->postJson("$path/intake-delivery", $payload)->assertOk()->assertJsonPath('data.receipts.0.id', $receipt['id'])
+            ->assertJsonPath('data.receipts.0.material.default_intake_mode', 'quality')->assertJsonPath('data.receipts.0.intake_mode', 'ordinary');
+        $this->getJson("$path/receipts?status=pending_putaway")->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $receipt['id'])->assertJsonPath('data.0.can_put_away', true);
+        $this->postJson("$path/receipts/{$receipt['id']}/put-away", ['lot_code' => $receipt['lot_code'], 'location_code' => 'CDU-R01'])
+            ->assertOk()->assertJsonPath('data.receipt.status', 'put_away');
+        $this->assertDatabaseCount('inspections', 0);
+    }
+
+    public function test_quality_default_routes_to_inspection_and_revision_standards_override_in_both_directions(): void
+    {
+        $path = self::WAREHOUSE.'/receiving';
+        $line = PurchaseOrderLine::where('order_no', 'CDU-PO')->sole();
+        $line->material->update(['default_intake_mode' => 'quality']);
+        $receipt = $this->useFixtureRole('receiving')->postJson("$path/intake-delivery", $this->intakePayload('IQC-REQUIRED', true))
+            ->assertCreated()->assertJsonPath('data.summary.pending_iqc', 1)->assertJsonPath('data.receipts.0.can_put_away', false)
+            ->assertJsonPath('data.receipts.0.intake_mode', 'quality')->json('data.receipts.0');
+        $this->assertNotNull($receipt['inspection_id']);
+        $this->assertDatabaseHas('purchase_receipts', ['id' => $receipt['id'], 'intake_mode' => 'quality', 'intake_standard_id' => null]);
+        $this->useFixtureRole('quality')->postJson("$path/purchase-lines/$line->id/standard", ['mode' => 'ordinary'])->assertCreated();
+        $this->useFixtureRole('receiving')->postJson("$path/intake-delivery", $this->intakePayload('IQC-OVERRIDE-SKIP', true))
+            ->assertCreated()->assertJsonPath('data.receipts.0.status', 'put_away')->assertJsonPath('data.receipts.0.intake_mode', 'ordinary')
+            ->assertJsonPath('data.receipts.0.material.default_intake_mode', 'quality');
+        $line->material->update(['default_intake_mode' => 'ordinary']);
+        $this->useFixtureRole('quality')->postJson("$path/purchase-lines/$line->id/standard", ['mode' => 'iqc'])->assertCreated();
+        $this->useFixtureRole('receiving')->postJson("$path/intake-delivery", $this->intakePayload('IQC-OVERRIDE-CHECK', true))
+            ->assertCreated()->assertJsonPath('data.receipts.0.status', 'pending_iqc')->assertJsonPath('data.receipts.0.intake_mode', 'quality')
+            ->assertJsonPath('data.receipts.0.material.default_intake_mode', 'ordinary');
+        $this->getJson("$path/receipts?status=pending_iqc")->assertOk()->assertJsonCount(2, 'data')->assertJsonPath('meta.counts.pending_putaway', 0);
+        $this->postJson("$path/receipts/{$receipt['id']}/put-away", ['lot_code' => $receipt['lot_code'], 'location_code' => 'CDU-R01'])
+            ->assertUnprocessable()->assertJsonValidationErrors('lot_code');
+    }
+
+    public function test_quality_default_without_plan_blocks_putaway_until_an_explicit_standard_refresh(): void
+    {
+        $path = self::WAREHOUSE.'/receiving';
+        $material = $this->fixture['material'];
+        $material->update(['default_intake_mode' => 'quality']);
+        InspectionPlan::where('material_id', $material->id)->update(['is_active' => false]);
+        $row = $this->useFixtureRole('receiving')->postJson("$path/intake-delivery", $this->intakePayload('IQC-HOLD', true))
+            ->assertCreated()->assertJsonPath('data.receipts.0.intake_hold', 'standard_pending')
+            ->assertJsonPath('data.receipts.0.inspection_id', null)->assertJsonPath('data.receipts.0.intake_mode', 'quality')
+            ->assertJsonPath('data.receipts.0.can_put_away', false)->assertJsonPath('data.summary.held', 1)->json('data.receipts.0');
+        $material->update(['default_intake_mode' => 'ordinary']);
+        $id = $row['id'];
+        $this->postJson("$path/receipts/$id/put-away", ['lot_code' => $row['lot_code'], 'location_code' => 'CDU-R01'])
+            ->assertUnprocessable()->assertJsonValidationErrors('lot_code');
+        // A missing hold flag alone must not let an uninspected quality receipt pass either gate.
+        $receipt = PurchaseReceipt::findOrFail($id);
+        $receipt->update(['intake_hold' => null]);
+        $this->assertFalse($receipt->canPutAway());
+        $this->getJson("$path/receipts?status=pending_putaway")->assertOk()->assertJsonCount(0, 'data')
+            ->assertJsonPath('meta.counts.held', 1)->assertJsonPath('meta.today_summary.pending_putaway', 0);
+        $receipt->update(['intake_hold' => 'standard_pending']);
+        $this->useFixtureRole('quality')->postJson("$path/receipts/$id/refresh-standard")->assertOk()
+            ->assertJsonPath('data.intake_mode', 'ordinary')->assertJsonPath('data.intake_hold', null)->assertJsonPath('data.can_put_away', true);
+        $this->assertDatabaseHas('purchase_receipts', ['id' => $id, 'intake_mode' => 'ordinary', 'put_away_at' => null]);
+    }
+
+    public function test_legacy_receive_cannot_bypass_either_material_intake_mode(): void
+    {
+        $this->useFixtureRole('receiving');
+        $line = PurchaseOrderLine::where('order_no', 'CDU-PO')->sole();
+        foreach (Material::INTAKE_MODES as $mode) {
+            $line->material->update(['default_intake_mode' => $mode]);
+            $payload = $this->intakePayload('LEGACY-'.strtoupper($mode));
+            try {
+                app(PurchaseReceivingService::class)->receive([
+                    ...$payload['header'], ...$payload['rows'][0], 'purchase_line_id' => $line->id,
+                ], $this->fixture['users']['receiving']);
+                $this->fail('旧收货入口不得绕过物料来料质检配置。');
+            } catch (ValidationException $error) {
+                $this->assertStringContainsString('逐行交付收货', $error->errors()['purchase_line_id'][0]);
+            }
+        }
+        $this->assertDatabaseCount('purchase_receipts', 0);
+        $this->assertDatabaseCount('inspections', 0);
     }
 
     public function test_unconfigured_ordinary_intake_direct_putaway_and_today_ledger_summary(): void

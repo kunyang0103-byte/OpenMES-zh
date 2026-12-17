@@ -4,6 +4,8 @@ namespace Tests\Feature\Api;
 
 use App\Models\Batch;
 use App\Models\BatchStep;
+use App\Models\ExecutionDefectCode;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
 use App\Models\SerialUnit;
 use App\Models\Tenant;
@@ -14,6 +16,7 @@ use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\IpqcQueueService;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\StationCrafts;
+use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualityService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -95,10 +98,24 @@ class MesIpqcTabletTest extends TestCase
             ->assertJsonMissingPath('data.inspections.0.evidences.0.path')->json('data.inspections.0.evidences.0.url');
         $this->get($photo)->assertOk()->assertHeader('Content-Type', 'image/png');
         $this->assertFalse($fqc->can('view work orders'));
+        $material = $this->fixture['material'];
+        $shortage = ExecutionUnitShortage::create(['tenant_id' => $unit->tenant_id, 'card_id' => $card->id,
+            'work_order_id' => $unit->work_order_id, 'serial_unit_id' => $unit->id, 'step_no' => 90,
+            'material_id' => $material->id, 'material_code' => $material->code, 'qty_short' => 1, 'kind' => 'missing_material',
+            'requested_by' => $this->operator->id, 'requested_at' => now(), 'reason' => '等待补料', 'status' => 'pending']);
+        $this->getJson($queue)->assertOk()->assertJsonPath('data.0.open_shortages_count', 0);
+        $shortage->update(['status' => 'open', 'authorized_by' => $this->quality->id, 'authorized_at' => now()]);
+        $this->getJson($queue)->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson($detail)->assertOk()->assertJsonPath('data.fqc_blocked_by_shortage', true)
+            ->assertJsonPath('data.shortages.0.requested_by_name', $this->operator->name)->assertJsonPath('data.shortages.0.step_name', '电气检测');
+        $this->get($photo)->assertOk()->assertHeader('Content-Type', 'image/png');
         $fqc->lines()->detach();
         $this->getJson($detail)->assertNotFound();
         $this->get($photo)->assertNotFound();
         $fqc->lines()->attach($unit->workOrder->line_id);
+        $shortage->update(['status' => 'cancelled', 'cancelled_by' => $this->quality->id, 'cancelled_at' => now()]);
+        $this->getJson($detail)->assertOk()->assertJsonPath('data.fqc_blocked_by_shortage', false)
+            ->assertJsonPath('data.shortages.0.cancelled_by_name', $this->quality->name);
         $sign = ['unit_id' => $unit->id, 'checks' => ['外观']];
         $challenge = $this->postJson(self::API.'/fqc/signature', $sign)->assertOk()->json('data.challenge');
         $this->withCredentials()->withCookie(config('session.cookie'), $this->app['session']->getId());
@@ -428,6 +445,99 @@ class MesIpqcTabletTest extends TestCase
         $this->getJson(self::QUEUE)->assertOk()->assertJsonPath('data.0.actionable_ipqc', 1);
     }
 
+    public function test_plain_step_ipqc_rework_requires_repair_new_cycle_pass_and_signed_clear_before_completion(): void
+    {
+        $unit = $this->unit('SPOT-REWORK', ['actions' => [], 'critical' => false]);
+        $spot = self::API.'/ipqc';
+        $input = ['unit_id' => $unit->id, 'step' => 90, 'passed' => false, 'notes' => '绝缘破损'];
+        $this->postJson($spot, $input)->assertUnauthorized();
+        $this->loginAsUser($this->operator);
+        $this->postJson($spot, $input)->assertForbidden();
+        $this->loginAsUser($this->quality);
+        $this->postJson($spot, $input + ['defect_code_id' => 0])->assertUnprocessable()
+            ->assertJsonPath('errors.defect_code_id.0', '请选择有效的缺陷代码。');
+        $defect = ExecutionDefectCode::create(['tenant_id' => $this->quality->tenant_id, 'code' => 'INS-NG',
+            'category' => 'electrical', 'name' => '绝缘破损', 'severity' => 'critical', 'is_active' => false]);
+        $input['defect_code_id'] = $defect->id;
+        $this->postJson($spot, $input)->assertUnprocessable();
+        $this->assertDatabaseCount('execution_ipqc', 0);
+        $defect->update(['is_active' => true]);
+        $key = $this->key();
+        $this->postJson($spot, $input, $key)->assertCreated();
+        $this->postJson($spot, $input, $key)->assertCreated();
+        $this->assertDatabaseCount('execution_ipqc', 1);
+        $holds = self::API.'/holds';
+        $this->getJson($holds.'?severity=unknown')->assertUnprocessable();
+        $this->getJson($holds.'?active=1&severity=major')->assertOk()->assertJsonCount(0, 'data');
+        $id = $this->getJson($holds.'?active=1&severity=severe')->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.defect_code.severity', 'critical')->assertJsonPath('data.0.guidance_stage', 'ready_to_clear')
+            ->assertJsonPath('data.0.can_standard_clear', true)->assertJsonPath('data.0.can_open_rework', true)->json('data.0.id');
+        $work = ['unit_id' => $unit->id, 'step' => 90, 'test_step' => 90, 'reason' => '更换绝缘套'];
+        $this->postJson(self::API.'/rework', $work)->assertCreated()->assertJsonPath('data.inspection_hold_id', $id);
+        $this->postJson(self::API.'/rework', $work)->assertUnprocessable();
+        $pass = ['unit_id' => $unit->id, 'step' => 90, 'passed' => true, 'notes' => '复检通过'];
+        $this->postJson($spot, $pass)->assertUnprocessable()->assertJsonPath('errors.execution.0', '返工尚未完成修复，暂不可录入合格复检。');
+        $quality = app(UnitQualityService::class);
+        $quality->repair($unit, 'claim', '', $this->operator);
+        $this->postJson($spot, $pass)->assertUnprocessable();
+        $quality->repair($unit, 'repair', '绝缘套已更换', $this->operator);
+        $clear = ['unit_id' => $unit->id, 'hold_id' => $id, 'reason' => '复核绝缘完好'];
+        $this->postJson($holds.'/clear/signature', $clear)->assertUnprocessable();
+        $this->postJson($spot, $pass)->assertCreated()->assertJsonPath('data.cycle', 2);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $blockers = fn () => app(UnitProductionService::class)->completionBlockers($unit->fresh(), $card, $plan, $plan['steps'][0]);
+        $message = '质量人员须先完成本轮 IPQC 复检并解除冻结后方可完工过站。';
+        $this->assertContains($message, $blockers());
+        $this->assertNull($card->completed_at);
+        $this->assertNotSame(WorkOrder::STATUS_DONE, $unit->workOrder->fresh()->status);
+        $challenge = $this->postJson($holds.'/clear/signature', $clear)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), $this->app['session']->getId());
+        $this->postJson($holds.'/clear', $clear + ['quality_challenge' => $challenge, 'quality_method' => 'password',
+            'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertOk()->assertJsonPath('data.rework', null);
+        $this->assertNotContains($message, $blockers());
+    }
+
+    public function test_failed_plain_ipqc_recheck_supersedes_the_ticket_and_allows_another_upstream_repair(): void
+    {
+        $unit = $this->unit('SPOT-RETRY', ['actions' => [], 'critical' => false], withRetest: true, deviceRetest: false);
+        $production = app(UnitProductionService::class);
+        $quality = app(UnitQualityService::class);
+        $production->finish($unit, 90, $this->station, [], $this->operator);
+        $this->loginAsUser($this->quality);
+        $focus = ['unit_id' => $unit->id, 'step' => 100];
+        $this->postJson(self::API.'/ipqc', $focus + ['passed' => false, 'notes' => '线束松动'])->assertCreated();
+        $card = Execution::card($unit);
+        $hold = Execution::holds($card)->sole()->id;
+        $repair = function (string $reason) use ($unit, $quality, $production, $hold): int {
+            $id = $this->postJson(self::API.'/rework', ['unit_id' => $unit->id, 'step' => 90, 'test_step' => 100, 'reason' => $reason])
+                ->assertCreated()->assertJsonPath('data.inspection_hold_id', $hold)->json('data.id');
+            $quality->repair($unit, 'claim', '', $this->operator);
+            $quality->repair($unit, 'repair', $reason, $this->operator);
+            $production->finish($unit, 90, $this->station, [], $this->operator);
+
+            return $id;
+        };
+
+        $first = $repair('重新紧固线束');
+        $this->postJson(self::API.'/ipqc', $focus + ['passed' => false, 'notes' => '线束仍松动'])
+            ->assertCreated()->assertJsonPath('data.cycle', 2);
+        $this->assertDatabaseHas('execution_reworks', ['id' => $first, 'status' => 'superseded']);
+        $this->assertNull(Execution::openRework($card));
+        $second = $repair('更换线束卡扣');
+        $this->postJson(self::API.'/ipqc', $focus + ['passed' => true, 'notes' => '线束牢固'])
+            ->assertCreated()->assertJsonPath('data.cycle', 3);
+        $clear = ['unit_id' => $unit->id, 'hold_id' => $hold, 'reason' => '复检通过'];
+        $challenge = $this->postJson(self::API.'/holds/clear/signature', $clear)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), $this->app['session']->getId());
+        $this->postJson(self::API.'/holds/clear', $clear + ['quality_challenge' => $challenge, 'quality_method' => 'password',
+            'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertOk()->assertJsonPath('data.rework', null);
+        $this->assertDatabaseHas('execution_reworks', ['id' => $second, 'status' => 'closed']);
+        $this->assertFalse(Execution::holds($card)->exists());
+        $production->finish($unit, 100, $this->station, [], $this->operator);
+        $this->assertNotNull(Execution::card($unit)->completed_at);
+    }
+
     public function test_route_back_exposes_upstream_reinspection_but_respects_independent_holds(): void
     {
         $unit = $this->unit('ROUTE-BACK', withRetest: true);
@@ -568,7 +678,7 @@ class MesIpqcTabletTest extends TestCase
             [['item_id' => 'voltage', 'value' => $value]], $this->station, $this->operator);
     }
 
-    private function unit(string $serial, array $extra = [], bool $reauth = false, array $prefix = [], bool $verify = true, bool $withRetest = false): SerialUnit
+    private function unit(string $serial, array $extra = [], bool $reauth = false, array $prefix = [], bool $verify = true, bool $withRetest = false, bool $deviceRetest = true): SerialUnit
     {
         $sheet = InspectionDefinition::freeze([
             'title' => '电压检查', 'sign_policy' => 'mutual', 'mutual_reauth' => $reauth,
@@ -587,7 +697,7 @@ class MesIpqcTabletTest extends TestCase
         ];
         $steps = [$step];
         if ($withRetest) {
-            $steps[] = ['id' => 'step_100', 'number' => 100, 'name' => '复测', 'test' => true] + $step;
+            $steps[] = ['id' => 'step_100', 'number' => 100, 'name' => '复测', 'test' => $deviceRetest] + $step;
         }
         $revision = $this->fixture['revisions']['A'];
         $order = WorkOrder::factory()->inProgress()->create([

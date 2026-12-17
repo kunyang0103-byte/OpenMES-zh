@@ -23,6 +23,8 @@ class PlanningRequest extends WarehouseRequest
     {
         return match ($this->route()->getActionMethod()) {
             'options' => [],
+            'readinessPreview' => ['revision_id' => 'required|'.self::ID, 'quantity' => 'required|integer|min:1|max:999999',
+                'line_id' => 'sometimes|nullable|'.self::ID],
             'salesLines' => ['order_no' => 'required|string|max:80', 'revision_id' => 'nullable|'.self::ID],
             'orders' => [...self::LIST, 'line_id' => 'nullable|'.self::ID, 'revision_id' => 'nullable|'.self::ID,
                 'sales_line_id' => 'nullable|'.self::ID, 'status' => 'nullable|string|max:30', 'active_only' => 'sometimes|boolean'],

@@ -120,6 +120,19 @@ describe('质量工作台', () => {
         expect(requests.map(({ path }) => path)).toEqual([base + '/me']);
     });
 
+    it('纯主管从紧急通知只读取已授权的严重异常摘要，不请求质量操作队列', async () => {
+        mockApi(({ path }) => {
+            if (path === base + '/me') return { id: 8, roles: ['Supervisor'], permissions: [] };
+            if (path === base + '/home') return { severe_quality_holds_count: 1,
+                severe_quality_holds: [{ id: 9, order_no: 'WO-9', severity: 'major', reason: '漏装垫圈' }] };
+            throw new Error('意外请求 ' + path);
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=holds&severity=severe');
+        await waitFor(() => container.textContent.includes('漏装垫圈'));
+        expect(button('签字解冻')).toBeUndefined();
+        expect(requests.map(({ path }) => path)).toEqual([base + '/me', base + '/home']);
+    });
+
     it('质量签核只查询待签核路线，隐藏终检计数', async () => {
         mockApi(({ path }) => {
             if (path === base + '/me') return { id: 9, roles: [], permissions: ['execution.quality'] };
@@ -131,6 +144,34 @@ describe('质量工作台', () => {
         expect(requests.find(({ path }) => path === base + '/engineering/routes').query.get('quality_review_status')).toBe('pending');
         expect(container.textContent).not.toContain('待 FQC 放行');
         expect(container.textContent).toContain('待工艺路线签核 2');
+    });
+
+    it('独立终检员可读欠料拦截证据和补齐历史，无法签署、打回或跳转工单', async () => {
+        const queue = quality + '/fqc-queue';
+        const row = { card_id: 9, unit_id: 8, sn: 'FG-8', order_no: 'WO-8', work_order_id: 8, total_steps: 1, completed_steps: 1,
+            fqc_blocked_by_shortage: true, open_shortages_count: 1, historical_shortages_count: 1 };
+        mockApi(({ path, query }) => {
+            if (path === base + '/me') return { id: 15, roles: [], permissions: ['execution.fqc'] };
+            if (path === quality + '/summary') return { pending_fqc: 0, shortage_blocked_fqc: 1 };
+            if (path === queue && !query.has('unit_id')) return [row];
+            if (path === queue) return { ...row, order: { order_no: 'WO-8' }, route: { fqc: [] },
+                steps: [{ number: 1, state: 'completed' }], shortages: [
+                    { id: 3, status: 'open', material_code: 'PUMP', reason: '等调拨', remaining_qty: 1 },
+                    { id: 2, status: 'resolved', material_code: 'SEAL', resolved_at: '2026-12-16T08:00:00Z', resolved_by_name: '张师傅' },
+                ] };
+            throw new Error('意外请求 ' + path);
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality');
+        const view = await waitFor(() => button('查看欠料与证据'));
+        expect(container.textContent).toContain('欠料拦截中 1');
+        expect(container.textContent).toContain('欠料拦截中（1 项）');
+        expect(container.textContent).toContain('曾欠料已补齐（1 条）');
+        expect(button('签署 FQC 放行')).toBeUndefined();
+        await click(view);
+        expect((await waitFor(() => button('确认清单并进入签署'))).disabled).toBe(true);
+        expect(button('FQC 不合格 / 打回返工').disabled).toBe(true);
+        for (const text of ['欠料放行与补齐记录', '等调拨', '张师傅', '补齐前无法签署']) expect(container.textContent).toContain(text);
+        expect(container.querySelector('dialog details, dialog summary, a[href^="/orders/"]')).toBeNull();
     });
 
     it('独立 FQC 只读取整机摘要，选择后才加载证据并签署，无需流转卡权限', async () => {
@@ -152,6 +193,7 @@ describe('质量工作台', () => {
         expect(container.textContent).toContain('电机 / B');
         expect(container.textContent).not.toContain('待工艺路线签核');
         expect(requests.filter(({ path }) => path === queue)).toHaveLength(1);
+        expect(requests.find(({ path }) => path === queue).query.get('status')).toBe('all');
         await click(button('签署 FQC 放行'));
         await waitFor(() => button('确认清单并进入签署'));
         expect(requests.filter(({ query }) => query.has('unit_id')).map(({ query }) => query.get('unit_id'))).toEqual(['1']);
@@ -367,7 +409,7 @@ describe('质量工作台', () => {
         expect(overview.textContent).not.toContain('LOT-1');
         await click([...overview.querySelectorAll('button')].find((node) => node.textContent.includes('关键物料绑定与台架测试')));
         for (const text of ['定位环', 'LOT-1', '已解绑', 'RUN-3', '合格']) expect(overview.textContent).toContain(text);
-        const reject = container.querySelector('dialog[open] details summary');
+        const reject = button('FQC 不合格 / 打回返工');
         expect(reject.textContent).toBe('FQC 不合格 / 打回返工');
         await click(reject);
         expect(field('返工工序').value).toBe('');
@@ -395,7 +437,7 @@ describe('质量工作台', () => {
         });
         await mount(<FqcQueueTab onChange={onChange} />);
         await click(await waitFor(() => !button('签署 FQC 放行')?.disabled && button('签署 FQC 放行')));
-        await click(container.querySelector('dialog[open] details summary'));
+        await click(button('FQC 不合格 / 打回返工'));
         expect([...field('返工工序').options].map((option) => option.value)).toEqual(['', '1']);
         await change(field('返工工序'), '1');
         expect(button('确认清单并进入签署').disabled).toBe(true);

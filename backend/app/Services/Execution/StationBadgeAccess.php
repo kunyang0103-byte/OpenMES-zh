@@ -405,7 +405,7 @@ class StationBadgeAccess
 
     private function rejectScanLimit(string $key): never
     {
-        throw new ThrottleRequestsException('Too Many Attempts.', null, ['Retry-After' => (string) RateLimiter::availableIn($key)]);
+        throw new ThrottleRequestsException('操作过于频繁，请稍后再试。', null, ['Retry-After' => (string) RateLimiter::availableIn($key)]);
     }
 
     public function currentUser(StationTerminal $terminal, bool $persist = true): ?User
@@ -526,20 +526,25 @@ class StationBadgeAccess
             }, 3));
     }
 
+    public function countSecondaryIdentification(StationTerminal $terminal): void
+    {
+        $key = 'secondary-identify:'.$terminal->id;
+        $attempts = RateLimiter::hit($key, 60);
+        $store = config('cache.limiter') ?: config('cache.default');
+        if (config("cache.stores.$store.driver") === 'database'
+            && DB::connection(config("cache.stores.$store.connection")) === DB::connection()) {
+            $this->retainAttemptOnRollback($key);
+        }
+        if ($attempts > self::BADGE_ATTEMPTS_PER_MINUTE) {
+            $this->rejectScanLimit($key);
+        }
+    }
+
     public function secondarySigner(StationTerminal $terminal, array $data): User
     {
         $identifying = ! isset($data['signer_id']);
         if ($identifying) {
-            $key = 'secondary-identify:'.$terminal->id;
-            $attempts = RateLimiter::hit($key, 60);
-            $store = config('cache.limiter') ?: config('cache.default');
-            if (config("cache.stores.$store.driver") === 'database'
-                && DB::connection(config("cache.stores.$store.connection")) === DB::connection()) {
-                $this->retainAttemptOnRollback($key);
-            }
-            if ($attempts > self::BADGE_ATTEMPTS_PER_MINUTE) {
-                $this->rejectScanLimit($key);
-            }
+            $this->countSecondaryIdentification($terminal);
         }
         $users = User::where('tenant_id', $terminal->tenant_id)->where('account_type', 'user');
         if ($identifying && $data['method'] === 'badge') {

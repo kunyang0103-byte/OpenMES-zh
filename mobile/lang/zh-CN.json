@@ -6677,6 +6677,7 @@
     "Line code": "产线编码",
     "Must match an existing production line code.": "须匹配已有产线编码。",
     "Product type code": "产品型号编码",
+    "Work order ERP project number": "工单 ERP 项目号",
     "Must match an existing product type code.": "须匹配已有产品型号编码。",
     "Customer order number": "客户订单号",
     "Orders whose product type has an active process template get that process attached; the rest are created without one.": "有启用工艺模板的产品型号会自动带出工艺。其他工单创建时不关联工艺。",

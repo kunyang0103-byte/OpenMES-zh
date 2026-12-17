@@ -99,6 +99,35 @@ class MesMaterialMasterBffTest extends TestCase
         $this->postJson($url, ['alias' => 'reel pack.', 'unit' => '箱'])->assertCreated();
     }
 
+    #[DataProvider('scopes')]
+    public function test_default_intake_mode_is_nullable_filterable_and_tenant_scoped(bool $tenant): void
+    {
+        $tenantId = $tenant ? Tenant::factory()->create()->id : null;
+        $foreign = Material::factory()->create(['tenant_id' => Tenant::factory()->create()->id, 'default_intake_mode' => 'quality']);
+        $this->actingAs($this->editor($tenantId));
+        $path = self::API.'/materials';
+        $row = ['code' => 'IQC-01', 'name' => '接线端子', 'default_intake_mode' => 'quality'];
+        $id = $this->postJson($path, $row)->assertCreated()->assertJsonPath('data.default_intake_mode', 'quality')->json('data.id');
+        $this->patchJson("$path/$foreign->id", ['default_intake_mode' => 'ordinary'])->assertNotFound();
+        $this->getJson("$path?default_intake_mode=quality")->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $id)->assertJsonPath('data.0.default_intake_mode', 'quality');
+        $this->patchJson("$path/$id", ['name' => '铜端子'])->assertOk()->assertJsonPath('data.default_intake_mode', 'quality');
+        $this->patchJson("$path/$id", ['default_intake_mode' => 'ordinary'])->assertOk()->assertJsonPath('data.default_intake_mode', 'ordinary');
+        $this->getJson("$path?default_intake_mode=ordinary")->assertOk()->assertJsonPath('data.0.id', $id);
+        $this->getJson("$path?default_intake_mode=default")->assertOk()->assertJsonCount(0, 'data');
+        $this->putJson("$path/$id", ['default_intake_mode' => null])->assertOk()->assertJsonPath('data.default_intake_mode', null);
+        $this->getJson("$path?default_intake_mode=default")->assertOk()->assertJsonPath('data.0.id', $id);
+        $this->getJson("$path?default_intake_mode=ordinary")->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson("$path?default_intake_mode=unknown")->assertUnprocessable()->assertJsonValidationErrors('default_intake_mode');
+        foreach (['default', 'iqc', ['quality']] as $invalid) {
+            $this->postJson($path, [...$row, 'code' => 'IQC-BAD', 'default_intake_mode' => $invalid])
+                ->assertUnprocessable()->assertJsonValidationErrors('default_intake_mode');
+            $this->patchJson("$path/$id", ['default_intake_mode' => $invalid])->assertUnprocessable()->assertJsonValidationErrors('default_intake_mode');
+        }
+        $this->assertDatabaseHas('materials', ['id' => $id, 'default_intake_mode' => null]);
+        $this->assertDatabaseHas('materials', ['id' => $foreign->id, 'default_intake_mode' => 'quality']);
+    }
+
     public function test_partial_material_updates_preserve_units_and_repair_blank_legacy_units(): void
     {
         $this->actingAs($this->editor(null));

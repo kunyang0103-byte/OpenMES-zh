@@ -179,6 +179,7 @@ class WorkOrderTravelerController extends Controller
                 $progress['rework_materials'] = app(UnitProductionService::class)->materialProgress($unit, $plan, $repair->target_step);
                 if ($repair->status === 'awaiting_retest' && empty($unit->extra_data['hold'])
                     && ! $holds->contains(fn ($hold) => ! $hold->cleared_at && $hold->kind !== 'test'
+                        && (int) $hold->id !== (int) $repair->inspection_hold_id
                         && ! ($repair->inspection_hold_id && (int) $hold->card_id === (int) $card->id
                             && $hold->kind === ProcessInspectionService::HOLD_KIND && $hold->step_no === $repair->test_step))) {
                     $retestOperations = array_column(array_filter(Execution::unitSteps($plan),

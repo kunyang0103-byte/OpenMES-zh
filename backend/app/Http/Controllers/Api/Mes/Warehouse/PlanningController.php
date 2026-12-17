@@ -15,6 +15,7 @@ use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Execution\WorkOrderReadinessPreviewService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Carbon;
@@ -54,6 +55,14 @@ class PlanningController extends Controller
                 'bom_status' => $bomStatus, 'bom_source' => $sourceType,
             ];
         })]);
+    }
+
+    public function readinessPreview(PlanningRequest $request, WorkOrderReadinessPreviewService $preview): JsonResponse
+    {
+        $data = $request->validated();
+
+        return Json::success($preview->preview($request->user(), (int) $data['revision_id'], (int) $data['quantity'],
+            isset($data['line_id']) ? (int) $data['line_id'] : null));
     }
 
     public function salesLines(PlanningRequest $request): JsonResponse

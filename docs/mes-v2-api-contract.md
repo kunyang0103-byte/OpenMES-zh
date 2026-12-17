@@ -109,7 +109,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/products/{id}/templates` | `TemplateInput` | `Template` · 201 |
 | GET | `/templates/{id}` | — | `Template` |
 | PATCH | `/templates/{id}` | `Patch<TemplateInput>` | `Template` |
-| GET | `/materials` | `List & {is_active?:boolean,tracking_type?:TrackingType,material_type_id?:Count}` (`0` = uncategorized) | `Page<Material>` |
+| GET | `/materials` | `List & {is_active?:boolean,tracking_type?:TrackingType,material_type_id?:Count,default_intake_mode?:"default"|"ordinary"|"quality"}` (`0` = uncategorized) | `Page<Material>` |
 | POST | `/materials` | `MaterialInput` | `Material` · 201 |
 | PUT, PATCH | `/materials/{material}` | `Patch<MaterialInput>` | `Material` |
 | POST | `/materials/batch-tracking` | `{material_ids:Id[],tracking_type:TrackingType}` (1–200 distinct IDs) | `{updated_count:Count,tracking_type:TrackingType,items:Material[]}` |
@@ -175,10 +175,11 @@ TemplateInput = {name:S(255),version?:Id,is_active?:boolean}
 Template = {id:Id,product_type_id:Id,name:string,version:Id,is_active:boolean,
             steps:{id:Id,name:string,number:Id,workstation_id:Id|null}[]}
 TrackingType = "none"|"batch"|"serial"
+IntakeMode = "ordinary"|"quality"
 MaterialInput = {code:S(50),name:S(255),description?:string|null,material_type_id?:Id|null,unit_of_measure?:S(20)|null,
-                 tracking_type?:TrackingType,default_scrap_percentage?:number,is_active?:boolean}
+                 tracking_type?:TrackingType,default_intake_mode?:IntakeMode|null,default_scrap_percentage?:number,is_active?:boolean}
 Material = CodeRef & {description:string|null,material_type_id:Id|null,unit_of_measure:string,
-                      tracking_type:TrackingType,default_scrap_percentage:number|string,is_active:boolean}
+                      tracking_type:TrackingType,default_intake_mode:IntakeMode|null,default_scrap_percentage:number|string,is_active:boolean}
 MaterialTypeInput = {code:S(30),name:S(100)}
 MaterialType = CodeRef & {read_only:boolean}
 UnitAliasInput = {alias:S(20),unit:S(20)}
@@ -295,6 +296,7 @@ For newly structured action parameters, canonicalize nested objects by sorting k
 | --- | --- | --- | --- |
 | GET | `/work-orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
 | GET | `/orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
+| GET | `/readiness-preview` | `{revision_id:Id,quantity:Id,line_id?:Id\|null}` · quantity 1–999999 | `ReadinessPreview` |
 | POST | `/orders` | `PlanInput` | `{group_id:Id,orders:Order[],warning:string\|null,voucher_ids:Id[],vouchers:Voucher[]}` · 201 on creation, 200 on replay |
 | PATCH | `/orders/{workOrder}/erp-binding` | `ErpBinding` | `Order` |
 | GET | `/work-orders/{id}` | — | `OrderDetail` |
@@ -312,6 +314,14 @@ Order = {id:Id,order_no:string,status:OrderStatus,revision_id:Id|null,product:Co
          launch_capacity:Count,can_batch_launch:boolean,can_print_labels:boolean}
 OrderDetail = Order & {batches:{id:Id,lot_number:string,target_qty:Count,status:string}[],
                        voucher_ids:Id[],allowed_actions:("adjust_unlaunched"|"view_traveler")[]}
+ReadinessPreview = {revision_id:Id,quantity:Id,line_id:Id,is_ready:boolean,total_items:Count,
+                    shortage_items_count:Count,binding_shortage_count:Count,consumable_shortage_count:Count,
+                    steps:ReadinessPreviewStep[]}
+ReadinessPreviewStep = {step_no:Id,step_name:string|null,step_stage:string|null,ready_count:Count,
+                        shortage_count:Count,items:ReadinessPreviewItem[]}
+ReadinessPreviewItem = {material_id:Id,material_code:string,material_name:string|null,material_revision:string|null,
+                        supply_mode:"factory_bind"|"factory_consumable",required_qty:number,order_required_qty:number,
+                        warehouse_available_qty:number,substitute_qty:number,shortage_qty:number,status:"ready"|"warehouse_shortage"}
 ReleaseInput = {order_no:S(100),revision_id:Id,sales_order?:S(80)|null,sales_line_id?:Id|null} &
                ({line_id:Id,quantity:Id} | {splits:{line_id:Id,quantity:Id}[]})
 ErpBinding = {erp_project_no?:S(100)|null,erp_job_nos?:S(100)[]|null}
@@ -353,9 +363,12 @@ DeliveryRow = {delivery_line_no:S(40),organization_code?:S(40)|null,order_no:S(8
 StagedDeliveryRow = DeliveryRow & {purchase_line_id:Id|null,status:"ready"|"recorded"|"error",
                                   receipt_id:Id|null,errors:Record<string,string[]>}
 PurchaseLine = {id:Id,organization_code:string|null,order_no:string,line_no:string,supplier_code:string,
-                project_no:string|null,revision:string|null,material:CodeRef,ordered_qty:Qty,
+                project_no:string|null,revision:string|null,ordered_qty:Qty,
+                material:CodeRef & {unit_of_measure:string,default_intake_mode:IntakeMode|null},
                 remaining_qty:Qty,receivable:boolean,closed_at:Time|null,close_reason:string|null,snapshot_at:Time|null}
 Receipt = {id:Id,header:DeliveryHeader,row:DeliveryRow,purchase_line_id:Id|null,inspection_id:Id|null,
+           material:(CodeRef & {unit_of_measure:string,tracking_type:TrackingType,default_intake_mode:IntakeMode|null})|null,
+           intake_mode:IntakeMode|null,
            received_at:Time,put_away_at:Time|null,stock_document_id:Id|null,label_url:URL|null,
            receiving_state:string,can_put_away:boolean,lot_code:string|null,
            putaway_batches:{reference:string|null,quantity:Qty}[]}
@@ -765,22 +778,33 @@ Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and
 | Method | Path | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/api/mes/v1/orders/{workOrder}/readiness` | — | `Readiness` |
+| GET | `/api/mes/v1/shortages/pending` | `List` · pending unit shortage requests on visible lines | `Page<ShortagePendingRow>` |
 | GET | `/api/mes/v1/orders/units/{serialUnit}/shortages` | `{status?:"open"\|"all"}` · default `open` | `Shortage[]` |
 | POST | `/api/mes/v1/orders/units/{serialUnit}/shortages` | `ShortageInput` | `Shortage` · 201 |
+| POST | `/api/mes/v1/orders/units/shortages/{shortage}/approve` | — | `Shortage` |
+| POST | `/api/mes/v1/orders/units/shortages/{shortage}/reject` | `{reason:S(1500)}` | `Shortage` |
 | POST | `/api/mes/v1/orders/shortages/{shortage}/resolve` | `ShortageResolution` | `Shortage` |
 | POST | `/api/mes/v1/orders/shortages/{shortage}/cancel` | `ShortageContext & {reason:S(1500)}` | `Shortage` |
 | GET | `/station-terminal/inline/shortages` | `{unit_id:Id,status?:"open"}` | `Shortage[]` |
-| POST | `/station-terminal/inline/shortages/authorize` | `ShortageInput & {unit_id:Id}` with approval when required | `Shortage` · 201 |
+| POST | `/station-terminal/inline/shortages/request` | `ShortageInput & {unit_id:Id}` | `Shortage` · 201 |
+| POST | `/station-terminal/inline/shortages/authorize` | `ShortageInput & {unit_id:Id}` plus `ShortageStationApproval` when required | `Shortage` · 201 |
 | POST | `/station-terminal/inline/shortages/{shortage}/resolve` | `ShortageResolution` | `Shortage` |
-| POST | `/station-terminal/inline/shortages/{shortage}/cancel` | `ShortageContext & {reason:S(1500)}` with approval when required | `Shortage` |
+| POST | `/station-terminal/inline/shortages/{shortage}/cancel` | `ShortageContext & {reason:S(1500)}` plus `ShortageStationApproval` when required | `Shortage` |
 
 ```text
-Readiness = {has_pending_sign:boolean,pending_sign_count:Count,items:ReadinessItem[]}
-ReadinessItem = {step_no:Id,release_id:Id,material_id:Id,material_code:string,material_name:string|null,
+Readiness = {has_pending_sign:boolean,pending_sign_count:Count,items:ReadinessItem[],steps?:ReadinessStep[],consumables?:ReadinessConsumable[]}
+ReadinessItem = {step_no:Id,step_name?:string|null,step_stage?:string|null,release_id:Id,material_id:Id,material_code:string,material_name:string|null,
                  material_revision:string|null,tracking_type:TrackingType|null,required_qty:number,installed_qty:number,
                  authorized_short_qty:number,signed_available_qty:number,issued_unsigned_qty:number,
                  warehouse_available_qty:number,shortage_qty:number,warehouse_short_qty:number,
                  status:"ready"|"awaiting_line_sign"|"awaiting_warehouse_issue"|"warehouse_shortage"}
+ReadinessStep = {step_no:Id,step_name:string|null,step_stage:string|null,release_id:Id,ready_count:Count,shortage_count:Count,items:ReadinessItem[]}
+ReadinessConsumable = {release_id:Id,step_no:Id,step_name:string|null,step_stage:string|null,material_id:Id,
+                       material_code:string,material_name:string|null,material_revision:string|null,supply_mode:"factory_consumable",
+                       required_qty:number,issued_qty:number,signed_qty:number,warehouse_available_qty:number,
+                       shortage_qty:number,warehouse_short_qty:number,
+                       status:"ready"|"awaiting_line_sign"|"awaiting_warehouse_issue"|"warehouse_shortage"}
+ShortageStationApproval = ({badge_code:string}|{auth_method:"username",username:S(255)}) & {quality_method:"pin"|"password",quality_credential:S(512)}
 ShortageContext = {unit_id?:Id,station_id?:Id,step_no?:Id,cycle?:Id,release?:Id}
 ShortageKind = "missing_material"|"deferred_sn"
 ShortageInput = ShortageContext & {step_no:Id,material_id:Id,material_revision?:S(80)|null,
@@ -788,14 +812,21 @@ ShortageInput = ShortageContext & {step_no:Id,material_id:Id,material_revision?:
 ShortageResolution = ShortageContext & {scanned_identifier:S(128),quantity:Qty+,substitute_approval_id?:Id|null}
 Shortage = {id:Id,work_order_id:Id,serial_unit_id:Id,card_id:Id,step_no:Id,cycle:Id,material_id:Id,
             material_code:string,material_revision:string|null,kind:ShortageKind,reason:string,
-            status:"open"|"resolved"|"cancelled",qty_short:number,qty_resolved:number,remaining_qty:number,
-            resolution_binding_ids:Id[],authorized_by:Id,authorized_at:Time,resolved_by:Id|null,resolved_at:Time|null,
-            cancelled_by:Id|null,cancelled_at:Time|null,cancel_reason:string|null}
+            status:"pending"|"open"|"resolved"|"cancelled"|"rejected",qty_short:number,qty_resolved:number,remaining_qty:number,
+            resolution_binding_ids:Id[],requested_by:Id|null,requested_at:Time|null,
+            authorized_by:Id|null,authorized_at:Time|null,resolved_by:Id|null,resolved_at:Time|null,
+            cancelled_by:Id|null,cancelled_at:Time|null,cancel_reason:string|null,
+            rejected_by:Id|null,rejected_at:Time|null,reject_reason:string|null}
+ShortagePendingRow = Shortage & {status:"pending",order_no:string|null,line_id:Id|null,line_name:string|null,line_code:string|null,
+                                 sn:string|null,psn:string|null,unit_label:string|null,step_name:string|null,
+                                 material_name:string|null,requested_by_name:string|null}
 ```
 
 Readiness allocates signed balances, unsigned issues and warehouse stock once across the requirements. The terminal returns `shortage_diagnosis` on the job or with a blocked-start 422. When `has_pending_sign` is true, the operator can open material signing directly. The traveler reports both the number of open records and the number of affected units.
 
-Authorization and cancellation require an administrator, supervisor or quality user. Terminal operators without this authority need a secondary `StationApproval`. Authorization covers the outstanding quantity of a locked step, revision and cycle without issuing stock or recording an installation. `deferred_sn` requires a positive whole number of serial-tracked parts. Resolve `deferred_sn` one registered SN at a time with `quantity:1`. Each resolution records the new binding ID and credits the equivalent BOM quantity for an approved substitute. A remaining balance of at most 0.0001 closes the record as `resolved`. Cancellation records the reason and actor. Open shortages block final quality release, packaging and shipping.
+Authorization and cancellation require an administrator, supervisor or quality user. Terminal operators without this authority need a secondary `ShortageStationApproval`. The `username` field accepts a username or email. Unknown, ambiguous and unauthorized accounts receive the same 403 response. Account and badge identification share a limit of 20 attempts per terminal per minute.
+
+Authorization covers the outstanding quantity of a locked step, revision and cycle without issuing stock or recording an installation. `deferred_sn` requires a positive whole number of serial-tracked parts. Resolve `deferred_sn` one registered SN at a time with `quantity:1`. Each resolution records the new binding ID and credits the equivalent BOM quantity for an approved substitute. A remaining balance of at most 0.0001 closes the record as `resolved`. Cancellation records the reason and actor. Open shortages block final quality release, packaging and shipping.
 
 ### Terminal session and scan transport
 
@@ -1067,7 +1098,7 @@ The quality workbench and `/mes/ipqc` use the personal session cookie. Queue, lo
 
 | Method | Path | Query | Response |
 | --- | --- | --- | --- |
-| GET | `/api/mes/v1/quality/summary` | — | `data` includes `pending_ipqc`, the count of actionable unit steps across visible lines. |
+| GET | `/api/mes/v1/quality/summary` | — | `data` includes `pending_ipqc:Count` for actionable unit steps across visible lines, `pending_fqc:Count` for units ready for final inspection and `shortage_blocked_fqc:Count` for units awaiting shortage resolution. |
 | GET | `/api/mes/v1/quality/ipqc-queue` | `line_id?,status?,q?,page?,per_page?` | Top-level `data` array, `meta` pagination, `lines` and `counts`. Search by SN, PSN or order number. |
 | GET | `/api/mes/v1/quality/ipqc-spot-units` | `line_id?,q?,page?,per_page?` | Active units visible to the inspector, with top-level `data`, `lines` and `meta`. Search SN, PSN or order number. Each row includes `unit_id,sn,psn,order_no,line_name,product_name,spot_check_count,has_open_hold`. |
 | GET | `/api/mes/v1/quality/ipqc-lookup` | `q,all_steps?:boolean` | Exact SN or PSN lookup returns the same detail as the unit endpoint, with the preferred step selected. |
@@ -1147,7 +1178,7 @@ IqcSample = {inspection_id:Id,sampling_rule_id:Id,sampled_qty:Count,defective_qt
 | Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/route-approvals` | `List & {line_id?:Id,state?:"pending"\|"approved"}` | `Page<{revision:Revision,token:ULID,fingerprint:Sha256,state:"pending"\|"approved",may_approve:boolean}>` |
-| GET | `/holds` | `List & {unit_id?:Id,batch_id?:Id,active?:boolean}` | `Page<Hold>` with `meta.recovery_bins:RecoveryBin[]`, `meta.rework_operators:ReworkOperator[]` and `meta.pending_recoveries:PendingRecovery[]` |
+| GET | `/holds` | `List & {unit_id?:Id,batch_id?:Id,active?:boolean,severity?:"minor"\|"major"\|"critical"\|"severe"}` · `severe` includes `major` and `critical` | `Page<Hold>` with `meta.recovery_bins:RecoveryBin[]`, `meta.rework_operators:ReworkOperator[]` and `meta.pending_recoveries:PendingRecovery[]` |
 | GET | `/holds/impact` | `{lot_id:Id}\|{lot_number:S(128)}\|{q:S(128)}` | `LotImpact` for an exact lookup, `{lots:LotCandidate[]}` for `q` |
 | POST | `/holds/lot-stop` | `{lot_id:Id,reason:S(1000)}` | `LotStop` · 201 |
 | POST | `/holds/clear/signature` | `HoldClear` | `Challenge` |
@@ -1171,6 +1202,7 @@ Hold = HoldRecord & {unit_id:Id|null,serial:string|null,order_id:Id,order_no:str
                      defect_code:DefectCodeRef|null,
                      route_steps:HoldStep[],station_choices:CodeRef[],claimed_station_id:Id|null,
                      rework:HoldRework|null,failed_report:FailedReport|null,allow_concession:boolean,
+                     can_open_rework:boolean,can_clear:boolean,stage:HoldStage,
                      can_standard_clear:boolean,reinspection_ready:boolean,guidance_stage:HoldStage,guidance_text:string}
 ReworkOperator = {id:Id,name:string,username:string|null}
 PendingRecovery = {id:Id,unit_id:Id,serial_unit_id:Id,psn:string|null,serial_no:string|null,work_order_id:Id,
@@ -1217,7 +1249,7 @@ The approval queue submits the same engineering route approval mutation with the
 | POST | `/bad-parts/{case}/reinstall` | `ReinstallInput` | `BadPartCase` |
 | POST | `/bad-parts/{case}/close` | `CloseEvidence` | `BadPartCase` |
 | POST | `/bad-parts/{case}/cancel` | `{reason:S(1500)}` | `BadPartCase` |
-| POST | `/ipqc` | `{unit_id:Id,step:Id,passed:boolean,notes:S(1500),batch_scope?:boolean,station_id?:Id}` | IPQC record · 201 |
+| POST | `/ipqc` | `{unit_id:Id,step:Id,passed:boolean,notes:S(1500),batch_scope?:boolean,station_id?:Id,defect_code_id?:Id\|null}` | IPQC record · 201 |
 | POST | `/rework` | `QualityUnit & {step:Id,test_step:Id,reason:S(1500),max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
 | POST | `/rework/claim` | `QualityUnit & {station_id?:Id,scanned_unit:S(128)}` | `Rework` |
 | POST | `/rework/handover` | `ReworkChange & {scanned_unit?:S(128)}` | `Rework` |
@@ -1438,9 +1470,12 @@ After-Sales requires `trace.after-sales`, accepts the normalized final SN of a s
 | POST | `/wallboard/staffing/import` | `Key`, `{token:Token}` | `{inserted:Count,updated:Count,unchanged:Count,rows:Staffing[]}` |
 | GET | `/wallboard/staffing/export-template` | `{locale?:"zh-CN"\|"en"}` · defaults to `en` | downloadable `application/json` containing `StaffingImport` in the selected key language |
 | GET | `/reports/shift-time` | `{line_id:Id,business_date:Date,shift_id?:Id}` | `ShiftTimeReport` |
+| GET | `/reports/shift-time/export` | `{line_id:Id,business_date?:Date,date?:Date,shift_id?:Id,shift?:S(64),format?:"xlsx"\|"csv"}` | XLSX workbook (`班次汇总`, `人员工时汇总`, `扫码工时段明细`) by default. UTF-8 BOM CSV exports only `扫码工时段明细`. |
 | POST | `/reports/shift-time/corrections` | `TimeCorrectionInput` | `TimeCorrection` · 201 |
 | POST | `/reports/shift-time/corrections/{id}/approve` | `{note?:S(1000)}` | `TimeCorrection` |
 | POST | `/reports/shift-time/corrections/{id}/reject` | `{note:S(1000)}` · required rejection reason | `TimeCorrection` · Rejection leaves the original time segment unchanged. |
+
+For the shift-time report and its export, provide exactly one of `business_date` or its alias `date`. To filter by shift, supply either `shift_id` or the shift name in `shift`. Supplying both filters returns 422.
 
 ```text
 ShiftRef = {id:Id,name:string,start:Time,end:Time,business_date:Date}
@@ -1523,7 +1558,7 @@ Require existing line visibility for the display and `execution.supervise` for s
 | DELETE | `/label-templates/{labelTemplate}` | — | `{id:Id,deleted:true}` |
 | GET | `/lot-sequences` | `List & {purpose?:LotPurpose,product_type_id?:Id,material_id?:Id,scope?:"all"\|"global"\|"product"\|"material"}` | `Page<LotSequence>` |
 | GET | `/lot-sequences/options` | — | `LotSequenceOptions` |
-| POST | `/lot-sequences/preview` | `LotSequenceFormat` | `{preview:string}` |
+| POST | `/lot-sequences/preview` | `LotSequenceFormat & {project_code?:S(100)\|null}` | `{preview:string}` |
 | POST | `/lot-sequences` | `LotSequenceInput` | `LotSequence` · 201 |
 | PUT, PATCH | `/lot-sequences/{lotSequence}` | `Patch<LotSequenceInput>` | `LotSequence` |
 | DELETE | `/lot-sequences/{lotSequence}` | — | `{id:Id,deleted:true}` |
@@ -1973,3 +2008,10 @@ Normalize one accepted key per field before validating. English aliases are case
 - `GET /counters` 查询计数器，返回的 `line_id` 与 `tag_workstation_id` 用于筛选可配置的工位。`POST /counters/register` 按 `source_type`（`tag` 或 `mapping`）与 `source_id` 注册，新建返回 201，已有通道返回 200。`PUT 或 PATCH /counters/{counter}` 提交 `mode`、`kind`、`workstation_id`、`note` 及可选的 `batch_step_id`。
 - 在 `/counters/{counter}` 下，`POST /reset` 需填写 `note` 重设基线，`GET /readings` 分页查询读数，`kind` 记录采集时的计数类型，仅 `good` 读数可补记合格数。`POST /readings/{reading}/review` 提交 `decision` 与 `note`，选择 `apply` 时须指定 `batch_step_id`，选择 `dismiss` 时忽略读数。仅模拟计数器可用 `POST /simulate` 提交 `value` 及可选的 `timestamp`、`event_id`。
 - `GET /monitor` 返回工位状态与运行指标。`POST /monitor/workstations/{workstation}/state` 提交 `state` 和可选 `note`。管理员界面通过 `GET /gateway-tokens` 列出本人网关令牌，POST 同路径提交 `name` 签发，明文仅在创建响应的 `plain_text_token` 中显示一次。`DELETE /gateway-tokens/{token}` 吊销本人网关令牌。
+
+### 4. 欠料远程审批、严重度通知、FQC 欠料可视与 `[project]` 发号补充契约
+
+- `GET /api/mes/v1/home` 保留原有总览计数，并按租户与用户可见产线范围追加 `pending_shortage_requests_count`、`pending_shortage_requests`、`severe_quality_holds_count`、`critical_quality_holds_count`、`major_quality_holds_count` 与 `severe_quality_holds`。
+- `GET /api/mes/v1/quality/fqc-queue` 接受 `status?:"ready"|"shortage_blocked"|"all"`（默认 `"ready"`），返回 `meta.counts: {ready, shortage_blocked, all}` 与每行 `fqc_blocked_by_shortage`、`open_shortages_count`、`open_shortages_summary`、`historical_shortages_count`；详情模式（`?unit_id=`）返回 `shortages`、`open_shortages_count` 与 `fqc_blocked_by_shortage`，存在未关闭欠料时仍硬拦截 FQC 签署与打回。
+- `GET /api/mes/v1/quality/holds` 返回 `defect_code.severity` 并支持按严重度筛选；`POST /api/mes/v1/quality/rework` 支持对普通非测试工序上的活跃 `ipqc` 冻结发起返工，`completionBlockers` 在关联返工与冻结未关闭前禁止提前完工过站。
+- `LotPatternFormatter` 新增 `[project]` 动态变量解析 `WorkOrder.erp_project_no`（`material_serial` 禁用），并在递增流水号前校验项目号有效性及结果长度上限。

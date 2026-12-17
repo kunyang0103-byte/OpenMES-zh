@@ -426,7 +426,7 @@ class ProductionScenarioImporter
         $order = $this->workOrder($e);
         $lot = $e['lot'] ?? null;
         if ($lot === 'auto') {
-            $lot = $this->lots->generateLot($order->productType);
+            $lot = $this->lots->generateLot($order->productType, $order->erp_project_no);
         }
         $this->workOrders->createBatch($order, (float) ($e['quantity'] ?? $order->planned_qty), $this->workstation($e)?->id, $lot);
     }
@@ -438,7 +438,7 @@ class ProductionScenarioImporter
         $order = $this->workOrder($e);
         $psn = $e['psn'] ?? 'auto';
         if ($psn === 'auto') {
-            $psn = $this->lots->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL);
+            $psn = $this->lots->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no);
         }
         $unit = $this->serials->startUnit((string) $psn, $this->user($e), [
             'work_order_id' => $order->id,
@@ -461,7 +461,7 @@ class ProductionScenarioImporter
         $unit = $this->unit($e);
         $sn = $e['sn'] ?? 'auto';
         if ($sn === 'auto') {
-            $sn = $this->lots->generate($unit->workOrder?->productType, LotSequence::PURPOSE_UNIT_SERIAL);
+            $sn = $this->lots->generate($unit->workOrder?->productType, LotSequence::PURPOSE_UNIT_SERIAL, $unit->workOrder?->erp_project_no);
         }
         $bound = $this->serials->bindProcessSerial((string) $sn, $unit->psn, $this->user($e), [
             'work_order_id' => $unit->work_order_id,

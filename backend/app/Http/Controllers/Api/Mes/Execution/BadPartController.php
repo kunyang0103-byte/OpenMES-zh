@@ -207,7 +207,7 @@ class BadPartController
         $forCards = fn ($table) => DB::table($table)->whereIn('card_id', $cards->keys());
         $reworks = $forCards('execution_reworks')->whereIn('id', $reinstalled->pluck('rework_id')->filter())->get()->keyBy('id');
         $holds = $forCards('execution_holds')->whereIn('id', $reworks->pluck('inspection_hold_id')->filter())
-            ->where('kind', ProcessInspectionService::HOLD_KIND)->whereNull('disposition_type')->whereNotNull('cleared_at')->get()->keyBy('id');
+            ->whereIn('kind', [ProcessInspectionService::HOLD_KIND, 'ipqc'])->whereNull('disposition_type')->whereNotNull('cleared_at')->get()->keyBy('id');
         $tests = $forCards('execution_tests')->orderByDesc('tested_at')->latest('id')
             ->get(['card_id', 'id', 'step_no', 'cycle', 'verdict', 'tested_at'])->groupBy('card_id');
         $inspections = $forCards('execution_ipqc')->latest('id')
@@ -232,7 +232,9 @@ class BadPartController
             $plan = $plans->get($card->release_id);
             $number = $rework?->test_step ?? $case->step_no;
             $step = Execution::unitStep($plan, $number);
-            $case->close_ipqc_step_no = (! $rework || (! $rework->inspection_hold_id && ! $step['test'])) ? (int) $number : null;
+            $hold = $holds->get($rework?->inspection_hold_id);
+            $ipqc = $hold?->kind === 'ipqc' && $hold->card_id === $card->id && $hold->step_no === $number;
+            $case->close_ipqc_step_no = (! $rework || (($ipqc || ! $rework->inspection_hold_id) && ! $step['test'])) ? (int) $number : null;
             $cycle = Execution::stepCycle($card, $number);
             $options = [];
             $add = function (string $type, object $row, string $label) use (&$options) {
@@ -254,13 +256,12 @@ class BadPartController
                 && $inspection->id > $case->reinspection_after_id && Carbon::parse($inspection->created_at)->gte($case->reinstalled_at)) {
                 $add('reinspection_id', $inspection, '巡检通过');
             }
-            $hold = $holds->get($rework?->inspection_hold_id);
-            if ($hold && $hold->card_id === $card->id && $hold->step_no === $number && ! $step['test']
+            if ($hold?->kind === ProcessInspectionService::HOLD_KIND && $hold->card_id === $card->id && $hold->step_no === $number && ! $step['test']
                 && $hold->inspection_cycle !== null && $cycle > $hold->inspection_cycle && Carbon::parse($hold->cleared_at)->gte($case->reinstalled_at)) {
                 $add('structured_reinspection_hold_id', $hold, '复检放行');
             }
             $pass = $passes->get($card->id, collect())->where('step_no', $number)->firstWhere('cycle', $cycle);
-            if ($pass && Carbon::parse($pass->finished_at)->gte($case->reinstalled_at)
+            if ($pass && (! $rework?->inspection_hold_id || $ipqc) && Carbon::parse($pass->finished_at)->gte($case->reinstalled_at)
                 && ($gateReady[$pass->id] ??= app(ProcessInspectionService::class)
                     ->evaluateGate($card, $number, $cycle, StationActionSequence::actions($step))['ready'])) {
                 $add('verified_pass_id', $pass, '工序完工');

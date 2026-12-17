@@ -188,6 +188,7 @@ describe('批量发号与标签打印', () => {
         let reads = 0;
         const requests = [];
         await mount('/planning', (url, options) => {
+            if (url.pathname === `${api}/planning/readiness-preview`) return json({ is_ready: true, steps: [] });
             if (url.pathname === `${api}/planning/options`) return json({ lines: [], revisions: [] });
             if (url.pathname === `${api}/planning/orders`) {
                 reads++;

@@ -229,6 +229,43 @@ describe('核心件 SN 应急', () => {
         expect(container.textContent).toContain('再回扫标签绑定');
     });
 
+    it('主管现场放行默认刷卡，切换账号时清空工牌并改用密码', async () => {
+        await mount({ responses: { '/inline/shortages/authorize': { data: { id: 47 } } } });
+        await click('主管授权欠料放行');
+        const fields = container.querySelector('dialog[open] textarea').form.elements;
+        expect(fields.auth_method.value).toBe('badge');
+        fields.badge_code.value = 'B1';
+        fields.quality_credential.value = '1234';
+        fields.auth_method.value = 'username';
+        await act(async () => fields.auth_method.dispatchEvent(new Event('change', { bubbles: true })));
+        expect(fields.username.value).toBe('');
+        expect(fields.quality_method.value).toBe('password');
+        expect(fields.quality_credential.value).toBe('');
+        fields.username.value = '  leader  ';
+        fields.quality_credential.value = 'test-pass';
+        fields.reason.value = '等待到料';
+        await click('确认授权放行');
+        expect(post('/inline/shortages/authorize')).toEqual({ ...focus, step_no: 4, kind: 'missing_material',
+            material_id: 11, material_revision: 'A', qty_short: '1', reason: '等待到料',
+            auth_method: 'username', username: 'leader', quality_method: 'password', quality_credential: 'test-pass' });
+    });
+
+    it('待批数量仅抵扣远程申请上限，不能补齐，也无需次签', async () => {
+        await mount({ current: { ...job, materials: [{ ...material, required: 2, pending_shortages: [{ id: 7, qty_short: 1 }] }] },
+            responses: { '/inline/shortages/request': { data: { id: 48 } } } });
+        expect(container.textContent).toContain('待主管审批 1');
+        expect(button('扫码补齐')).toBeUndefined();
+        await click('主管授权欠料放行');
+        expect(container.querySelector('dialog [name="qty_short"]').max).toBe('2');
+        await click('提交远程申请（推主管审批）');
+        expect(container.querySelector('dialog [name="qty_short"]').max).toBe('1');
+        expect(container.querySelector('dialog [name="quality_credential"]')).toBeNull();
+        container.querySelector('dialog textarea').value = '正在调料';
+        await click('确认提交申请');
+        expect(post('/inline/shortages/request')).toEqual({ ...focus, step_no: 4, kind: 'missing_material',
+            material_id: 11, material_revision: 'A', qty_short: '1', reason: '正在调料' });
+    });
+
     it('从无码应急转到待补录放行，按整件数量提交 deferred_sn', async () => {
         await mount({ responses: { '/inline/shortages/authorize': { data: { id: 46 } } } });
         await click('无码应急');

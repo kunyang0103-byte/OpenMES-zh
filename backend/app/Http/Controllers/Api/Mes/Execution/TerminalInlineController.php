@@ -393,7 +393,7 @@ class TerminalInlineController
 
             return;
         }
-        if (in_array($command, ['shortage-authorize', 'shortage-resolve', 'shortage-cancel'], true)) {
+        if (in_array($command, ['shortage-request', 'shortage-authorize', 'shortage-resolve', 'shortage-cancel'], true)) {
             app(UnitShortageController::class)->authorizeReplay($request, $saved);
 
             return;

@@ -63,6 +63,7 @@ class LotPatternFormatterTest extends TestCase
         $this->assertSame('0001', $legend['seq']['example']);
         $this->assertSame('157', $legend['doy']['example']);
         $this->assertSame('6', $legend['weekday']['example']);
+        $this->assertSame('PRJ-01', $legend['project']['example']);
         $this->assertNotSame('', $legend['week']['label']);
     }
 
@@ -86,6 +87,22 @@ class LotPatternFormatterTest extends TestCase
         $lot = $this->formatter->format('[year][month][day]-[seq]', 1, 2, null, $this->now);
 
         $this->assertSame('20260606-01', $lot);
+    }
+
+    public function test_project_token_preserves_valid_punctuation_and_rejects_invalid_values(): void
+    {
+        $pattern = '[product]-[project]-[seq]';
+        $this->assertSame([], $this->formatter->validate($pattern));
+        $this->assertNotEmpty($this->formatter->validate('[project:short]-[seq]'));
+        $this->assertTrue(LotPatternFormatter::usesToken($pattern, 'project'));
+        $this->assertFalse(LotPatternFormatter::usesToken('project-[product]-[seq]', 'project'));
+        $this->assertTrue(LotPatternFormatter::usesToken('[date:Y]-[seq]', 'date'));
+        $this->assertSame('PT-A_2.B-01-005', $this->formatter->format($pattern, 5, 3, 'PT', $this->now, ' a_2.b-01 '));
+        $this->assertSame('0', LotPatternFormatter::sanitizeProjectCode('0'));
+        foreach ([null, '', '   ', 'A B', 'A/B', '项目', 'A@B', "A\tB"] as $invalid) {
+            $this->assertNull(LotPatternFormatter::sanitizeProjectCode($invalid));
+            $this->assertSame('PT--005', $this->formatter->format($pattern, 5, 3, 'PT', $this->now, $invalid));
+        }
     }
 
     public function test_formats_product_token(): void

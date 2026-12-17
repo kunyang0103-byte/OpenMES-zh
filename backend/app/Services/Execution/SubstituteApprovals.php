@@ -169,6 +169,15 @@ class SubstituteApprovals
             && (int) $line['id'] === $materialId && $line['revision'] === $revision);
     }
 
+    public function permanentForPlan(?int $tenant, int $revisionId, array $plan): Collection
+    {
+        return DB::table('execution_substitute_approvals')->where('tenant_id', $tenant)
+            ->where('product_revision_id', $revisionId)->whereNull('temporary_release_id')
+            ->where('plan_fingerprint', $this->fingerprint($plan))
+            ->whereIn('actual_material_id', Material::where('tenant_id', $tenant)->where('is_active', true)->select('id'))
+            ->orderBy('id')->get()->filter($this->active(...));
+    }
+
     private function scoped(WorkOrder $order, int $releaseId): Builder
     {
         $release = $this->release($order, $releaseId);

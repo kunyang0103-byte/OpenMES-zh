@@ -32,7 +32,11 @@ class UnitQualityService
 
         $allowedStep = fn (int $number) => $rework ? $rework->test_step === $number
             : ($case->step_no === null || $case->step_no === $number || in_array($number, Execution::downstreamNumbers($plan, $case->step_no), true));
+        $linkedKind = $rework?->inspection_hold_id ? DB::table('execution_holds')
+            ->where(['id' => $rework->inspection_hold_id, 'card_id' => $card->id, 'step_no' => $rework->test_step])
+            ->whereNotNull('cleared_at')->whereNull('disposition_type')->value('kind') : null;
         if ($verifiedPassId !== null) {
+            Execution::require(! $rework?->inspection_hold_id || $linkedKind === 'ipqc', '过程检验返工须选择已签字的复检放行记录。');
             $pass = DB::table('execution_passes')->where(['id' => $verifiedPassId, 'card_id' => $card->id])
                 ->whereNull('invalidated_at')->whereNotNull('finished_at')->firstOrFail();
             Execution::require($case->reinstalled_at && Carbon::parse($pass->finished_at)->gte($case->reinstalled_at)
@@ -75,7 +79,7 @@ class UnitQualityService
 
         $number = $rework?->test_step ?? $case->step_no;
         Execution::require($number !== null, '请选择有对应工序的复验记录。');
-        Execution::require(! $rework || (empty($rework->inspection_hold_id) && ! Execution::unitStep($plan, $number)['test']),
+        Execution::require(! $rework || (($linkedKind === 'ipqc' || empty($rework->inspection_hold_id)) && ! Execution::unitStep($plan, $number)['test']),
             '请选择本次返工要求的设备复测或已签字的复检放行记录。');
         $inspections = DB::table('execution_ipqc')->where('card_id', $card->id)->where('step_no', $number)
             ->where('cycle', Execution::stepCycle($card, $number));
@@ -105,13 +109,21 @@ class UnitQualityService
         }
     }
 
-    public function ipqc(SerialUnit $unit, int $number, bool $passed, bool $batchScope, string $notes, User $actor, ?int $station = null, bool $shiftSupport = false): void
+    public function ipqc(SerialUnit $unit, int $number, bool $passed, bool $batchScope, string $notes, User $actor, ?int $station = null, bool $shiftSupport = false, ?int $defectCodeId = null): void
     {
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::unitStep($plan, $number);
+        if ($passed) {
+            $work = Execution::openRework($card);
+            if ($work?->inspection_hold_id && in_array($work->status, ['open', 'claimed'], true)) {
+                Execution::require(! Execution::holds($card)->where(['id' => $work->inspection_hold_id,
+                    'card_id' => $card->id, 'step_no' => $number, 'kind' => 'ipqc'])->exists(), '返工尚未完成修复，暂不可录入合格复检。');
+            }
+        }
+        $defect = $passed ? null : self::defectCode($actor, $defectCodeId);
         $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, $shiftSupport,
             requireCraft: false, requireCertifications: false);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
@@ -122,16 +134,19 @@ class UnitQualityService
         DB::table('execution_ipqc')->insert(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $cycle, 'passed' => $passed,
             'observations' => $notes, 'inspector_id' => $actor->id, 'created_at' => now()]);
         if (! $passed) {
-            $this->hold($card, $number, $batchScope, 'ipqc', $notes, $actor, $cycle);
+            if (! $batchScope) {
+                $this->supersedeRetest($card, $actor);
+            }
+            $this->hold($card, $number, $batchScope, 'ipqc', $notes, $actor, $cycle, $defect?->id);
         }
-        Execution::event($unit, $actor, 'ipqc', ['step' => $number, 'pass' => $passed, 'scope' => $batchScope ? 'batch' : 'unit', 'notes' => $notes], $station);
+        Execution::event($unit, $actor, 'ipqc', ['step' => $number, 'pass' => $passed, 'scope' => $batchScope ? 'batch' : 'unit', 'notes' => $notes, 'defect_code_id' => $defect?->id], $station);
     }
 
-    private function hold(object $card, int $step, bool $batchScope, string $kind, string $reason, User $actor, ?int $cycle = null): void
+    private function hold(object $card, int $step, bool $batchScope, string $kind, string $reason, User $actor, ?int $cycle = null, ?int $defectCodeId = null): void
     {
         $key = ['batch_id' => $card->batch_id, 'card_id' => $batchScope ? null : $card->id, 'kind' => $kind, 'step_no' => $step];
         if (! DB::table('execution_holds')->where($key)->whereNull('cleared_at')->exists()) {
-            DB::table('execution_holds')->insert([...$key, 'inspection_cycle' => $cycle, 'reason' => $reason, 'raised_by' => $actor->id, 'created_at' => now()]);
+            DB::table('execution_holds')->insert([...$key, 'inspection_cycle' => $cycle, 'defect_code_id' => $defectCodeId, 'reason' => $reason, 'raised_by' => $actor->id, 'created_at' => now()]);
         }
         $this->applyHold($card, $batchScope, $actor);
     }
@@ -360,6 +375,8 @@ class UnitQualityService
                 'step_name' => $step['name'] ?? null, 'route_steps' => array_values($route),
                 'station_choices' => $choices, 'claimed_station_id' => $claimed,
                 'allow_concession' => $allowConcession, 'can_standard_clear' => $canClear,
+                'can_clear' => $canClear, 'stage' => $stage,
+                'can_open_rework' => $stage === 'open_rework' || ($canClear && ! $work && ! $batch && $hold->kind === 'ipqc'),
                 'reinspection_ready' => ($process || $recheck) && $canClear, 'guidance_stage' => $stage,
                 'guidance_text' => $this->guidanceText($stage, $hold, $claimed ? [$stations[$claimed]] : $choices, $batchBlocker,
                     $work && $work->target_step !== $work->test_step),
@@ -739,7 +756,7 @@ class UnitQualityService
         return true;
     }
 
-    private static function routeReadyForFqc(object $card, array $plan): bool
+    public static function routeReadyForFqc(object $card, array $plan): bool
     {
         if ($card->fqc_at || ($plan['route_type'] ?? 'main') === 'semi_finished' || ($plan['end_mode'] ?? null) === 'semi_finished') {
             return false;
@@ -862,7 +879,7 @@ class UnitQualityService
                 'inspection_cycle' => Execution::stepCycle($card, $retest),
             ])->value('id');
             $failureRouting = $test['failure_routing'] ?? null;
-            $ipqcHold = $failureRouting && $disposition === null ? Execution::holds($card)->where([
+            $ipqcHold = $disposition === null ? Execution::holds($card)->where([
                 'card_id' => $card->id, 'step_no' => $retest, 'kind' => 'ipqc',
             ])->value('id') : null;
             $inspectionHold = $structuredHold ?? $ipqcHold;

@@ -2,6 +2,7 @@ import React, { useEffect, useId, useState } from 'react';
 import { trackingLabels, trackingOptions } from './tracking.js';
 import { useDebouncedSearch } from './useDebouncedSearch.js';
 import { api } from '../../lib/api.js';
+import { intakeModeOptions } from '../../lib/intakeMode.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
@@ -14,7 +15,7 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import {
-    ActiveBadge, ENGINEERING_API, EngineeringError, TrackingBadge,
+    ActiveBadge, ENGINEERING_API, EngineeringError, IntakeModeBadge, TrackingBadge,
     useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
 import { MaterialEditForm, MaterialTypesPanel, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
@@ -25,7 +26,7 @@ const tabs = [
     { value: 'types', label: '物料分类' },
     { value: 'aliases', label: '计量单位别名' },
 ];
-const initialFilters = { q: '', tracking_type: '', material_type_id: '', is_active: '' };
+const initialFilters = { q: '', tracking_type: '', default_intake_mode: '', material_type_id: '', is_active: '' };
 
 function CatalogFilters({ filters, onChange, types, disabled }) {
     function change({ target }) {
@@ -34,12 +35,16 @@ function CatalogFilters({ filters, onChange, types, disabled }) {
 
     return (
         <fieldset disabled={disabled} role="search" aria-label="筛选物料"
-            className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_auto]">
+            className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_1fr_auto]">
             <Input label="搜索物料" type="search" name="q" maxLength={120} placeholder="输入物料编码或名称"
                 value={filters.q} onChange={change} />
             <Select label="追溯方式" name="tracking_type" value={filters.tracking_type} onChange={change}>
                 <option value="">全部</option>
                 {trackingOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </Select>
+            <Select label="默认来料质检" name="default_intake_mode" value={filters.default_intake_mode} onChange={change}>
+                <option value="">全部</option>
+                {intakeModeOptions.map(({ value, label }) => <option key={value} value={value || 'default'}>{label}</option>)}
             </Select>
             <Select label="物料分类" name="material_type_id" value={filters.material_type_id} onChange={change}>
                 <option value="">全部</option>
@@ -133,6 +138,7 @@ function MaterialCatalog({ canWrite, mutation }) {
         event.stopPropagation();
         const body = Object.fromEntries(new FormData(event.target));
         body.is_active = body.is_active === '1';
+        body.default_intake_mode = body.default_intake_mode || null;
         if (body.material_type_id) body.material_type_id = Number(body.material_type_id);
         else delete body.material_type_id;
         if (body.default_scrap_percentage === '') delete body.default_scrap_percentage;
@@ -170,6 +176,7 @@ function MaterialCatalog({ canWrite, mutation }) {
         ) },
         { key: 'unit_of_measure', label: '计量单位', sortable: false },
         { key: 'tracking_type', label: '追溯方式', sortable: false, render: (row) => <TrackingBadge type={row.tracking_type ?? 'none'} /> },
+        { key: 'default_intake_mode', label: '来料质检', sortable: false, render: (row) => <IntakeModeBadge mode={row.default_intake_mode} /> },
         { key: 'is_active', label: '状态', sortable: false, render: (row) => <ActiveBadge active={row.is_active} /> },
     ];
     if (canWrite) {

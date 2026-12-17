@@ -387,6 +387,8 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, ope
     const [spotPassed, setSpotPassed] = useState(true);
     const [spotScope, setSpotScope] = useState('unit');
     const [spotNotes, setSpotNotes] = useState('');
+    const [defectId, setDefectId] = useState('');
+    const codes = useQualityQuery(!spotPassed ? `${QUALITY_API}/defect-codes?is_active=1` : null);
     const [error, setError] = useState('');
     const [result, setResult] = useState(null);
     const otherSteps = (query.data.unit_spot_checks ?? []).filter((entry) => Number(entry.step_no) !== Number(step.step_no));
@@ -401,9 +403,11 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, ope
         try {
             await api(`${QUALITY_API}/ipqc`, { method: 'POST', body: {
                 unit_id: unitId, step: step.step_no, ...(step.station_id ? { station_id: step.station_id } : {}),
+                ...(!spotPassed && defectId && { defect_code_id: Number(defectId) }),
                 passed: spotPassed, batch_scope: !spotPassed && spotScope === 'batch', notes: spotNotes.trim(),
             } });
             setSpotNotes('');
+            setDefectId('');
             setResult(spotPassed ? 'passed' : 'held');
             setSpotPassed(true);
             setSpotScope('unit');
@@ -435,6 +439,13 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, ope
             </div>
             {!spotPassed && <Select label="冻结范围" value={spotScope} disabled={busy} onChange={(event) => setSpotScope(event.target.value)}
                 options={[{ value: 'unit', label: '仅冻结本台' }, { value: 'batch', label: '冻结同批次全部在制' }]} />}
+            {!spotPassed && <Select label="缺陷代码（选填）" value={defectId} disabled={busy || codes.loading}
+                onChange={(event) => setDefectId(event.target.value)} options={[
+                    { value: '', label: codes.error ? '暂时无法加载，仍可提交冻结' : '请选择缺陷代码' },
+                    ...(codes.data ?? []).filter((item) => item.is_active !== false).map(({ id, code, name, severity }) => ({
+                        value: id, label: [code, name, { minor: '轻微', major: '严重', critical: '致命' }[severity]].filter(Boolean).join(' · '),
+                    })),
+                ]} />}
             <Input label="现场抽检说明" value={spotNotes} disabled={busy} onChange={(event) => setSpotNotes(event.target.value)}
                 placeholder="填写核对结果、实测复查值或异常原因" maxLength={1500} required />
             <Button type="submit" variant={spotPassed ? 'primary' : 'danger'} disabled={disabled}>提交现场抽检</Button>

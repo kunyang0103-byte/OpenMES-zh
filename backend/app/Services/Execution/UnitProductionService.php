@@ -134,9 +134,9 @@ class UnitProductionService
         $order->assertProductionAvailable();
         if (! $requiresLabel) {
             if ($psn === '') {
-                Execution::require(app(LotService::class)->previewNext($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL) !== null, '请配置过程码发号规则，或扫描已有的过程码。');
+                Execution::require(app(LotService::class)->previewNext($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no) !== null, '请配置过程码发号规则，或扫描已有的过程码。');
             }
-            $psn = $psn === '' ? app(LotService::class)->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL)
+            $psn = $psn === '' ? app(LotService::class)->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no)
                 : app(\App\Support\UnitSerialisation::class)->normalize($psn);
             Execution::require(filled($psn), '请扫描过程码或配置产品过程码发号规则。');
             if ($existing = Execution::lookup($psn, $actor)) {
@@ -224,7 +224,7 @@ class UnitProductionService
             $lots = app(LotService::class);
             if ($serials === []) {
                 $purpose = $labelStep ? LotSequence::PURPOSE_UNIT_SERIAL : LotSequence::PURPOSE_PROCESS_SERIAL;
-                Execution::require($lots->previewNext($order->productType, $purpose) !== null,
+                Execution::require($lots->previewNext($order->productType, $purpose, $order->erp_project_no) !== null,
                     $labelStep ? '请配置成品 SN 发号规则，或填写指定的 SN 清单。' : '请配置过程码发号规则，或填写指定的过程码清单。');
             }
 
@@ -249,7 +249,7 @@ class UnitProductionService
                     '该生产批次正处于巡检冻结。');
                 $entered = $serials[$i] ?? null;
                 $sn = $labelStep ? $labels->reserveSerial($order, $actor, $entered) : null;
-                $psn = $sn ?? $entered ?? $lots->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL);
+                $psn = $sn ?? $entered ?? $lots->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no);
                 if (! $labelStep) {
                     Execution::require(filled($psn) && mb_strlen($psn) <= UnitSerialisation::IDENTIFIER_MAX_LENGTH,
                         '过程码为空或过长，请核对发号规则。');
@@ -618,6 +618,10 @@ class UnitProductionService
             } elseif ($inspection['ready'] && ($blocker = app(UnitQualityService::class)->inspectionReleaseBlocker($card, $step['number'], $key['cycle'], $actions))) {
                 $blockers[] = $blocker;
             }
+        }
+        if (Execution::holds($card)->where(['card_id' => $card->id, 'step_no' => $step['number'], 'kind' => 'ipqc'])
+            ->whereIn('id', DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')->select('inspection_hold_id'))->exists()) {
+            $blockers[] = '质量人员须先完成本轮 IPQC 复检并解除冻结后方可完工过站。';
         }
         if (! $unit->serial_no && in_array(self::BIND_FINAL_SN, array_column($actions, 'kind'), true)) {
             $blockers[] = '完工前须先绑定并复扫确认整机最终序列号。';

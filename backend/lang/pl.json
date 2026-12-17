@@ -5842,6 +5842,7 @@
     "Line code": "Kod linii",
     "Must match an existing production line code.": "Musi odpowiadać kodowi istniejącej linii produkcyjnej.",
     "Product type code": "Kod typu produktu",
+    "Work order ERP project number": "Numer projektu ERP zlecenia produkcyjnego",
     "Must match an existing product type code.": "Musi odpowiadać kodowi istniejącego typu produktu.",
     "Customer order number": "Numer zamówienia klienta",
     "Orders whose product type has an active process template get that process attached; the rest are created without one.": "Zlecenia, których typ produktu ma aktywny szablon procesu, dostają ten proces; pozostałe są tworzone bez procesu.",

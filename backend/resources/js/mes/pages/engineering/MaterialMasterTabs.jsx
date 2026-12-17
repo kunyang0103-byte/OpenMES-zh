@@ -1,5 +1,6 @@
 import React, { useId, useState } from 'react';
 import { trackingOptions } from './tracking.js';
+import { intakeModeOptions } from '../../lib/intakeMode.js';
 import { api } from '../../lib/api.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
@@ -41,10 +42,12 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
         const fields = Object.fromEntries(new FormData(event.currentTarget));
         fields.is_active = fields.is_active === '1';
         fields.material_type_id = fields.material_type_id ? Number(fields.material_type_id) : null;
-        // Older list responses omit master fields. Do not clear an unseen category or rate.
+        fields.default_intake_mode = fields.default_intake_mode || null;
+        // Older list responses omit master fields. Do not clear unseen values.
         if (material.material_type_id === undefined && fields.material_type_id === null) delete fields.material_type_id;
+        if (material.default_intake_mode === undefined && fields.default_intake_mode === null) delete fields.default_intake_mode;
         if (fields.default_scrap_percentage === '') delete fields.default_scrap_percentage;
-        const partial = fields.material_type_id === undefined || fields.default_scrap_percentage === undefined;
+        const partial = fields.material_type_id === undefined || fields.default_scrap_percentage === undefined || fields.default_intake_mode === undefined;
         if (partial && fields.code === material.code) delete fields.code;
         mutation.run(async () => {
             const { data } = await api(`${ENGINEERING_API}/materials/${material.id}`, { method: partial ? 'PATCH' : 'PUT', body: fields });
@@ -71,6 +74,7 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                         {materialTypes.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
                     </Select>
                     <Select label="追溯方式" name="tracking_type" defaultValue={material.tracking_type ?? 'none'} options={trackingOptions} />
+                    <Select label="默认来料质检" name="default_intake_mode" defaultValue={material.default_intake_mode ?? ''} options={intakeModeOptions} />
                     <Input label="默认损耗率（%）" name="default_scrap_percentage" type="number" min="0" max="100" step="0.01"
                         defaultValue={material.default_scrap_percentage ?? ''} required={material.default_scrap_percentage != null} />
                     <Select label="启用状态" name="is_active" defaultValue={material.is_active ? '1' : '0'}>
@@ -79,6 +83,7 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                     </Select>
                 </div>
             </fieldset>
+            <p className="mes-muted text-sm">同版本的收货标准优先。按检验计划时，有可用计划则送检，无计划则免检。必检物料缺少计划时暂停上架。</p>
             {canWrite ? <SaveActions busy={mutation.busy} onCancel={onCancel} />
                 : onCancel && <Button variant="secondary" onClick={onCancel}>关闭</Button>}
         </form>

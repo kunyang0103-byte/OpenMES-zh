@@ -71,7 +71,7 @@ class ExecutionReplayAuthorization
         $terminal = $request->attributes->get('stationTerminal');
         if ($terminal) {
             app(TerminalInlineController::class)->authorizeReplay($request, $saved['body']['data'] ?? []);
-        } elseif (in_array($command, ['shortage-authorize', 'shortage-resolve', 'shortage-cancel'], true)) {
+        } elseif (in_array($command, ['shortage-approve', 'shortage-reject', 'shortage-authorize', 'shortage-resolve', 'shortage-cancel'], true)) {
             app(UnitShortageController::class)->authorizeReplay($request, $saved['body']['data'] ?? []);
         }
         $station = $data['station_id'] ?? $data['station'] ?? $data['workstation_id'] ?? null;

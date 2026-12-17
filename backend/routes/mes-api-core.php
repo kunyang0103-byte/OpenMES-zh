@@ -38,6 +38,7 @@ Route::prefix('api/mes/v1')
 
             Route::prefix('reports/shift-time')->controller(ShiftReportController::class)->group(function () {
                 Route::get('/', 'index')->name('shift-time');
+                Route::get('export', 'export')->name('shift-time.export');
                 Route::post('corrections', 'store')->name('corrections.store');
                 Route::post('corrections/{id}/approve', 'approve')->where('id', '[1-9][0-9]{0,15}')->name('corrections.approve');
                 Route::post('corrections/{id}/reject', 'reject')->where('id', '[1-9][0-9]{0,15}')->name('corrections.reject');
