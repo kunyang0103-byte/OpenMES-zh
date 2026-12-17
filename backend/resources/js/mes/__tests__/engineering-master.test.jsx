@@ -237,12 +237,27 @@ describe('工程主数据', () => {
     });
 
     it('产品页允许质量人员通过链接查看物料，进入页面前不加载物料目录', async () => {
-        await mount(ProductsPage, {}, ['execution.quality']);
+        const changes = vi.fn(() => [{
+            id: 1, from_label: '批次', to_label: '序列号', source_label: '手动修改',
+            performer_name: '质量员', performed_at: '2026-12-17T04:00:00Z', reason: '按件管理',
+            impact: { counts: { active_lots_count: 2 } },
+        }]);
+        await mount(ProductsPage, { 'GET /materials/100/tracking-changes': changes }, ['execution.quality']);
         expect(fetch.mock.calls.some(([path]) => path.startsWith(base + '/materials'))).toBe(false);
         const catalog = await openMaterials();
         expect(catalog.textContent).toContain(material.code);
-        expect(catalog.querySelector('tbody button')).toBeNull();
+        expect(changes).not.toHaveBeenCalled();
+        expect(catalog.querySelectorAll('tbody button')).toHaveLength(1);
         expect(textButton('新建物料')).toBeUndefined();
+        await click('变更记录', catalog);
+        const history = await dialog('追溯方式变更记录');
+        expect(changes).toHaveBeenCalledOnce();
+        expect(history.textContent).toContain('批次 → 序列号');
+        expect(history.textContent).toContain('质量员 · 手动修改');
+        expect(history.textContent).toContain('按件管理');
+        expect(history.textContent).toContain('在库批次 2');
+        expect(history.querySelector('time').dateTime).toBe('2026-12-17T04:00:00Z');
+        expect(history.querySelector('form')).toBeNull();
     });
 
     it('产品写入期间禁用物料入口，完成后恢复链接', async () => {
@@ -292,7 +307,7 @@ describe('工程主数据', () => {
         await click('管理 BOM');
         const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
         const details = await bySelector('table[aria-label="模板 BOM 明细"]');
-        expect(details.querySelector('thead').textContent).toContain('供料与绑定');
+        expect(details.querySelector('thead').textContent).toContain('新路线默认供料方式');
         expect(details.querySelector('tbody td').colSpan).toBe(details.querySelectorAll('th').length);
         await click('新增 BOM 行', drawer);
         await select(drawer, '物料', pump.id);
@@ -302,7 +317,7 @@ describe('工程主数据', () => {
         await select(drawer, '物料', screw.id);
         expect(drawer.querySelector('form').textContent).toContain('批次追溯');
         expect(drawer.querySelector('[name="supply_mode"]').value).toBe('');
-        await select(drawer, '供料与绑定方式', 'factory_bind');
+        await select(drawer, '新路线默认供料方式', 'factory_bind');
         await submit(drawer, { quantity_per_unit: '2' });
         expect(writes[0]).toMatchObject({ material_id: screw.id, supply_mode: 'factory_bind' });
         expect(details.textContent).toContain('批次件 · 逐台绑批');
@@ -310,12 +325,12 @@ describe('工程主数据', () => {
 
         await click('编辑', details);
         expect(drawer.querySelector('[name="supply_mode"]').value).toBe('factory_bind');
-        await select(drawer, '供料与绑定方式', 'supplier_provided');
+        await select(drawer, '新路线默认供料方式', 'supplier_provided');
         await submit(drawer, {});
         expect(writes[1].supply_mode).toBe('supplier_provided');
         expect(details.textContent).toContain('供应商随件 · 免发料');
         await click('编辑', details);
-        await select(drawer, '供料与绑定方式', '');
+        await select(drawer, '新路线默认供料方式', '');
         await submit(drawer, {});
         expect(writes[2].supply_mode).toBeNull();
         expect(details.textContent).toContain('一般件 · 发料免绑码');
@@ -328,7 +343,7 @@ describe('工程主数据', () => {
         await click('管理 BOM');
         const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
         await click('新增 BOM 行', drawer);
-        await select(drawer, '供料与绑定方式', 'factory_consumable');
+        await select(drawer, '新路线默认供料方式', 'factory_consumable');
         await select(drawer, '组件类型', 'product');
         expect(drawer.querySelector('[name="supply_mode"]')).toBeNull();
         await select(drawer, '子产品', subProduct.id);

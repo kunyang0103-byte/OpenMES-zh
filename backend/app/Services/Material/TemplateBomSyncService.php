@@ -193,7 +193,7 @@ class TemplateBomSyncService
                 continue;
             }
             $automatic = blank($row['supply_mode'] ?? null);
-            $rowMode = $automatic ? BomService::defaultSupplyMode($material->tracking_type) : $row['supply_mode'];
+            $rowMode = $automatic ? BomService::defaultSupplyMode($row['capture_mode'] ?? $material->tracking_type) : $row['supply_mode'];
             $qty = is_numeric($row['qty'] ?? null) ? (float) $row['qty'] : 0.0;
             $supplierQty = is_numeric($row['supplier_qty'] ?? null) ? (float) $row['supplier_qty'] : 0.0;
             if ($rowMode === BomItem::SUPPLY_SUPPLIER_PROVIDED && $qty <= 0 && $supplierQty > 0) {

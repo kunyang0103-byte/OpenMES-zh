@@ -93,22 +93,26 @@ class BadPartWorkflowService
             $quantity = $quantity ?? $payload['quantity'] ?? 1;
             $this->requireQuantity($quantity);
             $materialCode = null;
+            $matched = null;
+            $captureMode = $component?->captured_tracking_type;
             if ($materialId) {
-                Material::withTrashed()->where('tenant_id', $actor->tenant_id)->findOrFail($materialId);
+                $material = Material::withTrashed()->where('tenant_id', $actor->tenant_id)->findOrFail($materialId);
                 $matches = collect(Execution::directBom($plan))->where('id', $materialId)
                     ->when($step !== null, fn ($rows) => $rows->where('step', $step))
                     ->when($component || array_key_exists('material_revision', $payload),
                         fn ($rows) => $rows->whereStrict('revision', $component ? $revision : $payload['material_revision']));
                 Execution::require($matches->count() === 1, '请从锁定的物料清单中选择唯一匹配的物料、版本和工序。');
-                ['code' => $materialCode, 'revision' => $revision, 'step' => $step] = $matches->first();
+                $matched = $matches->first();
+                $captureMode ??= Execution::captureMode($matched, $material->tracking_type);
+                ['code' => $materialCode, 'revision' => $revision, 'step' => $step] = $matched;
             }
             if ($step !== null) {
                 Execution::unitStep($plan, $step);
             }
             if (! $component && isset($payload['material_lot_id'])) {
-                Execution::require($materialId !== null, '请同时选择该批次的物料。');
+                Execution::require($matched !== null, '请同时选择该批次的物料。');
                 $lot = $this->signedLot($order, $payload['material_lot_id'], $materialId, $quantity, $revision);
-                $identifier = $this->unmountedIdentifier($lot, $identifier, $quantity);
+                $identifier = $this->unmountedIdentifier($lot, $identifier, $quantity, $captureMode);
             }
 
             if ($component && ! $component->unbound_at) {
@@ -141,6 +145,7 @@ class BadPartWorkflowService
                 'material_id' => $materialId,
                 'material_code' => $materialCode,
                 'material_revision' => $revision,
+                'capture_mode' => $captureMode,
                 'defective_identifier' => $component?->identifier ?? $identifier,
                 'quantity' => $quantity,
                 'rework_id' => $rework && $rework->target_step === $step ? $rework->id : null,
@@ -171,26 +176,42 @@ class BadPartWorkflowService
         $lot = $this->signedLot($order, $payload['material_lot_id'], $material->id, $payload['quantity'], $payload['material_revision'] ?? null);
         $revision = $this->handoff->revision($lot);
         $step = isset($payload['step_no']) ? (int) $payload['step_no'] : null;
+        $matches = $this->unmountedBomRows($order->execution_release_id, $material->id, $revision, $step);
         if ($order->execution_release_id) {
-            $steps = collect(Execution::directBom(Execution::plan($order->execution_release_id)))
-                ->where('id', $material->id)->whereStrict('revision', $revision)->pluck('step')->filter()->unique();
+            $steps = $matches->pluck('step')->filter()->unique();
             Execution::require($step === null || $steps->contains($step), '该工序未使用所选物料和版本。');
             $step ??= $steps->count() === 1 ? $steps->first() : null;
         }
+        $captureMode = $this->unmountedCaptureMode($matches, $material->tracking_type);
 
         return BadPartCase::create([
             ...$base, 'work_order_id' => $order->id, 'serial_unit_id' => null, 'card_id' => null, 'step_no' => $step,
             'material_id' => $material->id, 'material_code' => $material->code, 'material_revision' => $revision,
-            'material_lot_id' => $lot->id, 'quantity' => $payload['quantity'],
-            'defective_identifier' => $this->unmountedIdentifier($lot, $payload['defective_identifier'] ?? null, $payload['quantity'])
-                ?? ($material->tracking_type === 'serial' ? null : $lot->lot_number),
+            'material_lot_id' => $lot->id, 'quantity' => $payload['quantity'], 'capture_mode' => $captureMode,
+            'defective_identifier' => $this->unmountedIdentifier($lot, $payload['defective_identifier'] ?? null, $payload['quantity'], $captureMode)
+                ?? ($captureMode === 'serial' ? null : $lot->lot_number),
         ]);
     }
 
-    /** The signed lot stays locked through registration or quarantine, as it does during binding. */
-    private function unmountedIdentifier(MaterialLot $lot, ?string $identifier, string|float $quantity): ?string
+    private function unmountedBomRows(?int $releaseId, int $materialId, ?string $revision, ?int $step): Collection
     {
-        if ($identifier === null || $lot->material?->tracking_type !== 'serial') {
+        return collect($releaseId ? Execution::directBom(Execution::plan($releaseId)) : [])
+            ->where('id', $materialId)->whereStrict('revision', $revision)
+            ->when($step !== null, fn ($rows) => $rows->where('step', $step));
+    }
+
+    private function unmountedCaptureMode(Collection $matches, ?string $liveTracking): string
+    {
+        $modes = $matches->map(fn ($row) => Execution::captureMode($row, $liveTracking))->unique();
+        Execution::require($modes->count() <= 1, '该物料有多种追溯采集方式，请指定坏件所属工序。');
+
+        return $modes->count() === 1 ? $modes->first() : ($liveTracking ?? 'none');
+    }
+
+    /** The signed lot stays locked through registration or quarantine, as it does during binding. */
+    private function unmountedIdentifier(MaterialLot $lot, ?string $identifier, string|float $quantity, string $captureMode): ?string
+    {
+        if ($identifier === null || $captureMode !== 'serial') {
             return $identifier;
         }
         $sn = app(UnitSerialisation::class)->normalize($identifier);
@@ -213,6 +234,7 @@ class BadPartWorkflowService
         $quarantined = $part ? app(LotSerialRegistry::class)->isQuarantined($part)
             : BadPartCase::where('tenant_id', $lot->tenant_id)->where('material_lot_id', $lot->id)->where('defective_identifier', $sn)
                 ->whereNull('removed_component_id')->whereNotNull('quarantine_scanned_at')->where('status', '!=', BadPartCase::CANCELLED)
+                ->where(fn ($q) => $q->whereNull('capture_mode')->orWhere('capture_mode', 'serial'))
                 ->where(fn ($q) => $q->whereNull('quarantine_disposition')->orWhereIn('quarantine_disposition', ['scrapped', 'returned_to_supplier']))
                 ->exists();
         Execution::require(! $quarantined, '该零件序列号已隔离、报废或退回供应商。');
@@ -337,7 +359,12 @@ class BadPartWorkflowService
             if (! $case->removed_component_id) {
                 Execution::require($case->material_lot_id !== null && $case->material_id !== null, '未安装坏件须指定已签收的物料批次后再隔离。');
                 $lot = $this->signedLot($order, $case->material_lot_id, $case->material_id, $case->quantity, $case->material_revision, $case->id);
-                $case->defective_identifier = $this->unmountedIdentifier($lot, $case->defective_identifier, $case->quantity);
+                if ($case->capture_mode === null) {
+                    $releaseId = $unit ? Execution::card($unit)->release_id : $order->execution_release_id;
+                    $matches = $this->unmountedBomRows($releaseId, $case->material_id, $case->material_revision, $case->step_no);
+                    $case->capture_mode = $this->unmountedCaptureMode($matches, $lot->material?->tracking_type);
+                }
+                $case->defective_identifier = $this->unmountedIdentifier($lot, $case->defective_identifier, $case->quantity, $case->capture_mode);
             }
             $this->postQuarantine($case, $order, $actor);
             $case->update([
@@ -482,7 +509,7 @@ class BadPartWorkflowService
             '原批次已停用、过期、版本不符或原物料仓不可用，不能恢复库存。');
         Execution::require(BigDecimal::of($lot->quantity_available)->plus($quantity)->isLessThanOrEqualTo($lot->quantity_received),
             '复检回库数量超过原批次已领用数量。');
-        if ($binding && ($binding->component_serial_unit_id || $material->tracking_type === 'serial')) {
+        if ($binding && ($binding->component_serial_unit_id || ($binding->captured_tracking_type ?? $material->tracking_type) === 'serial')) {
             $part = $binding->componentUnit;
             Execution::require($part?->serial_no && $part->material_id === $material->id && (float) $quantity === 1.0
                 && $part->status === SerialUnit::STATUS_COMPLETED && ! MaterialLotStopService::holds($part)

@@ -326,13 +326,8 @@ class RouteCompiler
         if ($erp) {
             Execution::require($erpRef !== null && count($assignments) === count($erpRows), '正式生产须分配该产品版本已发布 ERP BOM 的全部物料行。');
             $source = collect($erpRows)->keyBy('key');
-            $automaticIds = collect($assignments)
-                ->filter(fn ($assignment) => blank($assignment['supply_mode'] ?? null))
-                ->map(fn ($assignment) => $source->get($assignment['key'] ?? ''))
-                ->filter(fn ($row) => $row && blank($row['supply_mode'] ?? null))
-                ->pluck('id')->unique();
-            $trackingTypes = $automaticIds->isEmpty() ? collect() : Material::where('tenant_id', $actor->tenant_id)
-                ->whereIn('id', $automaticIds)->pluck('tracking_type', 'id');
+            $erpMaterials = Material::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $source->pluck('id')->unique())
+                ->get(['id', 'code', 'tracking_type'])->keyBy('id');
             $reference = $erpRef;
         } else {
             Execution::require($erpRef === null && $assignments !== [], '试制须使用独立产品版本并填写完整物料清单。');
@@ -368,6 +363,7 @@ class RouteCompiler
                 $key = $assignment['key'] ?? '';
                 $row = $source->pull($key);
                 Execution::require((bool) $row, 'ERP 物料行重复或与当前快照不符。');
+                $material = $erpMaterials->get($row['id']);
                 if (blank($mode)) {
                     $mode = $row['supply_mode'] ?? null;
                 }
@@ -378,9 +374,23 @@ class RouteCompiler
                 $row = ['id' => $material->id, 'code' => $material->code, 'revision' => $assignment['revision'] ?? null, 'qty' => (float) ($assignment['qty'] ?? 0)];
             }
 
+            $materialTracking = $material?->tracking_type ?? 'none';
+            $explicitCapture = filled($assignment['capture_mode'] ?? null) ? (string) $assignment['capture_mode'] : null;
+            try {
+                self::validateCapture($explicitCapture, $materialTracking, $row['code'] ?? $material?->code ?? $row['id']);
+            } catch (ValidationException $exception) {
+                $this->remapValidationErrors($exception, 'capture_mode', "bom.{$bomIndex}.capture_mode");
+            }
+            // 继承主数据时不写入字段，避免改变既有路线的质量指纹。
+            if ($explicitCapture === null) {
+                unset($row['capture_mode']);
+            } else {
+                $row['capture_mode'] = $explicitCapture;
+            }
+            $effectiveCapture = $explicitCapture ?? $materialTracking;
             $automatic = blank($mode);
             if ($automatic) {
-                $mode = BomService::defaultSupplyMode($erp ? $trackingTypes->get($row['id']) : $material->tracking_type);
+                $mode = BomService::defaultSupplyMode($effectiveCapture);
             }
             Execution::require(in_array($mode, BomItem::SUPPLY_MODES, true), '请选择有效的供料方式。');
             $bind = $mode === BomItem::SUPPLY_FACTORY_BIND;
@@ -412,6 +422,15 @@ class RouteCompiler
         usort($materials, fn ($a, $b) => [$a['step'], $a['id']] <=> [$b['step'], $b['id']]);
 
         return [$reference, $materials];
+    }
+
+    private static function validateCapture(?string $capture, string $tracking, string $code): void
+    {
+        Execution::require($capture === null || in_array($capture, ['none', 'batch', 'serial'], true), RouteDesignInput::CAPTURE_MODE_ERROR);
+        if ($capture !== null && Execution::trackingRank($capture) > Execution::trackingRank($tracking)) {
+            Execution::require(false, "物料 {$code} 主数据追溯方式为".Execution::trackingLabel($tracking)
+                .'，工艺路线不能要求'.Execution::trackingLabel($capture).'采集；请先到物料主数据修改。');
+        }
     }
 
     public static function qualityFingerprint(array $frozen): string

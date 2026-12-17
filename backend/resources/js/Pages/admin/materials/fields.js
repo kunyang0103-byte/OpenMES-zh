@@ -6,7 +6,14 @@ const TRACKING = [
     { value: 'serial', label: __('Serial') },
 ];
 
-export function materialFields(materialTypes) {
+export function trackingImpactSummary(impact) {
+    const parts = (impact?.items ?? []).map((item) => `${item.label} ${item.count}`);
+    const quantity = impact?.counts?.active_lots_qty;
+    if (quantity > 0) parts.push(`可用库存数量 ${quantity}`);
+    return parts.join('，') || '无在库或在制影响';
+}
+
+export function materialFields(materialTypes, { isEdit = false } = {}) {
     return [
         { name: 'code', label: __('Code'), required: true },
         { name: 'name', label: __('Name'), required: true },
@@ -22,6 +29,10 @@ export function materialFields(materialTypes) {
         },
         { name: 'unit_of_measure', label: __('Unit of Measure'), placeholder: __('pcs'), help: __('e.g. pcs, kg, l, m. Optional.') },
         { name: 'tracking_type', label: __('Tracking'), type: 'select', options: TRACKING, help: __('Batch = grouped lots, Serial = individual items, None = untracked.') },
+        ...(isEdit ? [
+            { name: 'tracking_reason', label: '追溯方式变更原因', maxLength: 500, help: '修改追溯方式时必填，最多 500 个字符。' },
+            { name: 'confirm_impact', type: 'checkbox', label: '已知晓在库和在制影响并确认修改追溯方式', help: '有影响时须勾选。仅对后续收货与新下达工单生效。' },
+        ] : []),
         { name: 'default_scrap_percentage', label: __('Default Scrap %'), type: 'number', help: __('Pre-fills the scrap % on BOM lines using this material; can be overridden.') },
         { name: 'description', label: __('Description'), type: 'textarea' },
         { name: 'external_code', label: __('External Code'), help: __('Only for ERP/integration sync — leave blank otherwise.') },
@@ -54,6 +65,8 @@ export function materialInitial(record) {
         material_type_id: record.material_type_id != null ? String(record.material_type_id) : '',
         unit_of_measure: record.unit_of_measure ?? '',
         tracking_type: record.tracking_type ?? 'none',
+        tracking_reason: '',
+        confirm_impact: false,
         default_scrap_percentage: record.default_scrap_percentage ?? '',
         description: record.description ?? '',
         external_code: record.external_code ?? '',

@@ -4,9 +4,11 @@ namespace Tests\Feature\Api\V1\Erp;
 
 use App\Enums\ApiScope;
 use App\Models\ApiKey;
+use App\Models\AuditLog;
 use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\MaterialTrackingChange;
 use App\Models\MaterialType;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
@@ -164,6 +166,32 @@ class ErpMasterDataImportTest extends TestCase
         $this->assertSame('batch', $material->tracking_type);
         // The ERP classification becomes the OpenMES material type.
         $this->assertSame('RAW', MaterialType::find($material->material_type_id)->code);
+    }
+
+    public function test_api_key_tracking_overwrite_logs_the_impact_without_human_confirmation_or_duplicate_history(): void
+    {
+        $material = Material::factory()->create(['code' => 'ERP-TRACKED', 'tracking_type' => 'serial']);
+        MaterialLot::factory()->create(['material_id' => $material->id]);
+        $payload = ['materials' => [
+            ['code' => $material->code, 'tracking_type' => 'batch'],
+            ['code' => 'ERP-NEW', 'name' => '新物料', 'tracking_type' => 'serial'],
+        ]];
+        $this->importAs('/api/v1/erp/materials/import', $payload)->assertOk()
+            ->assertJsonPath('data.imported', 1)->assertJsonPath('data.updated', 1);
+        $this->importAs('/api/v1/erp/materials/import', $payload)->assertOk()->assertJsonPath('data.updated', 2);
+        $this->assertSame('batch', $material->fresh()->tracking_type);
+        $change = MaterialTrackingChange::sole();
+        $this->assertSame($material->id, $change->material_id);
+        $this->assertSame($this->tenantId, $change->tenant_id);
+        $this->assertSame('erp_import', $change->source);
+        $this->assertSame('ERP 主数据导入', $change->reason);
+        $this->assertNull($change->performed_by);
+        $this->assertTrue($change->impact['has_impact']);
+        $audit = AuditLog::where('action', 'material.tracking_type_changed')->sole();
+        $this->assertNull($audit->user_id);
+        $this->assertSame($this->tenantId, $audit->tenant_id);
+        $this->assertSame('erp_import', $audit->after_state['source']);
+        $this->assertSame(1, $audit->after_state['impact']['active_lots_count']);
     }
 
     public function test_materials_import_reports_bad_tracking_type_per_row(): void

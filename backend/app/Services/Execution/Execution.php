@@ -72,6 +72,35 @@ class Execution
         return $plan['direct_bom'] ?? $plan['bom'] ?? [];
     }
 
+    public static function trackingRank(?string $type): int
+    {
+        return match ($type) {
+            'serial' => 2,
+            'batch' => 1,
+            default => 0,
+        };
+    }
+
+    public static function trackingLabel(?string $type): string
+    {
+        return match ($type) {
+            'serial' => '序列号',
+            'batch' => '批次',
+            default => '不采集',
+        };
+    }
+
+    /** Only legacy releases without a snapshot inherit live material tracking. */
+    public static function captureMode(array $line, ?string $liveFallback = null): string
+    {
+        return $line['capture_mode'] ?? $line['tracking_type'] ?? $liveFallback ?? 'none';
+    }
+
+    public static function lineTrackingType(array $line, ?string $liveFallback = null): string
+    {
+        return $line['tracking_type'] ?? $liveFallback ?? 'none';
+    }
+
     public static function requiresMaterialBinding(array $item): bool
     {
         return ($item['supply_mode'] ?? 'factory_bind') === 'factory_bind';

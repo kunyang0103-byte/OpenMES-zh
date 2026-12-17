@@ -555,6 +555,8 @@ class ShippedUnitTrace
                 $edges[] = [$binding->serial_unit_id, $child?->id, [
                     'id' => $binding->id, 'parent' => $binding->unit?->display_id, 'identifier' => $binding->identifier,
                     'component_serial' => $child?->serial_no, 'component_sn' => $child?->display_id, 'material' => $binding->material?->code,
+                    'captured_tracking_type' => $binding->captured_tracking_type
+                        ?? ($binding->component_serial_unit_id ? 'serial' : ($binding->material_lot_id ? 'batch' : 'none')),
                     'name' => $binding->material?->name, 'lot_number' => $binding->materialLot?->lot_number,
                     'supplier_lot' => $binding->materialLot?->supplier_lot_no, 'quantity' => $binding->quantity,
                     'bound_at' => $binding->bound_at?->toIso8601String(), 'unbound_at' => $binding->unbound_at?->toIso8601String(),

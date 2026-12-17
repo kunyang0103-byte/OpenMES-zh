@@ -126,7 +126,9 @@ export const PPE_PRESETS = ['安全帽', '防砸鞋', '防护手套', '绝缘手
 export const CERT_PRESETS = ['电工证', '焊工证', '行车工证', '压力容器证'];
 export const STEP_CLASSES = { general: '一般', important: '重要', key: '关键', special: '特殊' };
 
-export const defaultSupplyMode = (trackingType) => trackingType === 'serial' ? 'factory_bind' : 'factory_consumable';
+export const TRACKING_RANK = { none: 0, batch: 1, serial: 2 };
+export const CAPTURE_MODE_LABELS = { none: '不采集', batch: '批次', serial: '序列号' };
+export const defaultSupplyMode = (trackingType) => (trackingType === 'batch' || trackingType === 'none') ? 'factory_consumable' : 'factory_bind';
 
 export function resolveActionKind(action, catalogMap, frozenStep) {
     const frozen = frozenStep?.actions?.find((item) => item.id === action.id);
@@ -209,76 +211,60 @@ export function canAddAction(kind, step, design, actions = []) {
 }
 
 export function resolvedBomRows(design, data) {
-    const source = design?.source ?? 'trial';
+    // 已发布版本使用冻结的物料行和安装工序，不能按当前 ERP 快照重新分配。
+    const published = data?.selected_version > 0 ? data.published ?? data.inspection?.frozen : null;
+    const frozen = published?.bom ?? (data?.selected_version !== 0 && design?.bom?.[0]?.step != null ? design.bom : null);
+    const source = published?.source ?? design?.source ?? 'trial';
+    const erp = source === 'erp';
     const bom = design?.bom ?? [];
+    const erpRows = data?.erp_rows ?? [];
     const materialsById = new Map((data?.materials ?? []).map((item) => [Number(item.id), item]));
     const templateById = new Map((data?.template_bom ?? []).map((item) => [Number(item.material_id), item]));
+    const assignments = erp && !frozen ? new Map(bom.map((entry) => [entry.key, entry])) : null;
+    const erpById = frozen && erp ? new Map(erpRows.map((item) => [Number(item.id), item])) : null;
+    const stepIds = frozen ? new Map((published?.steps ?? design?.steps ?? []).map((step) => [Number(step.number), step.id])) : null;
 
-    if (source === 'erp') {
-        const erpRows = data?.erp_rows ?? [];
-        const byKey = new Map(bom.map((entry) => [entry.key, entry]));
-        return erpRows.map((row, index) => {
-            const entry = byKey.get(row.key) ?? {
-                key: row.key,
-                step_id: null,
-                ...(row.template_supply_mode ? { supply_mode: row.template_supply_mode } : {}),
-            };
-            const mat = materialsById.get(Number(row.id));
-            const rawTrackingType = row.tracking_type ?? mat?.tracking_type ?? null;
-            const trackingType = rawTrackingType ?? 'none';
-            const preset = row.template_supply_mode ?? null;
-            const mode = entry.supply_mode ?? row.supply_mode ?? defaultSupplyMode(trackingType);
-            return {
-                uid: `erp:${row.key}`,
-                index,
-                source: 'erp',
-                key: row.key,
-                materialId: row.id ? Number(row.id) : null,
-                code: row.code ?? mat?.code ?? '',
-                name: row.name ?? mat?.name ?? row.code ?? `#${row.id ?? index + 1}`,
-                revision: row.revision ?? '',
-                qty: String(row.qty ?? ''),
-                supplierQty: row.supplier_qty != null ? String(row.supplier_qty) : '',
-                rawTrackingType,
-                trackingType,
-                preset,
-                mode,
-                sign: entry.requires_line_sign !== false,
-                stepId: entry.step_id ?? null,
-                entry,
-                raw: row,
-                inactive: false,
-            };
-        });
-    }
-
-    return bom.map((row, index) => {
-        const mat = materialsById.get(Number(row.id));
-        const tpl = templateById.get(Number(row.id));
-        const rawTrackingType = mat?.tracking_type ?? tpl?.tracking_type ?? null;
-        const trackingType = rawTrackingType ?? 'none';
-        const preset = tpl?.supply_mode ?? null;
-        const mode = row.supply_mode ?? defaultSupplyMode(trackingType);
+    return (frozen ?? (erp ? erpRows : bom)).map((row, index) => {
+        const materialId = row.id != null ? Number(row.id) : null;
+        const mat = materialsById.get(materialId);
+        const tpl = templateById.get(materialId);
+        const reference = erp ? erpById?.get(materialId) ?? row : tpl;
+        const preset = frozen ? null : (erp ? row.template_supply_mode : tpl?.supply_mode) ?? null;
+        const entry = assignments ? assignments.get(row.key) ?? {
+            key: row.key, step_id: null, ...(preset ? { supply_mode: preset } : {}),
+        } : row;
+        const rawTrackingType = erp
+            ? reference?.tracking_type ?? mat?.tracking_type ?? null
+            : mat?.tracking_type ?? tpl?.tracking_type ?? null;
+        const materialTrackingType = rawTrackingType ?? 'none';
+        const captureMode = entry.capture_mode || null;
+        const effectiveCaptureMode = captureMode ?? materialTrackingType;
+        // 冻结行省略供料方式表示逐台绑定，即使主数据后来发生了变化。
+        const mode = entry.supply_mode ?? row.supply_mode ?? (frozen ? 'factory_bind' : defaultSupplyMode(effectiveCaptureMode));
         return {
-            uid: `trial:${index}`,
+            uid: frozen ? `frozen:${row.id}:${row.step}` : erp ? `erp:${row.key}` : `trial:${index}`,
             index,
-            source: 'trial',
-            key: null,
-            materialId: row.id != null ? Number(row.id) : null,
-            code: mat?.code ?? tpl?.code ?? '',
-            name: mat?.name ?? tpl?.name ?? (row.id ? `物料 #${row.id}` : '未选择物料'),
+            source,
+            key: row.key ?? null,
+            materialId,
+            code: row.code ?? mat?.code ?? reference?.code ?? '',
+            name: row.name ?? mat?.name ?? reference?.name ?? row.code ?? (row.id ? `物料 #${row.id}` : '未选择物料'),
             revision: row.revision ?? '',
-            qty: row.qty ?? '',
-            supplierQty: row.supplier_qty ?? '',
+            qty: erp ? String(row.qty ?? '') : row.qty ?? '',
+            supplierQty: erp ? String(row.supplier_qty ?? '') : row.supplier_qty ?? '',
             rawTrackingType,
-            trackingType,
+            materialTrackingType,
+            trackingType: materialTrackingType,
+            captureMode,
+            effectiveCaptureMode,
+            published: Boolean(frozen),
             preset,
             mode,
-            sign: row.requires_line_sign !== false,
-            stepId: row.step_id ?? null,
-            entry: row,
+            sign: entry.requires_line_sign !== false,
+            stepId: entry.step_id ?? stepIds?.get(Number(row.step)) ?? null,
+            entry,
             raw: row,
-            inactive: Boolean(row.id && !mat && tpl),
+            inactive: Boolean(!erp && row.id && !mat && tpl),
         };
     });
 }
@@ -405,6 +391,16 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
                     .forEach((s) => {
                         out.push({ lv: 'warn', t: `工序 ${s.number ?? '—'} 的分支没有汇合`, d: '并行分支建议连回主线', go: { step: s.id, tab: 'basic' } });
                     });
+            }
+        }
+        for (const b of bomRows) {
+            if (b.captureMode && TRACKING_RANK[b.captureMode] > TRACKING_RANK[b.materialTrackingType]) {
+                out.push({
+                    lv: 'err',
+                    t: `${b.code || b.name} 的采集要求超过物料主数据等级`,
+                    d: '请降低采集要求，或先到物料主数据修改追溯方式',
+                    go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
+                });
             }
         }
         const unassigned = bomRows.filter((b) => !b.stepId).length;

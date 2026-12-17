@@ -53,6 +53,7 @@ Route::prefix('api/mes/v1/engineering')
         });
 
         Route::controller(MaterialMasterController::class)->middleware(EngineeringEndpoint::class.':materials')->group(function () {
+            Route::post('materials/batch-tracking-impact', 'batchTrackingImpact');
             Route::post('materials/batch-tracking', 'batchTracking');
         });
 

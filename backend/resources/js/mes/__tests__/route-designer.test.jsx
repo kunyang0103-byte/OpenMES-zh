@@ -7,6 +7,7 @@ import ExcelImportModal from '../pages/engineering/ExcelImportModal.jsx';
 import InspectionSheetBuilder from '../pages/engineering/InspectionSheetBuilder.jsx';
 import RouteSopMediaSection from '../pages/engineering/RouteSopMediaSection.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
+import { computeRouteIssues } from '../pages/engineering/route-designer/routeCatalog.js';
 import { connectionProblem, normalizeDesign, renameStepReferences, routeErrors, sanitizeDesignForSave } from '../pages/engineering/routeGraphHelper.js';
 import { AuthProvider } from '../lib/auth.jsx';
 
@@ -412,6 +413,144 @@ describe('BOM 供料与绑定方式', () => {
         await act(async () => button('物料分配').click());
         return save;
     }
+
+    const capture = (name) => container.querySelector(`select[aria-label="${name} 追溯采集"]`);
+    const supply = (name) => container.querySelector(`select[aria-label="${name} 供料与绑定方式"]`);
+    const expectNoMaterialPatch = () => {
+        expect(fetch.mock.calls.some(([path, options]) => path.includes('/materials/') && options?.method === 'PATCH')).toBe(false);
+    };
+
+    it.each(['trial', 'erp'])('%s 按物料等级限制采集选项，同步默认供料方式并保留供应商随件', async (source) => {
+        const erp = source === 'erp';
+        const parts = materials.slice(0, 3);
+        const erpRows = erp ? parts.map((part) => ({ ...part, key: part.code, qty: 1 })) : undefined;
+        const bom = parts.map(({ id, code }) => ({
+            ...(erp ? { key: code } : { id, qty: '1' }), step_id: 'step_a',
+            ...(id === 11 && { supply_mode: 'factory_bind' }),
+            ...(id === 12 && { supply_mode: 'supplier_provided', supplier_qty: '3' }),
+        }));
+        const save = await mountBom(bom, erpRows);
+        const pump = capture('循环泵');
+        expect(pump.value).toBe('');
+        expect(pump.selectedOptions[0].textContent).toBe('跟随物料（当前：序列号）');
+        expect(pump.querySelector('[value="serial"]').disabled).toBe(false);
+        expect(capture('密封圈').querySelector('[value="serial"]').disabled).toBe(true);
+        expect(capture('密封圈').querySelector('[value="batch"]').disabled).toBe(false);
+        expect(capture('胶带').querySelector('[value="serial"]').disabled).toBe(true);
+        expect(capture('胶带').querySelector('[value="batch"]').disabled).toBe(true);
+        expect(capture('胶带').querySelector('[value="none"]').disabled).toBe(false);
+        expect(container.textContent).toContain('物料：免追溯');
+        expect(container.querySelector('a[href="/engineering/materials"]').textContent).toBe('需更高等级采集？先去物料主数据修改');
+        expect(container.textContent).not.toContain('设为 SN');
+        await selectControl(pump, 'batch');
+        expect(supply('循环泵').value).toBe('factory_consumable');
+        expect(pump.closest('td').textContent).toContain('物料：序列号');
+        await selectControl(pump, '');
+        expect(supply('循环泵').value).toBe('factory_bind');
+        await selectControl(pump, 'none');
+        await selectControl(capture('密封圈'), 'none');
+        expect(supply('密封圈').value).toBe('supplier_provided');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom).toEqual([
+            { ...bom[0], capture_mode: 'none', supply_mode: 'factory_consumable' },
+            { ...bom[1], capture_mode: 'none' }, bom[2],
+        ]);
+        expectNoMaterialPatch();
+    });
+
+    it.each(['trial', 'erp'])('%s 在工序抽屉改为批次后总表与一键归类均按采集要求供料', async (source) => {
+        const erp = source === 'erp';
+        const entry = { ...(erp ? { key: 'pump' } : { id: 11, qty: '1' }), step_id: 'step_a' };
+        const save = await mountBom([entry], erp ? [{ key: 'pump', ...materials[0], qty: 1 }] : undefined);
+        await act(async () => button('工艺流程').click());
+        await act(async () => container.querySelector('[data-node="step_a"]').click());
+        await act(async () => button('本工序物料').click());
+        expect(supply('循环泵').value).toBe('factory_bind');
+        await selectControl(capture('循环泵'), 'batch');
+        expect(supply('循环泵').value).toBe('factory_consumable');
+        await act(async () => button('物料分配').click());
+        expect(capture('循环泵').value).toBe('batch');
+        await act(async () => button('按物料属性一键归类').click());
+        expect(supply('循环泵').value).toBe('factory_consumable');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom).toEqual([{ ...entry, capture_mode: 'batch', supply_mode: 'factory_consumable' }]);
+        expectNoMaterialPatch();
+    });
+
+    it.each([
+        ['step_a', { step: 'step_a', tab: 'mats' }],
+        [null, { bom: 'all' }],
+    ])('本地编辑清除服务端错误后，超限采集仍阻止发布并定位到物料 %s', (stepId, go) => {
+        const row = { id: 12, step_id: stepId, qty: '1', capture_mode: 'serial' };
+        const draft = { ...design, title: '已修改的草稿', bom: [row] };
+        const issues = (current, readOnly = false) => computeRouteIssues(current, { materials }, [], readOnly)
+            .filter((issue) => issue.t.includes('采集要求超过物料主数据等级'));
+        expect(issues(draft)).toEqual([expect.objectContaining({ lv: 'err', go })]);
+        expect(issues(draft, true)).toEqual([]);
+        expect(issues({ ...draft, bom: [{ ...row, capture_mode: 'batch' }] })).toEqual([]);
+    });
+
+    it('更换试制物料会清除旧采集覆盖值并按新物料重新建议供料方式', async () => {
+        const save = await mountBom([{ id: 12, step_id: 'step_a', qty: '1', capture_mode: 'none' }]);
+        await act(async () => container.querySelector('[title="点击更换物料"]').click());
+        const choice = [...document.querySelectorAll('.rd2-combo-opt')].find((row) => row.textContent.includes('循环泵'));
+        await act(async () => choice.click());
+        expect(capture('循环泵').value).toBe('');
+        expect(supply('循环泵').value).toBe('factory_bind');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom[0]).not.toHaveProperty('capture_mode');
+    });
+
+    it('安装动作标签按有效采集等级展示批次件', async () => {
+        const current = { ...design, steps: [{ ...design.steps[0], actions: [{ id: 'install', action_version_id: 5 }] }],
+            bom: [{ id: 11, step_id: 'step_a', qty: '1', supply_mode: 'factory_bind', capture_mode: 'batch' }] };
+        await mountEditor(undefined, () => ({ ...draftView, design: current, materials, actions: [{ id: 5, kind: 'material_bind' }] }));
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        expect(container.querySelector('.rd2-mat-chip .rd2-badge').textContent).toBe('批次');
+    });
+
+    it('主数据降级时警告已有草稿，改回跟随物料后不再提交采集覆盖值', async () => {
+        const save = await mountBom([{ id: 12, step_id: 'step_a', qty: '1', capture_mode: 'serial' }]);
+        const select = capture('密封圈');
+        const warning = '已超过物料主数据等级，发布前请调整或升级物料主数据';
+        expect(select.value).toBe('serial');
+        expect(select.selectedOptions[0].disabled).toBe(true);
+        expect(container.textContent).toContain(warning);
+        await selectControl(select, '');
+        expect(container.textContent).not.toContain(warning);
+        expect(supply('密封圈').value).toBe('factory_consumable');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom[0]).not.toHaveProperty('capture_mode');
+        expectNoMaterialPatch();
+    });
+
+    it.each(['trial', 'erp'])('%s 已发布路线按冻结行和工序展示采集要求，不受最新 ERP 清单影响', async (source) => {
+        const published = {
+            ...design, source, bom: [
+                { id: 11, code: 'PUMP', qty: '1', step: 1, capture_mode: 'batch', supply_mode: 'factory_consumable' },
+                { id: 12, code: 'SEAL', qty: '1', step: 1 },
+            ],
+        };
+        await mountEditor(undefined, () => ({
+            ...draftView, selected_version: 1, versions: [{ version: 1 }], materials,
+            design: { ...design, source }, published, inspection: { valid: true, frozen: published },
+            erp_rows: [{ ...materials[2], key: 'tape', qty: 1 }],
+        }));
+        await act(async () => button('物料分配').click());
+        expect(capture('循环泵').disabled).toBe(true);
+        expect(capture('循环泵').value).toBe('batch');
+        expect(supply('循环泵').value).toBe('factory_consumable');
+        expect(capture('密封圈').value).toBe('');
+        expect(supply('密封圈').value).toBe('factory_bind');
+        expect(capture('胶带')).toBeNull();
+        expect(container.textContent).not.toContain('需更高等级采集');
+        await act(async () => button('工艺流程').click());
+        await act(async () => container.querySelector('[data-node="step_a"]').click());
+        await act(async () => button('本工序物料').click());
+        expect(capture('循环泵').disabled).toBe(true);
+        expect(capture('循环泵').value).toBe('batch');
+        expectNoMaterialPatch();
+    });
 
     it('试制一键归类保留工序、版本和随件数量，保存时写入明确的绑码方式', async () => {
         const supplier = { id: 13, qty: '0', supplier_qty: '4', step_id: 'step_a', supply_mode: 'supplier_provided' };

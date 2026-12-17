@@ -15,10 +15,12 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import {
-    ActiveBadge, ENGINEERING_API, EngineeringError, IntakeModeBadge, TrackingBadge,
+    ActiveBadge, ENGINEERING_API, EngineeringError, IntakeModeBadge, SaveActions, TrackingBadge,
     useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
-import { MaterialEditForm, MaterialTypesPanel, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
+import {
+    MaterialEditForm, MaterialTypesPanel, TrackingHistory, TrackingReview, UnitAliasesPanel, useTrackingReview,
+} from './MaterialMasterTabs.jsx';
 
 const endpoint = `${ENGINEERING_API}/materials`;
 const tabs = [
@@ -58,6 +60,44 @@ function CatalogFilters({ filters, onChange, types, disabled }) {
             </Select>
             <Button variant="secondary" onClick={() => onChange(initialFilters)}>清空筛选</Button>
         </fieldset>
+    );
+}
+
+function TrackingDialog({ record, tracking, materialIds, mutation, onClose, onSave }) {
+    const review = useTrackingReview({ materialId: record?.id, materialIds, tracking, error: mutation.error });
+    const batch = Boolean(materialIds);
+    const from = review.data?.from_type ?? record?.tracking_type ?? 'none';
+
+    function submit(event) {
+        event.preventDefault();
+        if (review.disabled || mutation.busy) return;
+        const fields = new FormData(event.currentTarget);
+        const reason = fields.get(batch ? 'reason' : 'tracking_reason').trim();
+        const body = { tracking_type: tracking, confirm_impact: fields.has('confirm_impact') };
+        if (batch) {
+            onSave(() => api(`${endpoint}/batch-tracking`, {
+                method: 'POST', body: { ...body, material_ids: materialIds, reason },
+            }), (result) => `已将 ${result.updated_count} 种物料设为${trackingLabels[tracking]}。`);
+        } else {
+            onSave(() => api(`${endpoint}/${record.id}`, {
+                method: 'PATCH', body: { ...body, tracking_reason: reason },
+            }), () => `物料 ${record.code} 已设为${trackingLabels[tracking]}。`);
+        }
+    }
+
+    return (
+        <AnimatedModal open busy={mutation.busy} title={batch ? '批量修改追溯方式' : '修改追溯方式'} onClose={onClose}>
+            <form className="mes-form" onSubmit={submit}>
+                <EngineeringError error={mutation.error} title="修改追溯方式失败" />
+                <fieldset className="mes-form" disabled={mutation.busy}>
+                    <p>{batch ? `已选 ${materialIds.length} 种物料` : `${record.code} · ${record.name}`}</p>
+                    <strong>{batch ? '目标追溯方式　' : `${trackingLabels[from] ?? '历史追溯方式'} → `}{trackingLabels[tracking]}</strong>
+                    <TrackingReview review={review} batch={batch} />
+                </fieldset>
+                <SaveActions busy={mutation.busy} onCancel={onClose} label="确认修改" disabled={review.disabled}
+                    disabledTitle="请先完成追溯方式变更影响检查" />
+            </form>
+        </AnimatedModal>
     );
 }
 
@@ -104,10 +144,10 @@ function MaterialCatalog({ canWrite, mutation }) {
         setFilters(nextFilters);
     }
 
-    function open(mode, record) {
+    function open(mode, record, options = {}) {
         mutation.clearError();
         setNotice('');
-        setDialog({ mode, record });
+        setDialog({ mode, record, ...options });
     }
 
     function close() {
@@ -147,15 +187,11 @@ function MaterialCatalog({ canWrite, mutation }) {
 
     function quickTracking(row) {
         const tracking = row.tracking_type === 'serial' ? 'batch' : 'serial';
-        write(() => api(`${endpoint}/${row.id}`, { method: 'PATCH', body: { tracking_type: tracking } }),
-            () => `物料 ${row.code} 已设为${trackingLabels[tracking]}。`);
+        open('tracking', row, { tracking });
     }
 
     function batchTracking(tracking) {
-        if (!selected.length) return;
-        write(() => api(`${endpoint}/batch-tracking`, {
-            method: 'POST', body: { material_ids: selected, tracking_type: tracking },
-        }), (result) => `已将 ${result.updated_count} 种物料设为${trackingLabels[tracking]}。`);
+        if (selected.length) open('tracking', null, { tracking, materialIds: selected });
     }
 
     function toggle(row) {
@@ -175,7 +211,13 @@ function MaterialCatalog({ canWrite, mutation }) {
             row.material_type_id == null ? '未分类' : typeNames.get(row.material_type_id) ?? `分类 #${row.material_type_id}`
         ) },
         { key: 'unit_of_measure', label: '计量单位', sortable: false },
-        { key: 'tracking_type', label: '追溯方式', sortable: false, render: (row) => <TrackingBadge type={row.tracking_type ?? 'none'} /> },
+        { key: 'tracking_type', label: '追溯方式', sortable: false, render: (row) => (
+            <div className="mes-button-row">
+                <TrackingBadge type={row.tracking_type ?? 'none'} />
+                <Button variant="ghost" disabled={busy} aria-label={`查看 ${row.code} 追溯方式变更记录`}
+                    onClick={() => open('history', row)}>变更记录</Button>
+            </div>
+        ) },
         { key: 'default_intake_mode', label: '来料质检', sortable: false, render: (row) => <IntakeModeBadge mode={row.default_intake_mode} /> },
         { key: 'is_active', label: '状态', sortable: false, render: (row) => <ActiveBadge active={row.is_active} /> },
     ];
@@ -244,7 +286,15 @@ function MaterialCatalog({ canWrite, mutation }) {
                     <EngineeringError error={mutation.error} title="删除物料失败" />
                 </ConfirmDialog>
             )}
-            {canWrite && dialog && dialog.mode !== 'delete' && (
+            {dialog?.mode === 'history' && (
+                <AnimatedModal open title="追溯方式变更记录" onClose={close}>
+                    <TrackingHistory material={record} />
+                </AnimatedModal>
+            )}
+            {canWrite && dialog?.mode === 'tracking' && (
+                <TrackingDialog {...dialog} mutation={mutation} onClose={close} onSave={write} />
+            )}
+            {canWrite && (dialog?.mode === 'create' || dialog?.mode === 'edit') && (
                 <AnimatedModal open busy={mutation.busy} size="lg" title={record ? '编辑物料' : '新建物料'} onClose={close}>
                     <div onSubmitCapture={record ? undefined : create}>
                         <MaterialEditForm material={record ?? { is_active: true }} materialTypes={materialTypes}

@@ -38,7 +38,7 @@ class EngineeringChangeGraphTest extends TestCase
         $fixture = SerialExecutionFixture::install('synthetic-graph-change');
         [$left, $right] = array_column($fixture['stations'], 'id');
         ['operator' => $operator, 'engineer' => $engineer, 'pmc' => $planner, 'supervisor' => $supervisor,
-            'tester' => $tester, 'quality' => $quality] = $fixture['users'];
+            'tester' => $tester] = $fixture['users'];
         $supervisor->givePermissionTo('approve work order changes');
         $tester->givePermissionTo(Execution::OPERATE);
         foreach ([[$operator, $left], [$tester, $left], [$tester, $right]] as [$person, $station]) {
@@ -96,8 +96,8 @@ class EngineeringChangeGraphTest extends TestCase
             $stored = $draft->sole();
             $inspection = app(RouteDesignService::class)->inspection($revision, $stored, $engineer);
             $this->assertArrayHasKey('fingerprint', $inspection, implode(' ', $inspection['errors'] ?? []));
-            $this->asActor($quality)->post($path.'/approve', ['token' => $stored->edit_token, 'fingerprint' => $inspection['fingerprint']])
-                ->assertRedirect()->assertSessionHasNoErrors();
+            $this->assertFalse($inspection['requires_quality']);
+            $this->assertTrue($inspection['may_publish']);
             $this->asActor($engineer)->post($path.'/publish', ['token' => $stored->edit_token])->assertRedirect()->assertSessionHasNoErrors();
         }
 

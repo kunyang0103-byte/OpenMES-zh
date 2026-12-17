@@ -134,9 +134,16 @@ export function sanitizeStepForSave(step) {
 export function sanitizeDesignForSave(design) {
     if (!design) return design;
     const next = { ...design };
-    // 模板用量保留四位小数，路线发布校验最多接受三位。仅无损移除多余的尾零，保留编辑中的值与半成品行供草稿暂存。
-    if (design.source === 'trial' && Array.isArray(design.bom)) {
-        next.bom = design.bom.map((row) => typeof row.qty === 'string' ? { ...row, qty: row.qty.replace(/^(\d+\.\d{3})0+$/, '$1') } : row);
+    if (Array.isArray(design.bom)) {
+        next.bom = design.bom.map((row) => {
+            const entry = { ...row };
+            if (entry.capture_mode == null || entry.capture_mode === '') delete entry.capture_mode;
+            // 模板用量保留四位小数，路线发布最多接受三位。只移除多余的尾零。
+            if (design.source === 'trial' && typeof entry.qty === 'string') {
+                entry.qty = entry.qty.replace(/^(\d+\.\d{3})0+$/, '$1');
+            }
+            return entry;
+        });
     }
     return next;
 }

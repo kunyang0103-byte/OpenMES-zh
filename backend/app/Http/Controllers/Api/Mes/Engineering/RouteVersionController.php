@@ -309,7 +309,15 @@ class RouteVersionController extends Controller
             return $this->conflict($draft);
         }
 
-        return Api::ok($this->inspect($revision, $draft, $actor));
+        $inspection = $this->inspect($revision, $draft, $actor);
+        // 单独请求校验时拒绝超出主数据的采集要求。草稿保存和读取仍可返回待修改的设计。
+        foreach (array_keys($inspection['errors'] ?? []) as $field) {
+            if (Str::is('bom.*.capture_mode', $field)) {
+                throw ValidationException::withMessages($inspection['errors']);
+            }
+        }
+
+        return Api::ok($inspection);
     }
 
     public function validateDesign(RouteRequest $request, ProductRevision $revision): JsonResponse
@@ -399,7 +407,8 @@ class RouteVersionController extends Controller
         $erpRows = array_map(function (array $row) use ($erpMaterials, $templateBomByMaterial): array {
             $material = $erpMaterials->get($row['id'] ?? null);
 
-            return $row + [
+            return [
+                ...$row,
                 'name' => $row['name'] ?? $material?->name,
                 'tracking_type' => $material?->tracking_type,
                 'template_supply_mode' => $templateBomByMaterial->get($row['id'])?->supply_mode,

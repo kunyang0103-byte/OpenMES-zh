@@ -48,7 +48,7 @@ class StationSnEscapeController
         $lotId = filter_var($component->extra_data['received_lot_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         abort_unless($lotId, 404);
         $lot = MaterialLot::where('tenant_id', $tenant)->where('material_id', $component->material_id)
-            ->whereHas('material', fn ($q) => $q->where('tenant_id', $tenant)->where('tracking_type', 'serial'))
+            ->whereHas('material', fn ($q) => $q->where('tenant_id', $tenant))
             ->with('material')->findOrFail($lotId);
 
         return response($labels->renderPdf([$component], $lot), 200, [

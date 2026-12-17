@@ -34,7 +34,7 @@ class MesMaterialMasterBatchTest extends TestCase
         $other = Material::factory()->create(['tracking_type' => 'batch']);
 
         foreach (['none', 'batch', 'serial'] as $tracking) {
-            $payload = ['material_ids' => [$second->id, $first->id], 'tracking_type' => $tracking];
+            $payload = ['material_ids' => [$second->id, $first->id], 'tracking_type' => $tracking, 'reason' => '调整来料管理'];
             $response = $this->postJson(self::BATCH, $payload)->assertOk()->assertJsonPath('ok', true)
                 ->assertJsonPath('data.updated_count', 2)->assertJsonPath('data.tracking_type', $tracking)
                 ->assertJsonCount(2, 'data.items')->assertJsonMissingPath('data.items.0.tenant_id')
@@ -53,9 +53,12 @@ class MesMaterialMasterBatchTest extends TestCase
     {
         $this->actingAs($this->actor(null, 'tab:materials'));
         $row = Material::factory()->create();
-        $valid = ['material_ids' => [$row->id], 'tracking_type' => 'serial'];
+        $valid = ['material_ids' => [$row->id], 'tracking_type' => 'serial', 'reason' => '关键件追溯'];
 
         foreach ([
+            [['reason' => '   '], 'reason'],
+            [['reason' => str_repeat('件', 501)], 'reason'],
+            [['confirm_impact' => 'yes'], 'confirm_impact'],
             [['material_ids' => []], 'material_ids'],
             [['material_ids' => range(1, 201)], 'material_ids'],
             [['material_ids' => [$row->id, (string) $row->id]], 'material_ids.1'],
@@ -74,7 +77,7 @@ class MesMaterialMasterBatchTest extends TestCase
     public function test_batch_requires_a_material_write_grant_and_supports_single_factory_accounts(): void
     {
         $material = Material::factory()->create(['tenant_id' => null]);
-        $payload = ['material_ids' => [$material->id], 'tracking_type' => 'serial'];
+        $payload = ['material_ids' => [$material->id], 'tracking_type' => 'serial', 'reason' => '客户要求'];
         $this->postJson(self::BATCH, $payload)->assertUnauthorized();
         $this->actingAs($this->actor(null, Execution::QUALITY))->postJson(self::BATCH, $payload)
             ->assertForbidden()->assertJsonPath('required_permissions', [Execution::ENGINEER, 'tab:materials']);
@@ -95,8 +98,9 @@ class MesMaterialMasterBatchTest extends TestCase
         $deleted->delete();
 
         foreach ([$foreign->id, $global->id, $deleted->id, $deleted->id + 1] as $id) {
-            $this->postJson(self::BATCH, ['material_ids' => [$own->id, $id], 'tracking_type' => 'batch'])
-                ->assertUnprocessable()->assertJsonPath('errors.material_ids.0', '部分物料不存在或不可用，请刷新后重新选择。');
+            $payload = ['material_ids' => [$own->id, $id], 'tracking_type' => 'batch'];
+            $this->postJson(self::BATCH.'-impact', $payload)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+            $this->postJson(self::BATCH, [...$payload, 'reason' => '按批次管理'])->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
             $this->assertSame('none', $own->refresh()->tracking_type);
         }
         foreach ([$foreign, $global, $deleted] as $row) {

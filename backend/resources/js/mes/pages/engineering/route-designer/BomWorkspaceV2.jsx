@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
     Box, Check, ChevronDown, Copy, Download, GripVertical, Inbox, Info, Layers,
     MoreHorizontal, Plus, ScanLine, Search, Sparkles, Trash2, Users, Workflow, X,
 } from 'lucide-react';
 import { ContextMenu, HighlightText, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
-import { SUPPLY_MODE_SHORT, TRACKING_META, resolvedBomRows } from './routeCatalog.js';
+import { CAPTURE_MODE_LABELS, SUPPLY_MODE_SHORT, TRACKING_META, TRACKING_RANK, resolvedBomRows } from './routeCatalog.js';
 
 function MatAvatar({ track }) {
     const m = TRACKING_META[track] ?? TRACKING_META.none;
@@ -15,6 +16,40 @@ function MatAvatar({ track }) {
 function TrackBadge({ track }) {
     const m = TRACKING_META[track] ?? TRACKING_META.none;
     return <span className={`rd2-badge ${m.cls}`}>{m.short}</span>;
+}
+
+export function CaptureModeSelect({ row, readOnly, onUpdateBom }) {
+    const { materialTrackingType, captureMode } = row;
+    const rank = TRACKING_RANK[materialTrackingType] ?? 0;
+    const label = CAPTURE_MODE_LABELS[materialTrackingType] ?? '不采集';
+    const invalid = !row.published && TRACKING_RANK[captureMode] > rank;
+    return (
+        <div className="rd2-stack" style={{ gap: 4, width: 210, alignItems: 'flex-start' }}>
+            <select
+                className="rd2-select rd2-input-sm"
+                aria-label={`${row.name} 追溯采集`}
+                aria-invalid={invalid}
+                disabled={readOnly}
+                value={captureMode ?? ''}
+                onChange={(event) => onUpdateBom?.('patch', { uid: row.uid, changes: { capture_mode: event.target.value || undefined } })}
+            >
+                <option value="">跟随物料（当前：{label}）</option>
+                <option value="serial" disabled={TRACKING_RANK.serial > rank}>序列号 (SN)</option>
+                <option value="batch" disabled={TRACKING_RANK.batch > rank}>批次</option>
+                <option value="none">不采集</option>
+            </select>
+            <span className={`rd2-badge ${TRACKING_META[materialTrackingType]?.cls ?? 'rd2-b-none'}`}>
+                物料：{rank === 0 ? '免追溯' : label}
+            </span>
+            {invalid && (
+                <small style={{ color: 'var(--rd-amber-700)' }}>已超过物料主数据等级，发布前请调整或升级物料主数据</small>
+            )}
+            {!readOnly && materialTrackingType !== 'serial' && (
+                <Link to="/engineering/materials" target="_blank" rel="noopener noreferrer"
+                    style={{ color: 'var(--rd-brand-700)', fontSize: 11.5 }}>需更高等级采集？先去物料主数据修改</Link>
+            )}
+        </div>
+    );
 }
 
 export default function BomWorkspaceV2({
@@ -30,7 +65,6 @@ export default function BomWorkspaceV2({
     onAutoClassify,
     onImportTemplate,
     onSyncTemplate,
-    onUpgradeMaterial,
     onToast,
     searchInputRef,
 }) {
@@ -414,7 +448,7 @@ export default function BomWorkspaceV2({
                                     </th>
                                     <th style={{ width: 18 }} />
                                     <th>物料</th>
-                                    <th>追溯</th>
+                                    <th>追溯采集</th>
                                     <th style={{ width: 82 }}>版本</th>
                                     <th style={{ textAlign: 'right', width: 112 }}>单台用量</th>
                                     <th style={{ width: 172 }}>供料与绑定方式</th>
@@ -481,17 +515,7 @@ export default function BomWorkspaceV2({
                                                 </div>
                                             </td>
                                             <td>
-                                                <div className="rd2-row" style={{ gap: 4 }}>
-                                                    <TrackBadge track={b.trackingType} />
-                                                    {!readOnly && b.mode === 'factory_bind' && b.trackingType !== 'serial' && b.materialId && onUpgradeMaterial && (
-                                                        <button
-                                                            type="button"
-                                                            className="rd2-btn rd2-btn-soft rd2-btn-xs"
-                                                            title="修改物料主数据，所有使用该物料的模板都会生效"
-                                                            onClick={() => onUpgradeMaterial(b.materialId)}
-                                                        >设为 SN</button>
-                                                    )}
-                                                </div>
+                                                <CaptureModeSelect row={b} readOnly={readOnly} onUpdateBom={onUpdateBom} />
                                             </td>
                                             <td>
                                                 {b.source === 'trial' ? (

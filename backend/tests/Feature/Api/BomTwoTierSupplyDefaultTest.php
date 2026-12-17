@@ -45,6 +45,7 @@ class BomTwoTierSupplyDefaultTest extends TestCase
         $this->useFixtureRole('engineer')->postJson($url, [...$payload, 'material_id' => $foreign->id])
             ->assertUnprocessable()->assertJsonValidationErrors('material_id');
         $this->postJson($url, [...$payload, 'supply_mode' => 'invalid'])->assertUnprocessable()->assertJsonValidationErrors('supply_mode');
+        $this->postJson($url, [...$payload, 'capture_mode' => 'none'])->assertUnprocessable()->assertJsonValidationErrors('capture_mode');
         $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.supply_mode', null)
             ->assertJsonPath('data.effective_supply_mode', 'factory_bind');
         $item = $template->bomItems()->where('material_id', $material->id)->sole();
@@ -52,16 +53,23 @@ class BomTwoTierSupplyDefaultTest extends TestCase
         $this->patchJson($url.'/'.$item->id, ['supply_mode' => 'factory_bind'])->assertOk();
 
         $design = $this->assemblyDesign();
+        array_splice($design['steps'][0]['actions'], 1, 1);
         unset($design['bom'][0]['supply_mode']);
+        $design['bom'][0]['capture_mode'] = 'none';
         foreach ([$plain, $serial] as $part) {
-            $design['bom'][] = ['id' => $part->id, 'qty' => 1, 'step_id' => 'operation_1'];
+            $design['bom'][] = ['id' => $part->id, 'qty' => 1, 'step_id' => 'operation_1', 'capture_mode' => 'none'];
         }
-        ProcessInspectionFixture::save($this->fixture, $design);
+        [, $inspection] = ProcessInspectionFixture::save($this->fixture, $design);
+        $this->assertArrayNotHasKey('errors', $inspection);
         $sync = ['source' => 'trial', 'revision_id' => $revision->id, 'version' => 0];
         $first = $this->postJson($url.'/sync-from-snapshot', $sync)->assertOk()->assertJsonPath('data.created', 1)->json('data.synced_ids');
         $this->postJson($url.'/sync-from-snapshot', $sync)->assertOk()->assertJsonPath('data.created', 0)->assertJsonPath('data.synced_ids', $first);
         $rows = app(BomService::class)->listForTemplate($template)->keyBy('material_id');
         $this->assertCount(3, $rows);
+        foreach ($rows as $row) {
+            $this->assertArrayNotHasKey('capture_mode', $row->getAttributes());
+            $this->assertArrayNotHasKey('capture_mode', $row->extra_data ?? []);
+        }
         $this->assertSame('factory_bind', $rows[$material->id]->supply_mode);
         $this->assertNull($rows[$serial->id]->supply_mode);
         $this->assertSame('factory_bind', $rows[$serial->id]->effectiveSupplyMode());

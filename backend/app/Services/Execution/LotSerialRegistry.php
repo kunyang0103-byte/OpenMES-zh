@@ -29,18 +29,30 @@ class LotSerialRegistry
 
     public function requiresSerialRegistration(ExecutionMaterialVoucherLine $line, MaterialLot $lot): bool
     {
-        return ! $line->is_consumable && ($line->supply_mode ?? 'factory_bind') === 'factory_bind'
-            && $lot->material?->tracking_type === 'serial';
+        if ($line->is_consumable || ($line->supply_mode ?? 'factory_bind') !== 'factory_bind') {
+            return false;
+        }
+        if ((int) $lot->material_id === (int) $line->material_id) {
+            return ($line->capture_mode ?? $line->tracking_type ?? $lot->material?->tracking_type) === 'serial';
+        }
+
+        return $lot->material?->tracking_type === 'serial';
     }
 
     /**
      * @param  Collection<int, MaterialLot>  $lots
+     * @param  Collection<int, ExecutionMaterialVoucherLine>|null  $voucherLines
      * @return array<int, array{available_registered: int, outstanding_binding: float, free_serials: int, serial_deficit: int}>
      */
-    public function poolsForLots(?int $tenantId, Collection $lots): array
+    public function poolsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null): array
     {
+        // A voucher can still require a serial after the warehouse material was downgraded.
+        $frozenSerials = $voucherLines?->filter(fn ($line) => $line->tenant_id === $tenantId && ! $line->is_consumable
+            && ($line->supply_mode ?? 'factory_bind') === 'factory_bind' && ($line->capture_mode ?? $line->tracking_type) === 'serial')
+            ->keyBy('material_id');
         $lotsById = (new EloquentCollection($lots->all()))->loadMissing('material:id,tenant_id,code,name,tracking_type')
-            ->filter(fn (MaterialLot $lot) => $lot->tenant_id === $tenantId && $lot->material?->tracking_type === 'serial')
+            ->filter(fn (MaterialLot $lot) => $lot->tenant_id === $tenantId && $lot->material
+                && ($lot->material->tracking_type === 'serial' || isset($frozenSerials[$lot->material_id])))
             ->keyBy('id');
         if ($lotsById->isEmpty()) {
             return [];
@@ -58,17 +70,28 @@ class LotSerialRegistry
         $transfers = DB::table('execution_transfers as t')
             ->leftJoin('execution_material_voucher_lines as l', 'l.id', '=', 't.voucher_line_id')
             ->whereIn('t.material_lot_id', $lotIds)
-            ->where(fn ($q) => $q->whereNull('l.id')->orWhere(fn ($line) => $line
+            ->where(fn ($q) => $q->whereNotNull('t.requires_serial')->orWhereNull('l.id')->orWhere(fn ($line) => $line
                 ->where('l.is_consumable', false)
                 ->where(fn ($mode) => $mode->whereNull('l.supply_mode')->orWhere('l.supply_mode', 'factory_bind'))))
-            ->get(['t.*']);
+            ->get(['t.material_lot_id', 't.requires_serial', 't.quantity', 't.signed_at', 't.received_qty',
+                't.supplemented_qty', 't.written_off_qty', 't.returned_qty', 'l.material_id as line_material_id',
+                'l.tracking_type as line_tracking_type', 'l.capture_mode as line_capture_mode']);
         $netIssued = [];
         foreach ($transfers as $row) {
+            $requiresSerial = $row->requires_serial;
+            if ($requiresSerial === null && (int) $row->line_material_id === (int) $lotsById[$row->material_lot_id]->material_id) {
+                $requiresSerial = ($row->line_capture_mode ?? $row->line_tracking_type ?? 'serial') === 'serial';
+            }
+            if ($requiresSerial !== null && ! (bool) $requiresSerial) {
+                continue;
+            }
             $amounts = $this->handoff->transferDecimilliunits($row);
             $netIssued[$row->material_lot_id] = ($netIssued[$row->material_lot_id] ?? 0)
                 + max(0, $amounts['issued'] - $amounts['written_off'] - $amounts['returned']);
         }
+        // A batch-only installation from a shared lot cannot discharge another line's SN reservation.
         $used = SerialUnitComponent::where('tenant_id', $tenant)->whereIn('material_lot_id', $lotIds)
+            ->where(fn ($q) => $q->whereNull('captured_tracking_type')->orWhere('captured_tracking_type', 'serial'))
             ->where(fn ($q) => $q->whereNull('unbound_at')->orWhere('restores_lot_quota', false))
             ->selectRaw('material_lot_id, SUM(quantity) as used_qty')->groupBy('material_lot_id')
             ->pluck('used_qty', 'material_lot_id');
@@ -119,6 +142,7 @@ class LotSerialRegistry
     {
         return ExecutionBadPartCase::where('tenant_id', $tenant)->whereIn('material_lot_id', $lotIds)
             ->whereNull('removed_component_id')->whereNotNull('quarantine_scanned_at')
+            ->where(fn ($q) => $q->whereNull('capture_mode')->orWhere('capture_mode', 'serial'))
             ->where('status', '!=', ExecutionBadPartCase::CANCELLED);
     }
 
@@ -171,9 +195,9 @@ class LotSerialRegistry
         });
     }
 
-    private function lotState(MaterialLot $lot): array
+    private function lotState(MaterialLot $lot, bool $frozenSerial = false): array
     {
-        $this->assertSerialMaterial($lot);
+        $this->assertSerialMaterial($lot, $frozenSerial);
         $lots = collect([$lot->id => $lot]);
         $registered = $this->registered($lot->tenant_id, $lots);
         $available = $this->availableRegistered($registered);
@@ -204,9 +228,10 @@ class LotSerialRegistry
         ];
     }
 
-    private function assertSerialMaterial(MaterialLot $lot): void
+    private function assertSerialMaterial(MaterialLot $lot, bool $frozenSerial = false): void
     {
-        Execution::require($lot->material?->tracking_type === 'serial' && $lot->material->tenant_id === $lot->tenant_id,
+        Execution::require($lot->material && $lot->material->tenant_id === $lot->tenant_id
+            && ($frozenSerial || $lot->material->tracking_type === 'serial'),
             '仅序列号跟踪物料可登记零件 SN。');
     }
 
@@ -267,7 +292,7 @@ class LotSerialRegistry
     }
 
     /** Caller holds the lot lock in the import transaction. A split dispatch uses its first transfer ID. */
-    public function recordErpSerials(MaterialLot $lot, array $row, string $documentKey): void
+    public function recordErpSerials(MaterialLot $lot, array $row, string $documentKey, bool $frozenSerial = false): void
     {
         $extra = $lot->extra_data ?? [];
         $source = array_filter([
@@ -278,7 +303,7 @@ class LotSerialRegistry
             Execution::require(count($serials) <= (float) $row['quantity'], '零件序列号数量不能超过本行单据数量。');
             $this->supplementLocked($lot, $serials, null, [
                 ...$source, 'erp_receipt_no' => $row['erp_receipt_no'] ?? null, 'erp_external_key' => $row['external_reference'] ?? null,
-            ], dispatch: isset($row['external_reference']));
+            ], dispatch: isset($row['external_reference']), frozenSerial: $frozenSerial);
             // Keep the original set independent of later warehouse additions, binding and recovery.
             $extra['erp_serial_digests'][$documentKey] = hash('sha256', Execution::json($serials));
         }
@@ -294,14 +319,20 @@ class LotSerialRegistry
         Execution::require($incoming === $saved, '同一 ERP 凭据的零件序列号与首笔不一致。');
     }
 
-    private function supplementLocked(MaterialLot $lot, array $serials, ?int $generate, array $extra, bool $dispatch = false): Collection
-    {
+    private function supplementLocked(
+        MaterialLot $lot,
+        array $serials,
+        ?int $generate,
+        array $extra,
+        bool $dispatch = false,
+        bool $frozenSerial = false,
+    ): Collection {
         Execution::require($this->canSupplement($lot), '该批次已隔离、拒收、过期或停用，不能补录零件序列号。');
         Execution::require(($serials === []) === ($generate !== null), '请在手工补录和自动生成中选择一种方式。');
         $count = $generate ?? count($serials);
         Execution::require($count >= 1 && $count <= 500, '每次可登记 1 至 500 个零件序列号。');
 
-        [$registered, $available, $pool] = $this->lotState($lot);
+        [$registered, $available, $pool] = $this->lotState($lot, $frozenSerial);
         $capacity = $this->capacity($lot, $pool, $registered->count());
         if ($dispatch) {
             // Inbound and dispatch feeds may describe the same physical parts.
@@ -404,7 +435,7 @@ class LotSerialRegistry
             return null;
         }
 
-        $missing = collect($job['next']['materials'])->filter(fn ($item) => $item['tracking_type'] === 'serial'
+        $missing = collect($job['next']['materials'])->filter(fn ($item) => Execution::captureMode($item) === 'serial'
             && ! $item['invalid'] && $item['required'] >= $item['installed'] + 1
             && ($materialId === null || (int) $item['id'] === $materialId));
         if ($missing->isEmpty()) {
@@ -414,7 +445,7 @@ class LotSerialRegistry
         $lots = MaterialLot::where('tenant_id', $unit->tenant_id)->whereIn('id', $signed->keys())
             ->when($lotId !== null, fn ($q) => $q->whereKey($lotId))
             ->whereIn('material_id', $missing->pluck('id'))->with('material')
-            ->whereHas('material', fn ($q) => $q->where('tenant_id', $unit->tenant_id)->where('tracking_type', 'serial'))
+            ->whereHas('material', fn ($q) => $q->where('tenant_id', $unit->tenant_id))
             ->whereIn('status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
             ->whereNotIn('id', MaterialLotStopService::stoppedLots())->orderBy('id')->get()->keyBy('id');
         if ($lots->isEmpty()) {
@@ -515,10 +546,15 @@ class LotSerialRegistry
             $lot = MaterialLot::where('tenant_id', $actor->tenant_id)->where('material_id', $choice['material_id'])
                 ->lockForUpdate()->findOrFail($choice['lot_id']);
             $lot->assertUsableForProduction(allowConsumed: true);
+            // A live downgrade can only be overridden by this card's frozen, matching BOM line.
+            $frozenSerial = $lot->material?->tracking_type !== 'serial'
+                && collect(Execution::directBom(Execution::plan($job['release'])))->contains(fn ($row) => (int) $row['step'] === $job['step']
+                    && (int) $row['id'] === $lot->material_id && $row['revision'] === $this->handoff->revision($lot)
+                    && Execution::requiresMaterialBinding($row) && Execution::captureMode($row) === 'serial');
             $component = $this->supplementLocked($lot, $generate ? [] : [$candidate['serial_no']], $generate ? 1 : null, [
                 'registered_at_station' => true, 'registered_by_id' => $actor->id, 'workstation_id' => $station->id,
                 'station_parent_unit_id' => $unit->id, 'station_work_order_id' => $order->id, 'authorized_by_id' => $approver?->id,
-            ])->sole();
+            ], frozenSerial: $frozenSerial)->sole();
             $context = ['workstation_id' => $station->id, 'step_number' => $job['step'], 'quantity' => 1, 'reject_duplicate' => true];
             $binding = null;
             if ($generate) {
@@ -546,7 +582,9 @@ class LotSerialRegistry
             return [];
         }
         Execution::require((float) (int) $quantity === $quantity && (int) $quantity >= 1, '序列号物料发料数量须为正整数。');
-        $pool = $this->poolsForLots($lot->tenant_id, collect([$lot]))[$lot->id];
+        abort_unless($line->tenant_id === $lot->tenant_id, 404);
+        $frozenSerial = (int) $lot->material_id === (int) $line->material_id && ($line->capture_mode ?? $line->tracking_type) === 'serial';
+        [, , $pool] = $this->lotState($lot, $frozenSerial);
         $missing = max(0, (int) ceil(round($pool['outstanding_binding'] + $quantity, 4)) - $pool['available_registered']);
         if ($missing === 0) {
             Execution::require($rawSerials === [], '该批次已登记足够零件序列号，无需重复录入。');

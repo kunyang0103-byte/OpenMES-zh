@@ -173,7 +173,8 @@ class ErpMaterialDispatchService
             }
         }
         // Dispatch-only lots have zero receipt quantity. All transfer slices must exist before computing the deficit.
-        $this->registry->recordErpSerials($lot, $row, 'dispatch:'.$ids[0]);
+        $this->registry->recordErpSerials($lot, $row, 'dispatch:'.$ids[0],
+            frozenSerial: collect($slices)->contains(fn ($slice) => $this->registry->requiresSerialRegistration($slice['line'], $lot)));
         foreach ($touched as $voucher) {
             $pending = $this->hasUnsyncedDocuments($voucher);
             $voucher->fill([
@@ -326,6 +327,7 @@ class ErpMaterialDispatchService
             'work_order_id' => $order->id, 'release_id' => $order->execution_release_id, 'material_lot_id' => $lot->id,
             'stock_document_id' => $document->id, 'quantity' => $quantity, 'reference' => $reference,
             'voucher_line_id' => $line->id, 'actual_revision' => $line->material_revision,
+            'requires_serial' => $this->registry->requiresSerialRegistration($line, $lot),
             'issued_by' => null, 'issued_source' => 'erp', 'signed_by' => null, 'created_at' => $issuedAt,
             'signed_at' => $autoSign ? $issuedAt : null, 'received_qty' => $autoSign ? $quantity : null, 'auto_signed' => $autoSign,
             'erp_external_key' => $row['external_reference'], 'erp_transaction_id' => $row['erp_transaction_id'] ?? null,

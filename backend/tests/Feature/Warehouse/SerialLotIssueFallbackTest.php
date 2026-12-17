@@ -79,6 +79,8 @@ class SerialLotIssueFallbackTest extends TestCase
         $path = "$base/lines/{$voucher->lines[0]->id}/issue";
         $issue = ['lot' => 'LOT-1A', 'quantity' => 2, 'reference' => 'PRE-REGISTERED'];
         $this->useFixtureRole('receiving')->getJson($base)->assertOk()
+            ->assertJsonPath('data.lines.0.capture_mode', 'serial')
+            ->assertJsonPath('data.lines.0.material_tracking_type', 'serial')
             ->assertJsonPath('data.lines.0.available_lots.0.tracking_type', 'serial')
             ->assertJsonPath('data.lines.0.available_lots.0.registered_serial_count', 3)
             ->assertJsonPath('data.lines.0.available_lots.0.free_serial_count', 3);
@@ -231,6 +233,8 @@ class SerialLotIssueFallbackTest extends TestCase
         $this->useFixtureRole('receiving')->postJson($path, ['lot' => $primary->lot_number, 'quantity' => 1, 'serials' => ['WRONG']])
             ->assertUnprocessable()->assertJsonPath('errors.execution.0', '仅需逐台绑码的序列号物料需要录入零件 SN。');
         $lots = $this->getJson($base)->assertOk()->assertJsonPath('data.lines.0.tracking_type', 'batch')
+            ->assertJsonPath('data.lines.0.capture_mode', 'batch')
+            ->assertJsonPath('data.lines.0.material_tracking_type', 'batch')
             ->json('data.lines.0.available_lots');
         $candidate = collect($lots)->firstWhere('lot_number', 'LOT-ALT');
         $this->assertSame('serial', $candidate['tracking_type']);

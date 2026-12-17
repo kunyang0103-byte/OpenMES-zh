@@ -83,7 +83,7 @@ class UnitShortageService
         $remaining = round($item['required'] - $item['installed'] - $existing->sum(self::remaining(...)) - $pending, 4);
         $this->requireQuantity($qty, $remaining);
         if ($kind === ExecutionUnitShortage::KIND_DEFERRED_SN) {
-            Execution::require($item['tracking_type'] === 'serial' && $qty >= 1 && floor($qty) === $qty && $qty <= $remaining,
+            Execution::require(Execution::captureMode($item) === 'serial' && $qty >= 1 && floor($qty) === $qty && $qty <= $remaining,
                 '待补录 SN 仅适用于序列号追溯物料，数量须为剩余范围内的正整数。');
         }
 

@@ -43,6 +43,8 @@ class MaterialMasterRequest extends ListRequest
             'description' => 'nullable|string',
             'unit_of_measure' => 'sometimes|nullable|string|max:20',
             'tracking_type' => 'sometimes|string|in:none,batch,serial',
+            'tracking_reason' => ['nullable', 'string', 'max:500'],
+            'confirm_impact' => ['nullable', 'boolean'],
             'default_intake_mode' => 'sometimes|nullable|string|in:ordinary,quality',
             'default_scrap_percentage' => 'bail|sometimes|numeric|decimal:0,2|between:0,100',
             'material_type_id' => ['bail', 'nullable', 'integer', 'min:1', MaterialType::referenceRule($this->user()->tenant_id)],
@@ -55,7 +57,8 @@ class MaterialMasterRequest extends ListRequest
         return [
             'q' => '搜索内容', 'page' => '页码', 'per_page' => '每页条数',
             'code' => '编码', 'name' => '名称', 'description' => '规格说明',
-            'unit_of_measure' => '计量单位', 'tracking_type' => '追踪方式',
+            'unit_of_measure' => '计量单位', 'tracking_type' => '追溯方式',
+            'tracking_reason' => '变更原因', 'confirm_impact' => '影响确认',
             'default_intake_mode' => '默认来料质检',
             'default_scrap_percentage' => '默认损耗率', 'material_type_id' => '物料分类',
             'is_active' => '启用状态', 'alias' => '单位别名', 'unit' => '标准单位',
@@ -66,6 +69,10 @@ class MaterialMasterRequest extends ListRequest
     {
         return [
             'code.unique' => '该物料编码已存在。',
+            'tracking_type.in' => '追溯方式须为无需追溯、批次或序列号。',
+            'tracking_reason.string' => '变更原因须为文字。',
+            'tracking_reason.max' => '变更原因不能超过 500 个字符。',
+            'confirm_impact.boolean' => '影响确认须为布尔值。',
             'default_scrap_percentage.decimal' => '默认损耗率最多保留两位小数。',
             'default_scrap_percentage.between' => '默认损耗率须在 0 到 100 之间。',
         ];

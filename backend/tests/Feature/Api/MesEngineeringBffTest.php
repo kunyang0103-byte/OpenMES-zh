@@ -635,15 +635,17 @@ class MesEngineeringBffTest extends TestCase
             'product_revision_id' => $revision, 'source_ref' => 'ERP-PUMP', 'snapshot_at' => now(), 'materials' => Execution::json($bom),
         ]);
 
-        $this->patchJson($url, ['code' => 'PUMP', 'name' => '冷却水泵', 'tracking_type' => 'serial', 'unit_of_measure' => '台'])
-            ->assertOk()->assertJsonPath('data.code', 'PUMP')->assertJsonPath('data.name', '冷却水泵')
+        $this->patchJson($url, [
+            'code' => 'PUMP', 'name' => '冷却水泵', 'tracking_type' => 'serial', 'unit_of_measure' => '台',
+            'tracking_reason' => '逐件记录', 'confirm_impact' => true,
+        ])->assertOk()->assertJsonPath('data.code', 'PUMP')->assertJsonPath('data.name', '冷却水泵')
             ->assertJsonPath('data.tracking_type', 'serial')->assertJsonPath('data.unit_of_measure', '台');
         $route = self::API."/routes/{$revision}";
         $this->getJson($route)->assertOk()->assertJsonPath('data.materials.0.id', $id)
             ->assertJsonPath('data.materials.0.tracking_type', 'serial')
             ->assertJsonPath('data.erp_rows.0.name', '冷却水泵')->assertJsonPath('data.erp_rows.0.tracking_type', 'serial')
             ->assertJsonPath('data.erp_bom.rows.0.tracking_type', 'serial');
-        $this->patchJson($url, ['tracking_type' => 'batch', 'unit_of_measure' => ''])
+        $this->patchJson($url, ['tracking_type' => 'batch', 'unit_of_measure' => '', 'tracking_reason' => '按批追溯', 'confirm_impact' => true])
             ->assertOk()->assertJsonPath('data.tracking_type', 'batch')->assertJsonPath('data.unit_of_measure', '台')
             ->assertJsonPath('data.code', 'PUMP')->assertJsonPath('data.name', '冷却水泵');
         $this->putJson($url, ['is_active' => false])->assertOk()->assertJsonPath('data.tracking_type', 'batch');
@@ -658,7 +660,7 @@ class MesEngineeringBffTest extends TestCase
         $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'tracking_type' => 'none']);
         $foreign = Material::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
         $url = self::API."/materials/{$material->id}";
-        $update = ['tracking_type' => 'serial'];
+        $update = ['tracking_type' => 'serial', 'tracking_reason' => '逐件记录'];
         $this->patchJson($url, $update)->assertUnauthorized();
         $this->actingAs($this->actor(Execution::QUALITY))->patchJson($url, $update)
             ->assertForbidden()->assertJsonPath('required_permissions', [Execution::ENGINEER, 'tab:materials']);
@@ -1061,7 +1063,7 @@ class MesEngineeringBffTest extends TestCase
     }
 
     #[DataProvider('masterDataCodeResources')]
-    public function test_master_data_code_is_required_on_create_and_optional_but_validated_on_update(string $resource, array $changes): void
+    public function test_master_data_code_is_required_on_create_and_optional_but_validated_on_update(string $resource, array $changes, array $requestOnly = []): void
     {
         $this->actingAs($this->actor(Execution::ENGINEER));
         $collection = self::API.'/'.$resource;
@@ -1070,7 +1072,7 @@ class MesEngineeringBffTest extends TestCase
         $this->postJson($collection, ['code' => 'OTHER', 'name' => 'Other'])->assertCreated();
 
         $url = $collection.'/'.$id;
-        $this->patchJson($url, ['code' => 'ORIGINAL', ...$changes])->assertOk()
+        $this->patchJson($url, ['code' => 'ORIGINAL', ...$changes, ...$requestOnly])->assertOk()
             ->assertJsonPath('data.code', 'ORIGINAL')->assertJson(['data' => $changes]);
         $this->putJson($url, ['code' => 'RENAMED'])->assertOk()->assertJsonPath('data.code', 'RENAMED');
         $this->patchJson($url, ['code' => ''])->assertUnprocessable()->assertJsonValidationErrors('code');
@@ -1083,7 +1085,7 @@ class MesEngineeringBffTest extends TestCase
     {
         return [
             'lines' => ['lines', ['name' => 'Updated line', 'description' => 'Updated line description']],
-            'materials' => ['materials', ['name' => 'Updated material', 'tracking_type' => 'serial']],
+            'materials' => ['materials', ['name' => 'Updated material', 'tracking_type' => 'serial'], ['tracking_reason' => '改为逐件追溯']],
             'products' => ['products', ['name' => 'Updated product']],
             'capabilities' => ['capabilities', ['name' => 'Updated capability']],
         ];

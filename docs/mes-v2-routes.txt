@@ -63,6 +63,8 @@ GET|HEAD /api/mes/v1/engineering/lines App\Http\Controllers\Api\Mes\Engineering\
 GET|HEAD /api/mes/v1/engineering/lines/{line} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@show
 GET|HEAD /api/mes/v1/engineering/material-types App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@materialTypes
 GET|HEAD /api/mes/v1/engineering/materials App\Http\Controllers\Api\Mes\Engineering\BomController@materials
+GET|HEAD /api/mes/v1/engineering/materials/{material}/tracking-changes App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@trackingChanges
+GET|HEAD /api/mes/v1/engineering/materials/{material}/tracking-impact App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@trackingImpact
 GET|HEAD /api/mes/v1/engineering/operation-templates App\Http\Controllers\Api\Mes\Engineering\StandardActionController@operationIndex
 GET|HEAD /api/mes/v1/engineering/products App\Http\Controllers\Api\Mes\Engineering\ProductController@index
 GET|HEAD /api/mes/v1/engineering/products/{product} App\Http\Controllers\Api\Mes\Engineering\ProductController@show
@@ -86,6 +88,7 @@ GET|HEAD /api/mes/v1/engineering/templates/{template} App\Http\Controllers\Api\M
 GET|HEAD /api/mes/v1/engineering/templates/{template}/bom App\Http\Controllers\Api\Mes\Engineering\BomController@index
 GET|HEAD /api/mes/v1/engineering/templates/{template}/bom/snapshots App\Http\Controllers\Api\Mes\Engineering\BomController@snapshots
 GET|HEAD /api/mes/v1/engineering/unit-aliases App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@unitAliases
+GET|HEAD /api/mes/v1/engineering/warehouses App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@warehouses
 GET|HEAD /api/mes/v1/engineering/workstations App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationIndex
 GET|HEAD /api/mes/v1/engineering/workstations/{workstation} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationShow
 GET|HEAD /api/mes/v1/execution/station-exceptions App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@stationExceptions
@@ -275,6 +278,7 @@ POST /api/mes/v1/engineering/lines/{line}/workstations App\Http\Controllers\Api\
 POST /api/mes/v1/engineering/material-types App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@storeMaterialType
 POST /api/mes/v1/engineering/materials App\Http\Controllers\Api\Mes\Engineering\BomController@materialStore
 POST /api/mes/v1/engineering/materials/batch-tracking App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@batchTracking
+POST /api/mes/v1/engineering/materials/batch-tracking-impact App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@batchTrackingImpact
 POST /api/mes/v1/engineering/materials/{material}/toggle-active App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@toggleMaterial
 POST /api/mes/v1/engineering/operation-templates App\Http\Controllers\Api\Mes\Engineering\StandardActionController@operationStore
 POST /api/mes/v1/engineering/products App\Http\Controllers\Api\Mes\Engineering\ProductController@store
@@ -313,6 +317,7 @@ POST /api/mes/v1/lineside/stocktakes App\Http\Controllers\Api\Mes\Execution\Line
 POST /api/mes/v1/lineside/stocktakes/{stocktake}/cancel App\Http\Controllers\Api\Mes\Execution\LinesideWarehouseController@cancel
 POST /api/mes/v1/lineside/stocktakes/{stocktake}/confirm App\Http\Controllers\Api\Mes\Execution\LinesideWarehouseController@confirm
 POST /api/mes/v1/lineside/stocktakes/{stocktake}/counts App\Http\Controllers\Api\Mes\Execution\LinesideWarehouseController@counts
+POST /api/mes/v1/lineside/warehouses App\Http\Controllers\Api\Mes\Execution\LinesideWarehouseController@store
 POST /api/mes/v1/maintenance/events App\Http\Controllers\Api\Mes\Maintenance\MaintenanceController@saveEvent
 POST /api/mes/v1/maintenance/events/{event}/cancel App\Http\Controllers\Api\Mes\Maintenance\MaintenanceController@cancel
 POST /api/mes/v1/maintenance/events/{event}/complete App\Http\Controllers\Api\Mes\Maintenance\MaintenanceController@complete
@@ -349,6 +354,7 @@ POST /api/mes/v1/orders/units/{serialUnit}/inspection/mobile-token App\Http\Cont
 POST /api/mes/v1/orders/units/{serialUnit}/inspection/ng-hold App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@inspect
 POST /api/mes/v1/orders/units/{serialUnit}/inspection/record App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@inspect
 POST /api/mes/v1/orders/units/{serialUnit}/inspection/sign App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@inspect
+POST /api/mes/v1/orders/units/{serialUnit}/label-cancel App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@cancelLabel
 POST /api/mes/v1/orders/units/{serialUnit}/label-confirm App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@label
 POST /api/mes/v1/orders/units/{serialUnit}/label-reprint App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@label
 POST /api/mes/v1/orders/units/{serialUnit}/packaging/cartons App\Http\Controllers\Api\Mes\Execution\OrderPackagingController@openCarton
@@ -417,6 +423,7 @@ POST /api/mes/v1/quality/scrap-reasons/{scrapReason}/toggle-active App\Http\Cont
 POST /api/mes/v1/quality/scrap/replacement App\Http\Controllers\Api\Mes\Execution\QualityController@scrap
 POST /api/mes/v1/reports/shift-time/corrections App\Http\Controllers\Api\Mes\Core\ShiftReportController@store
 POST /api/mes/v1/reports/shift-time/corrections/{id}/approve App\Http\Controllers\Api\Mes\Core\ShiftReportController@approve
+POST /api/mes/v1/reports/shift-time/corrections/{id}/reject App\Http\Controllers\Api\Mes\Core\ShiftReportController@reject
 POST /api/mes/v1/settings/api-keys App\Http\Controllers\Api\Mes\Core\IntegrationsController@storeApiKey
 POST /api/mes/v1/settings/api-keys/{apiKey}/toggle App\Http\Controllers\Api\Mes\Core\IntegrationsController@toggleApiKey
 POST /api/mes/v1/settings/badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@assignBadge

@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../lib/auth.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
+import { sanitizeDesignForSave } from '../pages/engineering/routeGraphHelper.js';
 import InventoryErpPage from '../pages/warehouse/InventoryErpPage.jsx';
 
 const route = '/engineering/routes/34';
@@ -91,6 +92,17 @@ async function mountRoute({ source = 'trial', editable = true } = {}) {
 }
 
 describe('路线画布与物料分配', () => {
+    it.each(['trial', 'erp'])('%s 清理空采集设置，保留显式选择且不修改画布原始数据', (source) => {
+        const row = source === 'trial' ? { id: 12, qty: '2.5000' } : { key: 'seal' };
+        const modes = ['none', 'batch', 'serial', null, '', undefined];
+        const design = { source, bom: modes.map((capture_mode) => ({ ...row, capture_mode })) };
+        const saved = sanitizeDesignForSave(design);
+        expect(saved.bom.slice(0, 3).map((item) => item.capture_mode)).toEqual(['none', 'batch', 'serial']);
+        for (const entry of saved.bom.slice(3)) expect(entry).not.toHaveProperty('capture_mode');
+        expect(saved.bom[0].qty).toBe(source === 'trial' ? '2.500' : undefined);
+        expect(design.bom).toStrictEqual(modes.map((capture_mode) => ({ ...row, capture_mode })));
+    });
+
     it('拖动节点松手后在画布保留新坐标并写入草稿', async () => {
         const saved = await mountRoute();
         const node = find('[data-node="fit"]');
@@ -163,7 +175,7 @@ describe('路线画布与物料分配', () => {
         expect(find('[aria-label="fit → check"]')).toBeTruthy();
     });
 
-    it.each(['trial', 'erp'])('%s 批次件默认仅发料，显式改为逐台绑定后原样保存', async (source) => {
+    it.each(['trial', 'erp'])('%s 批次件默认仅发料，修改采集要求时保留手动指定的逐台绑定', async (source) => {
         const saved = await mountRoute({ source });
         await click('物料分配');
         const supplySelect = find('select[aria-label="密封圈 供料与绑定方式"]');
@@ -172,10 +184,16 @@ describe('路线画布与物料分配', () => {
             supplySelect.value = 'factory_bind';
             supplySelect.dispatchEvent(new Event('change', { bubbles: true }));
         });
+        const captureSelect = find('select[aria-label="密封圈 追溯采集"]');
+        await act(async () => {
+            captureSelect.value = 'none';
+            captureSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        expect(supplySelect.value).toBe('factory_bind');
         await click('保存草稿');
         expect(saved[0].bom[0]).toMatchObject({
             ...(source === 'trial' ? { id: 12 } : { key: 'seal' }),
-            step_id: 'fit', supply_mode: 'factory_bind',
+            step_id: 'fit', supply_mode: 'factory_bind', capture_mode: 'none',
         });
     });
 });

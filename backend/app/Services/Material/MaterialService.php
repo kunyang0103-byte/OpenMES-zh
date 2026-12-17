@@ -3,10 +3,14 @@
 namespace App\Services\Material;
 
 use App\Models\Material;
+use App\Models\User;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
 
 class MaterialService
 {
+    public function __construct(private readonly MaterialTrackingChangeService $trackingChanges) {}
+
     public function list(array $filters = []): Collection
     {
         $query = Material::with('materialType')->withCount('bomItems');
@@ -40,11 +44,24 @@ class MaterialService
         return Material::create($data);
     }
 
-    public function update(Material $material, array $data): Material
+    public function update(Material $material, array $data, ?User $actor = null): Material
     {
-        $material->update($data);
+        return DB::transaction(function () use ($material, $data, $actor) {
+            $locked = Material::where('tenant_id', $actor ? $actor->tenant_id : $material->tenant_id)
+                ->lockForUpdate()->findOrFail($material->id);
+            if (isset($data['tracking_type'])) {
+                $this->trackingChanges->change(
+                    $locked, $data['tracking_type'], (string) ($data['tracking_reason'] ?? ''), 'api_v1', $actor,
+                    requireConfirmIfImpacted: true, confirmed: (bool) ($data['confirm_impact'] ?? false),
+                );
+            }
+            unset($data['tracking_type'], $data['tracking_reason'], $data['confirm_impact']);
+            if ($data !== []) {
+                $locked->update($data);
+            }
 
-        return $material->fresh('materialType');
+            return $locked->fresh('materialType');
+        });
     }
 
     public function delete(Material $material): void

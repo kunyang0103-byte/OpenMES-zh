@@ -338,6 +338,8 @@ function ComponentResult({ component, bindings = [] }) {
             <Facts fields={[
                 ['零件 SN', component.identifier], ['物料编码', component.material_code], ['物料名称', component.material_name],
                 ['内部批次', <TraceLink type="lot" value={component.lot_number} />], ['供应商批次', component.supplier_lot],
+                [component.status === 'received_unbound' ? '物料当前追溯方式' : '采集追溯方式',
+                    trackingTypes[component.captured_tracking_type ?? component.tracking_type]],
                 ['当前状态', componentStatuses[component.status]],
             ]} />
         </Card>
@@ -382,7 +384,7 @@ function InternalResult({ result }) {
             ]} />}
             {order && <Facts fields={[['工单号', order.order_no], ['状态', translateStatus(orderStatuses, order.status)], ['产线', [order.line_code, order.line_name].filter(Boolean).join(' · ')]]} />}
             {lot && <Facts fields={[
-                ['物料编码', lot.material_code], ['物料名称', lot.material_name], ['追溯类型', trackingTypes[lot.tracking_type]],
+                ['物料编码', lot.material_code], ['物料名称', lot.material_name], ['物料当前追溯方式', trackingTypes[lot.tracking_type]],
                 ['供应商批次', lot.supplier_lot_no], ['批次状态', translateStatus(lotStatuses, lot.status)],
                 ['停用状态', result.active_stop ? '当前停用' : '—'],
             ]} />}

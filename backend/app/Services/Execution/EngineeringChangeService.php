@@ -419,13 +419,35 @@ class EngineeringChangeService
         $after = $this->graphSteps($target);
         $changed = [];
         foreach ($before + $after as $id => $step) {
-            if (($before[$id] ?? null) !== ($after[$id] ?? null)) {
+            if ($this->stepChanged($before[$id] ?? null, $after[$id] ?? null)) {
                 $changed[$id] = $step['number'];
             }
         }
         $qualityChanged = $this->qualityProfile($prior) !== $this->qualityProfile($target);
 
         return compact('before', 'after', 'changed', 'qualityChanged');
+    }
+
+    private function stepChanged(?array $before, ?array $after, bool $strict = true): bool
+    {
+        if ($before === null || $after === null) {
+            return $before !== $after;
+        }
+        foreach (['bom', 'direct_bom'] as $key) {
+            foreach ($before[$key] as $index => $row) {
+                $next = $after[$key][$index] ?? null;
+                if ($next === null) {
+                    return true;
+                }
+                // A legacy release inherited the master. Only an override changes that requirement.
+                if (! array_key_exists('capture_mode', $row) && ($next['capture_mode'] ?? null) === ($next['tracking_type'] ?? null)) {
+                    unset($after[$key][$index]['capture_mode']);
+                }
+                unset($before[$key][$index]['tracking_type'], $after[$key][$index]['tracking_type']);
+            }
+        }
+
+        return $strict ? $before !== $after : $before != $after;
     }
 
     private function graphSteps(array $plan): array
@@ -495,11 +517,10 @@ class EngineeringChangeService
 
             return reset($changed) ?: ($qualityChanged ? (int) end($prior['steps'])['number'] : null);
         }
-        $before = collect($prior['steps'])->keyBy('number');
-        $after = collect($target['steps'])->keyBy('number');
+        $before = collect($this->graphSteps($prior))->keyBy('number');
+        $after = collect($this->graphSteps($target))->keyBy('number');
         foreach ($before->keys()->merge($after->keys())->unique()->sort() as $number) {
-            if ($before->get($number) != $after->get($number)
-                || collect($prior['bom'] ?? [])->where('step', $number)->values()->all() != collect($target['bom'] ?? [])->where('step', $number)->values()->all()) {
+            if ($this->stepChanged($before->get($number), $after->get($number), strict: false)) {
                 return (int) $number;
             }
         }

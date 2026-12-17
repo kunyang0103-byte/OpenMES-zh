@@ -4,16 +4,22 @@ namespace App\Http\Controllers\Api\Mes\Engineering;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
+use App\Http\Requests\Api\Mes\Engineering\MaterialBatchTrackingImpactRequest;
 use App\Http\Requests\Api\Mes\Engineering\MaterialBatchTrackingRequest;
 use App\Http\Requests\Api\Mes\Engineering\MaterialMasterRequest;
+use App\Http\Requests\Api\Mes\Engineering\MaterialTrackingChangesRequest;
+use App\Http\Requests\Api\Mes\Engineering\MaterialTrackingImpactRequest;
 use App\Http\Requests\Api\Mes\Engineering\MaterialTypeRequest;
 use App\Http\Requests\Api\Mes\Engineering\UnitAliasRequest;
 use App\Models\InspectionPlan;
 use App\Models\Material;
+use App\Models\MaterialTrackingChange;
 use App\Models\MaterialType;
 use App\Models\ProductType;
 use App\Models\UnitAlias;
 use App\Scopes\TenantScope;
+use App\Services\Material\MaterialTrackingChangeService;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
@@ -21,25 +27,49 @@ use Illuminate\Validation\ValidationException;
 
 class MaterialMasterController extends Controller
 {
+    public function __construct(private readonly MaterialTrackingChangeService $trackingChanges) {}
+
+    public function trackingImpact(MaterialTrackingImpactRequest $request, int $material): JsonResponse
+    {
+        $row = Material::where('tenant_id', $request->user()->tenant_id)->findOrFail($material);
+
+        return Api::ok($this->trackingChanges->impact($row, $request->validated('to')));
+    }
+
+    public function trackingChanges(MaterialTrackingChangesRequest $request, int $material): JsonResponse
+    {
+        $row = Material::where('tenant_id', $request->user()->tenant_id)->findOrFail($material);
+
+        return Api::page(
+            $request->paginate(MaterialTrackingChange::forMaterial($row)),
+            $this->trackingChanges->historyItem(...),
+        );
+    }
+
+    public function batchTrackingImpact(MaterialBatchTrackingImpactRequest $request): JsonResponse
+    {
+        return Api::ok($this->trackingChanges->batchImpact($this->selection($request), $request->validated('tracking_type')));
+    }
+
+    private function selection(MaterialBatchTrackingImpactRequest $request, bool $lock = false): Collection
+    {
+        $ids = $request->validated('material_ids');
+        // Acquire overlapping selections in a consistent order before changing any row.
+        $materials = Material::where('tenant_id', $request->user()->tenant_id)->whereIn('id', $ids)
+            ->orderBy('id')->when($lock, fn ($query) => $query->lockForUpdate())->get();
+        abort_unless($materials->count() === count($ids), 404);
+
+        return $materials;
+    }
+
     public function batchTracking(MaterialBatchTrackingRequest $request): JsonResponse
     {
-        $tenantId = $request->user()->tenant_id;
-        $ids = $request->validated('material_ids');
-        $tracking = $request->validated('tracking_type');
-
-        return DB::transaction(function () use ($tenantId, $ids, $tracking) {
-            // Acquire overlapping selections in a consistent order before changing any row.
-            $materials = Material::where('tenant_id', $tenantId)->whereIn('id', $ids)
-                ->orderBy('id')->lockForUpdate()->get();
-            if ($materials->count() !== count($ids)) {
-                throw ValidationException::withMessages(['material_ids' => '部分物料不存在或不可用，请刷新后重新选择。']);
-            }
-
-            foreach ($materials as $material) {
-                if ($material->tracking_type !== $tracking) {
-                    $material->update(['tracking_type' => $tracking]);
-                }
-            }
+        return DB::transaction(function () use ($request) {
+            $materials = $this->selection($request, lock: true);
+            $tracking = $request->validated('tracking_type');
+            $this->trackingChanges->changeBatch(
+                $materials, $tracking, $request->validated('reason'), $request->user(), $request->boolean('confirm_impact'),
+            );
 
             return Api::ok([
                 'updated_count' => $materials->count(),
@@ -52,9 +82,9 @@ class MaterialMasterController extends Controller
     public function updateMaterial(MaterialMasterRequest $request, int $material): JsonResponse
     {
         $tenantId = $request->user()->tenant_id;
-        $data = $request->validated();
+        $data = $request->safe()->except(['tracking_type', 'tracking_reason', 'confirm_impact']);
 
-        return $this->writeUnique('code', '该物料编码已存在。', function () use ($tenantId, $material, $data) {
+        return $this->writeUnique('code', '该物料编码已存在。', function () use ($tenantId, $material, $data, $request) {
             $row = Material::where('tenant_id', $tenantId)->lockForUpdate()->findOrFail($material);
             if (array_key_exists('unit_of_measure', $data) && blank($data['unit_of_measure'])) {
                 $data['unit_of_measure'] = $row->unit_of_measure ?: 'pcs';
@@ -66,7 +96,15 @@ class MaterialMasterController extends Controller
                     throw ValidationException::withMessages(['material_type_id' => '所选物料分类已不可用。']);
                 }
             }
-            $row->update($data);
+            if ($request->has('tracking_type')) {
+                $this->trackingChanges->change(
+                    $row, $request->validated('tracking_type'), (string) $request->validated('tracking_reason'),
+                    'manual', $request->user(), requireConfirmIfImpacted: true, confirmed: $request->boolean('confirm_impact'),
+                );
+            }
+            if ($data !== []) {
+                $row->update($data);
+            }
 
             return Api::ok($this->material($row));
         });

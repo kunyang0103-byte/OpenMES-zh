@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { trackingOptions } from './tracking.js';
 import { intakeModeOptions } from '../../lib/intakeMode.js';
 import { api } from '../../lib/api.js';
@@ -30,16 +30,140 @@ function MasterError({ error, onRetry }) {
     );
 }
 
+export function useTrackingReview({ materialId, materialIds, tracking, error }) {
+    const enabled = Boolean(tracking && (materialId || materialIds?.length));
+    const preview = usePolledResource(async ({ signal }) => {
+        const endpoint = `${ENGINEERING_API}/materials`;
+        const { data } = materialIds
+            ? await api(`${endpoint}/batch-tracking-impact`, {
+                method: 'POST', signal, body: { material_ids: materialIds, tracking_type: tracking },
+            })
+            : await api(`${endpoint}/${materialId}/tracking-impact?to=${tracking}`, { signal });
+        return data;
+    }, { enabled, deps: [materialId, materialIds, tracking], intervalMs: 0 });
+
+    // A receipt can arrive between preview and save. Show the new impact before retrying.
+    const refresh = preview.refresh;
+    useEffect(() => {
+        if (error?.details?.errors?.confirm_impact) refresh();
+    }, [error, refresh]);
+
+    const ready = !preview.loading && !preview.error && typeof preview.data?.has_impact === 'boolean';
+    const unchanged = ready && (preview.data.changed === false || preview.data.affected_count === 0);
+    return { ...preview, enabled, unchanged, disabled: enabled && (!ready || unchanged) };
+}
+
+const impactLabels = {
+    active_lots_count: '在库批次', active_lots_qty: '可用库存数量', available_sublots_count: '可用子批次',
+    serial_units_count: '序列号记录', open_voucher_lines_count: '未结发料单行',
+    running_batch_allocations_count: '在制批次分配', pending_receipts_count: '待上架收货记录',
+    draft_routes_count: '引用物料的工艺草稿', published_routes_exceeding_target_count: '采集要求高于目标的已发布工艺',
+};
+const serialStatuses = { in_production: '在制', completed: '已完工', scrapped: '已报废', shipped: '已发货', blocked: '已暂停' };
+
+function impactSummary(impact) {
+    const counts = impact?.counts ?? impact?.totals ?? {};
+    const parts = Object.entries(impactLabels).filter(([key]) => counts[key] > 0)
+        .map(([key, label]) => `${label} ${counts[key]}`);
+    return parts.join('，') || '无在库或在制影响';
+}
+
+export function TrackingReview({ review, batch = false }) {
+    if (!review.enabled) return null;
+    const { data, loading, error, refresh, unchanged } = review;
+    const counts = data?.counts ?? data?.totals;
+    const statuses = Object.entries(counts?.serial_units_by_status ?? {});
+    return (
+        <section className="mes-form" aria-label="追溯方式变更影响">
+            {loading && <p className="mes-muted" role="status">正在检查变更影响…</p>}
+            <MasterError error={error} onRetry={refresh} />
+            {unchanged && <InlineAlert>已是目标追溯方式，无需重复变更。请刷新物料目录。</InlineAlert>}
+            {!loading && !error && !unchanged && data && <>
+                {batch && <p>本次将变更 {data.affected_count} 种物料，已是目标方式的物料将跳过。</p>}
+                {data.has_impact ? (
+                    <InlineAlert tone="warning" title="变更影响">
+                        <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-sm sm:grid-cols-2">
+                            {Object.entries(impactLabels).map(([key, label]) => (
+                                <div key={key} className="flex justify-between gap-3">
+                                    <dt>{label}</dt><dd className="font-semibold tabular-nums">{counts?.[key] ?? 0}</dd>
+                                </div>
+                            ))}
+                        </dl>
+                        {statuses.length > 0 && <p className="mt-2 text-sm">
+                            {statuses.map(([status, n]) => `${serialStatuses[status] ?? '其他'} ${n}`).join('，')}
+                        </p>}
+                        {batch && <details className="mt-2 text-sm">
+                            <summary className="cursor-pointer">查看受影响物料</summary>
+                            <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto">
+                                {data.items.filter((item) => item.has_impact).map((item) => (
+                                    <li key={item.material_id}>{item.material_code} · {item.material_name}　{impactSummary(item)}</li>
+                                ))}
+                            </ul>
+                        </details>}
+                    </InlineAlert>
+                ) : <InlineAlert>当前无在库或在制影响</InlineAlert>}
+            </>}
+            {!unchanged && <Input label="变更原因" name={batch ? 'reason' : 'tracking_reason'}
+                required maxLength={500} pattern=".*\S.*" title="请填写变更原因" placeholder="请说明调整追溯方式的原因" />}
+            {!review.disabled && data?.has_impact && (
+                <label className="flex items-start gap-2 text-sm">
+                    <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-teal-700" name="confirm_impact" required />
+                    已知晓上述影响并确认修改（仅对后续收货与新下达工单生效）
+                </label>
+            )}
+        </section>
+    );
+}
+
+export function TrackingHistory({ material }) {
+    const [page, setPage] = useState(1);
+    const history = usePolledResource(({ signal }) => api(
+        `${ENGINEERING_API}/materials/${material.id}/tracking-changes${page === 1 ? '' : `?page=${page}`}`, { signal },
+    ), { deps: [material.id, page], intervalMs: 0 });
+    const rows = history.data?.data;
+    return (
+        <section className="mes-stack w-full" aria-label="追溯方式变更记录">
+            <strong>{material.code} · {material.name}</strong>
+            <MasterError error={history.error} onRetry={history.refresh} />
+            {history.loading && <p role="status">正在读取变更记录…</p>}
+            {rows?.length === 0 && <p className="mes-muted">暂无追溯方式变更记录。</p>}
+            <ol className="divide-y divide-slate-200 text-sm">
+                {rows?.map((change) => (
+                    <li key={change.id} className="space-y-1 py-3">
+                        <div className="flex flex-wrap justify-between gap-2">
+                            <strong>{change.from_label} → {change.to_label}</strong>
+                            <time dateTime={change.performed_at}>{new Date(change.performed_at).toLocaleString('zh-CN')}</time>
+                        </div>
+                        <p>{change.performer_name ?? '系统或已注销用户'} · {change.source_label}</p>
+                        <p className="whitespace-pre-wrap break-words">{change.reason}</p>
+                        <p className="mes-muted">{impactSummary(change.impact)}</p>
+                    </li>
+                ))}
+            </ol>
+            <Pagination meta={history.data?.meta} onChange={setPage} />
+        </section>
+    );
+}
+
 export function MaterialEditForm({ material, materialTypes = [], onSaved, onCancel, canWrite = true, mutation: sharedMutation }) {
     const ownMutation = useEngineeringMutation();
     const mutation = sharedMutation ?? ownMutation;
+    const original = material.tracking_type ?? 'none';
+    const [tracking, setTracking] = useState(original);
+    const review = useTrackingReview({
+        materialId: material.id, tracking: tracking !== original ? tracking : null, error: mutation.error,
+    });
     const missingType = material.material_type_id != null
         && !materialTypes.some((type) => String(type.id) === String(material.material_type_id));
 
     function save(event) {
         event.preventDefault();
-        if (!canWrite) return;
+        if (!canWrite || review.disabled) return;
         const fields = Object.fromEntries(new FormData(event.currentTarget));
+        if (review.enabled) {
+            fields.tracking_reason = fields.tracking_reason.trim();
+            fields.confirm_impact = Boolean(fields.confirm_impact);
+        }
         fields.is_active = fields.is_active === '1';
         fields.material_type_id = fields.material_type_id ? Number(fields.material_type_id) : null;
         fields.default_intake_mode = fields.default_intake_mode || null;
@@ -73,7 +197,8 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                         {missingType && <option value={material.material_type_id}>保留当前分类</option>}
                         {materialTypes.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
                     </Select>
-                    <Select label="追溯方式" name="tracking_type" defaultValue={material.tracking_type ?? 'none'} options={trackingOptions} />
+                    <Select label="追溯方式" name="tracking_type" defaultValue={original} options={trackingOptions}
+                        onChange={(event) => { mutation.clearError(); setTracking(event.target.value); }} />
                     <Select label="默认来料质检" name="default_intake_mode" defaultValue={material.default_intake_mode ?? ''} options={intakeModeOptions} />
                     <Input label="默认损耗率（%）" name="default_scrap_percentage" type="number" min="0" max="100" step="0.01"
                         defaultValue={material.default_scrap_percentage ?? ''} required={material.default_scrap_percentage != null} />
@@ -82,9 +207,11 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                         <option value="0">停用</option>
                     </Select>
                 </div>
+                <TrackingReview key={tracking} review={review} />
             </fieldset>
             <p className="mes-muted text-sm">同版本的收货标准优先。按检验计划时，有可用计划则送检，无计划则免检。必检物料缺少计划时暂停上架。</p>
-            {canWrite ? <SaveActions busy={mutation.busy} onCancel={onCancel} />
+            {canWrite ? <SaveActions busy={mutation.busy} onCancel={onCancel}
+                disabled={review.disabled} disabledTitle="请先完成追溯方式变更影响检查" />
                 : onCancel && <Button variant="secondary" onClick={onCancel}>关闭</Button>}
         </form>
     );

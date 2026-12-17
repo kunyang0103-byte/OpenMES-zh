@@ -11,7 +11,7 @@ import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
-import { MaterialEditForm, MaterialTypesPanel, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
+import { MaterialEditForm, MaterialTypesPanel, TrackingHistory, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
 
 export const ENGINEERING_API = `${MES_API}/engineering`;
 
@@ -201,6 +201,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
     const types = useEngineeringData('/material-types', { list: true });
     const [notice, setNotice] = useState('');
     const [editing, setEditing] = useState(null);
+    const [historyId, setHistoryId] = useState(null);
     const [deleting, setDeleting] = useState(null);
     const materialRows = materials.data ?? [];
     const materialTypes = types.data ?? [];
@@ -245,6 +246,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
     }
 
     function openAction(setTarget, material) {
+        setHistoryId(null);
         mutation.clearError();
         setNotice('');
         setTarget(material);
@@ -288,6 +290,11 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                                     <TrackingBadge type={material.tracking_type ?? 'none'} />
                                     <IntakeModeBadge mode={material.default_intake_mode} />
                                     <ActiveBadge active={material.is_active} />
+                                    {!editing && <Button variant="ghost" disabled={rowBusy} aria-expanded={historyId === material.id}
+                                        aria-label={`查看 ${material.code} 追溯方式变更记录`}
+                                        onClick={() => setHistoryId(historyId === material.id ? null : material.id)}>
+                                        {historyId === material.id ? '收起记录' : '变更记录'}
+                                    </Button>}
                                     {canWrite && !editing && <div className="mes-button-row">
                                         <Button variant="secondary" aria-label={`编辑物料 ${material.code}`}
                                             disabled={rowBusy || types.loading} onClick={() => openAction(setEditing, material)}>编辑</Button>
@@ -296,6 +303,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                                         </Button>
                                         <Button variant="danger" disabled={rowBusy} onClick={() => openAction(setDeleting, material)}>删除</Button>
                                     </div>}
+                                    {historyId === material.id && <TrackingHistory material={material} />}
                                     {canWrite && editing?.id === material.id && (
                                         <MaterialEditForm material={editing} materialTypes={materialTypes} mutation={mutation}
                                             onCancel={() => openAction(setEditing, null)} onSaved={(saved) => {

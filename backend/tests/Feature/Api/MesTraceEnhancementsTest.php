@@ -250,6 +250,7 @@ class MesTraceEnhancementsTest extends TestCase
         $binding = $this->bind($this->unit, $lot);
         $this->getJson($url)->assertOk()->assertJsonPath('data.type', 'lot')
             ->assertJsonPath('data.where_used.0.binding_id', $binding->id)->assertJsonPath('data.where_used.0.identifier', $lot->lot_number)
+            ->assertJsonPath('data.where_used.0.captured_tracking_type', 'batch')
             ->assertJsonPath('data.where_used.0.unit.sn', $this->unit->serial_no)
             ->assertJsonPath('data.order_issues.0.supply_mode', 'factory_bind')->assertJsonCount(0, 'data.order_units');
         $transfer = $this->issue($lot, 'V-SHARED', mode: 'factory_bind');
@@ -299,6 +300,7 @@ class MesTraceEnhancementsTest extends TestCase
             ->assertJsonPath('data.component.identifier', $part->serial_no)->assertJsonPath('data.component.status', 'received_unbound')
             ->assertJsonPath('data.component.material_id', $lot->material_id)->assertJsonPath('data.component.material_code', 'MOTOR')
             ->assertJsonPath('data.component.material_name', $lot->material->name)->assertJsonPath('data.component.tracking_type', 'serial')
+            ->assertJsonPath('data.component.captured_tracking_type', null)->assertJsonPath('data.component.material_tracking_type', 'serial')
             ->assertJsonPath('data.component.lot_id', $lot->id)->assertJsonPath('data.component.lot_number', $lot->lot_number)
             ->assertJsonPath('data.component.supplier_lot', $lot->supplier_lot_no)->assertJsonCount(0, 'data.bindings');
 
@@ -309,6 +311,7 @@ class MesTraceEnhancementsTest extends TestCase
         foreach (['?q=PART-01', '?type=component_sn&q=part-%2001', '?type=component&q=PSN-01', '?type=part_sn&q=PART-01'] as $query) {
             $this->getJson(self::SEARCH.$query)->assertOk()->assertJsonPath('data.type', 'component_sn')
                 ->assertJsonPath('data.component.identifier', $part->serial_no)->assertJsonPath('data.component.status', 'bound')
+                ->assertJsonPath('data.component.captured_tracking_type', 'serial')->assertJsonPath('data.bindings.0.captured_tracking_type', 'serial')
                 ->assertJsonPath('data.component.lot_number', $lot->lot_number)->assertJsonPath('data.component.material_code', 'MOTOR')
                 ->assertJsonCount(1, 'data.bindings')->assertJsonPath('data.bindings.0.binding_id', $binding->id)
                 ->assertJsonPath('data.bindings.0.identifier', $part->serial_no)->assertJsonPath('data.bindings.0.unit.sn', $this->unit->serial_no)
@@ -492,6 +495,7 @@ class MesTraceEnhancementsTest extends TestCase
         return SerialUnitComponent::create([
             'tenant_id' => $this->tenantId, 'serial_unit_id' => $unit->id, 'identifier' => $part?->serial_no ?? $lot->lot_number,
             'component_serial_unit_id' => $part?->id, 'material_lot_id' => $lot->id, 'material_id' => $lot->material_id,
+            'captured_tracking_type' => $part ? 'serial' : 'batch',
             'bound_by_id' => $this->signer->id, 'bound_at' => now()->subHour(), ...$attributes,
         ]);
     }

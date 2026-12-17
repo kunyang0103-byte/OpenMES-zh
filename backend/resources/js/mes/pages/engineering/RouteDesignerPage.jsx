@@ -312,7 +312,8 @@ function RouteEditor({ revisionId }) {
         try {
             const { data: view } = await api(endpoint + (version == null ? '' : '?version=' + version), { signal: controller.signal });
             if (stale()) return;
-            const next = view.design ? normalizeDesign(view.design) : null;
+            const definition = view.design ?? (view.selected_version > 0 ? view.published ?? view.inspection?.frozen : null);
+            const next = definition ? normalizeDesign(definition) : null;
             if (currentDraftToken && view.selected_version === 0 && (view.draft_token ?? view.draft?.token) === currentDraftToken) {
                 setData(view);
                 setInspectionErrors(next ? routeErrors(view.inspection?.errors, next) : []);
@@ -461,8 +462,11 @@ function RouteEditor({ revisionId }) {
                 const { data: receipt } = await api(endpoint + '/draft/receipts/' + requestId).catch(() => { throw failure; });
                 if (lastSave.current !== requestId || receipt.request_id !== requestId || receipt.previous_token !== draftToken) return;
                 const options = new URLSearchParams({ token: receipt.token });
-                const review = await api(endpoint + '/inspection?' + options).catch(() => null);
-                result = { save: receipt, draft: { token: receipt.token, design: snapshot }, inspection: review?.data };
+                const inspection = await api(endpoint + '/inspection?' + options)
+                    .then(({ data }) => data)
+                    .catch((error) => error.status === 422 && error.details?.errors
+                        ? { valid: false, errors: error.details.errors } : null);
+                result = { save: receipt, draft: { token: receipt.token, design: snapshot }, inspection };
             }
             const receipt = result.save;
             if (lastSave.current !== requestId || receipt?.request_id !== requestId || receipt.previous_token !== draftToken) return;
@@ -493,7 +497,8 @@ function RouteEditor({ revisionId }) {
         try {
             const { data: options } = await api(endpoint + '/options');
             setData((view) => ({
-                ...view, template_bom: options.template_bom ?? view.template_bom, erp_rows: options.erp_rows ?? view.erp_rows,
+                ...view, materials: options.materials ?? view.materials,
+                template_bom: options.template_bom ?? view.template_bom, erp_rows: options.erp_rows ?? view.erp_rows,
             }));
         } catch {
             pushToast('模板 BOM 数据刷新失败，请点击「刷新状态」重试', 'err');
@@ -512,29 +517,6 @@ function RouteEditor({ revisionId }) {
             await reloadBomOptions();
         } catch (failure) {
             pushToast(Object.values(failure.details?.errors ?? {}).flat()[0] ?? routeErrorText(failure), 'err');
-        } finally {
-            setCommand('');
-        }
-    }
-
-    async function upgradeMaterial(materialId) {
-        if (readOnly || busy || saving || refreshing || conflict || !materialId) return;
-        setCommand('upgrade-material');
-        try {
-            const { data: material } = await api(`${engineeringApi}/materials/${materialId}`, {
-                method: 'PATCH', body: { tracking_type: 'serial' },
-            });
-            const upgrade = (row) => (Number(row.id) === Number(materialId) ? { ...row, tracking_type: 'serial' } : row);
-            setData((view) => ({
-                ...view,
-                materials: view.materials?.map(upgrade),
-                erp_rows: view.erp_rows?.map(upgrade),
-                template_bom: view.template_bom?.map((row) => (Number(row.material_id) === Number(materialId)
-                    ? { ...row, tracking_type: 'serial', effective_supply_mode: row.supply_mode ?? 'factory_bind' } : row)),
-            }));
-            pushToast(`已将物料 ${material.code ?? materialId} 的追溯方式设为序列号 (SN)`, 'ok');
-        } catch (failure) {
-            pushToast(Object.values(failure.details?.errors ?? {}).flat()[0] ?? failure.message ?? '设置序列号件失败，请重试', 'err');
         } finally {
             setCommand('');
         }
@@ -985,7 +967,18 @@ function RouteEditor({ revisionId }) {
             return;
         }
         if (actionType === 'patch') {
-            mapAllEntries((row) => (row.uid === payload.uid ? { ...row.entry, ...payload.changes } : row.entry));
+            mapAllEntries((row) => {
+                if (row.uid !== payload.uid) return row.entry;
+                const next = { ...row.entry, ...payload.changes };
+                if (Object.hasOwn(payload.changes, 'capture_mode')) {
+                    next.capture_mode = payload.changes.capture_mode || undefined;
+                    // 未指定供料方式的行继续自动推导，已写入的旧默认值随采集方式同步。
+                    if (row.entry.supply_mode === defaultSupplyMode(row.effectiveCaptureMode)) {
+                        next.supply_mode = defaultSupplyMode(next.capture_mode ?? row.materialTrackingType);
+                    }
+                }
+                return next;
+            });
             return;
         }
         if (actionType === 'batchSupply') {
@@ -1008,7 +1001,7 @@ function RouteEditor({ revisionId }) {
         if (actionType === 'addTrial' && design.source === 'trial') {
             const mat = payload.material;
             const tpl = templateById.get(Number(mat.id));
-            const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type);
+            const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type ?? 'none');
             update((curr) => ({
                 ...curr,
                 bom: [{
@@ -1023,13 +1016,14 @@ function RouteEditor({ revisionId }) {
         if (actionType === 'changeMaterial' && design.source === 'trial') {
             const mat = payload.material;
             const tpl = templateById.get(Number(mat.id));
-            const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type);
             mapAllEntries((row) => {
                 if (row.uid !== payload.uid) return row.entry;
                 const keepSupplier = !tpl?.supply_mode && row.entry.supply_mode === 'supplier_provided';
+                const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type ?? 'none');
                 return {
                     ...row.entry,
                     id: Number(mat.id),
+                    capture_mode: undefined,
                     supply_mode: keepSupplier ? 'supplier_provided' : mode,
                     ...(keepSupplier ? {} : { supplier_qty: undefined }),
                 };
@@ -1059,14 +1053,14 @@ function RouteEditor({ revisionId }) {
         if (readOnly || !design) return;
         const rows = resolvedBomRows(design, data);
         let changed = 0;
-        const nextBom = rows.map(({ entry, rawTrackingType, preset, source }) => {
-            if (!preset && (!rawTrackingType || entry.supply_mode === 'supplier_provided')) return entry;
-            const nextMode = preset ?? defaultSupplyMode(rawTrackingType);
+        const nextBom = rows.map(({ entry, rawTrackingType, captureMode, effectiveCaptureMode, preset, source }) => {
+            if (!preset && ((!captureMode && !rawTrackingType) || entry.supply_mode === 'supplier_provided')) return entry;
+            const nextMode = preset ?? defaultSupplyMode(effectiveCaptureMode);
             if (entry.supply_mode !== nextMode) changed++;
             return {
                 ...entry,
                 supply_mode: nextMode,
-                supplier_qty: nextMode === 'supplier_provided' || (!preset && source === 'erp' && rawTrackingType === 'serial')
+                supplier_qty: nextMode === 'supplier_provided' || (!preset && source === 'erp' && effectiveCaptureMode === 'serial')
                     ? entry.supplier_qty : undefined,
                 ...(nextMode === 'supplier_provided' && { requires_line_sign: undefined }),
             };
@@ -1532,7 +1526,6 @@ function RouteEditor({ revisionId }) {
                                 onSaveTemplate={saveTemplate}
                                 onRequestDeleteStep={(id) => setDeleteStepId(id)}
                                 onUpdateBom={handleUpdateBom}
-                                onUpgradeMaterial={readOnly || busy || saving || refreshing || conflict ? null : upgradeMaterial}
                                 onOpenBomForStep={(sid) => { setActiveView('bom'); setBomScope(sid); }}
                                 onOverlayChange={setDrawerOverlayOpen}
                                 onToast={pushToast}
@@ -1557,7 +1550,6 @@ function RouteEditor({ revisionId }) {
                                 onAutoClassify={handleAutoClassifyBom}
                                 onImportTemplate={handleImportTemplateBom}
                                 onSyncTemplate={saving || refreshing || conflict ? null : syncTemplate}
-                                onUpgradeMaterial={readOnly || busy || saving || refreshing || conflict ? null : upgradeMaterial}
                                 onToast={pushToast}
                                 searchInputRef={bomSearchRef}
                             />

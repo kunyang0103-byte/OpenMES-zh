@@ -95,6 +95,48 @@ async function change(node, value) {
 }
 
 describe('仓库发料时补录零件序列号', () => {
+    it.each([
+        [null, 8, 'serial', true],
+        ['batch', null, 'serial', false],
+        ['serial', 9, null, false],
+    ])('旧单据和替代批次只按实际适用的追溯要求提示补码 %s / %s / %s', async (mode, materialId, tracking, required) => {
+        const selected = { ...lot, material_id: materialId, tracking_type: tracking, substitute_approval_ids: [251] };
+        await mount([{ ...line, tracking_type: mode, capture_mode: null, available_lots: [selected] }], { 251: '替代批准' });
+        await click('仓库扫码发料');
+        expect(lotButtons()[0].textContent.includes('缺 SN')).toBe(required);
+    });
+
+    it.each(['batch', 'none'])('本料按工单的 %s 采集方式发料，不占用同批次的序列号', async (capture_mode) => {
+        await mount([{ ...line, capture_mode }]);
+        await click('仓库扫码发料');
+        expect(lotButtons()[0].textContent).not.toContain('缺 SN');
+        await click(lotButtons()[0]);
+        await change(quantity(), '1');
+        expect(dialog().querySelector('textarea')).toBeNull();
+        await click('确认仓库发料');
+        expect(writes[0].body).not.toHaveProperty('serials');
+    });
+
+    it('本料主数据降级后仍按发料单快照要求补录序列号', async () => {
+        await mount([{ ...line, capture_mode: 'serial', available_lots: [{ ...lot, tracking_type: 'batch' }] }]);
+        await click('仓库扫码发料');
+        expect(lotButtons()[0].textContent).toContain('缺 SN');
+        await click(lotButtons()[0]);
+        await change(quantity(), '1');
+        expect(dialog().querySelector('textarea').required).toBe(true);
+        expect(dialog().textContent).not.toContain('去补录本批零件 SN');
+    });
+
+    it('批准替代料按实际批次的追溯方式补录序列号', async () => {
+        const replacement = { ...lot, material_id: 9, substitute_approval_ids: [251] };
+        await mount([{ ...line, capture_mode: 'batch', tracking_type: 'batch', available_lots: [replacement] }], { 251: '替代批准' });
+        await click('仓库扫码发料');
+        expect(lotButtons()[0].textContent).toContain('缺 SN');
+        await click(lotButtons()[0]);
+        await change(quantity(), '1');
+        expect(dialog().querySelector('textarea').required).toBe(true);
+    });
+
     it('批量发料读取单据全部可用替代批准名称，不受列表分页限制', async () => {
         const replacement = { ...lot, material_id: 9, substitute_approval_ids: [251] };
         await mount([{ ...line, available_lots: [replacement] }], { 251: '工序 1 · 水泵替代批准' });

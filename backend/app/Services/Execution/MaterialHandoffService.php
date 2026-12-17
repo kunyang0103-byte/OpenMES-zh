@@ -110,7 +110,7 @@ class MaterialHandoffService
         return $lot;
     }
 
-    public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null, ?ExecutionMaterialVoucherLine $voucherLine = null): object
+    public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null, ?ExecutionMaterialVoucherLine $voucherLine = null, ?bool $requiresSerial = null): object
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
         $order = WorkOrder::query()->whereKey($order->id)->lockForUpdate()->firstOrFail();
@@ -184,10 +184,17 @@ class MaterialHandoffService
         $available = app(WarehouseStockService::class)->available(['warehouse_id' => $lot->warehouse_id, 'material_id' => $lot->material_id, 'material_lot_id' => $lot->id]);
         Execution::require(min((float) $lot->quantity_available, $available) >= $qty, '所扫库位或批次库存不足。');
         $doc = $this->document($order, $lot, $qty, StockDocument::TYPE_MATERIAL_ISSUE, $actor, $ref);
+        if ($requiresSerial === null) {
+            // Direct operator dispatch has no voucher line. Freeze the actual substitute at issue too.
+            $requiresSerial = $approval !== null
+                ? $lot->material?->tracking_type === 'serial'
+                : collect(Execution::directBom($plan))->where('id', $lot->material_id)->whereStrict('revision', $revision)
+                    ->contains(fn ($row) => Execution::requiresMaterialBinding($row) && Execution::captureMode($row, $lot->material?->tracking_type) === 'serial');
+        }
         $id = DB::table('execution_transfers')->insertGetId(['work_order_id' => $order->id, 'release_id' => $releaseId, 'material_lot_id' => $lot->id,
             'stock_document_id' => $doc->id, 'quantity' => $qty, 'reference' => $ref, 'issued_by' => $actor->id, 'created_at' => now(),
             'substitute_approval_id' => $approvalId, 'actual_revision' => $revision, 'voucher_line_id' => $voucherLine?->id,
-            'replacement_case_id' => $replacementCase]);
+            'replacement_case_id' => $replacementCase, 'requires_serial' => $requiresSerial]);
         $this->stock->post($doc, $actor);
 
         return DB::table('execution_transfers')->where('id', $id)->firstOrFail();

@@ -335,7 +335,7 @@ class MaterialAllocationService
             }
 
             // Phase 1: lots/batches only - serial-tracked materials are handled elsewhere.
-            if ($material->tracking_type === 'serial') {
+            if (($bomItem['tracking_type'] ?? $material->tracking_type) === 'serial') {
                 continue;
             }
 

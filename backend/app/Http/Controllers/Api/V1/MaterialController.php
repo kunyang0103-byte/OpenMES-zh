@@ -104,7 +104,7 @@ class MaterialController extends Controller
 
     public function update(UpdateMaterialRequest $request, Material $material): JsonResponse
     {
-        $material = $this->materialService->update($material, $request->validated());
+        $material = $this->materialService->update($material, $request->validated(), $request->user());
 
         return response()->json([
             'message' => 'Material updated',

@@ -60,8 +60,14 @@ const isOtherIssuer = (row, user) => row.issued_by == null || String(row.issued_
 const canSign = (row, user) => !row.auto_signed && !row.signed_at && isOtherIssuer(row, user);
 const primaryLot = (line, lot) => lot.material_id === line.material_id && (lot.revision ?? null) === (line.material_revision ?? null);
 const splitSerials = (text) => text.split(/\r?\n/).map((sn) => sn.trim()).filter(Boolean);
-const needsSerialCheck = (line, lot) => !line.is_consumable && (line.supply_mode ?? 'factory_bind') === 'factory_bind'
-    && (lot?.tracking_type ?? line.tracking_type) === 'serial';
+const needsSerialCheck = (line, lot) => {
+    if (line.is_consumable || (line.supply_mode ?? 'factory_bind') !== 'factory_bind') return false;
+    const effectiveLineMode = line.capture_mode ?? line.tracking_type;
+    if (!lot || lot.material_id == null || Number(lot.material_id) === Number(line.material_id)) {
+        return (effectiveLineMode ?? lot?.tracking_type) === 'serial';
+    }
+    return lot.tracking_type === 'serial';
+};
 const unitCount = (value) => Math.max(1, Math.floor(Number(value) || 1));
 const batchEligible = (line) => pendingIssue(line) > 0 && Number(line.per_unit_qty) > 0;
 const batchQuantity = (line, sets) => String(Math.min(pendingIssue(line), round(sets * Number(line.per_unit_qty))));
@@ -280,6 +286,8 @@ function IssueSerials({ requirement, value, onChange, compact = false }) {
 
 function SupplementButton({ line, lot, quantity, onSupplement }) {
     if (!lot || !needsSerialCheck(line, lot)) return null;
+    // A downgraded lot only accepts SN entry as part of the frozen voucher issue.
+    if (lot.tracking_type != null && lot.tracking_type !== 'serial') return null;
     if (!(Number(lot.serial_deficit) > 0 || Number(lot.free_serial_count) < Math.max(1, Number(quantity || 1)))) return null;
     return <Button variant="secondary" onClick={() => onSupplement(lot.id)}>去补录本批零件 SN</Button>;
 }
@@ -949,7 +957,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'material', label: '物料 / 版本', value: (line) => line.material_code, render: (line) => <><strong>{line.material_code} {line.material_name}</strong>
             <br />{line.material_revision ?? '无版本'} <LineSignBadge line={line} />{' '}
             {line.is_consumable || line.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
-                : line.tracking_type === 'serial' ? <Badge tone="teal">核心件 · 需绑 SN</Badge>
+                : needsSerialCheck(line) ? <Badge tone="teal">核心件 · 需绑 SN</Badge>
                     : line.supply_mode === 'factory_bind' && <Badge tone="info">需工位绑码</Badge>}
         </> },
         { key: 'destination', label: '发料工序 / 工位', value: (line) => destinationSortValue(line, voucher.line),

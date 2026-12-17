@@ -31,6 +31,7 @@ class ExecutionBadPartCase extends Model
     protected function casts(): array
     {
         return [
+            'capture_mode' => 'string',
             'quantity' => 'decimal:4',
             'replacement_binding_ids' => 'array',
             'verified_pass_id' => 'integer',

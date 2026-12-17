@@ -661,7 +661,7 @@ describe('整机追溯', () => {
         }, { path: '/trace?q=LOT%2F08&type=lot', permissions: ['view work orders'] });
         expect(container.textContent).toContain('物料编码GLUE');
         expect(container.textContent).toContain('物料名称密封胶');
-        expect(container.textContent).toContain('追溯类型批次');
+        expect(container.textContent).toContain('物料当前追溯方式批次');
         const issues = table('发料与产线签收流向（工单级）');
         expect(issues.querySelector('a[href="/orders/12"]').textContent).toBe('WO-12');
         for (const text of ['补水单元', 'V-091', '一般件 · 免绑码', '产线签收员', '待签收', '工单整机数']) expect(issues.textContent).toContain(text);
@@ -699,7 +699,7 @@ describe('整机追溯', () => {
         const binding = { unit, order_no: 'WO-12', quantity: 1, step_no: 3, workstation_name: '泵组安装', bound_at: stamp };
         await mount(<TracePage />, (url) => {
             expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7&type=component_sn`);
-            return ok({ type: 'component_sn', component: { ...component, status: 'bound' }, bindings: [
+            return ok({ type: 'component_sn', component: { ...component, status: 'bound', captured_tracking_type: 'serial', tracking_type: 'batch' }, bindings: [
                 { ...binding, binding_id: 7, removed: true, unbound_at: stamp },
                 { ...binding, binding_id: 8, removed: false, unbound_at: null },
             ] });
@@ -709,6 +709,7 @@ describe('整机追溯', () => {
         expect(field('追溯标识').placeholder).toBe('扫描或输入整机 SN / 关键件 SN / 批次号 / 工单号');
         expect(container.textContent).toContain('关键件 SN 反查');
         expect(container.textContent).toContain('当前状态已绑定');
+        expect(container.textContent).toContain('采集追溯方式序列号 (SN)');
         expect(container.textContent).toContain('SUP-07');
         expect(container.querySelector('a[href="/trace?view=internal&q=LOT-07&type=lot"]').textContent).toBe('LOT-07');
         const history = table('装配整机去向记录');
@@ -724,9 +725,10 @@ describe('整机追溯', () => {
     it('自动识别已来料未绑定的关键件，展示登记状态与空记录说明', async () => {
         await mount(<TracePage />, (url) => {
             expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7`);
-            return ok({ type: 'component_sn', component: { ...component, status: 'received_unbound' }, bindings: [] });
+            return ok({ type: 'component_sn', component: { ...component, status: 'received_unbound', tracking_type: 'serial' }, bindings: [] });
         }, { path: '/trace?q=PUMP-7', permissions: ['view work orders'] });
         expect(container.textContent).toContain('已来料未绑定');
+        expect(container.textContent).toContain('物料当前追溯方式序列号 (SN)');
         expect(container.textContent).toContain('该关键件已完成来料登记，尚未绑定至任何整机。');
         expect(table('装配整机去向记录')).toBeNull();
         expect(container.querySelector('a[href^="/orders/"]')).toBeNull();

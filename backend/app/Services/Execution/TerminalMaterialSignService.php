@@ -139,7 +139,9 @@ class TerminalMaterialSignService
                 'vl.material_revision',
                 'vl.supply_mode',
                 'vl.is_consumable',
-                'm.tracking_type',
+                'vl.tracking_type as voucher_tracking_type',
+                'vl.capture_mode as voucher_capture_mode',
+                'm.tracking_type as master_tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -326,7 +328,9 @@ class TerminalMaterialSignService
                 'vl.material_revision',
                 'vl.supply_mode',
                 'vl.is_consumable',
-                'm.tracking_type',
+                'vl.tracking_type as voucher_tracking_type',
+                'vl.capture_mode as voucher_capture_mode',
+                'm.tracking_type as master_tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -449,7 +453,9 @@ class TerminalMaterialSignService
                 'vl.material_revision',
                 'vl.supply_mode',
                 'vl.is_consumable',
-                'm.tracking_type',
+                'vl.tracking_type as voucher_tracking_type',
+                'vl.capture_mode as voucher_capture_mode',
+                'm.tracking_type as master_tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -625,6 +631,8 @@ class TerminalMaterialSignService
 
     private function presentTransfer(object $row, User $signer, array $stoppedLotIds): array
     {
+        $materialTracking = $row->voucher_tracking_type ?? $row->master_tracking_type;
+        $capture = $row->voucher_capture_mode ?? $materialTracking;
         $sameIssuer = $row->issued_by !== null && (int) $row->issued_by === (int) $signer->id;
         $lotBlocked = ! in_array($row->lot_status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
             || in_array((int) $row->lot_id, $stoppedLotIds, true);
@@ -652,7 +660,9 @@ class TerminalMaterialSignService
             'material_revision' => $row->material_revision,
             'supply_mode' => $row->supply_mode ?? 'factory_bind',
             'is_consumable' => (bool) ($row->is_consumable ?? false),
-            'tracking_type' => $row->tracking_type ?? null,
+            'tracking_type' => $capture,
+            'capture_mode' => $capture,
+            'material_tracking_type' => $materialTracking,
             'step_no' => $row->step_no === null ? null : (int) $row->step_no,
             'uom' => $row->uom,
             'lot_id' => (int) $row->lot_id,

@@ -317,16 +317,16 @@ class RouteBlueprintLibrary
         $rows = $bindingSteps = [];
         if ($reference !== null) {
             $steps = array_column($blueprint['steps'], 'id');
-            $tracking = Material::where('tenant_id', $actor->tenant_id)->whereIn('id', array_column($erp, 'id'))->pluck('tracking_type', 'id');
+            $tracking = Material::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', array_column($erp, 'id'))->pluck('tracking_type', 'id');
             foreach ($erp as $row) {
                 $assignment = $prior[$row['key']] ?? [];
                 $step = $assignment['step_id'] ?? $samples[$row['code']]['step_id'] ?? null;
                 $mode = $assignment['supply_mode'] ?? $presets->get($row['id']);
                 $rows[] = ['key' => $row['key'], 'step_id' => in_array($step, $steps, true) ? $step : null,
                     ...($mode === null ? [] : ['supply_mode' => $mode]),
-                    ...array_intersect_key($assignment, array_flip(['supplier_qty', 'qty', 'requires_line_sign']))];
+                    ...array_intersect_key($assignment, array_flip(['supplier_qty', 'qty', 'requires_line_sign', 'capture_mode']))];
                 // Match the compiler's automatic mode without turning it into a saved override.
-                if (($mode ?? $row['supply_mode'] ?? BomService::defaultSupplyMode($tracking->get($row['id']))) === 'factory_bind') {
+                if (($mode ?? $row['supply_mode'] ?? BomService::defaultSupplyMode($assignment['capture_mode'] ?? $tracking->get($row['id']))) === 'factory_bind') {
                     $bindingSteps[] = $step;
                 }
             }

@@ -7,13 +7,18 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Web\Admin\StoreMaterialRequest;
 use App\Http\Requests\Web\Admin\UpdateMaterialRequest;
 use App\Models\Material;
+use App\Models\MaterialTrackingChange;
 use App\Models\MaterialType;
 use App\Services\CustomFieldService;
+use App\Services\Material\MaterialTrackingChangeService;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 class MaterialManagementController extends Controller
 {
     use StaysOnList;
+
+    public function __construct(private readonly MaterialTrackingChangeService $trackingChanges) {}
 
     public function index()
     {
@@ -145,6 +150,8 @@ class MaterialManagementController extends Controller
             ],
             'lots' => $lots,
             'recentMovements' => $recentMovements,
+            'trackingChanges' => MaterialTrackingChange::forMaterial($material)->limit(20)->get()
+                ->map($this->trackingChanges->historyItem(...)),
             'materialTypes' => Inertia::optional(fn () => MaterialType::orderBy('name')->get(['id', 'name'])),
             'customFields' => $customFields->clientConfig('material'),
         ]);
@@ -165,16 +172,22 @@ class MaterialManagementController extends Controller
 
     public function update(UpdateMaterialRequest $request, Material $material, CustomFieldService $cf)
     {
-        $validated = $request->validated();
-        unset($validated['custom_field_files']);
+        DB::transaction(function () use ($request, $material, $cf) {
+            $locked = Material::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($material->id);
+            $validated = $request->safe()->except(['custom_field_files', 'tracking_type', 'tracking_reason', 'confirm_impact']);
+            $validated['is_active'] = $request->boolean('is_active');
 
-        $validated['is_active'] = $request->boolean('is_active');
-
-        if ($cf->touched($request)) {
-            $validated['custom_fields'] = $cf->fromRequest($request, 'material', $material->custom_fields) ?: null;
-        }
-
-        $material->update($validated);
+            if ($request->filled('tracking_type')) {
+                $this->trackingChanges->change(
+                    $locked, $request->validated('tracking_type'), (string) $request->validated('tracking_reason'),
+                    'admin', $request->user(), requireConfirmIfImpacted: true, confirmed: $request->boolean('confirm_impact'),
+                );
+            }
+            if ($cf->touched($request)) {
+                $validated['custom_fields'] = $cf->fromRequest($request, 'material', $locked->custom_fields) ?: null;
+            }
+            $locked->update($validated);
+        });
 
         return $this->saved($request, redirect()->route('admin.materials.index'), 'Material updated successfully.');
     }

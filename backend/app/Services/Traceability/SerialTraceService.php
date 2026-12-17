@@ -635,7 +635,10 @@ class SerialTraceService
 
                     return $existing;
                 }
-                $actualRevision = $production->verifyBinding($unit, $lot, $componentUnit, $context, $operator, false, $shiftSupport);
+                ['revision' => $actualRevision, 'approval' => $approval] = $production->verifyBindingDetailed(
+                    $unit, $lot, $componentUnit, $context, $operator, false, $shiftSupport
+                );
+                $approvalId = $approval?->id;
             }
             if ($componentUnit) {
                 // Locked: two benches scanning the same board into two products at
@@ -664,8 +667,11 @@ class SerialTraceService
                 }
             }
 
+            // The historical fact follows the physical links, including free-form identifiers.
+            $capturedTrackingType = $componentUnit !== null ? 'serial' : ($lot !== null ? 'batch' : 'none');
             $component = $unit->components()->create([
                 'identifier' => $identifier,
+                'captured_tracking_type' => $capturedTrackingType,
                 'component_serial_unit_id' => $componentUnit?->id,
                 'material_lot_id' => $lot?->id,
                 'material_id' => $context['material_id'] ?? $lot?->material_id ?? $componentUnit?->material_id,
@@ -682,6 +688,7 @@ class SerialTraceService
                 'workstation_id' => $context['workstation_id'] ?? null,
                 'parameters' => array_filter([
                     'event' => 'component_bound',
+                    'captured_tracking_type' => $capturedTrackingType,
                     'binding_id' => $component->id,
                     'identifier' => $identifier,
                     'material' => $component->material?->code,

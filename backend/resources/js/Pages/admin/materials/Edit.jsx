@@ -13,7 +13,7 @@ export default function MaterialEdit() {
             <ResourceForm
                 action={`/admin/materials/${material.id}`}
                 method="put"
-                fields={materialFields(materialTypes)}
+                fields={materialFields(materialTypes, { isEdit: true })}
                 customFields={customFields}
                 initial={materialInitial(material)}
                 submitLabel={__("Save Changes")}

@@ -4,7 +4,7 @@ import { Button, Modal, StatusBadge, TextField } from '@openmes/ui';
 import { __ } from '../../../lib/i18n';
 import { formatMoney } from '../../../lib/money';
 import ResourceFormDrawer, { useResourceDrawer } from '../../../components/ResourceFormDrawer';
-import { materialFields, materialInitial } from './fields';
+import { materialFields, materialInitial, trackingImpactSummary } from './fields';
 import { materialLotStatusBadge } from '../material-lots/fields';
 import AppDataTable from '../../../components/AppDataTable';
 import AppLayout from '../../../layouts/AppLayout';
@@ -28,7 +28,7 @@ function fmt(val, decimals = 3) {
     return Number(val ?? 0).toFixed(decimals);
 }
 
-export default function MaterialShow({ material, lots = [], recentMovements = [], customFields = [], materialTypes }) {
+export default function MaterialShow({ material, lots = [], recentMovements = [], trackingChanges = [], customFields = [], materialTypes }) {
     const drawer = useResourceDrawer();
     const [receiving, setReceiving] = useState(false);
     const receipt = useForm({ quantity: '', reference: '' });
@@ -212,7 +212,7 @@ export default function MaterialShow({ material, lots = [], recentMovements = []
             <ResourceFormDrawer
                 {...drawer.props}
                 action="/admin/materials"
-                fields={materialFields(materialTypes ?? [])}
+                fields={materialFields(materialTypes ?? [], { isEdit: true })}
                 initial={materialInitial}
                 customFields={customFields}
                 ensure={['materialTypes']}
@@ -341,6 +341,26 @@ export default function MaterialShow({ material, lots = [], recentMovements = []
                         />
                     </div>
                 )}
+
+                <section className="card mb-6">
+                    <h3 className="text-lg font-semibold mb-4">追溯方式变更记录</h3>
+                    {trackingChanges.length === 20 && <p className="text-sm text-om-muted">显示最近 20 条变更记录。</p>}
+                    {trackingChanges.length === 0 ? <p className="text-sm text-om-muted">暂无变更记录。</p> : (
+                        <ol className="divide-y divide-om-line2 text-sm">
+                            {trackingChanges.map((change) => (
+                                <li key={change.id} className="space-y-1 py-3">
+                                    <div className="flex flex-wrap justify-between gap-2">
+                                        <strong>{change.from_label} → {change.to_label}</strong>
+                                        <time dateTime={change.performed_at}>{new Date(change.performed_at).toLocaleString('zh-CN')}</time>
+                                    </div>
+                                    <p>{change.performer_name ?? '系统或已注销用户'} · {change.source_label}</p>
+                                    <p className="whitespace-pre-wrap break-words">{change.reason}</p>
+                                    <p className="text-om-muted">{trackingImpactSummary(change.impact)}</p>
+                                </li>
+                            ))}
+                        </ol>
+                    )}
+                </section>
 
                 {/* Recent stock movements */}
                 {recentMovements.length > 0 && (

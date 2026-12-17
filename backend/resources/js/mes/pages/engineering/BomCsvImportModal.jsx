@@ -7,6 +7,9 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { ENGINEERING_API, EngineeringError, useEngineeringMutation } from './MaterialsDrawer.jsx';
+import { defaultSupplyMode } from './route-designer/routeCatalog.js';
+
+export { defaultSupplyMode };
 
 const sampleHeader = 'material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes';
 const sample = `${sampleHeader}\r\nMAT-001,,2,0,10,unit,,\r\n,SUB-001,1,0,,unit,,\r\n`;
@@ -43,11 +46,6 @@ export function bindingLabel(trackingType) {
 }
 
 export const automaticSupplyHint = '序列号件默认在工位逐件扫码绑定 SN。批次件和无需追溯的物料默认按工单发料，工序完工时自动倒扣，工位无需扫码。';
-
-export function defaultSupplyMode(trackingType) {
-    if (!trackingType) return null;
-    return trackingType === 'serial' ? 'factory_bind' : 'factory_consumable';
-}
 
 export function SupplyModeBadge({ mode, trackingType }) {
     if (mode === 'factory_bind') return <Badge tone={trackingType === 'serial' ? 'teal' : 'info'}>{bindingLabel(trackingType)}</Badge>;
@@ -127,6 +125,7 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
         } },
         { key: 'supply_mode', label: '供料与绑定', sortable: false, render: ({ item }) => {
             if (!item) return '—';
+            if (!item.material_id) return '自动';
             const tracking = materials.find(({ id }) => id === item.material_id)?.tracking_type;
             const mode = item.supply_mode || defaultSupplyMode(tracking);
             return <>

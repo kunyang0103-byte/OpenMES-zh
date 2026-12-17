@@ -313,6 +313,8 @@ class StepMaterials
                 'step_name' => $line['step_name'], 'step_stage' => $line['step_stage'],
                 'material_id' => $line['id'], 'material_code' => $line['code'], 'material_name' => $line['name'],
                 'material_revision' => $line['revision'], 'tracking_type' => $line['tracking_type'],
+                'capture_mode' => $line['capture_mode'] ?? $line['tracking_type'],
+                'material_tracking_type' => $line['material_tracking_type'],
                 'required_qty' => $line['required'], 'installed_qty' => $line['installed'],
                 'authorized_short_qty' => $line['authorized_short_qty'], 'signed_available_qty' => $available / 10000.0,
                 'issued_unsigned_qty' => $issued / 10000.0, 'warehouse_available_qty' => $onHand / 10000.0,
@@ -573,9 +575,12 @@ class StepMaterials
                 return $approval ? $this->substitutes->project($approval, (float) $part->quantity) : (float) $part->quantity;
             });
             $material = $materialMeta->get($item['id']);
+            $materialTracking = Execution::lineTrackingType($item, $material?->tracking_type);
+            $capture = Execution::captureMode($item, $material?->tracking_type);
             $key = Execution::json([$cycle, $number, $item['id'], $item['revision']]);
             $shortage = $card ? ($inventory['shortages'][$card->id][$key] ?? null) : null;
-            $row = ['id' => $item['id'], 'code' => $item['code'], 'name' => $material?->name, 'tracking_type' => $material?->tracking_type,
+            $row = ['id' => $item['id'], 'code' => $item['code'], 'name' => $material?->name,
+                'tracking_type' => $capture, 'capture_mode' => $capture, 'material_tracking_type' => $materialTracking,
                 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 4),
                 'pending_shortages' => $card ? ($inventory['pending_shortages'][$card->id][$key] ?? []) : [],
                 'authorized_short_qty' => $shortage['authorized_short_qty'] ?? 0.0, 'open_shortages' => $shortage['open_shortages'] ?? [],

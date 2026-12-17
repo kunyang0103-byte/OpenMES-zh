@@ -58,7 +58,8 @@ class MesMaterialMasterBffTest extends TestCase
             'material_type_id' => $id, 'unit_of_measure' => 'kg', 'tracking_type' => 'batch',
             'default_scrap_percentage' => '2.50', 'is_active' => false,
         ];
-        $this->putJson($url, $data)->assertOk()->assertJson(['data' => $data]);
+        $this->putJson($url, [...$data, 'tracking_reason' => '按炉批管理'])->assertOk()->assertJson(['data' => $data])
+            ->assertJsonMissingPath('data.tracking_reason');
         $this->patchJson($url, ['code' => 'M-02'])->assertOk()->assertJsonPath('data.name', '薄钢板');
         $this->postJson($url.'/toggle-active')->assertOk()->assertJsonPath('data.is_active', true);
         $this->postJson($url.'/toggle-active')->assertOk()->assertJsonPath('data.is_active', false);
@@ -134,7 +135,7 @@ class MesMaterialMasterBffTest extends TestCase
         $row = Material::factory()->create(['unit_of_measure' => '卷', 'default_scrap_percentage' => '2.50']);
         $url = self::API.'/materials/'.$row->id;
 
-        $this->putJson($url, ['tracking_type' => 'serial'])->assertOk()->assertJsonPath('data.unit_of_measure', '卷');
+        $this->putJson($url, ['tracking_type' => 'serial', 'tracking_reason' => '逐件追溯'])->assertOk()->assertJsonPath('data.unit_of_measure', '卷');
         foreach ([null, '', '  '] as $unit) {
             $this->patchJson($url, ['unit_of_measure' => $unit])->assertOk()
                 ->assertJsonPath('data.unit_of_measure', '卷')->assertJsonPath('data.tracking_type', 'serial')

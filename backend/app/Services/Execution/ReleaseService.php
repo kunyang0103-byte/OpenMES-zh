@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\Material;
 use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -187,6 +188,13 @@ class ReleaseService
         $route = $source['route'];
         if ($route) {
             $frozen = $source['frozen'];
+            // Read both projections together so a concurrent master edit cannot split a release.
+            $bomCount = count($frozen['bom']);
+            $rows = $this->freezeBomTracking([...$frozen['bom'], ...($frozen['direct_bom'] ?? [])], $order->tenant_id);
+            $frozen['bom'] = array_slice($rows, 0, $bomCount);
+            if (isset($frozen['direct_bom'])) {
+                $frozen['direct_bom'] = array_slice($rows, $bomCount);
+            }
             $steps = RouteDesignService::assign($order, $frozen['steps']);
             $snapshot = $order->process_snapshot ?? $source['snapshot'];
             $order->process_snapshot = RouteDesignService::nativeSnapshot($snapshot, $frozen, $route, $steps);
@@ -235,8 +243,29 @@ class ReleaseService
 
         return $this->preparePreassembly($revision, [
             'route_title' => $snapshot['template_name'], 'bom_source' => 'erp', 'bom_ref' => $erp->source_ref, 'erp_ref' => $erp->source_ref,
-            'bom' => $materials, 'steps' => $steps, 'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR),
+            'bom' => $this->freezeBomTracking($materials, $order->tenant_id), 'steps' => $steps,
+            'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR),
         ]);
+    }
+
+    private function freezeBomTracking(array $rows, ?int $tenantId): array
+    {
+        $materials = Material::withTrashed()->where('tenant_id', $tenantId)->whereIn('id', array_column($rows, 'id'))
+            ->get(['id', 'code', 'tracking_type'])->keyBy('id');
+
+        return array_map(function (array $row) use ($materials) {
+            $material = $materials->get($row['id']);
+            $materialTracking = $material?->tracking_type ?? 'none';
+            $explicitCapture = filled($row['capture_mode'] ?? null) ? (string) $row['capture_mode'] : null;
+            if ($explicitCapture !== null && Execution::trackingRank($explicitCapture) > Execution::trackingRank($materialTracking)) {
+                Execution::require(false, '物料 '.($row['code'] ?? $material?->code ?? $row['id']).' 主数据已不是'
+                    .Execution::trackingLabel($explicitCapture).'件，请发布新工艺版本或修改物料主数据后再下达。');
+            }
+            $row['tracking_type'] = $materialTracking;
+            $row['capture_mode'] = $explicitCapture ?? $materialTracking;
+
+            return $row;
+        }, $rows);
     }
 
     private function preparePreassembly(ProductRevision $revision, array $plan): array
@@ -276,13 +305,16 @@ class ReleaseService
 
     private function nativeBom(array $materials): array
     {
-        $master = \App\Models\Material::withTrashed()->whereIn('id', array_column($materials, 'id'))->get()->keyBy('id');
+        $master = Material::withTrashed()->whereIn('id', array_column($materials, 'id'))->get()->keyBy('id');
 
         return array_map(function ($row) use ($master) {
             $m = $master->get($row['id']);
+            $materialTracking = $row['tracking_type'] ?? $m->tracking_type;
+            $capture = $row['capture_mode'] ?? $materialTracking;
 
             return ['material_id' => $m->id, 'material_code' => $m->code, 'material_name' => $m->name, 'unit_of_measure' => $m->unit_of_measure,
-                'tracking_type' => $m->tracking_type, 'component_kind' => 'material', 'material_revision' => $row['revision'],
+                'tracking_type' => $capture, 'capture_mode' => $capture, 'material_tracking_type' => $materialTracking,
+                'component_kind' => 'material', 'material_revision' => $row['revision'],
                 'quantity_per_unit' => $row['qty'], 'scrap_percentage' => 0, 'consumed_at' => 'during', 'step_number' => $row['step']];
         }, $materials);
     }

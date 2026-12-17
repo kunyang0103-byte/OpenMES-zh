@@ -764,6 +764,12 @@ class UnitProductionService
 
     public function verifyBinding(SerialUnit $unit, ?MaterialLot $lot, ?SerialUnit $component, array $context, User $actor, bool $already, bool $shiftSupport = false): ?string
     {
+        return $this->verifyBindingDetailed($unit, $lot, $component, $context, $actor, $already, $shiftSupport)['revision'];
+    }
+
+    /** @return array{revision: ?string, item: array, approval: ?object} */
+    public function verifyBindingDetailed(SerialUnit $unit, ?MaterialLot $lot, ?SerialUnit $component, array $context, User $actor, bool $already, bool $shiftSupport = false): array
+    {
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         $actual = $lot?->material_id ?? $component?->material_id;
@@ -801,7 +807,17 @@ class UnitProductionService
         $inventory = $this->stepMaterials->forOrder($unit->workOrder, reserveActive: ! $resolving);
         $progress = collect($this->stepMaterials->progress($plan, $next['number'], $unit->id, $inventory))->first(fn ($row) => (int) $row['id'] === (int) $item['id'] && $row['revision'] === $item['revision']);
         if ($lot) {
-            Execution::require($lot->material->tracking_type !== 'serial' || ($component && $qty === 1.0), '序列号物料须逐件扫描已登记的零件 SN。');
+            if ($approval !== null) {
+                // A recorded serial requirement wins over batch transfers in the same signed pool.
+                $frozen = $this->materials->signedBindingTransfers($unit->work_order_id)
+                    ->where('t.material_lot_id', $lot->id)->where('t.substitute_approval_id', $approvalId)
+                    ->where('t.release_id', $card->release_id)->whereNotNull('t.requires_serial')
+                    ->orderByDesc('t.requires_serial')->value('t.requires_serial');
+                $requiresSerialScan = $frozen === null ? $lot->material?->tracking_type === 'serial' : (bool) $frozen;
+            } else {
+                $requiresSerialScan = Execution::captureMode($item, $lot->material?->tracking_type) === 'serial';
+            }
+            Execution::require(! $requiresSerialScan || ($component && $qty === 1.0), '序列号物料须逐件扫描已登记的零件 SN。');
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '在装件来源批次已被隔离或拒收。');
             $signed = $this->materials->netSigned($unit->work_order_id, $lot->id, $approvalId, $card->release_id);
             $used = $this->materials->used($unit->work_order_id, $lot->id, $approvalId, $card->release_id);
@@ -826,7 +842,7 @@ class UnitProductionService
             $this->stepMaterials->assertDraw($item, $card, $inventory, $approval, $equivalent);
         }
 
-        return $revision;
+        return ['revision' => $revision, 'item' => $item, 'approval' => $approval];
     }
 
     public function verifyFinalAssembly(SerialUnit $unit, array $plan): void

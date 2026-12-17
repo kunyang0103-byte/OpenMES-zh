@@ -77,10 +77,9 @@ class GraphWorkOrderTravelerTest extends TestCase
         ]])->assertRedirect()->assertSessionHasNoErrors();
         $nativeDraft = NativeProcessRouting::url($revision->processTemplate, $revision->id, 0);
         $this->get($routeUrl.'?version=0')->assertRedirect($nativeDraft);
-        $approval = $this->get($nativeDraft)->assertOk()->viewData('page')['props']['routeDesign']['inspection'];
-        $this->asActor($users['quality'])->post($routeUrl.'/approve', [
-            'token' => $draft->value('edit_token'), 'fingerprint' => $approval['fingerprint'],
-        ])->assertRedirect()->assertSessionHasNoErrors();
+        $inspection = $this->get($nativeDraft)->assertOk()->viewData('page')['props']['routeDesign']['inspection'];
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertTrue($inspection['may_publish']);
         $this->asActor($users['engineer'])->post($routeUrl.'/publish', ['token' => $draft->value('edit_token')])
             ->assertRedirect()->assertSessionHasNoErrors();
         $this->asActor($users['pmc'])->post('/operator/execution/create-order', [

@@ -88,7 +88,9 @@ class CoreSnEscapeAndSupplementTest extends TestCase
         $this->getJson(self::LOTS."/{$foreign->id}/serial-labels")->assertNotFound();
     }
 
-    public function test_erp_inbound_and_dispatch_replay_preserve_physical_identifiers_and_delivery_provenance(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_erp_inbound_and_dispatch_replay_preserve_physical_identifiers_and_delivery_provenance(bool $downgrade): void
     {
         $this->fixture['material']->update(['tracking_type' => 'serial']);
         $order = $this->createOrder($this->assemblyDesign(), 2);
@@ -103,6 +105,9 @@ class CoreSnEscapeAndSupplementTest extends TestCase
         $this->assertTrue($report['results'][1]['idempotent_replay']);
         $this->assertSame($report['results'][0]['stock_document_id'], $report['results'][1]['stock_document_id']);
         $this->assertStringContainsString('零件序列号与首笔不一致', $report['errors'][0]['message']);
+        if ($downgrade) {
+            $this->fixture['material']->update(['tracking_type' => 'batch']);
+        }
         $dispatch = $row + [
             'lot_number' => 'OUT-LOT', 'work_order_no' => $order->order_no,
             'external_reference' => 'DISPATCH-1', 'serials' => ['OUT-SN'],
@@ -116,6 +121,7 @@ class CoreSnEscapeAndSupplementTest extends TestCase
             ->assertJsonPath('data.errors.0.message', '同一 ERP 凭据的零件序列号与首笔不一致。');
         $this->assertDatabaseCount('execution_transfers', 1);
         $this->assertDatabaseCount('execution_erp_inbound_links', 1);
+        $this->assertDatabaseHas('execution_transfers', ['reference' => 'DISPATCH-1', 'requires_serial' => true]);
         $this->assertDatabaseMissing('serial_units', ['serial_no' => 'CHANGED']);
         foreach (['IN', 'OUT'] as $source) {
             $lot = MaterialLot::where('lot_number', $source.'-LOT')->sole();
@@ -141,6 +147,19 @@ class CoreSnEscapeAndSupplementTest extends TestCase
         ];
 
         return [$unit, $lot, $focus, $payload];
+    }
+
+    public function test_frozen_serial_step_can_register_after_downgrade_without_opening_warehouse_supplementation(): void
+    {
+        [$unit, $lot, $focus, $data] = $this->startWithDeficit();
+        $this->fixture['material']->update(['tracking_type' => 'batch']);
+        $sn = 'SN-FROZEN';
+        $this->scan($sn, $focus)->assertOk()->assertJsonPath('status', 'sn_jit_candidate')
+            ->assertJsonPath('candidate.lot_id', $lot->id);
+        $this->inline(self::JIT, $data + ['serial_no' => $sn])->assertOk()->assertJsonPath('data.bound', true);
+        $this->assertSame('serial', $unit->components()->sole()->captured_tracking_type);
+        $this->useFixtureRole('receiving')->postJson(self::LOTS."/{$lot->id}/serials", ['serials' => ['NOT-ALLOWED']])
+            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '仅序列号跟踪物料可登记零件 SN。');
     }
 
     public function test_unknown_physical_sn_is_only_a_hint_until_explicit_registration_binds_it_once(): void
@@ -186,6 +205,18 @@ class CoreSnEscapeAndSupplementTest extends TestCase
         $this->getJson('/station-terminal/inline/sn-escape/label/'.$unit->id, $this->headers)->assertNotFound();
         $this->scan($result['serial_no'], $focus)->assertOk()->assertJsonPath('status', 'material_saved');
         $this->assertSame($result['serial_unit_id'], $unit->components()->sole()->component_serial_unit_id);
+    }
+
+    public function test_station_label_can_be_reprinted_after_the_material_is_downgraded_to_batch(): void
+    {
+        [, , , $data] = $this->startWithDeficit();
+        $url = $this->inline(self::GENERATE, $data + $this->secondary('quality'))->assertOk()->json('data.label_url');
+        $this->assertMaterialPdf($this->get($url, $this->headers));
+
+        $this->fixture['material']->update(['tracking_type' => 'batch']);
+        $this->assertMaterialPdf($this->get($url, $this->headers));
+        $this->enterStation(station: $this->fixture['stations'][1]);
+        $this->getJson($url, $this->headers)->assertNotFound();
     }
 
     public function test_generated_label_is_restricted_to_its_original_bench_and_parent_line(): void

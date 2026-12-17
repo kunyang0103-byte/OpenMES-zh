@@ -38,6 +38,16 @@ class UpdateMaterialRequest extends FormRequest
         }
     }
 
+    public function messages(): array
+    {
+        return [
+            'tracking_reason.string' => '变更原因须为文字。',
+            'tracking_reason.max' => '变更原因不能超过 500 个字符。',
+            'confirm_impact.boolean' => '影响确认须为布尔值。',
+            'tracking_type.in' => '追溯方式须为无需追溯、批次或序列号。',
+        ];
+    }
+
     public function rules(): array
     {
         return array_merge([
@@ -46,7 +56,9 @@ class UpdateMaterialRequest extends FormRequest
             'description' => ['nullable', 'string'],
             'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($this->user()->tenant_id)],
             'unit_of_measure' => ['nullable', 'string', 'max:20'],
-            'tracking_type' => ['nullable', 'in:none,batch,serial'],
+            'tracking_type' => ['nullable', 'string', 'in:none,batch,serial'],
+            'tracking_reason' => ['nullable', 'string', 'max:500'],
+            'confirm_impact' => ['nullable', 'boolean'],
             // Make-or-buy: a manufactured material is a subassembly that BOM
             // explosion descends into via its producing template.
             'is_manufactured' => ['nullable', 'boolean'],

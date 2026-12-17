@@ -250,8 +250,7 @@ class RouteDesignTest extends TestCase
             $design['graph']['edges'][] = ['from' => 'inspection_parallel', 'to' => 'downstream'];
         }
         $this->save($design);
-        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
-        $this->asActor($role['quality'])->post($this->url.'/approve', $approval)->assertSessionHasNoErrors();
+        $this->assertTrue($this->inspection()['may_publish']);
         $this->asActor($role['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasNoErrors();
         $this->openOrder('CONFIGURED-INSPECTION');
         $order = WorkOrder::where('order_no', 'CONFIGURED-INSPECTION')->sole();
@@ -303,7 +302,7 @@ class RouteDesignTest extends TestCase
             'steps' => [['id' => 'pressure', 'measurements' => [['name' => '压力', 'unit' => 'MPa', 'value' => $value]]]]];
     }
 
-    public function test_engineer_can_publish_a_second_products_trial_route_without_erp_and_reuse_approved_content(): void
+    public function test_engineer_can_publish_a_trial_route_without_erp_and_preserve_its_fingerprint_across_cosmetic_edits(): void
     {
         $engineer = $this->fixture['users']['engineer'];
         $quality = $this->fixture['users']['quality'];
@@ -313,16 +312,16 @@ class RouteDesignTest extends TestCase
             ->component('operator/routing/Routes')->has('revisions', 3));
         $design = $this->design();
         $this->save($design);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
-
-        // Quality users review the same draft. Engineering users cannot sign it.
         $inspection = $this->inspection();
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertFalse($inspection['reviewed']);
+        $this->assertTrue($inspection['may_publish']);
         $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint']];
         $this->post($this->url.'/approve', $approval)->assertForbidden();
-        $this->asActor($quality)->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
-        $this->assertSame($quality->id, $this->draft()->quality_by);
+        $this->asActor($quality)->post($this->url.'/approve', $approval)->assertSessionHasErrors(['execution' => '该草稿可直接由工艺发布。']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertForbidden();
+        $this->assertNull($this->draft()->quality_by);
         $this->assertSame($engineer->id, $this->draft()->edited_by);
-        $this->assertTrue($this->inspection()['reviewed']);
         $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
 
@@ -349,7 +348,8 @@ class RouteDesignTest extends TestCase
         ])->assertRedirect()->assertSessionHasNoErrors();
         $copy['steps'][1]['actions'][0]['action_version_id'] = DB::table('execution_action_versions')->latest('id')->value('id');
         $this->save($copy);
-        $this->assertTrue($this->inspection()['from_previous']);
+        $this->assertSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
+        $this->assertFalse($this->inspection()['from_previous']);
 
         // A queued order still uses the currently published route while the draft is open.
         $this->openOrder('ROUTE-BEFORE-V2');
@@ -368,8 +368,13 @@ class RouteDesignTest extends TestCase
         $this->asActor($engineer)->post($this->url.'/draft', ['version' => 2])->assertRedirect();
         $copy['fqc'] = ['放行限值变更'];
         $this->save($copy);
-        $this->assertFalse($this->inspection()['reviewed']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $changed = $this->inspection();
+        $this->assertNotSame($inspection['fingerprint'], $changed['fingerprint']);
+        $this->assertFalse($changed['reviewed']);
+        $this->assertTrue($changed['may_publish']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=3')->assertSessionHasNoErrors();
+        $this->assertSame($newPlan, Execution::plan($second->execution_release_id));
     }
 
     public function test_drafts_can_be_incomplete_but_reject_late_label_cycles_and_stale_reviews_at_publication(): void
@@ -402,6 +407,7 @@ class RouteDesignTest extends TestCase
         $fingerprint = $this->inspection()['fingerprint'];
         $valid['fqc'][] = '新增放行检查';
         $this->save($valid);
+        $this->post($this->url.'/publish', ['token' => $old])->assertSessionHasErrors('execution');
         $this->asActor($this->fixture['users']['quality'])
             ->post($this->url.'/approve', ['token' => $old, 'fingerprint' => $fingerprint])->assertSessionHasErrors('execution');
         $this->post($this->url.'/approve', ['token' => $this->draft()->edit_token, 'fingerprint' => $fingerprint])->assertSessionHasErrors('execution');
@@ -423,8 +429,7 @@ class RouteDesignTest extends TestCase
         }
         unset($step);
         $this->save($design);
-        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
-        $this->asActor($this->fixture['users']['quality'])->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertTrue($this->inspection()['may_publish']);
         $this->asActor($this->fixture['users']['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect()->assertSessionHasNoErrors();
         $this->openOrder('ROUTE-CROSS-LINE', $line->id);
@@ -497,8 +502,7 @@ class RouteDesignTest extends TestCase
         $this->save($earlyInspection);
         $this->assertStringContainsString('逐台巡检', $this->inspection()['errors'][0]);
         $this->save($design);
-        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
-        $this->asActor($roles['quality'])->post($this->url.'/approve', $approval)->assertSessionHasNoErrors();
+        $this->assertTrue($this->inspection()['may_publish']);
         $this->asActor($roles['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasNoErrors();
 
         $this->openOrder('ROUTE-SECOND-LABEL');
@@ -622,15 +626,14 @@ class RouteDesignTest extends TestCase
         $this->assertSame($design['steps'][1]['actions'][0]['action_version_id'], $view[0]['step']['actions'][0]['action_version_id']);
 
         $this->save($design);
-        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
-        $this->asActor($this->fixture['users']['quality'])->post($this->url.'/approve', $approval)
-            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertTrue($this->inspection()['may_publish']);
         $this->asActor($this->fixture['users']['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect()->assertSessionHasNoErrors();
         $this->openOrder('ROUTE-ERP');
         $plan = Execution::plan(WorkOrder::where('order_no', 'ROUTE-ERP')->sole()->execution_release_id);
         $this->assertSame('ERP-FROZEN-TEST', $plan['erp_ref']);
-        $this->assertSame([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 2, 'supply_mode' => 'factory_bind']], $plan['bom']);
+        $this->assertSame([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 2,
+            'supply_mode' => 'factory_bind', 'tracking_type' => 'batch', 'capture_mode' => 'batch']], $plan['bom']);
     }
 
     public function test_basic_trial_can_start_without_quality_signoff_but_added_or_removed_test_controls_require_it(): void
@@ -862,8 +865,11 @@ class RouteDesignTest extends TestCase
         $this->assertSame(['assembly', 'side'], $steps['join']['depends_on']);
         $this->assertArrayNotHasKey('heat', $steps);
         $this->assertSame([20], array_column($baseline['bom'], 'step'));
+        $this->assertSame(['batch'], array_column($baseline['bom'], 'tracking_type'));
+        $this->assertSame(['batch'], array_column($baseline['bom'], 'capture_mode'));
         $this->assertSame($baseline['graph'], $first->process_snapshot['graph']);
         $this->assertSame([20], array_column($first->process_snapshot['bom'], 'step_number'));
+        $this->assertSame(['batch'], array_column($first->process_snapshot['bom'], 'capture_mode'));
 
         $this->asActor($engineer)->post($this->url.'/draft', ['version' => 1])->assertRedirect()->assertSessionHasNoErrors();
         $design['graph']['positions']['join'] = ['x' => 700, 'y' => -120];
@@ -892,6 +898,8 @@ class RouteDesignTest extends TestCase
             ->where('processTemplate.route_version', 1)->has('processTemplate.steps', 4));
         $this->assertSame(['assembly', 'heat'], array_column($current['steps'], null, 'id')['join']['depends_on']);
         $this->assertSame([8, 20], array_column($current['bom'], 'step'));
+        $this->assertSame(['batch', 'batch'], array_column($current['bom'], 'tracking_type'));
+        $this->assertSame(['batch', 'batch'], array_column($current['bom'], 'capture_mode'));
         $this->assertSame($baseline, Execution::plan($first->execution_release_id));
     }
 

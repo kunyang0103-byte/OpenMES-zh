@@ -61,7 +61,7 @@ export default function MaterialsIndex() {
             <ResourceFormDrawer
                 {...drawer.props}
                 action="/admin/materials"
-                fields={materialFields(materialTypes ?? [])}
+                fields={(mode) => materialFields(materialTypes ?? [], { isEdit: mode === 'edit' })}
                 initial={materialInitial}
                 customFields={customFields}
                 ensure={['materialTypes', 'customFields']}

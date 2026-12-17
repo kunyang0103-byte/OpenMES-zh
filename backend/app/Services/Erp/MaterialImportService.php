@@ -8,6 +8,7 @@ use App\Models\MaterialType;
 use App\Models\StockMovement;
 use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Material\MaterialTrackingChangeService;
 use App\Services\Material\StockMovementService;
 use App\Support\TenantContext;
 use App\Support\Units\UnitNormalizer;
@@ -30,6 +31,8 @@ class MaterialImportService
 {
     use NormalizesUnits;
     use ReportsImportRows;
+
+    public function __construct(private readonly MaterialTrackingChangeService $trackingChanges) {}
 
     /** Material type used when a row names none — created on first use. */
     private const FALLBACK_TYPE_CODE = 'ERP';
@@ -169,7 +172,16 @@ class MaterialImportService
                 $targetStock = $attributes['stock_quantity'] ?? null;
                 unset($attributes['stock_quantity']);
 
-                $existing = Material::whereKey($existing->getKey())->lockForUpdate()->firstOrFail();
+                // processRows owns the transaction for this row, including stock and both tracking ledgers.
+                $existing = Material::where('tenant_id', $existing->tenant_id)->lockForUpdate()->findOrFail($existing->id);
+                if (isset($attributes['tracking_type'])) {
+                    $actor = auth()->user();
+                    $this->trackingChanges->change(
+                        $existing, $attributes['tracking_type'], 'ERP 主数据导入', 'erp_import',
+                        $actor?->tenant_id === $existing->tenant_id ? $actor : null, requireConfirmIfImpacted: false,
+                    );
+                    unset($attributes['tracking_type']);
+                }
                 $existing->update($attributes);
 
                 if ($targetStock !== null) {

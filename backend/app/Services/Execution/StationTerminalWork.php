@@ -753,8 +753,8 @@ class StationTerminalWork
         if (! $missing) {
             return null;
         }
-        $allSerial = collect($missing)->every(fn (array $material) => ($material['tracking_type'] ?? null) === 'serial');
-        $anySerial = collect($missing)->contains(fn (array $material) => ($material['tracking_type'] ?? null) === 'serial');
+        $allSerial = collect($missing)->every(fn (array $material) => Execution::captureMode($material) === 'serial');
+        $anySerial = collect($missing)->contains(fn (array $material) => Execution::captureMode($material) === 'serial');
 
         return ['kind' => 'material', 'name' => $allSerial ? '扫描核心件 SN' : ($anySerial ? '扫描核心件 SN 或物料批次' : '扫描物料批次'), 'materials' => $missing];
     }

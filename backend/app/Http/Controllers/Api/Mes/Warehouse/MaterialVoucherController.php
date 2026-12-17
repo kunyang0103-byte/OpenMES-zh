@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Warehouse\VoucherRequest;
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
 use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\ExecutionMaterialVoucherLine;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\StockDocument;
@@ -515,7 +516,7 @@ class MaterialVoucherController extends Controller
                 ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'uom',
                     'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
                     'supply_mode', 'is_consumable', 'requires_line_sign'),
-                'tracking_type' => $trackingTypes->get($line->material_id),
+                ...$this->lineTracking($line, $trackingTypes->get($line->material_id)),
                 ...($line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation)),
                 'per_unit_qty' => $perUnit->get($line->id),
                 'qty_written_off' => $writtenOff->get($line->id, '0.0000'),
@@ -529,6 +530,14 @@ class MaterialVoucherController extends Controller
             ]),
             'execution_transfers' => $transfers, 'stock_documents' => $documents,
         ];
+    }
+
+    private function lineTracking(ExecutionMaterialVoucherLine $line, ?string $liveTracking): array
+    {
+        $materialTracking = $line->tracking_type ?? $liveTracking;
+        $capture = $line->capture_mode ?? $materialTracking;
+
+        return ['tracking_type' => $capture, 'capture_mode' => $capture, 'material_tracking_type' => $materialTracking];
     }
 
     private function availableLots(Voucher $voucher, Collection $lines, Collection $approvals, User $actor): Collection
@@ -549,7 +558,7 @@ class MaterialVoucherController extends Controller
         $locations = MaterialHandoffService::issueLocations($candidates, $actor->tenant_id);
         $lots = $candidates->filter(fn ($lot) => $locations->has($lot->id))->values();
         $candidates = $lots->groupBy('material_id');
-        $pools = app(LotSerialRegistry::class)->poolsForLots($actor->tenant_id, $lots);
+        $pools = app(LotSerialRegistry::class)->poolsForLots($actor->tenant_id, $lots, $lines);
 
         return $lines->mapWithKeys(function ($line) use ($candidates, $locations, $approvals, $pools) {
             $approved = $approvals->where('primary_material_id', $line->material_id)

@@ -5,12 +5,13 @@ import {
     MoreHorizontal, Package, Plus, RotateCcw, ScanLine, Search, Sparkles, Trash2, User,
     Users, X, Zap,
 } from 'lucide-react';
+import { CaptureModeSelect } from './BomWorkspaceV2.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
 import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
 import {
     ACTION_CATALOG, ACTION_GROUPS, ACTION_SCENES, CERT_PRESETS, PPE_PRESETS, STEP_CLASSES,
     SUPPLY_MODE_SHORT, TRACKING_META, canAddAction, canRouteFailure, createActionEntry,
-    defaultSupplyMode, latestActionVersionForKind, orderPinnedActions, resolveActionKind,
+    latestActionVersionForKind, orderPinnedActions, resolveActionKind,
     resolveActionMeta, resolvedBomRows, validNgTargets, versionsForKind,
 } from './routeCatalog.js';
 import { connectionProblem, upstreamSteps } from '../routeGraphHelper.js';
@@ -233,7 +234,6 @@ export default function StepStudioDrawer({
     onSaveTemplate,
     onRequestDeleteStep,
     onUpdateBom,
-    onUpgradeMaterial,
     onOpenBomForStep,
     onOverlayChange,
     onToast,
@@ -869,7 +869,7 @@ export default function StepStudioDrawer({
                                                             <div className="rd2-mat-chips">
                                                                 {bindBom.map((b) => (
                                                                     <span key={b.uid} className="rd2-mat-chip">
-                                                                        <TrackBadge track={b.trackingType} />
+                                                                        <TrackBadge track={b.effectiveCaptureMode} />
                                                                         <span>{b.name}</span>
                                                                         <span className="rd2-mono rd2-faint">×{b.qty || '1'}</span>
                                                                     </span>
@@ -1220,7 +1220,7 @@ export default function StepStudioDrawer({
                                         <thead>
                                             <tr>
                                                 <th style={{ background: 'var(--rd-surface-2)', paddingLeft: 14 }}>物料</th>
-                                                <th style={{ background: 'var(--rd-surface-2)' }}>追溯</th>
+                                                <th style={{ background: 'var(--rd-surface-2)' }}>追溯采集</th>
                                                 <th style={{ background: 'var(--rd-surface-2)' }}>单台用量</th>
                                                 <th style={{ background: 'var(--rd-surface-2)' }}>供料与绑定</th>
                                                 <th style={{ background: 'var(--rd-surface-2)' }}>产线签收</th>
@@ -1240,13 +1240,7 @@ export default function StepStudioDrawer({
                                                         </div>
                                                     </td>
                                                     <td>
-                                                        <div className="rd2-row" style={{ gap: 4 }}>
-                                                            <TrackBadge track={b.trackingType} />
-                                                            {!readOnly && b.mode === 'factory_bind' && b.trackingType !== 'serial' && b.materialId && onUpgradeMaterial && (
-                                                                <button type="button" className="rd2-btn rd2-btn-soft rd2-btn-xs" title="升级物料主数据为序列号件 (SN)"
-                                                                    onClick={() => onUpgradeMaterial(b.materialId)}>设为 SN</button>
-                                                            )}
-                                                        </div>
+                                                        <CaptureModeSelect row={b} readOnly={readOnly} onUpdateBom={onUpdateBom} />
                                                     </td>
                                                     <td>
                                                         {b.source === 'trial' ? (
@@ -1260,6 +1254,7 @@ export default function StepStudioDrawer({
                                                         <select
                                                             className="rd2-select rd2-input-sm"
                                                             style={{ width: 148 }}
+                                                            aria-label={`${b.name} 供料与绑定方式`}
                                                             disabled={readOnly}
                                                             value={b.mode}
                                                             onChange={(e) => {

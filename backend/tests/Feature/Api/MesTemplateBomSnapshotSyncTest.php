@@ -55,19 +55,32 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
         $this->bom = self::API."/templates/{$this->template->id}/bom";
     }
 
+    public function test_automatic_draft_row_uses_its_capture_override_to_merge_with_an_explicit_consumable(): void
+    {
+        $pump = $this->material(['tracking_type' => 'serial']);
+        $this->routeVersion(0, $this->trial([
+            ['id' => $pump->id, 'step_id' => 'pack', 'qty' => 1, 'capture_mode' => 'batch'],
+            ['id' => $pump->id, 'step_id' => 'build', 'qty' => 2, 'supply_mode' => 'factory_consumable'],
+        ]));
+        $this->actingAs($this->engineer);
+        $this->sync(['version' => 0])->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.supply_mode', 'factory_consumable')->assertJsonPath('data.items.0.quantity_per_unit', '3.0000');
+    }
+
     public function test_trial_draft_resolves_steps_combines_materials_and_repeated_merge_retains_manual_fields(): void
     {
         $pump = $this->material(['tracking_type' => 'serial']);
         $seal = $this->material(['tracking_type' => 'batch', 'default_scrap_percentage' => 1.25]);
         $this->routeVersion(0, $this->trial([
-            ['id' => $seal->id, 'step_id' => 'pack', 'qty' => 0, 'supplier_qty' => '3.125', 'supply_mode' => 'supplier_provided'],
-            ['id' => $pump->id, 'step_id' => 'pack', 'qty' => 2, 'supply_mode' => 'factory_consumable'],
+            ['id' => $seal->id, 'step_id' => 'pack', 'qty' => 0, 'supplier_qty' => '3.125', 'supply_mode' => 'supplier_provided', 'capture_mode' => 'none'],
+            ['id' => $pump->id, 'step_id' => 'pack', 'qty' => 2, 'supply_mode' => 'factory_consumable', 'capture_mode' => 'batch'],
             ['id' => $pump->id, 'step_id' => 'build', 'qty' => '0.375'],
         ]));
         $this->actingAs($this->engineer)->getJson($this->bom.'/snapshots')->assertOk()
             ->assertJsonPath('data.trial_route_boms.0.rows.0.code', $seal->code)
             ->assertJsonPath('data.trial_route_boms.0.rows.0.name', $seal->name)
             ->assertJsonPath('data.trial_route_boms.0.rows.0.tracking_type', 'batch')
+            ->assertJsonPath('data.trial_route_boms.0.rows.0.capture_mode', 'none')
             ->assertJsonPath('data.trial_route_boms.0.rows.0.step_id', 'pack')
             ->assertJsonPath('data.trial_route_boms.0.rows.0.step', 20);
 
@@ -75,6 +88,7 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             ->assertJsonPath('data.revision_id', $this->revision->id)
             ->assertJsonPath('data.source_label', "产品版本 {$this->revision->revision_code} · 试制路线草稿")
             ->assertJsonPath('data.created', 2)->assertJsonPath('data.updated', 0)->assertJsonCount(2, 'data.items')
+            ->assertJsonMissingPath('data.items.0.capture_mode')->assertJsonMissingPath('data.items.1.capture_mode')
             ->assertJsonPath('data.items.0.material_id', $seal->id)->assertJsonPath('data.items.0.quantity_per_unit', '3.1250')
             ->assertJsonPath('data.items.0.template_step_id', $this->packing->id)->assertJsonPath('data.items.0.supply_mode', 'supplier_provided')
             ->assertJsonPath('data.items.0.per', 'unit')->assertJsonPath('data.items.0.scrap_percentage', 1.25)
@@ -84,6 +98,9 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             ->json('data.synced_ids');
 
         $item = $this->template->bomItems()->where('material_id', $seal->id)->sole();
+        $this->assertSame('supplier_provided', $item->supply_mode);
+        $this->assertArrayNotHasKey('capture_mode', $item->getAttributes());
+        $this->assertArrayNotHasKey('capture_mode', $item->extra_data ?? []);
         $item->update([
             'per' => 'carton', 'scrap_percentage' => 4.5, 'consumed_at' => 'end', 'notes' => '单独包装',
             'quantity_per_unit' => 7, 'template_step_id' => null, 'supply_mode' => null, 'sort_order' => 10,
@@ -197,7 +214,7 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
         $this->routeVersion(1, $draft, [
             'steps' => [['number' => 110, 'name' => '总-装'], ['number' => 120, 'name' => '包装']],
             'bom' => [
-                ['id' => $part->id, 'step' => 110, 'qty' => 4],
+                ['id' => $part->id, 'step' => 110, 'qty' => 4, 'capture_mode' => 'none'],
                 ['id' => $other->id, 'step' => 120, 'qty' => 2, 'supply_mode' => 'factory_consumable'],
             ],
         ]);
@@ -207,6 +224,7 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             ->assertJsonPath('data.trial_route_boms.0.rows.0.name', $part->name)
             ->assertJsonPath('data.trial_route_boms.0.rows.0.tracking_type', 'none');
         $result = $this->sync()->assertOk()->assertJsonPath('data.version', 1)->assertJsonPath('data.created', 2)
+            ->assertJsonMissingPath('data.items.0.capture_mode')
             ->assertJsonPath('data.steps_created', 2)->assertJsonCount(5, 'data.steps')
             ->assertJsonPath('data.items.0.quantity_per_unit', '4.0000')->assertJsonPath('data.items.0.supply_mode', 'factory_bind')
             ->assertJsonPath('data.items.0.template_step.step_number', 110)
@@ -247,7 +265,7 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             'product_revision_id' => $this->revision->id, 'materials' => Execution::json($rows),
             'source_ref' => 'ERP-7', 'snapshot_at' => now(),
         ]);
-        $assignment = ['key' => "m{$part->id}_s20", 'step_id' => 'build'];
+        $assignment = ['key' => "m{$part->id}_s20", 'step_id' => 'build', 'capture_mode' => 'none'];
         $this->routeVersion(0, ['source' => 'erp', 'bom' => [$assignment + ['supply_mode' => 'factory_consumable']]]);
         $this->actingAs($this->engineer)->getJson($this->bom.'/snapshots')->assertOk()
             ->assertJsonPath('data.execution_boms.0.rows.0.code', $bolt->code)
@@ -265,6 +283,7 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             'bom' => [['id' => $part->id, 'step' => 10, 'qty' => 0, 'supply_mode' => 'supplier_provided']],
         ]);
         $this->sync(['source' => 'erp', 'version' => 0])->assertOk()->assertJsonPath('data.updated', 2)
+            ->assertJsonMissingPath('data.items.1.capture_mode')
             ->assertJsonPath('data.steps_created', 1)->assertJsonPath('data.steps.2.step_number', 30)
             ->assertJsonPath('data.steps.2.workstation_id', $station->id)
             ->assertJsonPath('data.items.1.supply_mode', 'supplier_provided')->assertJsonPath('data.items.1.quantity_per_unit', '1.5000');

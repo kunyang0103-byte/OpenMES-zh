@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../lib/auth.jsx';
-import { SupplyModeBadge } from '../pages/engineering/BomCsvImportModal.jsx';
+import { defaultSupplyMode, SupplyModeBadge } from '../pages/engineering/BomCsvImportModal.jsx';
 import BomManagerDrawer from '../pages/engineering/BomManagerDrawer.jsx';
 import ExcelImportModal from '../pages/engineering/ExcelImportModal.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
@@ -34,7 +34,7 @@ const design = { title: '装配路线', source: 'trial', steps: [{ id: 'build', 
 const rows = [{ ...material, qty: 2, supplier_qty: 11, step: 10 }];
 const snapshots = {
     trial_route_boms: [
-        { source: 'trial', revision_id: 44, revision_code: 'C', version: 0, rows },
+        { source: 'trial', revision_id: 44, revision_code: 'C', version: 0, rows: [{ ...pump, step: 10, qty: 1, capture_mode: 'batch' }] },
         { source: 'trial', revision_id: 43, revision_code: 'B', version: 2, rows },
         { source: 'trial', revision_id: 43, revision_code: 'B', version: 3, rows: [] },
     ],
@@ -102,25 +102,16 @@ async function change(label, value) {
     });
 }
 
-async function mountDrawer({ permissions = session.permissions, initialItems = [], inRouter = false, failUpgrade = false } = {}) {
+async function mountDrawer({ permissions = session.permissions, initialItems = [], inRouter = false, revisionId } = {}) {
     let items = initialItems;
-    let screw = material;
     const post = vi.fn();
     const reads = vi.fn();
     const snapshotsRead = vi.fn();
-    const upgrade = vi.fn();
     const edit = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async (url, options) => {
         const path = url.split('?')[0];
         if (path === '/api/mes/v1/me') return ok({ ...session, permissions });
-        if (path === base + '/materials') return ok([screw, pump, tape]);
-        if (path === base + '/materials/5' && options.method === 'PATCH') {
-            upgrade(JSON.parse(options.body));
-            if (failUpgrade) return Response.json({ message: '物料已停用' }, { status: 422 });
-            screw = { ...screw, tracking_type: 'serial' };
-            items = items.map((row) => row.material_id === screw.id ? { ...row, material: screw } : row);
-            return ok(screw);
-        }
+        if (path === base + '/materials') return ok([material, pump, tape]);
         if (path === bom + '/7' && options.method === 'PATCH') {
             edit(JSON.parse(options.body));
             return ok(items[0]);
@@ -142,16 +133,21 @@ async function mountDrawer({ permissions = session.permissions, initialItems = [
         }
         throw new Error('未预期的请求 ' + path);
     }));
-    const drawer = <AuthProvider><BomManagerDrawer open template={template} products={[]} onClose={vi.fn()} /></AuthProvider>;
+    const drawer = <AuthProvider><BomManagerDrawer open template={{ ...template, route_revision_id: revisionId }} products={[]} onClose={vi.fn()} /></AuthProvider>;
     await act(async () => root.render(inRouter ? (
         <MemoryRouter initialEntries={['/engineering/products']}>
             <Routes>
                 <Route path="/engineering/products" element={drawer} />
                 <Route path="/engineering/materials" element={<h1>物料目录</h1>} />
+                <Route path="/engineering/routes/:revisionId" element={<h1>工艺路线设计器</h1>} />
             </Routes>
         </MemoryRouter>
     ) : drawer));
-    return { post, reads, snapshotsRead, upgrade, edit };
+    return { post, reads, snapshotsRead, edit };
+}
+
+function expectNoMaterialPatch() {
+    expect(fetch.mock.calls.some(([path, options]) => path.startsWith(base + '/materials/') && options?.method === 'PATCH')).toBe(false);
 }
 
 it('打开模板时延迟加载快照，优先合并最新非空发布版本并刷新明细和结果提示', async () => {
@@ -190,6 +186,11 @@ it('从快照卡片预选对应的草稿，批次物料按属性展示，覆盖�
     const cards = [...container.querySelectorAll('button')].filter((entry) => entry.textContent === '同步到模板 BOM');
     expect(cards).toHaveLength(3);
     const draft = container.querySelector('table[aria-label="试制路线 BOM"]').closest('.mes-form');
+    const published = container.querySelectorAll('table[aria-label="试制路线 BOM"]')[1];
+    expect(published.textContent).toContain('批次件 · 逐台绑批');
+    expect(draft.textContent).toContain('循环泵');
+    expect(draft.textContent).toContain('一般件 · 发料免绑码');
+    expect(draft.querySelector('[name="tracking_type"], [name="capture_mode"], select[aria-label$="追溯采集"]')).toBeNull();
     await click('同步到模板 BOM', draft);
     expect(button('模板 BOM').getAttribute('aria-selected')).toBe('true');
     expect(field('来源快照').selectedOptions[0].textContent).toContain('产品版本 C · 试制路线草稿');
@@ -210,6 +211,10 @@ it('只读质量人员可以对照快照但无法写入模板', async () => {
 });
 
 it('工位绑定默认显示批次，序列号和免绑耗材分别显示', async () => {
+    expect(defaultSupplyMode('serial')).toBe('factory_bind');
+    expect(defaultSupplyMode('batch')).toBe('factory_consumable');
+    expect(defaultSupplyMode('none')).toBe('factory_consumable');
+    expect(defaultSupplyMode(null)).toBe('factory_bind');
     await act(async () => root.render(<>
         <SupplyModeBadge mode="factory_bind" />
         <SupplyModeBadge mode="factory_bind" trackingType="none" />
@@ -266,31 +271,33 @@ it('编辑多工序物料时仅显式改选工序才提交模板工序编号', a
     expect(edit.mock.calls[1][0]).toHaveProperty('template_step_id', null);
 });
 
-it('独立抽屉使用完整物料链接，批次件可一键升级并刷新 BOM', async () => {
-    const { reads, upgrade } = await mountDrawer({ initialItems: bomItems });
+it('独立抽屉只读展示主数据追溯方式，编辑只更新新路线的供料预设', async () => {
+    const { edit } = await mountDrawer({ initialItems: bomItems });
     const table = container.querySelector('table[aria-label="模板 BOM 明细"]');
     expect(container.querySelector('a[href="/mes/engineering/materials"]').textContent).toBe('管理物料主数据');
-    expect(table.rows[1].textContent).toContain('批次件 · 逐台绑批');
-    expect(table.rows[2].textContent).toContain('核心件 · 逐件绑 SN');
-    expect(table.rows[2].textContent).not.toContain('设为 SN');
-    expect(table.rows[3].textContent).not.toContain('设为 SN');
-    await click('设为 SN', table.rows[1]);
-    expect(upgrade).toHaveBeenCalledTimes(1);
-    expect(upgrade).toHaveBeenCalledWith({ tracking_type: 'serial' });
-    expect(reads).toHaveBeenCalledTimes(2);
-    expect(table.rows[1].textContent).toContain('核心件 · 逐件绑 SN');
+    expect(container.querySelector('a[href="/mes/engineering/routes"]').textContent).toBe('前往工艺路线');
+    expect(container.textContent).toContain('采集要求请在工艺路线中设置');
+    expect(table.rows[0].textContent).toContain('新路线默认供料方式');
+    expect(table.rows[1].textContent).toContain('批次追溯');
+    expect(table.rows[2].textContent).toContain('序列号 (SN)');
+    expect(table.rows[3].textContent).toContain('无需追溯');
     expect(table.textContent).not.toContain('设为 SN');
+    await click('编辑', table.rows[1]);
+    expect(container.querySelector('[name="tracking_type"], [name="capture_mode"]')).toBeNull();
+    await change('新路线默认供料方式', 'factory_consumable');
+    await click('保存');
+    expect(edit.mock.calls[0][0].supply_mode).toBe('factory_consumable');
+    expect(edit.mock.calls[0][0]).not.toHaveProperty('tracking_type');
+    expect(edit.mock.calls[0][0]).not.toHaveProperty('capture_mode');
+    expectNoMaterialPatch();
 });
 
-it('升级失败保留原追溯方式，路由内可直接前往物料主数据', async () => {
-    const { reads } = await mountDrawer({ initialItems: bomItems, inRouter: true, failUpgrade: true });
-    await click('设为 SN');
-    expect(container.textContent).toContain('物料已停用');
-    expect(container.textContent).toContain('批次件 · 逐台绑批');
-    expect(button('设为 SN').disabled).toBe(false);
-    expect(reads).toHaveBeenCalledTimes(1);
-    await act(async () => container.querySelector('a[href="/engineering/materials"]').click());
-    expect(container.querySelector('h1').textContent).toBe('物料目录');
+it('路由内直接前往关联产品版本的工艺路线', async () => {
+    await mountDrawer({ initialItems: bomItems, inRouter: true, revisionId: 43 });
+    expect(container.querySelector('a[href="/engineering/materials"]')).toBeTruthy();
+    await act(async () => container.querySelector('a[href="/engineering/routes/43"]').click());
+    expect(container.querySelector('h1').textContent).toBe('工艺路线设计器');
+    expectNoMaterialPatch();
 });
 
 async function previewWorkbook() {
@@ -388,49 +395,38 @@ async function renderEditor() {
     ));
 }
 
-it.each(['trial', 'erp'])('%s 路线一键设为序列号件时更新所有工序，不覆盖草稿或写入撤销记录', async (source) => {
-    const upgrade = vi.fn();
-    const part = { ...material, tracking_type: source === 'erp' ? 'none' : 'batch' };
+it.each(['trial', 'erp'])('%s 相同物料分配到不同工序时可单独降级采集并撤销', async (source) => {
     const assignments = [{ id: 'build', number: 10, name: '总装' }, { id: 'pack', number: 20, name: '包装' }];
-    const erpRows = assignments.map((step) => ({ ...part, key: 'm5_s' + step.number, qty: 1, step: step.number }));
+    const erpRows = assignments.map((step) => ({ ...pump, key: 'm6_s' + step.number, qty: 1, step: step.number }));
     const current = {
         ...design, source, steps: assignments,
-        bom: assignments.map((step, index) => source === 'erp' ? { key: erpRows[index].key, step_id: step.id, supply_mode: 'factory_bind' }
-            : { id: part.id, qty: '1', step_id: step.id, supply_mode: 'factory_bind' }),
+        bom: assignments.map((step, index) => source === 'erp' ? { key: erpRows[index].key, step_id: step.id }
+            : { id: pump.id, qty: '1', step_id: step.id }),
     };
-    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
         if (url === '/api/mes/v1/me') return ok(session);
         if (url === base + '/routes/43') return ok({
             template, revision: { id: 43, revision_code: 'B' }, selected_version: 0, draft: { token: 'initial', design: current },
-            design: current, materials: [part], erp_rows: erpRows, versions: [],
+            design: current, materials: [pump], erp_rows: source === 'erp' ? erpRows : [], versions: [],
         });
-        if (url === base + '/materials/5' && options.method === 'PATCH') {
-            upgrade(JSON.parse(options.body));
-            return ok({ ...part, tracking_type: 'serial' });
-        }
         throw new Error('未预期的请求 ' + url);
     }));
     await renderEditor();
     const nav = (label) => [...container.querySelectorAll('.rd2-nav button')].find((b) => b.textContent.includes(label));
-    await act(async () => nav('基础与终检').click());
-    await change('路线名称', '未保存路线');
+    const selects = () => [...container.querySelectorAll('select[aria-label="循环泵 追溯采集"]')];
     await act(async () => nav('物料分配').click());
-    const snBadges = () => [...container.querySelectorAll('.rd2-dtable .rd2-b-sn')];
-    expect(snBadges()).toHaveLength(0);
-    await click('设为 SN');
-    expect(upgrade).toHaveBeenCalledTimes(1);
-    expect(upgrade).toHaveBeenCalledWith({ tracking_type: 'serial' });
-    expect(snBadges()).toHaveLength(2);
-    expect(container.textContent).not.toContain('设为 SN');
-    await act(async () => nav('基础与终检').click());
-    expect(field('路线名称').value).toBe('未保存路线');
+    expect(selects().map((select) => select.value)).toEqual(['', '']);
+    await act(async () => {
+        selects()[0].value = 'batch';
+        selects()[0].dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(selects().map((select) => select.value)).toEqual(['batch', '']);
     await act(async () => nav('工艺流程').click());
     await act(async () => container.querySelector('button[aria-label="撤销"]').click());
-    await act(async () => nav('基础与终检').click());
-    expect(field('路线名称').value).toBe(design.title);
     await act(async () => nav('物料分配').click());
-    expect(snBadges()).toHaveLength(2);
+    expect(selects().map((select) => select.value)).toEqual(['', '']);
     expect(button('保存草稿').disabled).toBe(true);
+    expectNoMaterialPatch();
 });
 
 it('路线画布随导入撤销和重做同步选择，只随首次保存提交，保存后可手动同步', async () => {

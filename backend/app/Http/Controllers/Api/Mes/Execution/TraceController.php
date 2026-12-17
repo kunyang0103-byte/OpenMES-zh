@@ -206,6 +206,7 @@ class TraceController
             ],
             'where_used' => $bindings->map(fn (SerialUnitComponent $row) => [
                 'unit' => $this->unitSummary($row->unit), 'identifier' => $row->identifier,
+                'captured_tracking_type' => $row->captured_tracking_type,
                 'binding_id' => $row->id, 'quantity' => $row->quantity, 'bound_at' => $row->bound_at, 'unbound_at' => $row->unbound_at,
             ]),
             'order_issues' => $issues,
@@ -239,10 +240,11 @@ class TraceController
             return [
                 'component' => $this->componentData(
                     $current->identifier ?? $normalized ?? trim($term), $current->material, $current->materialLot,
-                    $current->unbound_at === null ? 'bound' : 'unbound'
+                    $current->unbound_at === null ? 'bound' : 'unbound', $current->captured_tracking_type
                 ),
                 'bindings' => $visibleBindings->map(fn (SerialUnitComponent $binding) => [
                     'binding_id' => $binding->id, 'identifier' => $binding->identifier,
+                    'captured_tracking_type' => $binding->captured_tracking_type,
                     'unit' => OrderTravelerController::unitData($binding->unit), 'order_no' => $binding->unit->workOrder?->order_no,
                     'step_no' => $binding->batchStep?->step_number, 'workstation_name' => $binding->workstation?->name,
                     'bound_by_name' => $binding->boundBy?->name, 'quantity' => $binding->quantity,
@@ -270,16 +272,17 @@ class TraceController
             ->where('material_id', $part->material_id)->find($receivedLotId) : null;
 
         return [
-            'component' => $this->componentData($part->serial_no ?? $part->psn, $part->material, $lot, 'received_unbound'),
+            'component' => $this->componentData($part->serial_no ?? $part->psn, $part->material, $lot, 'received_unbound', null),
             'bindings' => [],
         ];
     }
 
-    private function componentData(string $identifier, ?Material $material, ?MaterialLot $lot, string $status): array
+    private function componentData(string $identifier, ?Material $material, ?MaterialLot $lot, string $status, ?string $capturedTrackingType = null): array
     {
         return [
             'identifier' => $identifier, 'material_id' => $material?->id, 'material_code' => $material?->code,
-            'material_name' => $material?->name, 'tracking_type' => $material?->tracking_type,
+            'material_name' => $material?->name, 'tracking_type' => $capturedTrackingType ?? $material?->tracking_type,
+            'captured_tracking_type' => $capturedTrackingType, 'material_tracking_type' => $material?->tracking_type,
             'lot_id' => $lot?->id, 'lot_number' => $lot?->lot_number, 'supplier_lot' => $lot?->supplier_lot_no,
             'status' => $status,
         ];

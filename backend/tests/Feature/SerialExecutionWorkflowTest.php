@@ -887,6 +887,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('engineer', 'change-revision', ['order_id' => $this->order->id, 'revision_id' => $this->fixture['revisions']['B']->id, 'reason' => '未上线范围换用 B 版']);
         $this->assertSame('B', $this->order->fresh()->productRevision->revision_code);
         $this->assertSame('B', $this->order->fresh()->process_snapshot['bom'][0]['material_revision']);
+        $this->assertSame('batch', $this->order->fresh()->process_snapshot['bom'][0]['capture_mode']);
         $old = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->sole()->release_id;
         $this->assertSame('A', \App\Services\Execution\Execution::plan($old)['revision']);
         $this->assertEquals(1, $unit->batch->fresh()->target_qty);
@@ -930,8 +931,8 @@ class SerialExecutionWorkflowTest extends TestCase
 
     public function test_component_serials_are_linked_to_inbound_lot_and_cannot_be_used_twice(): void
     {
-        $this->setupOrder(2);
         $this->fixture['material']->update(['tracking_type' => 'serial']);
+        $this->setupOrder(2);
         $r = $this->receive(2, 10, '1');
         $this->lot = $r->inspection->lot_number;
         $put = ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'];
@@ -947,6 +948,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $link = SerialUnit::findByIdentifier('E-PSN-1')->components()->sole();
         $this->assertSame($r->inspection->id, $link->materialLot->inspection_id);
         $this->assertSame('PART-A', $link->identifier);
+        $this->assertSame('serial', $link->captured_tracking_type);
     }
 
     public function test_batch_hold_and_quality_supplement_need_independent_clearance_and_evidence(): void

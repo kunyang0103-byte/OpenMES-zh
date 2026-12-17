@@ -11,6 +11,8 @@ class RouteDesignInput
 {
     public const KEY = 'regex:/^[a-z][a-z0-9_]{0,39}$/D';
 
+    public const CAPTURE_MODE_ERROR = '追溯采集方式须为不采集、批次或序列号。';
+
     public static function route(array $input, ?int $tenantId): array
     {
         $bomQty = ['nullable', self::draftScalarRule(...)];
@@ -60,12 +62,13 @@ class RouteDesignInput
             'graph.conditions.*.rules.*.equals' => ['required', self::KEY],
             'graph.conditions.*.rules.*.operator' => 'sometimes|in:eq,neq',
             'bom' => 'nullable|array|max:500',
-            'bom.*' => 'array:key,id,revision,qty,step_id,supply_mode,supplier_qty,requires_line_sign',
+            'bom.*' => 'array:key,id,revision,qty,step_id,capture_mode,supply_mode,supplier_qty,requires_line_sign',
             'bom.*.key' => ['nullable', self::KEY],
             'bom.*.id' => 'nullable|integer|min:1',
             'bom.*.revision' => 'nullable|string|max:80',
             'bom.*.qty' => $bomQty,
             'bom.*.step_id' => ['nullable', self::KEY],
+            'bom.*.capture_mode' => ['nullable', 'string', 'in:none,batch,serial'],
             'bom.*.supply_mode' => 'nullable|in:factory_bind,factory_consumable,supplier_provided',
             'bom.*.supplier_qty' => $bomQty,
             'bom.*.requires_line_sign' => 'sometimes|nullable|boolean',
@@ -102,6 +105,8 @@ class RouteDesignInput
             'bom.*.qty.numeric' => $qty,
             'bom.*.qty.decimal' => $qty,
             'bom.*.qty.gte' => $qty,
+            'bom.*.capture_mode.string' => self::CAPTURE_MODE_ERROR,
+            'bom.*.capture_mode.in' => self::CAPTURE_MODE_ERROR,
             'bom.*.supplier_qty.numeric' => $supplierQty,
             'bom.*.supplier_qty.decimal' => $supplierQty,
             'bom.*.supplier_qty.gte' => $supplierQty,

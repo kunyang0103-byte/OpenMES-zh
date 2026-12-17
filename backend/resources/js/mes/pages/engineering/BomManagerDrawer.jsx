@@ -26,7 +26,7 @@ const basisOptions = [
     { value: 'carton', label: '每箱' },
     { value: 'pallet', label: '每托' },
 ];
-const header = ['类型', '组件', '用量', '单位', '损耗率', '工序', '供料与绑定', '备注', '操作'];
+const header = ['类型', '组件', '用量', '单位', '损耗率', '工序', '新路线默认供料方式', '备注', '操作'];
 const supplyModeOptions = [
     { value: 'factory_bind', label: '发料并绑定 SN 或批次' },
     { value: 'factory_consumable', label: '一般件 · 仅发料免绑码' },
@@ -47,7 +47,7 @@ function prepareBomTable(items, materials, products, steps) {
         const master = material ? materialById.get(row.material_id) : productById.get(row.product_type_id);
         const component = (material ? row.material : row.product_type) ?? master;
         const tracking = material ? component?.tracking_type ?? master?.tracking_type : null;
-        const mode = row.supply_mode || row.effective_supply_mode || defaultSupplyMode(tracking);
+        const mode = material ? row.supply_mode || row.effective_supply_mode || defaultSupplyMode(tracking) : null;
         const single = row.template_step ?? stepById.get(row.template_step_id);
         const assigned = row.snapshot_steps?.length > 1 ? row.snapshot_steps : single ? [single] : [];
         for (const step of assigned) {
@@ -76,7 +76,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
     const retained = component.type === initialType && component.id === initialId;
     const keepBreakdown = retained && row?.snapshot_steps?.length > 1;
     const tracking = current?.tracking_type ?? (retained ? row?.material?.tracking_type : null);
-    const automaticMode = defaultSupplyMode(tracking);
+    const automaticMode = component.id ? defaultSupplyMode(tracking) : null;
     const supplyOptions = supplyModeOptions.map((option) => option.value === 'factory_bind' && tracking
         ? { ...option, label: bindingLabel(tracking) } : option);
     const automaticLabel = supplyOptions.find(({ value }) => value === automaticMode)?.label;
@@ -113,7 +113,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                         ]} />
                     {material && <TrackingBadge type={tracking} />}
                 </div>
-                {material && <Select label="供料与绑定方式" name="supply_mode" defaultValue={row?.supply_mode ?? ''}
+                {material && <Select label="新路线默认供料方式" name="supply_mode" defaultValue={row?.supply_mode ?? ''}
                     options={[
                         { value: '', label: automaticLabel ? `自动 · ${automaticLabel}` : '按物料属性自动归类' },
                         ...supplyOptions,
@@ -133,7 +133,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                 ]} />
                 <Input label="备注" name="notes" defaultValue={row?.notes} />
             </fieldset>
-            {material && <p className="mes-muted text-sm">{automaticSupplyHint} 可手动指定供料方式。</p>}
+            {material && <p className="mes-muted text-sm">{automaticSupplyHint} 此处的预设仅用于新路线。</p>}
             <SaveActions busy={busy} onCancel={onCancel} disabled={!component.id} disabledTitle="请先选择物料或子产品" />
         </form>
     );
@@ -145,7 +145,8 @@ const snapshotColumns = [
     { key: 'supplier_qty', label: '供应商随件用量', numeric: true, value: (row) => row.supplier_qty ?? '—' },
     { key: 'step', label: '工序', value: (row) => row.step ?? row.step_id },
     { key: 'supply_mode', label: '供料与绑定', render: (row) => (
-        <SupplyModeBadge mode={row.supply_mode || defaultSupplyMode(row.tracking_type)} trackingType={row.tracking_type} />
+        <SupplyModeBadge mode={row.supply_mode || defaultSupplyMode(row.capture_mode || row.tracking_type)}
+            trackingType={row.capture_mode || row.tracking_type} />
     ) },
     { key: 'revision', label: '物料版本' },
 ];
@@ -190,7 +191,9 @@ function SnapshotGroup({ title, description, snapshots, trial, onSync, disabled 
                         )}
                     </div>
                     <DataTable columns={snapshotColumns} rows={(snapshot.rows ?? []).map((row, index) => ({
-                        ...row, rowKey: `${snapshotKey(snapshot)}:${row.key ?? row.id}:${index}`,
+                        ...row,
+                        supply_mode: row.supply_mode ?? (trial && snapshot.version > 0 ? 'factory_bind' : undefined),
+                        rowKey: `${snapshotKey(snapshot)}:${row.key ?? row.id}:${index}`,
                     }))} rowKey={(row) => row.rowKey} label={title} searchable={false} />
                 </div>
             ))}
@@ -214,8 +217,9 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
     const [steps, setSteps] = useState(template.steps ?? []);
     useEffect(() => { setSteps(template.steps ?? []); }, [template.id, template.steps]);
     const [filters, setFilters] = useState(emptyFilters);
-    const [upgrading, setUpgrading] = useState(null);
     const path = `/templates/${template.id}/bom`;
+    const revisionId = template.route_revision_id ?? template.product_revision_id ?? template.revision_id;
+    const routePath = revisionId ? `/engineering/routes/${revisionId}` : '/engineering/routes';
     const bom = useEngineeringData(open ? path : null, { list: true });
     const materials = useEngineeringData(open && permissions.materialRead ? '/materials' : null, { list: true });
     const snapshots = useEngineeringData(open && permissions.routeRead && (tab === 'snapshots' || syncOpen) ? `${path}/snapshots` : null);
@@ -312,22 +316,6 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
         });
     }
 
-    function upgradeTracking(material) {
-        if (blocked || !permissions.materialWrite || !material?.id) return;
-        mutation.run(async () => {
-            setSyncNotice('');
-            setUpgrading(material.id);
-            try {
-                await api(`${ENGINEERING_API}/materials/${material.id}`, { method: 'PATCH', body: { tracking_type: 'serial' } });
-                setSyncNotice(`已将物料 ${material.code} 的追溯方式设为序列号 (SN)。`);
-                bom.reload();
-                materials.reload();
-            } finally {
-                setUpgrading(null);
-            }
-        });
-    }
-
     const form = editor && (
         <BomItemForm key={editor.row?.id ?? 'new'} row={editor.row} materials={materialRows} products={components}
             steps={steps} canReadMaterials={permissions.materialRead} busy={mutation.busy} onSave={save} onCancel={() => {
@@ -349,7 +337,10 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                     <section role="tabpanel" id={`${tabId}-panel-template`} aria-labelledby={`${tabId}-tab-template`} hidden={tab !== 'template'}>
                         <div className="mes-form">
                             <InlineAlert title="模板 BOM">
-                                在此维护工艺模板的物料清单和供料预设。执行用的 ERP BOM 与试制路线 BOM 可在「快照」页签查看。
+                                物料追溯方式由物料主数据维护。采集要求请在工艺路线中设置。
+                                {permissions.routeRead && (inRouter
+                                    ? <Link className="underline" to={routePath}>前往工艺路线</Link>
+                                    : <a className="underline" href={`/mes${routePath}`}>前往工艺路线</a>)}
                             </InlineAlert>
                             <div className="mes-button-row">
                                 <Button disabled={editingBlocked}
@@ -423,19 +414,18 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                                     <Fragment key={row.id}>
                                                         <tr>
                                                             <td>{material ? '物料' : '子产品'}</td>
-                                                            <td>{component ? `${component.code} · ${component.name}` : '—'}</td>
+                                                            <td>
+                                                                {component ? `${component.code} · ${component.name}` : '—'}
+                                                                {material && <div><TrackingBadge type={tracking} /></div>}
+                                                            </td>
                                                             <td className="mes-table__number">{row.quantity_per_unit}</td>
                                                             <td>{component?.unit_of_measure ?? master?.unit_of_measure ?? '—'} · {basisOptions.find(({ value }) => value === (row.per ?? 'unit'))?.label}</td>
                                                             <td className="mes-table__number">{row.scrap_percentage}%</td>
                                                             <td className="min-w-32 break-words">{stepText}</td>
                                                             <td>
-                                                                <SupplyModeBadge mode={mode} trackingType={tracking} /> <small className="mes-muted">{row.supply_mode ? '手动' : '自动'}</small>
-                                                                {permissions.materialWrite && row.material?.id && row.supply_mode === 'factory_bind' && tracking !== 'serial' && (
-                                                                    <Button variant="ghost" disabled={blocked} title={busyReason ?? '修改物料主数据，所有使用该物料的模板都会生效'}
-                                                                        onClick={() => upgradeTracking(row.material)}>
-                                                                        {upgrading === row.material.id ? '设置中…' : '设为 SN'}
-                                                                    </Button>
-                                                                )}
+                                                                {material ? <>
+                                                                    <SupplyModeBadge mode={mode} trackingType={tracking} /> <small className="mes-muted">{row.supply_mode ? '手动' : '自动'}</small>
+                                                                </> : '—'}
                                                             </td>
                                                             <td className="break-words">{row.notes ?? '—'}</td>
                                                             <td><div className="mes-button-row">

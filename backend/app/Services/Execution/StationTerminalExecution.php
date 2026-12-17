@@ -94,7 +94,7 @@ class StationTerminalExecution
             }
 
             if (! $found && $job['mine'] && ! isset($data['substitute_approval_id'])
-                && collect($job['next']['materials'])->contains(fn ($item) => ($item['tracking_type'] ?? null) === 'serial'
+                && collect($job['next']['materials'])->contains(fn ($item) => Execution::captureMode($item) === 'serial'
                     && ! $item['invalid'] && $item['installed'] < $item['required'])
                 && ! $this->codeMayBeWork($scan, $actor)) {
                 // The registry resolves the actual signed lot and its live, lot-wide serial deficit.

@@ -132,11 +132,15 @@ class MaterialVoucherService
                 Execution::require($matches->isNotEmpty(), '开箱坏件的物料、版本和工序须与工单锁定的工厂供料清单一致。');
                 Execution::require($matches->map(fn ($row) => $row['supply_mode'] ?? 'factory_bind')->unique()->count() === 1,
                     '该物料有多种供料方式，请指定坏件所属工序。');
+                Execution::require($matches->map(fn ($row) => Execution::captureMode($row, $material->tracking_type))->unique()->count() === 1,
+                    '该物料有多种追溯采集方式，请指定坏件所属工序。');
             }
             $matched = $matches->first();
             $voucher = $this->create($order, [$this->lineData($material, [
                 'id' => $material->id, 'code' => $case->material_code, 'revision' => $case->material_revision, 'step' => $case->step_no,
                 'supply_mode' => $matched['supply_mode'] ?? 'factory_bind',
+                'tracking_type' => $matched['tracking_type'] ?? $material->tracking_type,
+                'capture_mode' => $matched['capture_mode'] ?? $matched['tracking_type'] ?? $material->tracking_type,
                 'requires_line_sign' => $matches->count() !== 1 || ($matched['requires_line_sign'] ?? true) !== false,
             ], $quantity)], $actor, [
                 'voucher_type' => Voucher::EMERGENCY_REISSUE,
@@ -242,7 +246,8 @@ class MaterialVoucherService
             $lot->loadMissing('material');
             $toRegister = $this->registry->prepareForIssue($lot, $line, $quantity, $serials);
             $transfer = $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId,
-                $voucher->execution_release_id, $line->setRelation('voucher', $voucher));
+                $voucher->execution_release_id, $line->setRelation('voucher', $voucher),
+                requiresSerial: $this->registry->requiresSerialRegistration($line, $lot));
             if ($toRegister !== []) {
                 $this->registry->registerForIssue($lot, $line, $transfer->id, $revision, $toRegister);
             }
@@ -541,6 +546,7 @@ class MaterialVoucherService
     private function lineData(?Material $material, array $row, float $quantity): array
     {
         $mode = $row['supply_mode'] ?? 'factory_bind';
+        $tracking = Execution::lineTrackingType($row, $material?->tracking_type);
 
         return [
             'material_id' => $row['id'],
@@ -551,6 +557,8 @@ class MaterialVoucherService
             'uom' => $row['uom'] ?? $material?->unit_of_measure,
             'qty_requested' => $quantity,
             'supply_mode' => $mode,
+            'tracking_type' => $tracking,
+            'capture_mode' => $row['capture_mode'] ?? $tracking,
             'is_consumable' => $mode === 'factory_consumable',
             'requires_line_sign' => ($row['requires_line_sign'] ?? true) !== false,
         ];

@@ -18,6 +18,7 @@ let requests;
 let restoreDialog;
 const json = (data) => Response.json({ ok: true, data });
 const ordersPath = '/api/mes/v1/planning/orders';
+const previewPath = '/api/mes/v1/planning/readiness-preview?';
 const vouchersPath = '/api/mes/v1/warehouse/vouchers';
 const scanPath = '/station-terminal/material-sign/scan';
 const project = 'PRJ-DEMO-01';
@@ -112,7 +113,7 @@ async function change(label, value, scope) {
 }
 
 function planning({ path, method }, split = false) {
-    if (path.startsWith('/api/mes/v1/planning/readiness-preview?')) {
+    if (path.startsWith(previewPath)) {
         return split ? Response.json({ message: '暂时无法估算' }, { status: 422 }) : json({ is_ready: true, steps: [] });
     }
     if (path === '/api/mes/v1/planning/options') return json({
@@ -161,10 +162,14 @@ describe('计划排产与 ERP 关联', () => {
         expect(field(jobsLabel, modal).value).toBe(jobs.join('\n'));
         await change('ERP 项目号', 'PRJ-DEMO-02', modal);
         await change(jobsLabel, `${jobs[0]} ${jobs[0]};${jobs[1]}`, modal);
+        const beforeSave = requests.length;
         await click('保存关联', modal);
-        expect(requests.at(-2)).toEqual({ method: 'PATCH', path: ordersPath + '/11/erp-binding',
-            body: { erp_project_no: 'PRJ-DEMO-02', erp_job_nos: jobs.slice(0, 2) } });
-        expect(requests.at(-1).path).toBe(ordersPath + '?page=1');
+        // 下达抽屉退出动画期间，延迟的齐套预检可能与保存请求交错。
+        expect(requests.slice(beforeSave).filter(({ path }) => !path.startsWith(previewPath))).toEqual([
+            { method: 'PATCH', path: ordersPath + '/11/erp-binding',
+                body: { erp_project_no: 'PRJ-DEMO-02', erp_job_nos: jobs.slice(0, 2) } },
+            { method: 'GET', path: ordersPath + '?page=1' },
+        ]);
         expect(container.textContent).toContain('工单 ERP 关联已更新');
     });
 
@@ -195,7 +200,7 @@ describe('计划排产与 ERP 关联', () => {
         expect(button('确认下达').disabled).toBe(true);
         await change('A · 一线 计划数量', '2');
         await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
-        const preview = requests.filter(({ path }) => path.includes('/readiness-preview?')).at(-1);
+        const preview = requests.filter(({ path }) => path.startsWith(previewPath)).at(-1);
         expect(Object.fromEntries(new URL(preview.path, location.origin).searchParams)).toEqual({ revision_id: '8', quantity: '3' });
         expect(container.textContent).toContain('暂时无法预检物料齐套情况，仍可下达工单');
         await change(jobsLabel, '，； ', container.querySelector('[aria-label="二线"]'));
