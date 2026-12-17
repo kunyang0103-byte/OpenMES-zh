@@ -96,21 +96,25 @@ class StandardActions
         });
     }
 
-    public static function parameterRules(string $prefix): array
+    public static function parameterRules(string $prefix, bool $draft = false): array
     {
         return [
             $prefix => 'nullable|array:text,label,title,items,sign_policy,self_role,mutual_role,mutual_craft,mutual_reauth,supervisor_sign,rescan',
             $prefix.'.text' => 'nullable|string|max:4000',
             $prefix.'.label' => 'nullable|string|max:100',
             $prefix.'.rescan' => 'sometimes|boolean',
-            ...InspectionDefinition::rules($prefix),
+            ...InspectionDefinition::rules($prefix, $draft),
         ];
     }
 
     public function parameters(string $kind, array $data, bool $required = false): array
     {
         $keys = self::EXECUTORS[$kind]['parameters'];
-        $params = array_intersect_key(array_filter($data, fn ($v) => filled($v)), $keys);
+        $params = array_intersect_key(array_filter(
+            $data,
+            fn ($v, $k) => $kind === InspectionDefinition::KIND && $k === 'items' ? is_array($v) : filled($v),
+            ARRAY_FILTER_USE_BOTH,
+        ), $keys);
         if ($kind === InspectionDefinition::KIND) {
             return InspectionDefinition::freeze($params);
         }

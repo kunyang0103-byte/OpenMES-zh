@@ -416,7 +416,7 @@ function RoutePalette({ design, data, readOnly, dirty, onSyncTemplate, onUpgrade
                     dirty={dirty} onSyncTemplate={onSyncTemplate} onUpgrade={onUpgrade} />}
                 {tab === 'fqc' && <>
                     {design.fqc.map((check, index) => <div className="rd-fields" key={index}>
-                        <Input label={'终检项目 ' + (index + 1)} value={check} maxLength={200}
+                        <Input label={'终检项目 ' + (index + 1)} value={check ?? ''} maxLength={200}
                             onChange={(event) => update({ fqc: design.fqc.map((value, i) => i === index ? event.target.value : value) })} />
                         {!readOnly && <Button variant="ghost" onClick={() => update({ fqc: design.fqc.filter((_, i) => i !== index) })}>删除终检项目</Button>}
                     </div>)}

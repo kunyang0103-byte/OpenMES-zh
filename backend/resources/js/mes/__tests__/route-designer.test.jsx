@@ -250,18 +250,22 @@ describe('路线草稿和工序模板保存校验', () => {
         };
     }
 
-    it('保存草稿和工序模板时清理工具、辅料及枚举空行，终检清单只随草稿提交', async () => {
+    it('保存草稿和工序模板时完整保留半成品工具、辅料及枚举项，终检清单只随草稿提交', async () => {
         const item = { id: 'finish', label: '表面', type: 'enum', required: true };
         const routeFields = {
             sop_media_ids: [42],
             failure_routing: { mode: 'route_back', target_step_id: 'step_a' },
             quality_disposition: { mode: 'rework_retest', target_step_id: 'step_a' },
         };
-        const local = view([{ ...item, options: [' 光滑 ', '  ', '粗糙'], ok_values: [' 光滑 ', '  ', '已移除'] }], {
+        const enumItem = { ...item, options: [' 光滑 ', '  ', '粗糙'], ok_values: [] };
+        const tools = [{ name: ' 卡尺 ', model: ' A1 ', quantity: 2 }, { name: '  ' }];
+        const consumables = [{ name: ' 擦拭布 ', code: ' C1 ', qty_note: ' 按需 ' }, { name: '' }];
+        const fqc = [' 外观 ', '  ', '包装'];
+        const local = view([enumItem], {
             ...routeFields,
-            tools: [{ name: ' 卡尺 ', model: ' A1 ', quantity: 2 }, { name: '  ' }],
-            consumables: [{ name: ' 擦拭布 ', code: ' C1 ', qty_note: ' 按需 ' }, { name: '' }],
-        }, [' 外观 ', '  ', '包装']);
+            tools,
+            consumables,
+        }, fqc);
         const save = vi.fn((body) => receipt(body, newerToken));
         const create = vi.fn((path, body) => ok({ id: 101, ...body }));
         await mountEditor(save, () => local, create);
@@ -269,16 +273,40 @@ describe('路线草稿和工序模板保存校验', () => {
         await enter(field('工序名称'), ' 过程检验 ');
         await act(async () => button('保存草稿').click());
         const templateStep = {
-            ...step, name: ' 过程检验 ', tools: [{ name: '卡尺', model: 'A1', quantity: 2 }],
-            consumables: [{ name: '擦拭布', code: 'C1', qty_note: '按需' }],
-            actions: [{ ...inspection, parameters: { items: [{ ...item, options: ['光滑', '粗糙'], ok_values: ['光滑'] }] } }],
+            ...step, name: ' 过程检验 ', tools,
+            consumables,
+            actions: [{ ...inspection, parameters: { items: [enumItem] } }],
         };
-        expect(save.mock.calls[0][0].design.fqc).toEqual(['外观', '包装']);
+        expect(save.mock.calls[0][0].design.fqc).toEqual(fqc);
         expect(save.mock.calls[0][0].design.steps[1]).toEqual({ ...templateStep, ...routeFields });
         await act(async () => button('保存为工序模板').click());
         expect(create).toHaveBeenCalledExactlyOnceWith(operationTemplatesUrl, { name: '过程检验', step: templateStep });
         expect(field('工具名称').value).toBe(' 卡尺 ');
         expect(field('选项 2').value).toBe('  ');
+    });
+
+    it('保存未填完枚举项的草稿返回 200 时提示已保存，并自动展开错误清单可定位工序', async () => {
+        const enumError = '请选择有效的枚举合格值。';
+        const incompleteItem = { id: 'finish', label: '表面', type: 'enum', options: ['光滑'], ok_values: [], required: true };
+        const save = vi.fn(async (body) => ok({
+            save: { request_id: body.request_id, previous_token: body.token, token: newerToken },
+            draft: { token: newerToken, design: body.design },
+            inspection: {
+                valid: false,
+                errors: { 'steps.1.actions.0.parameters.items.0.ok_values': [enumError] },
+            },
+        }));
+        await mountEditor(save, () => view([incompleteItem]));
+        await enter(field('路线名称'), '暂存含未勾选合格值的草稿');
+        const review = () => container.querySelector('details.rd-review');
+        expect(review().open).toBe(false);
+        await act(async () => button('保存草稿').click());
+        expect(container.querySelector('.rd-editor > .mes-alert--ok').textContent).toBe('草稿已保存。');
+        expect(container.textContent).not.toContain('未保存修改');
+        expect(review().open).toBe(true);
+        expect(review().textContent).toContain('工序 20「过程检验」：' + enumError);
+        await act(async () => review().querySelector('button').click());
+        expect(container.querySelector('.rd-node--selected h3').textContent).toBe('过程检验');
     });
 
     it('工艺人员重试保存遇到相同的 422 时重新展开错误清单，点击后定位对应工序', async () => {
@@ -292,7 +320,7 @@ describe('路线草稿和工序模板保存校验', () => {
         const review = () => container.querySelector('details.rd-review');
         expect(review().open).toBe(false);
         await act(async () => button('保存草稿').click());
-        expect(save.mock.calls[0][0].design.fqc).toEqual(['外观', '外观']);
+        expect(save.mock.calls[0][0].design.fqc).toEqual([' 外观 ', '', '外观']);
         expect(topAlert().textContent).toBe(`工序 20「过程检验」：${reason}（共 2 项校验未通过，详见下方错误清单）`);
         expect(review().open).toBe(true);
         expect(review().textContent).toContain('FQC 终检第 2 项：' + duplicate);
@@ -594,18 +622,26 @@ describe('BOM 供料与绑定方式', () => {
 });
 
 describe('route graph', () => {
-    it('省略全部为空的可选清单，保留检验项及编辑中的原始数据', () => {
-        const item = { id: 'surface', label: '表面', type: 'enum' };
+    it('完整保留编辑中的可选清单、空检验表与未勾选合格值，仅无损移除试制 BOM 多余尾零', () => {
+        const incompleteItem = { id: 'surface', label: '表面', type: 'enum', options: [' '], ok_values: [] };
         const local = {
-            ...design, steps: [{
+            ...design,
+            source: 'trial',
+            fqc: [' ', '外观'],
+            bom: [{ id: 1, qty: '2.5000', step_id: 'step_a' }, { id: 2, qty: '1.0001', step_id: 'step_a' }],
+            steps: [{
                 ...design.steps[0], tools: [{ name: ' ' }], consumables: [{ name: '' }],
-                actions: [{ id: 'check', parameters: { items: [{ ...item, options: [' '], ok_values: [' '] }] } }],
+                actions: [{ id: 'check', parameters: { items: [incompleteItem] } }, { id: 'empty', parameters: { items: [] } }],
             }],
         };
         const original = structuredClone(local);
-        expect(sanitizeDesignForSave(local).steps).toEqual([{
-            ...design.steps[0], actions: [{ id: 'check', parameters: { items: [item] } }],
-        }]);
+        const sanitized = sanitizeDesignForSave(local);
+        expect(sanitized.steps).toEqual(local.steps);
+        expect(sanitized.fqc).toEqual([' ', '外观']);
+        expect(sanitized.bom).toEqual([
+            { id: 1, qty: '2.500', step_id: 'step_a' },
+            { id: 2, qty: '1.0001', step_id: 'step_a' },
+        ]);
         expect(local).toEqual(original);
     });
 
@@ -746,6 +782,15 @@ describe('route graph', () => {
 });
 
 describe('inspection sheet builder', () => {
+    it('加载经后端保存转为 null 的空枚举选项与合格值时不崩溃且可继续编辑', async () => {
+        await act(async () => root.render(<InspectionSheetBuilder value={{ items: [
+            { id: 'choice', label: '外观', type: 'enum', options: [null], ok_values: [null] },
+        ] }} onChange={() => {}} />));
+        expect(field('选项 1').value).toBe('');
+        expect(field('判为合格').disabled).toBe(true);
+        expect(field('判为合格').checked).toBe(false);
+    });
+
     it('清空合格枚举项时同时取消勾选，精度输入允许清空后重填', async () => {
         let result;
         function Sheet() {

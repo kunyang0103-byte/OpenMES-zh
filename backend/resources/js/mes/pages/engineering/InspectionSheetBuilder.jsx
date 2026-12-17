@@ -47,8 +47,8 @@ export function OrderButtons({ index, length, onMove, onDelete, label }) {
 }
 
 function EnumEditor({ item, onChange }) {
-    const options = item.options ?? [];
-    const accepted = (item.ok_values ?? []).filter((entry) => entry.trim());
+    const options = (item.options ?? []).map((entry) => entry ?? '');
+    const accepted = (item.ok_values ?? []).map((entry) => entry ?? '').filter((entry) => entry.trim());
     return <div className="rd-fields">
         {options.map((option, index) => (
             <div className="rd-row" key={index}>
