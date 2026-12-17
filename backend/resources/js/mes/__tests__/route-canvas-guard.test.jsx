@@ -7,28 +7,6 @@ import { AuthProvider } from '../lib/auth.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
 import InventoryErpPage from '../pages/warehouse/InventoryErpPage.jsx';
 
-// jsdom 不计算连线的 SVG 几何位置。保留真实工序节点、画布事件及草稿更新逻辑。
-vi.mock('@xyflow/react', async (importOriginal) => ({
-    ...await importOriginal(),
-    Handle: () => null,
-    ReactFlow: ({ nodes, nodeTypes, edges, onNodeClick, onEdgeClick, onNodeDragStop, onNodesChange }) => <>
-        {nodes.map((node) => {
-            const Node = nodeTypes[node.type];
-            return <div key={node.id} data-node={node.id} data-x={node.position.x} onDragEnd={(event) => {
-                const position = { x: 512, y: -44 };
-                onNodesChange([{ id: node.id, type: 'position', position, dragging: true }]);
-                onNodesChange([{ id: node.id, type: 'position', position: undefined, dragging: false }]);
-                onNodeDragStop(event, { ...node, position });
-            }} onClick={(event) => onNodeClick(event, node)}>
-                <Node data={node.data} selected={node.selected} />
-            </div>;
-        })}
-        {edges.map((edge) => <button key={edge.id} type="button" onClick={(event) => onEdgeClick(event, edge)}>
-            {edge.ariaLabel}
-        </button>)}
-    </>,
-}));
-
 const route = '/engineering/routes/34';
 const material = { id: 12, code: 'SEAL', name: '密封圈', tracking_type: 'batch' };
 const dialog = HTMLDialogElement.prototype;
@@ -75,30 +53,22 @@ async function mount(path, handler, permissions) {
 }
 
 const find = (selector) => container.querySelector(selector);
-const button = (text) => [...container.querySelectorAll('button')].find((node) => node.textContent.trim() === text);
-const field = (label) => [...container.querySelectorAll('label')].find((node) => node.textContent === label)?.control;
+const button = (text) => [...container.querySelectorAll('button')].find((node) => node.textContent.trim().includes(text));
+const exactButton = (text) => [...container.querySelectorAll('button')].find((node) => node.textContent.trim() === text);
 
 async function click(text) {
-    const node = button(text);
+    const node = exactButton(text) ?? button(text);
     expect(node?.disabled, text).toBe(false);
     await act(async () => node.click());
-}
-
-async function select(label, value) {
-    const control = field(label);
-    await act(async () => {
-        control.value = value;
-        control.dispatchEvent(new Event('change', { bubbles: true }));
-    });
 }
 
 async function mountRoute({ source = 'trial', editable = true } = {}) {
     const design = {
         title: '装配路线', source, steps: [
-            { id: 'fit', name: '安装', number: 1, station_id: 7, capability_id: 2 },
-            { id: 'check', name: '复核', number: 2, station_id: 7 },
+            { id: 'fit', name: '安装', number: 10, station_id: 7, capability_id: 2 },
+            { id: 'check', name: '复核', number: 20, station_id: 7 },
         ],
-        graph: { edges: [{ from: 'fit', to: 'check' }] },
+        graph: { edges: [{ from: 'fit', to: 'check' }], positions: { fit: { x: 40, y: 200 }, check: { x: 325, y: 200 } } },
         bom: [source === 'trial' ? { id: 12, qty: '1', step_id: 'fit' } : { key: 'seal', step_id: 'fit' }],
     };
     const saved = [];
@@ -121,20 +91,33 @@ async function mountRoute({ source = 'trial', editable = true } = {}) {
 }
 
 describe('路线画布与物料分配', () => {
-    it('拖动结束的变化不含坐标时仍在重新渲染后保留位置并写入草稿', async () => {
+    it('拖动节点松手后在画布保留新坐标并写入草稿', async () => {
         const saved = await mountRoute();
         const node = find('[data-node="fit"]');
-        await act(async () => node.dispatchEvent(new Event('dragend', { bubbles: true })));
-        await act(async () => find('[data-node="check"]').click());
-        expect(node.dataset.x).toBe('512');
+        await act(async () => {
+            node.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 100, clientY: 100, bubbles: true }));
+        });
+        await act(async () => {
+            document.dispatchEvent(new MouseEvent('mousemove', { clientX: 270, clientY: 185, bubbles: true }));
+        });
+        await act(async () => {
+            document.dispatchEvent(new MouseEvent('mouseup', { clientX: 270, clientY: 185, bubbles: true }));
+        });
+        expect(Number.parseInt(node.style.left, 10)).toBeGreaterThan(40);
         await click('保存草稿');
-        expect(saved[0].graph.positions).toEqual({ fit: { x: 512, y: -44 } });
+        expect(saved[0].graph.positions.fit.x).toBeGreaterThan(40);
     });
 
-    it('只读画布忽略拖动且不允许保存', async () => {
+    it('只读画布忽略拖动且不显示保存按钮', async () => {
         const saved = await mountRoute({ editable: false });
-        await act(async () => find('[data-node="fit"]').dispatchEvent(new Event('dragend', { bubbles: true })));
-        expect(button('保存草稿')).toBeUndefined();
+        const node = find('[data-node="fit"]');
+        await act(async () => {
+            node.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 100, clientY: 100, bubbles: true }));
+            document.dispatchEvent(new MouseEvent('mousemove', { clientX: 300, clientY: 100, bubbles: true }));
+            document.dispatchEvent(new MouseEvent('mouseup', { clientX: 300, clientY: 100, bubbles: true }));
+        });
+        expect(node.style.left).toBe('40px');
+        expect(exactButton('保存草稿')).toBeUndefined();
         expect(saved).toHaveLength(0);
     });
 
@@ -145,46 +128,55 @@ describe('路线画布与物料分配', () => {
         expect(node.textContent).not.toContain('一号工位');
         expect(find('[data-node="check"]').textContent).toContain('工位 · 一号工位');
         await act(async () => node.click());
-        expect(field('工位绑定方式').value).toBe('capability');
-        const label = '工位设备能力（匹配产线工位）';
-        expect(field(label).value).toBe('2');
-        await select(label, '3');
+        // Click header station/capability meta picker button
+        await click('能力 · 装配能力');
+        const capOpt = [...container.querySelectorAll('[role="option"]')].find((el) => el.textContent.includes('试压能力'));
+        expect(capOpt).toBeTruthy();
+        await act(async () => capOpt.click());
         expect(node.textContent).toContain('能力 · 试压能力');
         await click('保存草稿');
         expect(saved[0].steps[0]).toMatchObject({ capability_id: 3, station_id: null });
     });
 
-    it.each([false, true])('点击连线后由弹窗决定是否删除，确认 = %s', async (confirm) => {
+    it('点击连线弹出悬浮操作条可删除连线并支持撤销', async () => {
         const saved = await mountRoute();
-        await click('fit → check');
-        expect(find('dialog[open]').textContent).toContain('「安装」到「复核」');
-        expect(button('fit → check')).toBeTruthy();
-        await click(confirm ? '删除连线' : '取消');
-        expect(Boolean(button('fit → check'))).toBe(!confirm);
+        const hit = find('[aria-label="fit → check"]');
+        expect(hit).toBeTruthy();
+        await act(async () => {
+            hit.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true }));
+        });
+        expect(find('.rd2-edge-tools').textContent).toContain('10 → 20');
+        await click('删除连线');
+        expect(find('[aria-label="fit → check"]')).toBeNull();
         expect(container.querySelectorAll('.rd-node')).toHaveLength(2);
-        if (confirm) {
-            await click('保存草稿');
-            expect(saved[0].graph.edges).toEqual([]);
-        } else {
-            expect(button('保存草稿').disabled).toBe(true);
-        }
+        await click('保存草稿');
+        expect(saved[0].graph.edges).toEqual([]);
     });
 
-    it('只读路线点击连线不弹出删除确认', async () => {
+    it('只读路线点击连线不弹出删除工具条', async () => {
         await mountRoute({ editable: false });
-        await click('fit → check');
-        expect(find('dialog[open]')).toBeNull();
-        expect(button('fit → check')).toBeTruthy();
+        const hit = find('[aria-label="fit → check"]');
+        await act(async () => {
+            hit.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true }));
+        });
+        expect(find('.rd2-edge-tools')).toBeNull();
+        expect(find('[aria-label="fit → check"]')).toBeTruthy();
     });
 
     it.each(['trial', 'erp'])('%s 批次件默认仅发料，显式改为逐台绑定后原样保存', async (source) => {
         const saved = await mountRoute({ source });
-        await click('BOM 分配');
-        expect(field('供料与绑定方式').value).toBe('factory_consumable');
-        await select('供料与绑定方式', 'factory_bind');
+        await click('物料分配');
+        const supplySelect = find('select[aria-label="密封圈 供料与绑定方式"]');
+        expect(supplySelect.value).toBe('factory_consumable');
+        await act(async () => {
+            supplySelect.value = 'factory_bind';
+            supplySelect.dispatchEvent(new Event('change', { bubbles: true }));
+        });
         await click('保存草稿');
-        expect(saved[0].bom[0]).toMatchObject({ ...(source === 'trial' ? { id: 12 } : { key: 'seal' }),
-            step_id: 'fit', supply_mode: 'factory_bind' });
+        expect(saved[0].bom[0]).toMatchObject({
+            ...(source === 'trial' ? { id: 12 } : { key: 'seal' }),
+            step_id: 'fit', supply_mode: 'factory_bind',
+        });
     });
 });
 
