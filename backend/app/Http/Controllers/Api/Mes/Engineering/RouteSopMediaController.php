@@ -25,7 +25,8 @@ class RouteSopMediaController
     {
         $data = $request->validated();
         $rows = RouteSopMedia::forRevision($revision->id, $request->user()->tenant_id)
-            ->when(isset($data['step_id']), fn ($query) => $query->where('step_id', $data['step_id']))
+            ->when(isset($data['step_id']), fn ($query) => $query->where(fn ($rows) => $rows
+                ->where('step_id', $data['step_id'])->orWhereIn('id', $data['media_ids'] ?? [])))
             ->orderBy('sort_order')->orderBy('id')->get();
 
         return Api::ok($rows->map($this->metadata(...)));

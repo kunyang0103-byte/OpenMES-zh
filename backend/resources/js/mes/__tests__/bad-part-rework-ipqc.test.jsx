@@ -9,6 +9,7 @@ import DefectCodesTab from '../pages/quality/DefectCodesTab.jsx';
 import FqcQueueTab from '../pages/quality/FqcQueueTab.jsx';
 import HoldsReworkTab from '../pages/quality/HoldsReworkTab.jsx';
 import IpqcBadPartPanel from '../pages/quality/IpqcBadPartPanel.jsx';
+import IpqcReworkVerifyPanel from '../pages/quality/IpqcReworkVerifyPanel.jsx';
 import IpqcTabletPage from '../pages/quality/IpqcTabletPage.jsx';
 import QualityPage from '../pages/quality/QualityPage.jsx';
 import LotSerialSupplementModal from '../pages/warehouse/LotSerialSupplementModal.jsx';
@@ -231,6 +232,42 @@ describe('缺陷代码与隔离处置', () => {
         expect(button('隔离区实物处置')).toBeUndefined();
     });
 
+    it('平板按真实 SN 展示坏件，无启用缺陷代码时可按原因登记并作废', async () => {
+        await mount(<IpqcBadPartPanel />, {
+            'GET /quality/bad-parts': [{ ...part, status: 'registered', serial_no: 'FG-15', evidences_count: 0 }],
+            'GET /quality/bad-parts/options': { work_orders: [{ id: 3, order_no: 'WO-03' }], defect_codes: [],
+                units: [{ id: 15, serial_no: 'FG-15' }], installed_components: [{ id: 25, identifier: 'P-25' }] },
+            'POST /quality/bad-parts': {},
+            'POST /quality/bad-parts/7/cancel': {},
+        });
+        expect(container.textContent).toContain('FG-15');
+        expect(container.textContent).not.toContain('整机 #15');
+        await click('登记坏件');
+        await change('work_order_id', '3');
+        await change('unit_id', '15');
+        await change('component_id', '25');
+        expect(find('[name="defect_code_id"]').required).toBe(false);
+        await change('defect_reason', '端子破损');
+        await click('确认登记坏件');
+        expect(calls('POST /quality/bad-parts')[0].body).toEqual({ work_order_id: 3, unit_id: 15, component_id: 25, defect_reason: '端子破损' });
+        await click('作废坏件单');
+        await change('reason', '重复登记');
+        await click('确认作废');
+        expect(calls('POST /quality/bad-parts/7/cancel')[0].body).toEqual({ reason: '重复登记' });
+    });
+
+    it('平板为已复装件登记指定工序的复检合格记录', async () => {
+        await mount(<IpqcBadPartPanel />, {
+            'GET /quality/bad-parts': [{ ...part, status: 'reinstalled', psn: 'PSN-15', eligible_close_evidences: [], close_ipqc_step_no: 2, evidences_count: 0 }],
+            'GET /quality/bad-parts/options': {},
+            'POST /quality/ipqc': {},
+        });
+        expect(container.textContent).toContain('PSN-15');
+        await change('notes', '外观合格');
+        await click('登记 IPQC 复检合格');
+        expect(calls('POST /quality/ipqc')[0].body).toEqual({ unit_id: 15, step: 2, passed: true, notes: '外观合格' });
+    });
+
     it('展开照片后以表单文件上传并展示可预览的证据', async () => {
         const photos = [];
         await mount(<BadPartClosedLoopTab />, {
@@ -253,6 +290,24 @@ describe('缺陷代码与隔离处置', () => {
 });
 
 describe('冻结与返工', () => {
+    it('只有允许让步的冻结能签署让步放行，审批号和原因均绑定本次签署', async () => {
+        const busy = vi.fn();
+        await mount(<IpqcReworkVerifyPanel onBusyChange={busy} />, {
+            'GET /quality/holds': [{ ...hold, allow_concession: true }, { ...hold, id: 9, allow_concession: false }],
+            'POST /quality/holds/clear/signature': { challenge: 'ok', methods: ['pin'], expires_at: new Date(Date.now() + 60000).toISOString() },
+        });
+        expect(button('让步放行', find('[aria-label="冻结 #9"]'))).toBeUndefined();
+        await click('让步放行');
+        expect(busy).toHaveBeenLastCalledWith(true);
+        await change('reason', '已审批');
+        await change('concession_ref', 'CON-789');
+        await click('进入签署');
+        expect(calls('POST /quality/holds/clear/signature')[0].body).toEqual({
+            unit_id: 15, hold_id: 8, disposition: 'concession', reason: '已审批', concession_ref: 'CON-789',
+        });
+        expect(container.textContent).toContain('让步审批单号 · CON-789');
+    });
+
     it('终检打回超限时保留工序与打回原因，补填超限返工原因后才可重试', async () => {
         const path = 'POST /quality/fqc/reject';
         await mount(<FqcQueueTab />, {
@@ -338,7 +393,7 @@ describe('冻结与返工', () => {
 });
 
 it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已启用的缺陷代码', async () => {
-    const ticket = { unit_id: 15, sn: 'SN-15', order_no: 'WO-3', step_no: 1, step_name: '装配',
+    const ticket = { unit_id: 15, sn: 'SN-15', psn: 'SN-15', order_no: 'WO-3', step_no: 1, step_name: '装配',
         cycle: 2, station_id: 8, queue_state: 'ipqc_ng', total_ipqc: 1, completed_ipqc: 1 };
     const ref = { action_id: 'check', item_id: 'surface' };
     const inspection = {
@@ -354,11 +409,14 @@ it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已
         'GET /quality/bad-parts': [],
         'GET /quality/bad-parts/options': { work_orders: [] },
         'GET /quality/holds': [],
-        'GET /quality/ipqc-units/15': { unit: { ...ticket, id: 15 }, unit_id: 15, release: 9, step: 1,
-            steps: [ticket], active_step: { ...ticket, inspection } },
+        'GET /quality/ipqc-units/15': () => ({ unit: { ...ticket, id: 15 }, unit_id: 15, release: 9, step: 1,
+            steps: [ticket], active_step: { ...ticket, inspection } }),
         'GET /orders/units/15/shortages': [{ id: 7, kind: 'deferred_sn' }],
         'GET /quality/defect-codes': [defect, { ...defect, id: 5, is_active: false }],
-        'POST /orders/units/15/inspection/ng-hold': { hold_id: 3 },
+        'POST /orders/units/15/inspection/ng-hold': () => {
+            ticket.queue_state = 'held';
+            return { hold_id: 3 };
+        },
     });
     const tabs = [...container.querySelectorAll('[role="tablist"][aria-label="平板质量工作台"] [role="tab"]')];
     expect(tabs.map((tab) => tab.textContent)).toEqual(['过程巡检 IPQC', '坏件隔离与拍照', '返工复检与放行']);
@@ -379,6 +437,10 @@ it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已
     expect(calls('POST /orders/units/15/inspection/ng-hold')[0].body).toEqual({
         step: 1, cycle: 2, station_id: 8, release: 9, defect_code_id: 4, reason: null,
     });
+    expect(container.textContent).not.toContain('PSN SN-15');
+    expect(find('a[href="/quality?tab=holds"]')).toBeNull();
+    await click('前往冻结与返工');
+    expect(tabs[2].getAttribute('aria-selected')).toBe('true');
 });
 
 it('批次 SN 补录核对缺码、拦截重复码，手工提交后仅打印本次自动生成的标签', async () => {

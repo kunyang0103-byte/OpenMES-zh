@@ -5,6 +5,7 @@ import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 
 export const base = `${MES_API}/lineside`;
+export const formatQty = (value) => value == null ? '—' : String(value).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
 export const categories = { consumable: '辅料', semi_finished: '半成品', main_material: '主料' };
 export const manualTypes = { opening_balance: '期初录入', manual_consume: '手工耗用', scrap_writeoff: '报废核销' };
 export const scopes = { full: '全仓', high_value: '高值物料', consumable: '辅料', semi_finished: '半成品', selected: '已选物料' };
@@ -72,6 +73,7 @@ export function useWrite() {
     const retry = useRef(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    const [conflict, setConflict] = useState(false);
     useEffect(() => () => active.current?.abort(), []);
 
     async function write(command, fields, message, done, id) {
@@ -85,6 +87,7 @@ export function useWrite() {
         active.current = new AbortController();
         const { signal } = active.current;
         setBusy(true);
+        setConflict(false);
         setError('');
         try {
             const { data } = await commands[command](id, body, signal);
@@ -96,17 +99,18 @@ export function useWrite() {
             if (signal.aborted) return;
             const errors = failure.details?.errors ?? failure.details?.error?.errors;
             const detail = errors && Object.values(errors).flat().join(' ');
+            setConflict(failure.status === 409);
             setError(detail || failure.message);
         } finally {
             active.current = null;
             if (!signal.aborted) setBusy(false);
         }
     }
-    return { write, busy, error, clearError: () => setError('') };
+    return { write, busy, error, conflict, clearError: () => { setError(''); setConflict(false); } };
 }
 
 export function Material({ row }) {
-    return <div className="min-w-32">
+    return <div className="min-w-24 [overflow-wrap:anywhere]">
         <strong>{row.material_code}</strong>{row.material_revision && ` · ${row.material_revision}`}
         <div className="mes-muted">{row.material_name}</div>
     </div>;

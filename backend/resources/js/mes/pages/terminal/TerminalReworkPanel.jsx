@@ -5,7 +5,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import MaterialBindChecklist, { remainingToBind } from './MaterialBindChecklist.jsx';
 import { useBadPartOptions } from './TerminalUI.jsx';
 
-export default function TerminalReworkPanel({ job, busy, request, openBadPart, binding }) {
+export default function TerminalReworkPanel({ job, busy, action, request, openBadPart, binding, FeederFields }) {
     const claimed = job.mode === 'rework_claimed';
     const handover = job.mode === 'rework_handover';
     const defect = job.defect_code;
@@ -20,8 +20,8 @@ export default function TerminalReworkPanel({ job, busy, request, openBadPart, b
         event.preventDefault();
         if (busy) return;
         const reason = new FormData(event.currentTarget).get('reason')?.trim();
-        const action = claimed ? 'repair' : handover ? 'handover' : 'claim';
-        request('/rework/' + action, {
+        const command = claimed ? 'repair' : handover ? 'handover' : 'claim';
+        request('/rework/' + command, {
             rework_id: job.rework_id,
             ...(!claimed && !handover && { scanned_unit: job.serial }),
             ...(reason && { reason }),
@@ -43,7 +43,11 @@ export default function TerminalReworkPanel({ job, busy, request, openBadPart, b
                 无法读取在装件明细。{options.error.message}
             </InlineAlert>}
             {(binding.materials.length > 0 || installedComponents.length > 0) &&
-                <MaterialBindChecklist {...binding} installedComponents={installedComponents} onUndoMistake={undefined} />}
+                <MaterialBindChecklist {...binding} allowShortage={false} installedComponents={installedComponents} onUndoMistake={undefined} />}
+            {job.next?.kind === 'stock_feeders' && <>
+                <p className="mes-muted">请逐件扫描替换件和仍在装的原件，核对整套预装件。</p>
+                <FeederFields next={job.next} action={action} busy={busy} />
+            </>}
             {missing && <InlineAlert tone="warning">提交复测前须补齐实物并核对在装数量，已授权的欠料也需扫码补齐。</InlineAlert>}
             <div><Button variant="secondary" disabled={busy} onClick={openBadPart}>登记不良件</Button></div>
         </>}
@@ -51,7 +55,7 @@ export default function TerminalReworkPanel({ job, busy, request, openBadPart, b
             {(claimed || handover) && <label className="st-field">{claimed ? '返工修复记录' : '交接说明（选填）'}
                 <textarea name="reason" maxLength={1500} required={claimed} />
             </label>}
-            <Button type="submit" disabled={busy}>
+            <Button type="submit" disabled={busy || (claimed && missing)}>
                 {claimed ? '完成返工修复并提交复测' : handover ? '接手返工单' : '签收本台返工单'}
             </Button>
         </form>

@@ -134,7 +134,7 @@ function ScanBar({ mode, onSelect, disabled, camera, setCamera, setBusy }) {
 }
 
 function Serial({ unit }) {
-    return <strong className="ipqc-serial">{unit.sn && <>SN {unit.sn} </>}{unit.psn && <>PSN {unit.psn}</>}</strong>;
+    return <strong className="ipqc-serial">{unit.sn && <>SN {unit.sn} </>}{unit.psn && unit.psn !== unit.sn && <>PSN {unit.psn}</>}</strong>;
 }
 
 function StepInfo({ step }) {
@@ -284,13 +284,15 @@ function InspectionItem({ item, self, review, edited, operator, editable, canCap
 function ActionDialog({ dialog, busy, error, close, submit }) {
     const signing = dialog.kind === 'sign';
     const holding = dialog.kind === 'hold';
+    const methods = [{ value: 'pin', label: '个人 PIN' }, { value: 'password', label: '个人密码' }]
+        .filter(({ value }) => dialog.methods?.includes(value));
     const defectCodes = useQualityQuery(holding ? `${QUALITY_API}/defect-codes?is_active=1` : null);
     const codes = (defectCodes.data ?? []).filter((item) => item.is_active !== false);
     const title = signing ? '互检签字' : holding ? '确认 NG 冻结' : '作废检验照片';
     return <AnimatedModal open title={title} onClose={close}>
         <form className="ipqc-stack" onSubmit={(event) => {
             event.preventDefault();
-            if (busy || (holding && defectCodes.loading)) return;
+            if (busy || (holding && defectCodes.loading) || (signing && !methods.length)) return;
             const values = Object.fromEntries(new FormData(event.currentTarget));
             if (!signing) {
                 values.reason = values.reason.trim() || null;
@@ -303,10 +305,10 @@ function ActionDialog({ dialog, busy, error, close, submit }) {
         }}>
             {signing ? <>
                 <strong>{dialog.sheet.parameters.title}</strong>
-                <Select name="quality_method" label="本人核验方式" options={[
-                    { value: 'pin', label: '个人 PIN' }, { value: 'password', label: '个人密码' },
-                ]} />
-                <Input name="quality_credential" type="password" label="个人 PIN 或密码" autoComplete="off" maxLength={512} required />
+                {methods.length ? <>
+                    <Select name="quality_method" label="本人核验方式" options={methods} />
+                    <Input name="quality_credential" type="password" label="个人 PIN 或密码" autoComplete="off" maxLength={512} required />
+                </> : <InlineAlert tone="warning">没有可用的核验方式，请联系管理员设置个人 PIN 或开通工作台登录。</InlineAlert>}
             </> : holding ? <>
                 <p>冻结本台并通知质量人员处理。</p>
                 {defectCodes.loading && <p role="status">正在读取缺陷代码…</p>}
@@ -329,7 +331,7 @@ function ActionDialog({ dialog, busy, error, close, submit }) {
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             <div className="mes-dialog-actions">
                 <Button variant="secondary" disabled={busy} onClick={close}>取消</Button>
-                <Button type="submit" variant={signing ? 'primary' : 'danger'} disabled={busy || (holding && defectCodes.loading)}>
+                <Button type="submit" variant={signing ? 'primary' : 'danger'} disabled={busy || (holding && defectCodes.loading) || (signing && !methods.length)}>
                     {signing ? '确认签字' : holding ? '确认冻结' : '确认作废'}
                 </Button>
             </div>
@@ -376,7 +378,12 @@ function SpotCheckList({ entries, showStep = false }) {
     </ul>;
 }
 
-function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh }) {
+function ReworkLink({ openRework, children }) {
+    return openRework ? <Button variant="ghost" className="underline" onClick={openRework}>{children}</Button>
+        : <Link className="underline font-semibold" to="/quality?tab=holds">{children}</Link>;
+}
+
+function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, openRework }) {
     const [spotPassed, setSpotPassed] = useState(true);
     const [spotScope, setSpotScope] = useState('unit');
     const [spotNotes, setSpotNotes] = useState('');
@@ -434,12 +441,12 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh }) {
         </form>}
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         {result && <InlineAlert tone="ok">{result === 'passed' ? '现场抽检合格，已登记。' : <>
-            现场抽检不合格，已冻结。<Link className="underline font-semibold" to="/quality?tab=holds">前往冻结与返工</Link>
+            现场抽检不合格，已冻结。<ReworkLink openRework={openRework}>前往冻结与返工</ReworkLink>
         </>}</InlineAlert>}
     </section>;
 }
 
-function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy, modal, setModal }) {
+function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy, modal, setModal, openRework }) {
     const [drafts, setDrafts] = useState({});
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
@@ -617,10 +624,10 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
         {warning}
         {!noSheets && !step.station_id && <InlineAlert tone="warning">本工序尚未被操作工认领工位，暂不可提交 IPQC 复核。</InlineAlert>}
         {held && <InlineAlert tone="danger" title="本台已冻结">
-            {step.hold?.reason} <Link className="underline font-semibold" to="/quality?tab=holds">前往冻结与返工</Link>
+            {step.hold?.reason} <ReworkLink openRework={openRework}>前往冻结与返工</ReworkLink>
         </InlineAlert>}
         {!noSheets && step.reinspection && <InlineAlert tone="warning" title={`返工复测 · 第 ${cycle} 轮`}>
-            请完成本轮检验、照片及签字，再前往<Link className="underline" to="/quality?tab=holds">冻结与返工</Link>解除冻结。
+            请完成本轮检验、照片及签字，再前往<ReworkLink openRework={openRework}>冻结与返工</ReworkLink>解除冻结。
         </InlineAlert>}
         {model.invalid_evidence.length > 0 && <InlineAlert tone="danger">
             有检验照片未通过校验，请作废异常照片并重新拍摄后再签字。
@@ -639,7 +646,7 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
             })}
         </section>)}
         {(step.can_spot_check !== undefined || step.spot_checks?.length > 0) && <SpotChecks key={`${step.step_no}-${cycle}`}
-            {...{ unitId, step, query, noSheets, busy, setBusy, refresh }} />}
+            {...{ unitId, step, query, noSheets, busy, setBusy, refresh, openRework }} />}
         {!noSheets && <footer className="ipqc-actions ipqc-stack">
             {error && !modal && <InlineAlert tone="danger">{error}</InlineAlert>}
             {message && <InlineAlert tone="ok">{message}</InlineAlert>}
@@ -655,10 +662,12 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
                 <Button disabled={busy || query.loading || !hasDrafts || incomplete} onClick={save}>保存 IPQC 复核</Button>
                 {model.sheets.filter((sheet) => needsMutual(sheet, signatures)).map((sheet) => <Button key={sheet.id}
                     variant="secondary" disabled={busy || query.loading || !canSign(sheet.id, model)}
-                    onClick={() => sheet.parameters.mutual_reauth ? open({ kind: 'sign', sheet }) : sign(sheet)}>
+                    onClick={() => sheet.parameters.mutual_reauth ? open({ kind: 'sign', sheet, methods: detail.mutual_reauth_methods }) : sign(sheet)}>
                     {model.sheets.length > 1 && (sheet.parameters.title || sheet.name) + ' · '}互检签字
                 </Button>)}
-                {failed.length > 0 && <Button variant="danger" disabled={busy || query.loading}
+                {hasDrafts && (model.ng_items.length + model.ng_ipqc_items.length > 0 || failed.length > 0)
+                    && <span className="text-amber-800">请先保存 IPQC 复核，再执行一键 NG 冻结。</span>}
+                {failed.length > 0 && <Button variant="danger" disabled={busy || query.loading || hasDrafts}
                     onClick={() => open({ kind: 'hold' })}>一键 NG 冻结</Button>}
             </div>}
         </footer>}
@@ -699,18 +708,18 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
         </fieldset>
         {/* Keep inspection drafts mounted when the inspector visits another panel. */}
         <section role="tabpanel" hidden={tab !== 'ipqc'} id={`${tabId}-panel-ipqc`} aria-labelledby={`${tabId}-tab-ipqc`}>
-            <InspectionPanel active={tab === 'ipqc'} {...{ busy, setBusy, onChange, revision, setRevision }} />
+            <InspectionPanel openRework={standalone ? () => switchTab('rework') : null} active={tab === 'ipqc'} {...{ busy, setBusy, onChange, revision, setRevision }} />
         </section>
         <section role="tabpanel" hidden={tab !== 'bad-parts'} id={`${tabId}-panel-bad-parts`} aria-labelledby={`${tabId}-tab-bad-parts`}>
             {tab === 'bad-parts' && <IpqcBadPartPanel onChange={onChange} onBusyChange={setBusy} />}
         </section>
         <section role="tabpanel" hidden={tab !== 'rework'} id={`${tabId}-panel-rework`} aria-labelledby={`${tabId}-tab-rework`}>
-            {tab === 'rework' && <IpqcReworkVerifyPanel onChange={onChange} />}
+            {tab === 'rework' && <IpqcReworkVerifyPanel onChange={onChange} onBusyChange={setBusy} />}
         </section>
     </div>;
 }
 
-function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevision }) {
+function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevision, openRework }) {
     const [mode, setMode] = useState('queue');
     const [search, setSearch] = useState('');
     const [line, setLine] = useState('');
@@ -790,7 +799,7 @@ function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevisio
             <section className="ipqc-detail ipqc-stack" aria-label="巡检详情">
                 <Button className="ipqc-back" variant="secondary" disabled={busy} onClick={() => setShowList(true)}>← 返回待检列表</Button>
                 {selected ? <UnitDetail key={`${selected.unitId}-${selected.step}`} query={detail}
-                    {...{ selected, select, revision, refresh, busy, setBusy, modal, setModal }} />
+                    {...{ selected, select, revision, refresh, busy, setBusy, modal, setModal, openRework }} />
                     : <EmptyState title="请选择待检单台" description="点击左侧工序卡片或扫描 SN / PSN 条码开始巡检。" />}
             </section>
         </div>

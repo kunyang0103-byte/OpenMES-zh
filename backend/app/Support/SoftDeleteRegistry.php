@@ -133,6 +133,7 @@ class SoftDeleteRegistry
     private const LABEL_ATTRIBUTES = [
         'name', 'title', 'lot_number', 'order_no', 'stocktake_no', 'pallet_no', 'ean',
         'serial_no', 'shipment_no', 'voucher_no', 'case_no', 'identifier', 'scanned_code', 'code', 'email', 'topic', 'key', 'original_filename', 'alias',
+        'topic_pattern', 'description', 'shift_name', 'material_name',
     ];
 
     /** @return list<string> */

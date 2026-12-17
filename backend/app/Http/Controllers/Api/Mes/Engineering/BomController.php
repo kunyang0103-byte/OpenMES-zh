@@ -395,8 +395,8 @@ class BomController extends Controller
             'template_step' => $item->templateStep?->only('id', 'step_number', 'name'),
             'snapshot_steps' => $item->extra_data['snapshot_steps'] ?? [],
             'effective_supply_mode' => $item->effectiveSupplyMode(),
-            'material_id' => $item->material?->id, 'material' => $item->material?->only('id', 'code', 'name', 'tracking_type'),
-            'product_type_id' => $item->productType?->id, 'product_type' => $item->productType?->only('id', 'code', 'name'),
+            'material_id' => $item->material?->id, 'material' => $item->material?->only('id', 'code', 'name', 'tracking_type', 'unit_of_measure'),
+            'product_type_id' => $item->productType?->id, 'product_type' => $item->productType?->only('id', 'code', 'name', 'unit_of_measure'),
             'scrap_percentage' => (float) $item->scrap_percentage,
         ];
     }

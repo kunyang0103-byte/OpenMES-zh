@@ -222,13 +222,13 @@ class LabelTemplate extends Model
         Cache::lock('label-template-defaults:'.($tenantId ?? 'standalone'), 30)->block(5, function () use ($tenantId) {
             app(TenantContext::class)->within($tenantId, fn () => DB::transaction(function () use ($tenantId) {
                 $defaults = [
-                    self::TYPE_WORK_ORDER => ['Standard Work Order', '100x50'],
-                    self::TYPE_FINISHED_GOODS => ['Standard Finished Goods', '100x50'],
-                    self::TYPE_WORKSTATION_STEP => ['Standard Workstation Step', '80x40'],
-                    self::TYPE_PALLET => ['Standard Pallet', '100x100'],
-                    self::TYPE_SERIAL_UNIT => ['Standard Serial Unit', '80x40'],
-                    self::TYPE_CARTON => ['Standard Carton', '100x100'],
-                    self::TYPE_MATERIAL_LOT => ['Standard Material Lot (IQC)', '100x50'],
+                    self::TYPE_WORK_ORDER => ['标准工单标签', '100x50'],
+                    self::TYPE_FINISHED_GOODS => ['标准成品标签', '100x50'],
+                    self::TYPE_WORKSTATION_STEP => ['标准工位工序标签', '80x40'],
+                    self::TYPE_PALLET => ['标准托盘标签', '100x100'],
+                    self::TYPE_SERIAL_UNIT => ['标准整机标签', '80x40'],
+                    self::TYPE_CARTON => ['标准箱标签', '100x100'],
+                    self::TYPE_MATERIAL_LOT => ['标准来料检验批次标签', '100x50'],
                 ];
 
                 // A customized or deleted template counts as a configured type.

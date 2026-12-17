@@ -24,7 +24,9 @@ const columns = [
     { key: 'source', label: '登记来源', sortable: false, render: (row) => <>
         {row.registered_at_station && <Badge tone="warning">工位补录</Badge>}
         {row.auto_generated && <Badge tone="teal">系统生成</Badge>}
-        {!row.registered_at_station && !row.auto_generated && (row.external_source ?? '—')}
+        {!row.registered_at_station && !row.auto_generated && (row.external_source
+            ? ({ erp: 'ERP 导入', supplier: '供应商', receiving: '收货登记', manual: '手工补录', opening_stock: '期初库存' }[row.external_source]
+                ?? (/\p{Script=Han}/u.test(row.external_source) ? row.external_source : '外部导入')) : '—')}
     </> },
     { key: 'delivery_note_no', label: '送货单号' },
     { key: 'created_at', label: '登记时间', render: (row) => formatDateTime(row.created_at) },
@@ -142,7 +144,7 @@ function LotSerialDialog({ lotId, onClose, onSaved }) {
                         </div>
                         {capacity > limit && <p className="mes-muted">每次最多补录 {limit} 个，请分次提交。</p>}
                         <Input name="delivery_note_no" label="送货单号（选填）" maxLength={100} value={note} onChange={(event) => setNote(event.target.value)} />
-                        <Button type="submit" disabled={busy || invalid || duplicate}>{busy ? '正在保存…' : manual ? '确认补录' : '确认生成 SN'}</Button>
+                        <Button type="submit" disabled={busy || invalid || duplicate} title={busy ? '正在保存' : duplicate ? '请移除重复的序列号' : invalid ? '请核对补录内容或生成数量' : undefined}>{busy ? '正在保存…' : manual ? '确认补录' : '确认生成 SN'}</Button>
                     </fieldset>
                 </form> : <p className="mes-muted">本批当前没有可补录的名额。</p>}
                 <div className="mes-button-row">

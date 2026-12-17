@@ -12,6 +12,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { translateErrorMessage } from '../../lib/errorMessages.js';
 import { formatDateTime } from '../../lib/format.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 
@@ -211,6 +212,13 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
     }
     const overCapacity = units.some((row) => matches(row).some((choice) => choice.line_no === selectedLine(row) && demand.get(choice.line_no) > Number(choice.remaining_qty)));
 
+    const missingLines = rows.filter((row) => !row.line).length;
+    const createHint = busy ? '正在提交，请稍候。' : scanning ? '正在核对条码，请稍候。'
+        : !rows.length ? '请先扫描托盘、箱码或成品 SN 加入清单。'
+            : !order ? '请选择本次发运的 ERP 销售单。'
+                : missingLines ? `还有 ${missingLines} 台整机未选择销售行，请展开「查看成品 SN 与销售行」逐台选择。`
+                    : overCapacity ? '所选 ERP 销售行余量不足，请调整分配。' : '';
+
     function note(status, message) {
         setFeedback((previous) => ({ status, message, feedbackId: (previous?.feedbackId ?? 0) + 1 }));
     }
@@ -247,7 +255,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
     }
 
     async function create() {
-        if (busy || scanning || createLock.current || !order || !rows.length || rows.some((row) => !row.line) || overCapacity) return;
+        if (createHint || createLock.current) return;
         createLock.current = true;
         onCreating(true);
         setCreateError('');
@@ -276,10 +284,10 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
 
     return (
         <Card title="新建受控销售发运清单" className="grid gap-3">
-            <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={scan}>
+            <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] items-end" onSubmit={scan}>
                 <Input label="清单扫描" ref={input} scanner value={barcode} onChange={(event) => setBarcode(event.target.value)}
                     placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || scanning} required />
-                <Button type="submit" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
+                <Button type="submit" className="min-h-[58px]" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
                     <ScanLine size={18} aria-hidden="true" /> 加入清单
                 </Button>
             </form>
@@ -321,8 +329,9 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
                 <p className="text-sm mes-muted">{loaded.length} 个容器 · {units.length} 台整机</p>
                 <LogisticsFields {...{ logistics, setLogistics, busy }} />
             </>}
-            {(createError || overCapacity) && <InlineAlert tone="danger">{createError || '所选 ERP 销售行余量不足，请调整分配。'}</InlineAlert>}
-            <Button disabled={busy || scanning || !order || !rows.length || rows.some((row) => !row.line) || overCapacity} onClick={create}>创建装车单</Button>
+            {createError && <InlineAlert tone="danger">{createError}</InlineAlert>}
+            {createHint && <p id="shipment-create-hint" role="status" className={overCapacity ? 'text-red-700' : 'mes-muted text-sm'}>{createHint}</p>}
+            <Button disabled={Boolean(createHint)} aria-describedby={createHint ? 'shipment-create-hint' : undefined} onClick={create}>创建装车单</Button>
         </Card>
     );
 }
@@ -343,12 +352,20 @@ function LogisticsSummary({ row }) {
 
 function ShipmentList({ revision, selected, busy, onSelect, onRefresh }) {
     const [status, setStatus] = useState('');
+    const [mode, setMode] = useState('');
     const [search, setSearch] = useState('');
+    const [term, setTerm] = useState('');
+    useEffect(() => {
+        if (search.trim() === term) return;
+        const timer = setTimeout(() => { setTerm(search.trim()); setPage(1); }, 300);
+        return () => clearTimeout(timer);
+    }, [search, term]);
     const [page, setPage] = useState(1);
     const [result, setResult] = useState(null);
     const params = new URLSearchParams({ page, per_page: 15 });
     if (status) params.set('status', status);
-    if (search.trim()) params.set('q', search.trim());
+    if (mode) params.set('transport_mode', mode);
+    if (term) params.set('q', term);
     const query = params.toString();
     const key = `${query}:${revision}`;
     const current = result?.key === key ? result : null;
@@ -367,7 +384,9 @@ function ShipmentList({ revision, selected, busy, onSelect, onRefresh }) {
     return (
         <Card title="装车单列表" actions={<Button variant="secondary" disabled={busy || !current} onClick={onRefresh}>刷新</Button>} className="grid gap-2">
             <Input type="search" label="搜索发运单 / 车牌 / 司机 / ERP 出库单" value={search} maxLength={120}
-                onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
+                onChange={(event) => setSearch(event.target.value)} />
+            <Select label="筛选运输方式" value={mode} onChange={(event) => { setMode(event.target.value); setPage(1); }}
+                options={[{ value: '', label: '全部运输方式' }, ...transportModeOptions.slice(1)]} />
             <Select label="装车单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}
                 options={[{ value: '', label: '全部' }, ...Object.entries(statusLabels).map(([value, label]) => ({ value, label }))]} />
             {current?.error && <InlineAlert tone="danger">{errorText(current.error)}</InlineAlert>}
@@ -478,7 +497,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
             if (!data) return;
             if (data.scan) {
                 const success = ['loaded', 'removed'].includes(data.scan.result);
-                note(success ? 'success' : 'error', `${data.scan.scanned_code} · ${resultName(data.scan)}${!success && data.scan.message ? ` · ${data.scan.message}` : ''}`, data.scan.id);
+                note(success ? 'success' : 'error', `${data.scan.scanned_code} · ${resultName(data.scan)}${!success && data.scan.message ? ` · ${translateErrorMessage(data.scan.message)}` : ''}`, data.scan.id);
             } else if (action === 'cancel') {
                 setCancel(false);
                 setFeedback(null);
@@ -506,7 +525,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 <p className="text-sm font-medium">已扫 {totals.loaded} / 总 {totals.expected} 容器</p>
                 <AnimatedProgressBar value={totals.loaded} max={totals.expected} label="已扫码装车容器" />
                 {activeError && <InlineAlert tone="danger">{activeError}</InlineAlert>}
-                {editable && <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={(event) => {
+                {editable && <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] items-end" onSubmit={(event) => {
                     event.preventDefault();
                     const value = code.trim();
                     if (busy || !value) return;
@@ -515,7 +534,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 }}>
                     <Input label="物理容器回扫" ref={scanner} scanner value={code} onChange={(event) => setCode(event.target.value)}
                         placeholder="扫描托盘或箱标签，回车确认" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy} required />
-                    <Button type="submit" disabled={busy || !code.trim()}><ScanLine size={18} aria-hidden="true" /> 回扫码</Button>
+                    <Button type="submit" className="min-h-[58px]" disabled={busy || !code.trim()}><ScanLine size={18} aria-hidden="true" /> 回扫码</Button>
                 </form>}
                 {feedback && <ScanFeedbackBanner {...feedback} />}
                 {error && !cancel && <InlineAlert tone="danger">{error}</InlineAlert>}
@@ -555,7 +574,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 <DataTable label="回扫记录" rows={shipment.recent_scans ?? []} searchable={false} columns={[
                     { key: 'scanned_at', label: '时间', value: (scan) => formatDateTime(scan.scanned_at) }, { key: 'scanned_code', label: '条码' },
                     { key: 'result', label: '结果', render: (scan) => <Badge tone={['loaded', 'removed'].includes(scan.result) ? 'ok' : 'danger'}>{resultName(scan)}</Badge> },
-                    { key: 'message', label: '说明' },
+                    { key: 'message', label: '说明', value: (scan) => translateErrorMessage(scan.message) },
                     { key: 'user_id', label: '操作人', value: (scan) => scan.user?.name ?? scan.user_name ?? (scan.user_id ? `#${scan.user_id}` : '—') },
                 ]} />
             </Card>

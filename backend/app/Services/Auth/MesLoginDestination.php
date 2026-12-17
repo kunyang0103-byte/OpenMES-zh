@@ -111,30 +111,52 @@ class MesLoginDestination
 
     private function allowsWorkspace(User $actor, string $path): bool
     {
+        if ($actor->isWorkstationAccount()) {
+            return $path === '/mes/terminal';
+        }
+        if ($path === '/mes/settings') {
+            // After-sales accounts have already been restricted to trace destinations.
+            return true;
+        }
         if ($path === '/mes/orders') {
-            return $actor->can('view work orders')
-                && ($actor->can('viewAny', WorkOrder::class) || Execution::can($actor, Execution::DEVICE));
+            return $actor->can('approve work order changes')
+                || ($actor->can('view work orders')
+                    && ($actor->can('viewAny', WorkOrder::class) || Execution::can($actor, Execution::DEVICE)));
         }
         if (preg_match('~^/mes/orders/([1-9][0-9]{0,15})$~D', $path, $parts)) {
             return $this->allowsOrder($actor, (int) $parts[1]);
         }
         $permissions = match (true) {
             $path === '/mes' => ['manage system settings', Execution::SUPERVISE],
-            in_array($path, ['/mes/engineering/products', '/mes/engineering/lines'], true) => [Execution::ENGINEER],
+            $path === '/mes/engineering/products' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production', 'tab:product_engineering'],
+            $path === '/mes/engineering/lines' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production', 'tab:structure'],
+            $path === '/mes/engineering/materials' => [Execution::ENGINEER, Execution::QUALITY, 'tab:materials'],
             preg_match('~^/mes/engineering/routes(?:/[1-9][0-9]{0,15})?$~D', $path) === 1 => [Execution::ENGINEER, Execution::QUALITY],
+            $path === '/mes/maintenance' => [Execution::ENGINEER, Execution::SUPERVISE, Execution::QUALITY, 'manage system settings'],
             $path === '/mes/planning' => ['create work orders', 'edit work orders'],
-            $path === '/mes/quality' => [Execution::QUALITY, Execution::FINAL, InspectionPermissions::PERFORM, InspectionPermissions::DISPOSITION],
+            $path === '/mes/quality' => [Execution::QUALITY, Execution::FINAL, Execution::SUPERVISE, InspectionPermissions::PERFORM, InspectionPermissions::DISPOSITION],
+            $path === '/mes/ipqc' => [Execution::QUALITY],
             $path === '/mes/shipping' => [Execution::SHIP],
-            $path === '/mes/warehouse/issues' => ['tab:warehouse', 'warehouse.issue', InspectionPermissions::RECEIVE, Execution::OPERATE],
+            $path === '/mes/warehouse/issues' => [
+                'tab:warehouse', 'warehouse.issue', InspectionPermissions::RECEIVE, 'create work orders', 'edit work orders',
+                Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY,
+            ],
             $path === '/mes/warehouse/receiving' => [InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, Execution::QUALITY],
             $path === '/mes/warehouse/inventory' => ['tab:warehouse', 'warehouse.inventory', InspectionPermissions::RECEIVE, InspectionPermissions::DISPOSITION, Execution::SHIP],
-            $path === '/mes/settings' => ['manage system settings'],
+            $path === '/mes/lineside' => [
+                Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::SUPERVISE, 'view work orders',
+                'create work orders', 'edit work orders', 'manage system settings',
+            ],
+            $path === '/mes/connectivity' => ['manage system settings', 'tab:connectivity', 'tab:machine_counters', Execution::SUPERVISE],
+            $path === '/mes/terminal' => [Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::DEVICE, Execution::SUPERVISE],
             $path === '/mes/wallboard' => [Execution::SUPERVISE],
             $path === '/mes/preassembly' => [Execution::OPERATE, Execution::QUALITY],
             default => [],
         };
 
         return $actor->hasAnyPermission($permissions)
+            || (in_array($path, ['/mes', '/mes/maintenance', '/mes/connectivity', '/mes/quality'], true) && $actor->hasAnyRole(['Admin', 'Supervisor']))
+            || ($path === '/mes/terminal' && $actor->hasRole('Operator'))
             || ($path === '/mes/wallboard' && $actor->hasRole('Supervisor'))
             || ($path === '/mes/warehouse/inventory' && $actor->hasRole('Warehouse Manager'))
             || ($path === '/mes/preassembly' && PreassemblyInventory::canPlan($actor));

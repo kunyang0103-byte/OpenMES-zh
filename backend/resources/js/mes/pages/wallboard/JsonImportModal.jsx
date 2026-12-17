@@ -10,7 +10,8 @@ const endpoint = `${MES_API}/wallboard/staffing`;
 const actionLabels = { insert: '有效 · 新增', update: '有效 · 更新', unchanged: '有效 · 无改动', error: '错误' };
 const chineseFields = {
     business_date: '生产日期', line_code: '产线编码', shift_code: '班次编码', headcount: '实到人数',
-    crew_multiplier: '定岗人数', target_output: '计划产量',
+    shift_name: '班次', actual_headcount: '实到人数', planned_headcount: '应到人数', notes: '备注', unknown: '未知字段',
+    crew_multiplier: '工时系数', target_output: '计划产量',
 };
 
 function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
@@ -117,10 +118,10 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
         <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" onClick={download} disabled={Boolean(busy)}><Download size={16} />下载/导出当前产线 JSON 模板</Button>
             <select className="mes-input" style={{ width: 'auto' }} aria-label="模板字段语言" value={locale} onChange={(event) => setLocale(event.target.value)}>
-                <option value="zh-CN">中文字段</option><option value="en">English 字段</option>
+                <option value="zh-CN">中文字段</option><option value="en">英文字段</option>
             </select>
         </div>
-        <p className="mes-muted">支持中英文字段。产线编码 / line_code · 实到人数 / headcount · 定岗人数 / crew_multiplier · 计划产量 / target_output</p>
+        <p className="mes-muted">支持中英文字段。产线编码 / line_code · 实到人数 / headcount · 工时系数 / crew_multiplier · 计划产量 / target_output</p>
         <div className="mes-field rounded-md border-2 border-dashed p-3" style={{ borderColor: dragging ? '#087974' : '#bdcfd9' }}
             onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true); }} onDragLeave={() => setDragging(false)}
             onDrop={(event) => { event.preventDefault(); setDragging(false); selectFile(event.dataTransfer.files[0]); }}>
@@ -134,11 +135,11 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
         </div>
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         {preview && <div className="mes-table"><div className="mes-table__scroll"><table aria-label="导入预览" className="tabular-nums">
-            <thead><tr><th>行号</th><th>状态</th><th>产线 / 班次</th><th>实到</th><th>定编系数</th><th>校验说明</th></tr></thead>
+            <thead><tr><th>行号</th><th>状态</th><th>产线 / 班次</th><th>实到</th><th>工时系数</th><th>校验说明</th></tr></thead>
             <tbody>{preview.rows.map(({ row, entry, action, errors }) => <tr key={row}>
                 <td>{row}</td><td><Badge tone={action === 'error' ? 'danger' : 'ok'}>{actionLabels[action]}</Badge></td>
                 <td>{entry ? `${entry.line_code} / ${entry.shift_code ?? entry.shift_name ?? '—'}` : '—'}</td>
-                <td>{entry?.headcount ?? '—'}</td><td>{entry ? Number(entry.crew_multiplier).toFixed(3) : '—'}</td>
+                <td>{entry?.headcount ?? entry?.actual_headcount ?? '—'}</td><td>{entry ? Number(entry.crew_multiplier).toFixed(3) : '—'}</td>
                 <td>{Object.entries(errors ?? {}).map(([key, messages]) => <div key={key}>{chineseFields[key] ?? key} · {[messages].flat().join('、')}</div>)}</td>
             </tr>)}</tbody>
         </table></div>{!preview.can_import && <p className="mes-muted">请修正全部错误后重新预览。</p>}</div>}

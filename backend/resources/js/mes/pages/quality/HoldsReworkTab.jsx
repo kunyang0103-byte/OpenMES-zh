@@ -122,7 +122,7 @@ function clearHold(row, concessionOnly = false) {
     });
 }
 
-function HoldActions({ row, start, refresh }) {
+function HoldActions({ row, start, refresh, can }) {
     switch (row.guidance_stage) {
         case 'open_rework':
             return <div className="mes-button-row">
@@ -130,12 +130,12 @@ function HoldActions({ row, start, refresh }) {
                 {row.allow_concession && <Button variant="secondary" onClick={() => start(clearHold(row, true))}>让步放行</Button>}
             </div>;
         case 'claim_rework':
-            return <Button onClick={() => start(claimRework(row))}>认领返工</Button>;
+            return can('execution.operate') ? <Button onClick={() => start(claimRework(row))}>认领返工</Button> : <span>等待操作员认领</span>;
         case 'repair_rework':
-            return <Button onClick={() => start(repairRework(row))}>登记修复</Button>;
+            return can('execution.operate') ? <Button onClick={() => start(repairRework(row))}>登记修复</Button> : <span>等待操作员登记修复</span>;
         case 'awaiting_reinspection':
             return <div className="mes-button-row">
-                <Link className="mes-button mes-button--primary" to={travelerPath(row)}>去工位流转卡</Link>
+                {can('view work orders') && <Link className="mes-button mes-button--primary" to={travelerPath(row)}>去工位流转卡</Link>}
                 <Button variant="secondary" onClick={refresh}>刷新状态</Button>
             </div>;
         case 'ready_to_clear':
@@ -205,7 +205,7 @@ function PendingRecoveries({ rows, bins, start, loading }) {
     </Card>;
 }
 
-function RecoveryTable({ materials, bins = [], start }) {
+function RecoveryTable({ materials, bins = [], start, can }) {
     function progress({ recovery, unbound_at }) {
         if (recovery?.decided_at) return recovery.decision === 'released'
             ? <Badge tone="ok">已放行 REC-{recovery.id}</Badge> : <Badge tone="danger">已拒收</Badge>;
@@ -220,7 +220,7 @@ function RecoveryTable({ materials, bins = [], start }) {
         if (!recovery && !row.unbound_at) return <Button onClick={() => start({
             title: '批准拆件回收', path: `${QUALITY_API}/salvage`, subject, fixed: { binding_id: id }, fields: [reason],
         })}>批准拆件回收</Button>;
-        if (recovery?.approved_at && !recovery.removed_at && !recovery.decided_at) return <Button onClick={() => start({
+        if (recovery?.approved_at && !recovery.removed_at && !recovery.decided_at && can('execution.operate')) return <Button onClick={() => start({
             title: '登记拆件', path: `${QUALITY_API}/salvage`, subject, fixed: { binding_id: id },
             fields: [{ name: 'part', label: '回扫拆下件条码', scanner: true, maxLength: 255 }, reason],
         })}>登记拆件</Button>;
@@ -246,7 +246,8 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
     const [serial, setSerial] = useState('');
     const [lookup, setLookup] = useState('');
     const [unitRevision, setUnitRevision] = useState(0);
-    const trace = useQualityQuery(lookup ? `${MES_API}/trace/search?type=serial&q=${encodeURIComponent(lookup)}` : null, unitRevision);
+    const canViewOrders = can('view work orders');
+    const trace = useQualityQuery(canViewOrders && lookup ? `${MES_API}/trace/search?type=serial&q=${encodeURIComponent(lookup)}` : null, unitRevision);
     const unit = trace.data?.unit;
     const traveler = useQualityQuery(unit ? `${MES_API}/orders/${unit.order_id}/traveler?unit_id=${unit.id}` : null, unitRevision);
     const holds = useQualityQuery(`${QUALITY_API}/holds?active=1&page=${page}&per_page=20`, revision);
@@ -293,7 +294,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
         { key: 'id', label: '冻结号', numeric: true },
         { key: 'serial', label: '整机 / 工单', render: (row) => row.serial
             ? <div className="grid gap-1 mes-numeric">
-                <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>{row.serial}</Link>
+                {canViewOrders ? <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>{row.serial}</Link> : row.serial}
                 {row.order_no && <span className="mes-muted">{row.order_no}</span>}
             </div>
             : row.card_id ? `单台 · 卡 #${row.card_id}` : `批次 #${row.batch_id}` },
@@ -311,7 +312,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
             <ReworkHistory work={row.rework} />
         </> },
         { key: 'action', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
-            <HoldActions row={row} start={setAction} refresh={refresh} />
+            <HoldActions can={can} row={row} start={setAction} refresh={refresh} />
             <ReworkTransfers work={row.rework} context={row} {...transfers} />
         </div> },
     ];
@@ -329,7 +330,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
             </Card>
             <PendingRecoveries rows={holds.meta?.pending_recoveries ?? []} bins={holds.meta?.recovery_bins ?? []}
                 start={setAction} loading={holds.loading} />
-            <Card title="返工与复测" className="grid gap-3">
+            {canViewOrders && <Card title="返工与复测" className="grid gap-3">
                 <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
                     event.preventDefault();
                     setLookup(serial.trim());
@@ -350,18 +351,18 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
                     {detail && <UnitRework detail={detail} context={context} unavailable={unavailable} start={setAction} transfers={transfers}
                         activeHold={holds.data?.find((row) => row.unit_id === unit.id && row.rework)} />}
                 </div>}
-            </Card>
+            </Card>}
             <Card title="整机报废与拆件回收（REC-*）" className="grid gap-3">
                 {!loading && unit && <p className="mes-numeric">{unitLabel(context)}</p>}
                 <div className="mes-button-row">
                     <Button variant="secondary" disabled={loading || unavailable} onClick={() => startScrap(scrapAction)}>登记整机报废</Button>
-                    <Button variant="secondary" disabled={loading || (unit && !scrapped)} onClick={() => startScrap(replacementAction)}>PMC 授权补投</Button>
+                    {can('create work orders') && <Button variant="secondary" disabled={loading || (unit && !scrapped)} onClick={() => startScrap(replacementAction)}>PMC 授权补投</Button>}
                 </div>
                 {!loading && !holds.loading && scrapped && detail &&
-                    <RecoveryTable materials={detail.materials ?? []} bins={holds.meta?.recovery_bins} start={setAction} />}
+                    <RecoveryTable can={can} materials={detail.materials ?? []} bins={holds.meta?.recovery_bins} start={setAction} />}
             </Card>
             <AnimatedDrawer open={lotOpen} size="lg" title="批次停用与影响范围追查" onClose={() => setLotOpen(false)}>
-                {lotOpen && <LotImpact onChange={refresh} />}
+                {lotOpen && <LotImpact canViewOrders={canViewOrders} onChange={refresh} />}
             </AnimatedDrawer>
             {action && <QualityAction key={action.title} action={action} onClose={() => setAction(null)} onDone={(result) => complete(result, action)} />}
         </div>
@@ -393,8 +394,8 @@ function UnitRework({ detail, context, unavailable, start, transfers, activeHold
             {!work && <Button onClick={() => start(openRework(target))}>发起返工</Button>}
             {!work && failedReports.length > 0 &&
                 <Button variant="secondary" onClick={() => start(authorizeRetest(target, failedReports))}>授权复测</Button>}
-            {work?.status === 'open' && <Button onClick={() => start(claimRework(target))}>认领返工</Button>}
-            {work?.status === 'claimed' && <Button onClick={() => start(repairRework(target))}>登记修复</Button>}
+            {transfers.can('execution.operate') && work?.status === 'open' && <Button onClick={() => start(claimRework(target))}>认领返工</Button>}
+            {transfers.can('execution.operate') && work?.status === 'claimed' && <Button onClick={() => start(repairRework(target))}>登记修复</Button>}
             <ReworkTransfers work={work} context={target} {...transfers} />
             {work?.status === 'awaiting_retest' &&
                 <Link className="mes-button mes-button--secondary" to={travelerPath(context)}>去工位流转卡</Link>}
@@ -402,7 +403,7 @@ function UnitRework({ detail, context, unavailable, start, transfers, activeHold
     </>;
 }
 
-function LotImpact({ onChange }) {
+function LotImpact({ onChange, canViewOrders }) {
     const [term, setTerm] = useState('');
     const [lookup, setLookup] = useState(null);
     const [revision, setRevision] = useState(0);
@@ -445,9 +446,12 @@ function LotImpact({ onChange }) {
                     <Badge tone={stop ? 'danger' : 'neutral'}>{stop ? '已停用' : '未停用'}</Badge>
                     <span className="text-sm mes-muted">已发运 {affected.filter((unit) => unit.status === 'shipped').length} 台 · 共 {affected.length} 台</span>
                 </div>
+                {impact.data?.truncated && <InlineAlert tone="warning">影响范围超出查询上限，当前仅显示部分整机，请进一步核对后再处置。</InlineAlert>}
                 <DataTable label="受影响整机" rows={affected} searchable={false} columns={[
                     { key: 'sn', label: 'SN / PSN', render: (row) => row.sn ?? row.psn },
-                    { key: 'order_id', label: '工单', numeric: true },
+                    { key: 'order_no', label: '工单', render: (row) => canViewOrders && row.order_id && row.order_no
+                        ? <Link className="underline text-mes-teal-hover" to={`/orders/${row.order_id}?unit_id=${row.id}`}>{row.order_no}</Link>
+                        : row.order_no ?? '—' },
                     { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'shipped' ? 'warning' : 'neutral'}>{unitStatuses[row.status] ?? '状态未知'}</Badge> },
                 ]} />
                 <Button disabled={impact.loading} variant={stop ? 'secondary' : 'danger'} onClick={() => setAction(stop

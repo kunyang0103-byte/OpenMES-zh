@@ -58,6 +58,7 @@ function PersonalTwoFactor() {
     const [codes, setCodes] = useState([]);
     const [busy, setBusy] = useState(false);
     const [confirmDisable, setConfirmDisable] = useState(false);
+    const [disableError, setDisableError] = useState('');
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
     const disableForm = useRef(null);
@@ -69,6 +70,7 @@ function PersonalTwoFactor() {
         const body = form ? Object.fromEntries(new FormData(form)) : undefined;
         setBusy(true);
         setError('');
+        setDisableError('');
         setNotice('');
         try {
             const { data } = disabling
@@ -88,6 +90,12 @@ function PersonalTwoFactor() {
             } });
             setNotice(disabling ? '双因素认证已停用。' : action === 'confirm' ? '双因素认证已启用。' : '已生成新恢复码，原恢复码已失效。');
         } catch (failure) {
+            if (disabling) {
+                setConfirmDisable(false);
+                form.reset();
+                setDisableError(validationMessage(failure));
+                return;
+            }
             setError(validationMessage(failure));
             if (action === 'confirm' && failure.status === 422 && !failure.details?.errors?.code) {
                 setSetup(null);
@@ -116,7 +124,7 @@ function PersonalTwoFactor() {
                     <QrCodeSvg value={setup.otpauth_url} label="双因素认证绑定二维码" />
                     <p>手动密钥 <code className="break-all select-all">{setup.secret}</code></p>
                     <Input name="code" label="6 位动态验证码" inputMode="numeric" autoComplete="one-time-code"
-                        pattern="[0-9]{6}" maxLength={6} required disabled={busy} />
+                        pattern="[0-9]{6}" title="请输入 6 位数字验证码" maxLength={6} required disabled={busy} />
                     <div className="mes-button-row">
                         <Button type="submit" disabled={busy}>确认启用</Button>
                         <Button variant="secondary" disabled={busy} onClick={() => { setSetup(null); setError(''); }}>稍后绑定</Button>
@@ -141,9 +149,11 @@ function PersonalTwoFactor() {
                 <form ref={disableForm} className="grid gap-3 border-t border-slate-200 pt-3" onSubmit={(event) => {
                     event.preventDefault();
                     setError('');
+                    setDisableError('');
                     setConfirmDisable(true);
                 }}>
-                    <Input label="当前密码（停用双因素认证）" name="current_password" type="password"
+                    <Input label="当前密码（停用双因素认证）" name="current_password" type="password" error={disableError}
+                        onChange={() => setDisableError('')}
                         autoComplete="current-password" required maxLength={512} disabled={busy} />
                     <Button className="w-fit" type="submit" variant="danger" disabled={busy}>停用双因素认证</Button>
                 </form>

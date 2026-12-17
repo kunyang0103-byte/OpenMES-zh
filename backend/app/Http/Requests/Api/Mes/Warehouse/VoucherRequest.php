@@ -66,6 +66,7 @@ class VoucherRequest extends WarehouseRequest
         return match ($this->route()->getActionMethod()) {
             'index' => [
                 ...self::LIST, 'status' => 'nullable|in:'.implode(',', self::STATUSES),
+                'voucher_no' => 'nullable|string|max:120',
                 'voucher_type' => 'nullable|in:auto_on_release,production_request,emergency_reissue',
                 'priority' => 'nullable|in:normal,urgent',
                 'work_order_id' => 'nullable|'.self::ID, 'warehouse_id' => 'nullable|'.self::ID,

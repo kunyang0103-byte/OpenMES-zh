@@ -61,7 +61,7 @@ class SettingsController extends Controller
             ->whereIn('c.user_id', $people->select('users.id'))
             ->orderBy('c.user_id')
             ->orderBy('c.cert_code')
-            ->get(['c.*', 'u.name as user_name', 'u.username']));
+            ->get(['c.*', 'u.name as user_name', 'u.username']), meta: ['factory_date' => now()->toDateString()]);
     }
 
     public function people(QualificationRequest $request): JsonResponse

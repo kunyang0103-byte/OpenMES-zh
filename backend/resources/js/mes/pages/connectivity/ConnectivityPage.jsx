@@ -31,6 +31,15 @@ const readings = {
 const choices = (map) => Object.entries(map).map(([value, label]) => ({ value, label }));
 const options = (items, hint) => [{ value: '', label: hint }, ...items.map((row) => ({ value: row.id, label: row.name ?? row.label }))];
 const time = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
+function heartbeatAge(seconds) {
+    if (seconds == null) return '暂无心跳';
+    const age = Math.max(0, Math.floor(seconds));
+    if (age < 60) return `${age} 秒前`;
+    if (age < 3600) return `${Math.floor(age / 60)} 分钟前`;
+    if (age < 86400) return `${Math.floor(age / 3600)} 小时前`;
+    return `${Math.floor(age / 86400)} 天前`;
+}
+
 const buttons = 'flex flex-wrap items-center gap-2';
 const grid = 'grid gap-3 sm:grid-cols-2';
 const actionsColumn = (render) => ({ key: 'actions', label: '操作', sortable: false, render: (row) => <div className={buttons}>{render(row)}</div> });
@@ -46,12 +55,12 @@ function LoadError({ resource }) {
     </InlineAlert>;
 }
 
-function Editor({ title, onClose, onSave, children, submit = '保存', danger = false }) {
+function Editor({ title, onClose, onSave, children, submit = '保存', danger = false, disabled = false }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     async function save(event) {
         event.preventDefault();
-        if (busy) return;
+        if (busy || disabled) return;
         setBusy(true);
         setError('');
         try {
@@ -66,13 +75,13 @@ function Editor({ title, onClose, onSave, children, submit = '保存', danger = 
             setBusy(false);
         }
     }
-    return <AnimatedModal title={title} open onClose={() => !busy && onClose()}>
+    return <AnimatedModal title={title} open busy={busy} onClose={() => !busy && onClose()}>
         <form className="mes-stack" onSubmit={save}>
             {children}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             <div className="flex justify-end gap-2">
                 <Button variant="secondary" onClick={onClose} disabled={busy}>取消</Button>
-                <Button type="submit" variant={danger ? 'danger' : 'primary'} disabled={busy}>{busy ? '提交中…' : submit}</Button>
+                <Button type="submit" variant={danger ? 'danger' : 'primary'} disabled={busy || disabled}>{busy ? '提交中…' : submit}</Button>
             </div>
         </form>
     </AnimatedModal>;
@@ -91,10 +100,23 @@ function Secret({ name, label, stored }) {
     </div>;
 }
 
+function Certificate({ name, label, stored }) {
+    const [clear, setClear] = useState(false);
+    return <div className="mes-stack">
+        <label className="mes-field">{label}
+            <textarea className="mes-input" rows={3} spellCheck={false} name={name} maxLength={32768} disabled={clear}
+                placeholder={stored ? '已保存，留空保留现有证书' : '可粘贴证书内容'} />
+        </label>
+        {stored && <label className={buttons}><input name={`clear_${name}`} type="checkbox" checked={clear}
+            onChange={(event) => setClear(event.target.checked)} />清除已保存的{label}</label>}
+    </div>;
+}
+
 function ConnectionEditor({ row, settings, onClose, refresh }) {
     const [protocol, setProtocol] = useState(row.protocol ?? 'mqtt');
     const config = row[protocol] ?? {};
-    const number = (name, label, initial) => <Input type="number" name={name} label={label} required defaultValue={config[name] ?? initial} />;
+    const number = (name, label, initial) => <Input type="number" name={name} label={label} required defaultValue={config[name] ?? initial}
+        {...(['broker_port', 'port'].includes(name) ? { min: 1, max: 32767, hint: '端口范围为 1 至 32767' } : {})} />;
     const select = (name, label, map) => <Select name={name} label={label} options={choices(map)} defaultValue={config[name]} />;
     async function save({ name, description, line_id, is_active, ...values }) {
         if (!values.ca_cert) delete values.ca_cert;
@@ -120,7 +142,7 @@ function ConnectionEditor({ row, settings, onClose, refresh }) {
                 {number('keep_alive_seconds', '心跳间隔（秒）', 60)}
                 {number('connect_timeout', '连接超时（秒）', 10)}
                 {number('reconnect_delay_seconds', '重连延迟（秒）', 5)}
-                <label className="mes-field">根证书<textarea className="mes-input" rows={3} name="ca_cert" placeholder="留空保留现有证书" /></label>
+                <Certificate name="ca_cert" label="根证书" stored={row.has_ca_cert} />
                 <Check label="使用 TLS" name="use_tls" value={config.use_tls} />
                 <Check label="清理会话" name="clean_session" value={config.clean_session ?? true} />
             </>}
@@ -140,7 +162,7 @@ function ConnectionEditor({ row, settings, onClose, refresh }) {
                 {select('security_policy', '安全策略', { None: '无', Basic256Sha256: 'Basic256Sha256' })}
                 {select('security_mode', '安全模式', { None: '无', Sign: '签名', SignAndEncrypt: '签名并加密' })}
                 {select('auth_mode', '认证方式', { anonymous: '匿名', username: '用户名', certificate: '证书' })}
-                <label className="mes-field">客户端证书<textarea className="mes-input" rows={3} name="client_cert" placeholder="留空保留现有证书" /></label>
+                <Certificate name="client_cert" label="客户端证书" stored={row.has_client_cert} />
                 <Secret name="client_key" label="客户端私钥" stored={row.has_client_key} />
             </>}
             {protocol !== 'modbus' && <>
@@ -192,7 +214,7 @@ function DetailEditor({ edit, device, settings, onClose, refresh }) {
             {type === 'mapping' && <>
                 <Select name="action_type" label="动作类型" defaultValue={row.action_type ?? 'log_event'} options={choices(actions)} />
                 <Input name="field_path" label="字段路径" defaultValue={row.field_path} />
-                <Input name="condition_expr" label="触发条件" placeholder="value > 0" defaultValue={row.condition_expr} />
+                <Input name="condition_expr" label="触发条件" title="填写比较表达式，例如 value > 0" placeholder="value > 0" defaultValue={row.condition_expr} />
                 <Input name="priority" label="优先级" type="number" min={1} max={9999} required defaultValue={row.priority ?? 100} />
                 <label className="mes-field">动作参数（JSON）
                     <textarea name="action_params" className="mes-input" rows={4} placeholder="回调地址请填写 url 字段"
@@ -224,7 +246,8 @@ function DeviceDrawer({ device, settings, refresh, onClose }) {
     const details = usePolledResource(({ signal }) => mqtt
         ? api(`${MES_API}/connectivity/connections/${id}/topics`, { signal })
         : api(`${MES_API}/connectivity/connections/${id}/tags`, { signal }), { deps: [id] });
-    const log = usePolledResource(({ signal }) => api(`${MES_API}/connectivity/connections/${id}/messages`, { signal }), { deps: [id] });
+    const [page, setPage] = useState(1);
+    const log = usePolledResource(({ signal }) => api(`${MES_API}/connectivity/connections/${id}/messages?page=${page}`, { signal }), { deps: [id, page] });
     const change = (type, row, parent) => <div className={buttons}>
         <Button variant="secondary" onClick={() => setEdit({ type, row, parent })}>编辑</Button>
         <Button variant="ghost" onClick={() => setEdit({ type, row, parent, remove: true })}>删除</Button>
@@ -253,10 +276,11 @@ function DeviceDrawer({ device, settings, refresh, onClose }) {
             </Card>)}
             <Card title="最近报文">
                 <LoadError resource={log} />
-                <DataTable label="最近报文" searchable={false} rows={log.data?.data ?? []} columns={[
+                <DataTable label="最近报文" loading={log.loading} searchable={false} rows={log.data?.data ?? []} columns={[
                     { key: 'received_at', label: '接收时间', value: (r) => time(r.received_at) }, { key: 'topic', label: '主题' },
                     { key: 'processing_status', label: '处理状态', value: (r) => ({ ok: '成功', error: '异常', skipped: '跳过' })[r.processing_status] },
                 ]} />
+                <Pagination meta={log.data?.meta} onChange={setPage} />
             </Card>
         </div>
         {edit && <DetailEditor edit={edit} device={device} settings={settings} onClose={() => setEdit(null)} refresh={() => { details.refresh(); refresh(); }} />}
@@ -281,7 +305,7 @@ function Connections({ settings, refresh }) {
             { key: 'line_id', label: '产线', value: (row) => settings.lines.find((line) => line.id === row.line_id)?.name },
             { key: 'status', label: '运行状态', render: (row) => <Badge tone={row.status === 'connected' ? 'ok' : row.status === 'error' ? 'danger' : 'neutral'}>
                 {row.is_active ? (connectionStates[row.status] ?? '未知') : '已停用'}</Badge> },
-            { key: 'heartbeat_seconds', label: '最近心跳', render: (row) => row.heartbeat_seconds == null ? '暂无心跳' : `${row.heartbeat_seconds} 秒前` },
+            { key: 'heartbeat_seconds', label: '最近心跳', numeric: true, render: (row) => heartbeatAge(row.heartbeat_seconds) },
             { key: 'messages_received', label: '接收报文', numeric: true },
             actionsColumn((row) => <>
                 <Button variant="secondary" onClick={() => setDetail(row)}>详情</Button>
@@ -290,7 +314,7 @@ function Connections({ settings, refresh }) {
                 <Button variant="ghost" onClick={() => setPending({ ...row, remove: true })}>删除</Button>
             </>),
         ]} />
-        {edit && <ConnectionEditor row={edit} settings={settings} onClose={() => setEdit(null)} refresh={list.refresh} />}
+        {edit && <ConnectionEditor row={edit} settings={settings} onClose={() => setEdit(null)} refresh={() => { list.refresh(); refresh(); }} />}
         {detail && <DeviceDrawer device={detail} settings={settings} refresh={refresh} onClose={() => setDetail(null)} />}
         {pending && <Editor title="确认连接操作" submit="确认" danger={pending.remove} onClose={() => setPending(null)} onSave={confirm}>
             <p>确认{pending.remove ? '删除' : pending.is_active ? '停用' : '启用'}连接「{pending.name}」？{pending.remove && '关联主题和点位也将删除。'}</p>
@@ -316,9 +340,9 @@ function ReadingDrawer({ row, settings, onClose, refresh }) {
     }
     return <AnimatedDrawer title={`${row.label} · 读数记录`} open size="lg" onClose={onClose}>
         <LoadError resource={list} />
-        <DataTable label="计数器读数" searchable={false} rows={list.data?.data ?? []} columns={[
-            { key: 'observed_at', label: '采集时间', value: (r) => time(r.observed_at) }, { key: 'raw_value', label: '读数' },
-            { key: 'delta', label: '增量' }, { key: 'applied_qty', label: '已计入' },
+        <DataTable label="计数器读数" loading={list.loading} searchable={false} rows={list.data?.data ?? []} columns={[
+            { key: 'observed_at', label: '采集时间', value: (r) => time(r.observed_at) }, { key: 'raw_value', numeric: true, label: '读数' },
+            { key: 'delta', numeric: true, label: '增量' }, { key: 'applied_qty', numeric: true, label: '已计入' },
             { key: 'status', label: '状态', value: (r) => readings[r.status] ?? '待确认' },
             actionsColumn((r) => r.reviewed_at ? r.review_note || '已复核' : ['blocked', 'partial', 'unassigned', 'quality_unknown'].includes(r.status) &&
                 <Button onClick={() => { setApply(false); setEntry(r); }}>复核</Button>),
@@ -326,7 +350,8 @@ function ReadingDrawer({ row, settings, onClose, refresh }) {
         <Pagination meta={list.data?.meta} onChange={setPage} />
         {entry && <Editor title="复核读数" onSave={review} onClose={() => setEntry(null)}>
             <p>本次增量 {entry.delta}，已计入 {entry.applied_qty}。</p>
-            <Select label="复核决定" name="decision" options={choices({ dismiss: '忽略', apply: '补记合格数' })} onChange={(e) => setApply(e.target.value === 'apply')} />
+            <Select label="复核决定" name="decision" options={choices(entry.kind === 'good' && row.kind === 'good'
+                ? { dismiss: '忽略', apply: '补记合格数' } : { dismiss: '忽略' })} onChange={(e) => setApply(e.target.value === 'apply')} />
             {apply && <StepSelect settings={settings} station={row} required />}
             <Input label="复核说明" required name="note" />
         </Editor>}
@@ -335,9 +360,14 @@ function ReadingDrawer({ row, settings, onClose, refresh }) {
 
 function CounterEditor({ edit, settings, refresh, onClose }) {
     const { type, row } = edit;
-    const [station, setStation] = useState(row?.workstation_id ?? '');
+    const sources = settings.sources ?? [];
+    const stations = settings.workstations.filter((item) => (!row?.line_id || item.line_id === row.line_id)
+        && (!row?.machine_tag_id || item.id === row.tag_workstation_id));
+    const [station, setStation] = useState(row?.tag_workstation_id ?? row?.workstation_id ?? '');
+    const blocked = (type === 'register' && !sources.length) || (type === 'configure' && !stations.length);
     async function save(body) {
         if (type === 'register') {
+            if (!body.source) throw new Error('请先选择计数来源。');
             const [source_type, source_id] = body.source.split(':');
             await api(`${MES_API}/connectivity/counters/register`, { method: 'POST', body: { source_type, source_id } });
         } else if (type === 'configure') {
@@ -351,17 +381,18 @@ function CounterEditor({ edit, settings, refresh, onClose }) {
         }
         refresh('计数器已更新。');
     }
-    return <Editor title={({ register: '注册计数器', configure: '配置计数器', reset: '重置计数器', simulate: '模拟脉冲' })[type]} onSave={save} onClose={onClose}>
+    return <Editor title={({ register: '注册计数器', configure: '配置计数器', reset: '重置计数器', simulate: '模拟脉冲' })[type]} disabled={blocked} onSave={save} onClose={onClose}>
         {type === 'register' && <>
-            <Select label="计数来源" name="source" required options={settings.sources.map((s) => ({
+            <Select label="计数来源" name="source" required disabled={!sources.length} options={sources.map((s) => ({
                 value: `${s.type}:${s.id}`, label: `${s.type === 'tag' ? '点位' : '映射'} · ${s.label}`,
             }))} />
-            {!settings.sources.length && <InlineAlert tone="warning">请先配置计数点位或 MQTT 计数映射。</InlineAlert>}
+            {!sources.length && <InlineAlert tone="warning">请先配置计数点位或 MQTT 计数映射。</InlineAlert>}
         </>}
         {type === 'configure' && <>
             <Select label="计数模式" name="mode" defaultValue={row.mode} options={choices(modes)} />
             <Select label="统计类型" name="kind" defaultValue={row.kind} options={choices(kinds)} />
-            <Select label="关联工位" name="workstation_id" required value={station} onChange={(e) => setStation(e.target.value)} options={options(settings.workstations, '请选择工位')} />
+            <Select label="关联工位" name="workstation_id" required value={station} onChange={(e) => setStation(e.target.value)} options={options(stations, '请选择工位')} />
+            {!stations.length && <InlineAlert tone="warning">没有匹配的工位，请先检查来源点位与设备所属产线。</InlineAlert>}
             <StepSelect settings={settings} station={{ ...row, workstation_id: station }} />
         </>}
         {type === 'simulate' && <>
@@ -381,11 +412,11 @@ function Counters({ settings }) {
     return <Card title="计数通道" actions={<Button onClick={() => setEdit({ type: 'register' })}>注册计数器</Button>}>
         <LoadError resource={list} />
         {notice && <InlineAlert>{notice}</InlineAlert>}
-        <DataTable label="设备计数器" rows={list.data?.data ?? []} columns={[
+        <DataTable label="设备计数器" loading={list.loading} rows={list.data?.data ?? []} columns={[
             { key: 'label', label: '来源' }, { key: 'mode', label: '计数模式', value: (r) => modes[r.mode] },
             { key: 'kind', label: '统计类型', value: (r) => kinds[r.kind] },
             { key: 'workstation_id', label: '工位', value: (r) => settings.workstations.find((s) => s.id === r.workstation_id)?.name },
-            { key: 'last_raw', label: '最近读数' },
+            { key: 'last_raw', numeric: true, label: '最近读数' },
             { key: 'configured_at', label: '状态', value: (r) => r.reset_required ? '需要重置' : r.configured_at ? '已配置' : '待配置' },
             actionsColumn((r) => <>
                 <Button variant="secondary" onClick={() => setEdit({ type: 'configure', row: r })}>配置</Button>
@@ -409,6 +440,7 @@ function Monitor({ settings }) {
     }
     return <div className="mes-stack">
         <LoadError resource={list} />
+        {list.loading && !list.data && <p role="status">正在读取工位状态…</p>}
         {list.data?.data?.length === 0 && <InlineAlert>暂无可监控的工位，请先启用产线和工位。</InlineAlert>}
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {list.data?.data?.map((row) => <Card key={row.id} title={row.name} actions={<Badge tone={row.state === 'RUNNING' ? 'ok' : ['STOPPED', 'FAULT'].includes(row.state) ? 'danger' : 'neutral'}>
@@ -439,11 +471,13 @@ function GatewayTokens() {
     const [issue, setIssue] = useState(false);
     const [remove, setRemove] = useState(null);
     const [secret, setSecret] = useState('');
+    const [confirmClose, setConfirmClose] = useState(false);
     const [feedback, setFeedback] = useState('');
     const list = usePolledResource(({ signal }) => api(`${MES_API}/connectivity/gateway-tokens`, { signal }), { intervalMs: 0 });
     async function create(body) {
         const { data } = await api(`${MES_API}/connectivity/gateway-tokens`, { method: 'POST', body });
         setFeedback('');
+        setConfirmClose(false);
         setSecret(data.plain_text_token);
         list.refresh();
     }
@@ -461,7 +495,7 @@ function GatewayTokens() {
     }
     return <Card title="我的网关令牌" actions={<Button onClick={() => setIssue(true)}>签发令牌</Button>}>
         <LoadError resource={list} />
-        <DataTable label="网关令牌" rows={list.data?.data ?? []} columns={[
+        <DataTable label="网关令牌" loading={list.loading} rows={list.data?.data ?? []} columns={[
             { key: 'name', label: '令牌名称' }, { key: 'created_at', label: '签发时间', value: (r) => time(r.created_at) },
             { key: 'last_used_at', label: '最近使用', value: (r) => time(r.last_used_at) },
             actionsColumn((row) => <Button variant="ghost" onClick={() => setRemove(row)}>吊销</Button>),
@@ -470,9 +504,11 @@ function GatewayTokens() {
             <p>令牌仅授予设备网关权限（machine-gateway）。</p>
             <Input name="name" label="令牌名称" required maxLength={100} />
         </Editor>}
-        {secret && <AnimatedModal open title="请保存网关令牌" onClose={() => setSecret('')}>
+        {/* Remove the one-time token from the DOM as soon as the user confirms. */}
+        {secret && <AnimatedModal open title="请保存网关令牌" onClose={() => setConfirmClose(true)}>
             <div className="mes-stack">
                 <InlineAlert tone="warning">令牌仅显示一次，关闭后无法再次查看。</InlineAlert>
+                {confirmClose && <InlineAlert tone="warning">请确认已保存令牌，再点击“已保存，关闭”。</InlineAlert>}
                 <Input label="网关令牌明文" readOnly value={secret} onFocus={(event) => event.target.select()} />
                 <div className={buttons}>
                     <Button onClick={copy}>复制令牌</Button>
@@ -499,7 +535,7 @@ function Connectivity() {
     ];
     const tab = tabs.find((item) => item.value === selected)?.value ?? tabs[0].value;
     return <PageTransition className="mes-stack">
-        <h1 className="text-2xl font-semibold">工业设备联网</h1>
+        <header className="mes-page-heading"><h1>工业设备联网</h1></header>
         <LoadError resource={resource} />
         {!settings && resource.loading && <p role="status">正在读取设备配置…</p>}
         {settings && <>

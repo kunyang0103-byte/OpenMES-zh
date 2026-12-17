@@ -7,7 +7,8 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { countdownText, useCountdown } from './TerminalUI.jsx';
-import { materialSignRead, materialSignWrite } from './terminalApi.js';
+import { playScanTone, prepareScanAudio } from './scanAudio.js';
+import { isUncertain, materialSignRead, materialSignWrite, sessionKey } from './terminalApi.js';
 
 const SIGN_SCOPE_HINT = '物料签收仅确认「仓库 → 产线」整单收料入线边；装机时仍需在工位「物料绑定」中逐台扫码绑定到具体整机 SN。';
 
@@ -54,6 +55,8 @@ export default function MaterialSignDesk({
     const [queueData, setQueueData] = useState(null);
     const [loadingQueue, setLoadingQueue] = useState(false);
     const [scanBusy, setScanBusy] = useState(false);
+    const [uncertain, setUncertain] = useState(null);
+    const sending = useRef(false);
     const [mode, setMode] = useState('quick');
     const [lockedVoucher, setLockedVoucher] = useState(null);
     const [banner, setBanner] = useState(null);
@@ -75,7 +78,7 @@ export default function MaterialSignDesk({
     const delegationSeconds = useCountdown(delegation?.expires_at);
     const authorized = directAuthorized || Boolean(delegation?.token);
     const signerName = delegation?.signer?.name ?? worker?.name;
-    const busy = authBusy || scanBusy;
+    const busy = authBusy || scanBusy || Boolean(uncertain || retry);
 
     const focusScan = useCallback(() => {
         if (!authorized || pendingChoice || pendingVerify) return;
@@ -107,6 +110,7 @@ export default function MaterialSignDesk({
 
     useEffect(() => {
         setDelegation(null);
+        setUncertain(null);
         setQueueData(null);
         setLockedVoucher(null);
         setPendingChoice(null);
@@ -123,6 +127,7 @@ export default function MaterialSignDesk({
     useEffect(() => {
         if (delegation && delegationSeconds === 0) {
             setDelegation(null);
+            setUncertain(null);
             setQueueData(null);
             setPendingChoice(null);
             setPendingVerify(null);
@@ -150,8 +155,8 @@ export default function MaterialSignDesk({
             badgeInput.current?.focus({ preventScroll: true });
             return;
         }
-        focusScan();
-    }, [authorized, focusScan, pendingChoice, pendingVerify]);
+        if (!busy) focusScan();
+    }, [authorized, busy, focusScan]);
 
     const applyScanResult = useCallback((result) => {
         if (result.queue) setQueueData(result.queue);
@@ -198,20 +203,32 @@ export default function MaterialSignDesk({
         }
     }, [variant, onRefreshSession]);
 
-    const performMaterialScan = useCallback(async (code, extra = {}) => {
-        const trimmed = String(code ?? '').trim();
-        if (!trimmed || scanBusy) return;
+    const sendScan = useCallback(async (operation) => {
+        if (sending.current) return;
+        const current = () => operation.session === sessionKey(sessionRef.current) && operation.token === delegationTokenRef.current;
+        if (!current()) {
+            setUncertain(null);
+            setBanner({ tone: 'warning', title: '工位或签收人已变化，请刷新核对签收结果。' });
+            return;
+        }
+        sending.current = true;
+        prepareScanAudio();
         setScanBusy(true);
         try {
-            const send = materialSignWrite(sessionRef.current, '/scan', {
-                code: trimmed,
-                mode,
-                ...(lockedVoucher ? { voucher_id: lockedVoucher.id } : {}),
-                ...extra,
-            }, delegation?.token ?? null);
-            const result = await send();
+            const result = await operation.send();
+            if (!current()) return;
+            setUncertain(null);
+            playScanTone(result.discrepancy || result.status === 'already_signed' ? 'warn' : 'ok');
             applyScanResult(result);
         } catch (error) {
+            if (!current()) return;
+            playScanTone('error');
+            if (isUncertain(error)) {
+                setUncertain(operation);
+                setBanner(null);
+                return;
+            }
+            setUncertain(null);
             if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && !directAuthorized) {
                 setDelegation(null);
                 setQueueData(null);
@@ -220,10 +237,23 @@ export default function MaterialSignDesk({
                 setBanner({ tone: 'danger', title: '扫码签收未通过', detail: errorMessageOf(error) });
             }
         } finally {
+            sending.current = false;
             setScanBusy(false);
-            setTimeout(() => scanInput.current?.focus({ preventScroll: true }), 0);
         }
-    }, [scanBusy, mode, lockedVoucher, delegation?.token, applyScanResult, directAuthorized]);
+    }, [applyScanResult, directAuthorized]);
+
+    const performMaterialScan = useCallback((code, extra = {}) => {
+        const trimmed = String(code ?? '').trim();
+        if (!trimmed || busy) return;
+        const session = sessionRef.current;
+        const token = delegationTokenRef.current;
+        const send = materialSignWrite(session, '/scan', {
+            code: trimmed, mode,
+            ...(lockedVoucher ? { voucher_id: lockedVoucher.id } : {}),
+            ...extra,
+        }, token);
+        return sendScan({ send, session: sessionKey(session), token });
+    }, [busy, mode, lockedVoucher, sendScan]);
 
     useEffect(() => {
         onRegisterMaterialScan?.(performMaterialScan);
@@ -234,11 +264,13 @@ export default function MaterialSignDesk({
         event.preventDefault();
         const code = badgeCode.trim();
         if (!code || authBusy) return;
+        prepareScanAudio();
         setAuthBusy(true);
         setAuthError('');
         try {
             const send = materialSignWrite(sessionRef.current, '/authorize', { badge_code: code }, null, { includeOperation: false });
             const result = await send();
+            playScanTone('ok');
             setBadgeCode('');
             setDelegation({ token: result.token, signer: result.signer, expires_at: result.expires_at });
             setQueueData({
@@ -253,6 +285,7 @@ export default function MaterialSignDesk({
                 detail: `当前在岗操作员 ${worker.name} 保持不变，请直接扫描物料批次条码或发料单号。`,
             });
         } catch (error) {
+            playScanTone('error');
             setAuthError(errorMessageOf(error));
         } finally {
             setAuthBusy(false);
@@ -274,7 +307,7 @@ export default function MaterialSignDesk({
 
     function submitVerify(event) {
         event.preventDefault();
-        if (!pendingVerify || scanBusy) return;
+        if (!pendingVerify || busy) return;
         const transfer = pendingVerify.transfer;
         const qtyValue = Number(verifyQty);
         const issuedValue = Number(transfer.quantity);
@@ -431,10 +464,19 @@ export default function MaterialSignDesk({
             </div>
         )}
 
+        {uncertain && <InlineAlert tone="warning" title="签收结果待确认" actions={<div className="mes-button-row">
+            <Button disabled={scanBusy} onClick={() => sendScan(uncertain)}>重试原请求</Button>
+            <Button variant="secondary" disabled={scanBusy} onClick={() => {
+                setUncertain(null);
+                setPendingVerify(null);
+                setPendingChoice(null);
+                loadQueue();
+            }}>放弃重试并刷新</Button>
+        </div>}>暂未收到签收结果。重试会沿用原操作编号。</InlineAlert>}
         {retry && onRetryWrite && (
             <InlineAlert tone="warning" title="操作结果待确认" actions={<div className="mes-button-row">
-                <Button disabled={busy} onClick={onRetryWrite}>重试原请求</Button>
-                <Button variant="secondary" disabled={busy} onClick={onDismissRetry}>放弃重试并刷新</Button>
+                <Button disabled={scanBusy} onClick={onRetryWrite}>重试原请求</Button>
+                <Button variant="secondary" disabled={scanBusy} onClick={onDismissRetry}>放弃重试并刷新</Button>
             </div>}>重试会沿用原操作编号。</InlineAlert>
         )}
 
@@ -460,7 +502,7 @@ export default function MaterialSignDesk({
                             <Button
                                 key={candidate.transfer_id}
                                 variant="secondary"
-                                disabled={scanBusy}
+                                disabled={busy}
                                 onClick={() => performMaterialScan(candidate.lot_number, { transfer_id: candidate.transfer_id })}
                             >
                                 <span className="mes-numeric">
@@ -517,7 +559,7 @@ export default function MaterialSignDesk({
                         </>
                     )}
                     <div className="mes-button-row">
-                        <Button type="submit" disabled={scanBusy}>{scanBusy ? '正在提交…' : '确认核量签收'}</Button>
+                        <Button type="submit" disabled={busy}>{scanBusy ? '正在提交…' : '确认核量签收'}</Button>
                         <Button variant="ghost" onClick={() => { setPendingVerify(null); scanInput.current?.focus({ preventScroll: true }); }}>取消</Button>
                     </div>
                 </form>
@@ -576,7 +618,7 @@ export default function MaterialSignDesk({
                                 {item.can_sign && (
                                     <Button
                                         variant="secondary"
-                                        disabled={scanBusy}
+                                        disabled={busy}
                                         onClick={() => {
                                             setPendingChoice(null);
                                             setPendingVerify({ code: item.lot_number, transfer: item });

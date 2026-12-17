@@ -2,6 +2,7 @@
 
 namespace App\Policies;
 
+use App\Enums\ShipmentStatus;
 use App\Models\Shipment;
 use App\Models\User;
 use App\Services\Execution\Execution;
@@ -20,12 +21,18 @@ class ShipmentPolicy
 
     public function viewAny(User $user): bool
     {
-        return $user->hasAnyRole(self::DOCK);
+        return $user->hasAnyRole(self::DOCK) || $this->canDispatch($user);
+    }
+
+    private function canDispatch(User $user): bool
+    {
+        return ! $user->isWorkstationAccount()
+            && ($user->hasRole('Warehouse Manager') || Execution::can($user, Execution::SHIP));
     }
 
     public function view(User $user, Shipment $shipment): bool
     {
-        return $user->hasAnyRole(self::DOCK);
+        return $user->tenant_id === $shipment->tenant_id && $this->viewAny($user);
     }
 
     public function viewIssueDocuments(User $user, Shipment $shipment): bool
@@ -52,19 +59,28 @@ class ShipmentPolicy
 
     public function cancel(User $user, Shipment $shipment): bool
     {
-        return $user->hasAnyRole(self::MANAGERS);
+        if ($user->tenant_id !== $shipment->tenant_id || $shipment->confirmed_at !== null
+            || (! $user->hasAnyRole(self::MANAGERS) && ! $this->canDispatch($user))) {
+            return false;
+        }
+
+        // ExecutionReceipt reauthorizes a cancellation before looking up its original receipt.
+        // The service rechecks the locked shipment and refuses any new write on a cancelled load.
+        return $shipment->isActive() || ($shipment->status === ShipmentStatus::Cancelled
+            && request()->routeIs('mes-execution.shipment-cancel')
+            && filled(request()->header('Idempotency-Key') ?? request()->input('operation')));
     }
 
     /** Scan onto the truck and undo a scan. */
     public function load(User $user, Shipment $shipment): bool
     {
-        return $user->hasAnyRole(self::DOCK);
+        return $user->tenant_id === $shipment->tenant_id && $this->viewAny($user);
     }
 
     /** Confirm a complete load. */
     public function confirm(User $user, Shipment $shipment): bool
     {
-        return $user->hasAnyRole(self::DOCK);
+        return $user->tenant_id === $shipment->tenant_id && $this->viewAny($user);
     }
 
     /** Confirm a load with units missing. */

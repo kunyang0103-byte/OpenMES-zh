@@ -91,7 +91,8 @@ function ApiKeys() {
         { key: 'name', label: '名称' },
         { key: 'key_prefix', label: '密钥前缀', render: (row) => <code>{row.key_prefix}…</code> },
         { key: 'integration_config_name', label: '关联 ERP 集成' },
-        { key: 'scopes', label: '授权范围', render: (row) => <div className="flex flex-wrap gap-1">
+        { key: 'scopes', label: '授权范围', value: (row) => row.scopes.map((scope) => scopeLabels.get(scope) ?? scope).join('、'),
+            render: (row) => <div className="flex flex-wrap gap-1">
             {row.scopes.map((scope) => <Badge key={scope} tone="teal">{scopeLabels.get(scope) ?? scope}</Badge>)}
         </div> },
         { key: 'ip_allowlist', label: 'IP 白名单', value: (row) => row.ip_allowlist?.join('、') || '不限来源' },
@@ -115,7 +116,7 @@ function ApiKeys() {
         <IntegrationToolbar list={list} label="搜索密钥名称或前缀" secretLabel="明文密钥" showError={!editing && !deleting} />
         <DataTable label="API 密钥列表" rows={data?.items ?? []} columns={columns} loading={resource.loading} searchable={false} />
         <Pagination meta={resource.data?.meta} onChange={list.setPage} />
-        <AnimatedModal open={Boolean(editing)} title={editing?.id ? '编辑 API 密钥' : '新建 API 密钥'} size="lg"
+        <AnimatedModal open={Boolean(editing)} busy={busy} title={editing?.id ? '编辑 API 密钥' : '新建 API 密钥'} size="lg"
             onClose={() => { if (!busy) { list.clear(); setEditing(null); } }}>
             {editing && <ApiKeyForm item={editing} list={list} onClose={() => setEditing(null)} />}
         </AnimatedModal>

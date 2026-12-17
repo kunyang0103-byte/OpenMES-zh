@@ -10,11 +10,16 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualitySignature;
+use App\Services\Execution\UnitShortageService;
+use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestWith;
+use Spatie\Permission\Models\Role;
+use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\StationExecutionFixture;
 use Tests\TestCase;
 
@@ -168,6 +173,97 @@ class StationTerminalUxAndIdleTest extends TestCase
         $pdf = $this->get($receipt['document_url'], $this->headers)->assertOk()->assertHeader('Content-Type', 'application/pdf');
         $this->assertStringStartsWith('%PDF-', $pdf->getContent());
         $this->getJson($receipt['document_url'], ['X-Station-Session' => 'stale'])->assertConflict();
+    }
+
+    public function test_previous_cycle_shortage_remains_visible_for_cancellation_without_crediting_the_new_cycle(): void
+    {
+        [$unit] = $this->signedAssembly();
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $production = app(UnitProductionService::class);
+        $shortages = app(UnitShortageService::class);
+        $item = $production->materialProgress($unit, $plan, 1)[0];
+        $shortage = $shortages->authorize($unit, 1, $item['id'], $item['revision'], 1, 'missing_material', '等待到货', $this->fixture['users']['supervisor']);
+        $this->assertEquals(1, $production->materialProgress($unit, $plan, 1)[0]['authorized_short_qty']);
+        DB::table('execution_cards')->where('id', $card->id)->update(['cycle' => 2, 'operation_cycles' => Execution::json([1 => 2])]);
+        $item = $production->materialProgress($unit, $plan, 1)[0];
+        $this->assertEquals(0, $item['authorized_short_qty']);
+        $this->assertSame($shortage->id, $item['open_shortages'][0]['id']);
+        $this->assertTrue($item['open_shortages'][0]['previous_cycle']);
+        $this->actingAs($this->admin, 'web')->getJson('/api/mes/v1/orders')->assertOk()
+            ->assertJsonPath('data.0.open_shortages_count', 1)->assertJsonPath('data.0.open_shortages_units', 1);
+        $shortages->cancel($shortage, '上轮作废', $this->fixture['users']['supervisor']);
+        $this->assertSame([], $production->materialProgress($unit, $plan, 1)[0]['open_shortages']);
+    }
+
+    public function test_badge_only_signature_lists_pin_and_returns_the_mutual_signer_name(): void
+    {
+        $this->enterStation();
+        $this->secondary('quality');
+        $signer = $this->fixture['users']['quality']->refresh()->forceFill(['workbench_login_enabled' => false]);
+        $signatures = app(UnitQualitySignature::class);
+        $challenge = $signatures->prepareTerminalInspection(StationTerminal::sole(), $this->operator, $signer, ['role' => 'mutual']);
+        $this->assertSame($signer->name, $challenge['signer_name']);
+        $this->assertSame(['pin'], $challenge['methods']);
+        $request = Request::create('/');
+        $request->setLaravelSession($this->app['session']->driver());
+        $request->setUserResolver(fn () => $signer);
+        $this->assertSame(['pin'], $signatures->prepare($request, $signer, ['action' => 'fqc'], [])['methods']);
+    }
+
+    public function test_custom_operate_role_can_cancel_only_a_current_pending_sn_through_the_traveler(): void
+    {
+        $design = ProcessInspectionFixture::design($this->fixture, [
+            ['station' => 0, 'actions' => [['install', 'material_bind', []]]],
+            ['station' => 1, 'actions' => [['bind_sn', 'bind_final_sn', ['rescan' => true]]]],
+            ['station' => 0, 'actions' => [['finish', 'finish_step', []]]],
+        ], graph: true);
+        ProcessInspectionFixture::publish($this->fixture, $design);
+        [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'WO-PENDING-SN');
+        $unit = app(UnitProductionService::class)->launch($order, 'PSN-PENDING', $this->operator, $this->station->id);
+        $this->actingAs($this->operator, 'web');
+        $base = '/api/mes/v1/orders';
+        $step = ['unit_id' => $unit->id, 'station_id' => $this->station->id, 'step' => 1];
+        $this->postJson($base.'/execution/bind', $step + ['lot' => $lot->lot_number, 'quantity' => 1])->assertOk();
+        $this->postJson($base.'/execution/finish', $step + ['checks' => []])->assertOk();
+        $focus = ['cycle' => 1, 'step' => 2, 'station_id' => $this->fixture['stations'][1]->id, 'release' => $order->execution_release_id];
+        $path = $base.'/units/'.$unit->id;
+        $this->postJson($path.'/bind-final-sn', $focus + ['code' => 'SN-PENDING'])->assertOk()->assertJsonPath('data.pending_rescan', true);
+        $url = $path.'/label-cancel';
+        $body = $focus + ['kind' => UnitProductionService::CANCEL_FINAL_SN];
+        $this->operator->syncRoles([Role::findOrCreate('Custom line operator', 'web')]);
+        $this->operator->syncPermissions([]);
+        $this->postJson($url, $body)->assertForbidden();
+        $this->operator->givePermissionTo(Execution::OPERATE);
+        $this->postJson($url, ['station_id' => null] + $body)->assertUnprocessable()->assertJsonValidationErrors('station_id');
+        $this->postJson($url, ['cycle' => 2] + $body)->assertConflict();
+        $this->assertDatabaseHas('execution_identifiers', ['identifier' => 'SN-PENDING', 'reserved_step_no' => 2]);
+        $headers = ['Idempotency-Key' => (string) Str::uuid()];
+        $this->postJson($url, $body, $headers)->assertOk();
+        $this->postJson($url, $body, $headers)->assertOk();
+        $this->assertDatabaseMissing('execution_identifiers', ['identifier' => 'SN-PENDING']);
+        $this->asForeignUser(Execution::OPERATE)->postJson($url, $body)->assertNotFound();
+    }
+
+    public function test_material_sign_replays_the_receipt_without_persisting_the_bearer_session(): void
+    {
+        $order = $this->createOrder($this->assemblyDesign());
+        $voucher = $this->releaseVoucher($order);
+        $lot = $this->stockLot('RECEIPT-LOT', stockQuantity: 1);
+        app(MaterialVoucherService::class)->issueLine($voucher, $voucher->lines()->sole(),
+            ['lot' => $lot->lot_number, 'quantity' => 1], $this->fixture['users']['receiving']);
+        $this->operator->givePermissionTo(Execution::MATERIAL_SIGN);
+        $this->enterStation();
+        $url = '/station-terminal/material-sign/scan';
+        $payload = ['code' => $lot->lot_number, 'operation' => (string) Str::uuid()];
+        $this->postJson($url, $payload, $this->headers)->assertOk()->assertJsonPath('status', 'signed');
+        $this->postJson($url, $payload, $this->headers)->assertOk()->assertJsonPath('replayed', true);
+        $this->postJson($url, ['code' => 'OTHER'] + $payload, $this->headers)->assertConflict();
+        $session = $this->headers['X-Station-Session'];
+        $this->assertDatabaseHas('station_terminal_work_receipts', [
+            'operation_id' => $payload['operation'], 'worker_session' => hash('sha256', $session),
+        ]);
+        $this->assertDatabaseMissing('station_terminal_work_receipts', ['worker_session' => $session]);
     }
 
     public function test_unsigned_issue_blocks_start_and_the_desk_preserves_the_same_diagnosis(): void

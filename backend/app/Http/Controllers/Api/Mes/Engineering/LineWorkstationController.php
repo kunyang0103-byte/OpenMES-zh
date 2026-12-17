@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
+use App\Services\Execution\Execution;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
@@ -270,11 +271,14 @@ class LineWorkstationController extends Controller
             ->orderBy('id')->get(['workstation_id', 'bound_at'])->groupBy('workstation_id');
         $qualifications = DB::table('execution_qualifications')->whereIn('workstation_id', $ids)
             ->whereIn('user_id', User::where('tenant_id', $actor->tenant_id)->select('id'))
-            ->orderBy('id')->get(['id', 'workstation_id']);
+            ->orderBy('id')->get(['id', 'workstation_id', 'user_id']);
 
         return [
             'terminals' => $terminals,
             'qualifications' => $qualifications->groupBy('workstation_id'),
+            'operators' => Execution::can($actor, Execution::SUPERVISE)
+                ? User::where('tenant_id', $actor->tenant_id)->whereIn('id', $qualifications->pluck('user_id'))->pluck('name', 'id')
+                : collect(),
             'crafts' => StationCrafts::assigned($actor, $qualifications->pluck('id')),
         ];
     }
@@ -313,6 +317,7 @@ class LineWorkstationController extends Controller
             'terminal' => ['paired' => $terminal !== null, 'bound_at' => $terminal?->bound_at, 'count' => $terminals->count()],
             'craft_bindings' => $data['qualifications']->get($station->id, collect())->map(fn ($qualification) => [
                 'qualification_id' => $qualification->id,
+                'user_name' => $data['operators']->get($qualification->user_id),
                 'craft_ids' => $data['crafts']->get($qualification->id, collect())->pluck('id'),
             ]),
         ];

@@ -8,7 +8,7 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { formatDateTime } from '../../lib/format.js';
-import { categories, filtersFrom, manualTypes, Material, options, ReadStatus, scopes, useRead, useWrite } from './shared.jsx';
+import { categories, filtersFrom, formatQty, manualTypes, Material, options, ReadStatus, scopes, useRead, useWrite } from './shared.jsx';
 
 const movementTypes = {
     ...manualTypes, receive_transfer: '签收', receive_supplement: '补签', consumable_backflush: '完工倒冲',
@@ -25,17 +25,17 @@ const columns = [
     { key: 'category', label: '类别', render: (row) => categories[row.category] },
     { key: 'movement_type', label: '异动类型', render: (row) => movementTypes[row.movement_type] ?? '其他' },
     { key: 'quantity_delta', label: '异动数量', numeric: true, render: (row) => <strong className={Number(row.quantity_delta) < 0 ? 'text-mes-ng' : 'text-mes-teal-hover'}>
-        {Number(row.quantity_delta) > 0 ? '+' : ''}{row.quantity_delta}
+        {Number(row.quantity_delta) > 0 ? '+' : ''}{formatQty(row.quantity_delta)}
     </strong> },
-    { key: 'balance_after', label: '变动后余额', numeric: true },
+    { key: 'balance_after', label: '变动后余额', numeric: true, render: (row) => formatQty(row.balance_after) },
     { key: 'uom', label: '单位' },
     { key: 'line_name', label: '来源产线', render: (row) => row.line_name ?? '—' },
     { key: 'reference', label: '关联单号' },
     { key: 'project_ref', label: '项目号' },
-    { key: 'work_order_id', label: '工单编号' },
-    { key: 'serial_unit_id', label: '单件编号' },
+    { key: 'work_order_no', label: '工单编号' },
+    { key: 'serial_no', label: '单件编号' },
     { key: 'reason', label: '原因' },
-    { key: 'performed_by', label: '操作人', render: (row) => row.performed_by?.name ?? row.performed_by?.id ?? row.performed_by ?? '系统' },
+    { key: 'performed_by_name', label: '操作人', render: (row) => row.performed_by_name ?? row.performed_by?.name ?? (row.performed_by == null ? '系统' : '—') },
 ];
 
 export function MovementPanel({ warehouseId, revision }) {
@@ -52,6 +52,12 @@ export function MovementPanel({ warehouseId, revision }) {
             <Select name="movement_type" label="异动类型" options={[{ value: '', label: '全部类型' }, ...options(movementTypes)]} />
             <Input name="project_ref" label="项目号" type="search" maxLength={100} />
             <Button type="submit">查询流水</Button>
+            <Button variant="secondary" onClick={(event) => {
+                event.currentTarget.form.reset();
+                setFilters({});
+                setPage(1);
+                request.reload();
+            }}>重置</Button>
         </form>
         <ReadStatus request={request} />
         {request.data && <DataTable rows={request.data} columns={columns} searchable={false} label="异动记录" />}
@@ -148,6 +154,7 @@ export function SettingsPanel({ warehouse, lines = [], warehouses = [], canManag
                     detachOtherLines={detachOtherLines} setDetachOtherLines={setDetachOtherLines}
                     lines={lines} warehouses={warehouses} currentWarehouseId={warehouse.id}
                     showDetach={hasOtherBound} />}
+                {emptyLinesBlocked && <p className="mes-field__error">请至少选择一条关联产线后再保存。</p>}
                 {duplicateWorkshopBlocked && <InlineAlert tone="warning">当前组织已存在其他全车间共用线边仓，请先调整原共用仓适用范围。</InlineAlert>}
                 <Input label="高值单价阈值" type="number" name="high_value_threshold" min="0" step="0.0001"
                     defaultValue={warehouse.high_value_threshold} required hint="手工指定的高值标记优先于自动判定。" />
@@ -155,7 +162,7 @@ export function SettingsPanel({ warehouse, lines = [], warehouses = [], canManag
                 <label className="mes-button-row"><input name="is_active" type="checkbox" defaultChecked={warehouse.is_active} />启用线边仓</label>
                 <p className="mes-muted">停用后禁止手工记账和新建盘点，自动记账继续执行。</p>
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-                {canManage && <Button type="submit" disabled={emptyLinesBlocked || duplicateWorkshopBlocked}>保存设置</Button>}
+                {canManage && <Button type="submit" disabled={emptyLinesBlocked || duplicateWorkshopBlocked} title={emptyLinesBlocked ? '请至少选择一条产线' : undefined}>保存设置</Button>}
             </fieldset>
         </form>
     </Card>;
@@ -196,6 +203,7 @@ export function WarehouseCreateDialog({ lines = [], warehouses = [], close, onCr
                     detachOtherLines={detachOtherLines} setDetachOtherLines={setDetachOtherLines}
                     lines={lines} warehouses={warehouses} currentWarehouseId={null}
                     showDetach={hasOtherBound} />
+                {scope === 'lines' && !selectedLines.length && <p className="mes-field__error">请至少选择一条关联产线后再创建。</p>}
                 {scope === 'workshop' && hasWorkshop && <InlineAlert tone="warning">当前组织已存在全车间共用线边仓，如需调整请直接编辑原共用仓。</InlineAlert>}
                 <Input label="高值单价阈值" type="number" name="high_value_threshold" min="0" step="0.0001" defaultValue="500" required />
                 <Input label="备注" name="notes" maxLength={2000} />
@@ -203,14 +211,14 @@ export function WarehouseCreateDialog({ lines = [], warehouses = [], close, onCr
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 <div className="mes-button-row">
                     <Button variant="secondary" onClick={close}>取消</Button>
-                    <Button type="submit" disabled={(scope === 'lines' && selectedLines.length === 0) || (scope === 'workshop' && hasWorkshop)}>创建线边仓</Button>
+                    <Button type="submit" title={scope === 'lines' && !selectedLines.length ? '请至少选择一条产线' : undefined} disabled={(scope === 'lines' && selectedLines.length === 0) || (scope === 'workshop' && hasWorkshop)}>创建线边仓</Button>
                 </div>
             </fieldset>
         </form>
     </AnimatedDrawer>;
 }
 
-export function CreateDialog({ kind, warehouse, chosen, project, close, onCreated }) {
+export function CreateDialog({ kind, warehouse, materials = [], chosen, project, close, onCreated }) {
     const { write, busy, error } = useWrite();
     const stocktake = kind === 'stocktakes';
     const [scope, setScope] = useState(chosen?.length ? 'selected' : 'full');
@@ -235,7 +243,12 @@ export function CreateDialog({ kind, warehouse, chosen, project, close, onCreate
                     <Input label="盘点备注" name="notes" maxLength={2000} />
                 </> : <>
                     <Select name="movement_type" label="记账类型" options={options(manualTypes)} />
-                    <Input name="material_code" label="物料编码" required pattern=".*\S.*" maxLength={128} />
+                    <Input name="material_code" label="物料编码" list="lineside-materials" required pattern=".*\S.*" maxLength={128}
+                        hint="可从当前库存中选择，也可直接输入物料编码。" />
+                    <datalist id="lineside-materials">
+                        {[...new Map(materials.map((item) => [item.material_code, item.material_name]))].map(([code, name]) =>
+                            <option key={code} value={code}>{name}</option>)}
+                    </datalist>
                     <Select name="category" label="物料类别" options={options(categories)} />
                     <Input name="material_revision" label="物料版本" maxLength={64} />
                     <Input name="quantity" label="数量" type="number" min="0.0001" step="0.0001" required

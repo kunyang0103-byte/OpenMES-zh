@@ -13,12 +13,14 @@ export default function InlineTestPanel({ job, busy, action, request }) {
     const submitUpload = (kind) => async (event) => {
         event.preventDefault();
         const form = event.currentTarget;
-        const values = Object.fromEntries(new FormData(form));
+        const data = new FormData(form);
+        const values = Object.fromEntries(data);
         values.original = form.elements.original.files[0];
         if (kind !== 'interrupt' && !values.original) return;
         if (kind === 'manual') {
             values.ended_at = new Date(values.ended_at).toISOString();
-            values.measurements = values.measurements.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+            values.measurements = definitions.length ? data.getAll('measurements').map((value) => value.trim())
+                : values.measurements.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
         }
         if (await request('/test/' + kind, multipart({ task: test.task, ...values }))) form.reset();
     };
@@ -38,14 +40,14 @@ export default function InlineTestPanel({ job, busy, action, request }) {
                     <label className="st-field">测试判定<select name="verdict"><option value="pass">合格</option>
                         <option value="fail">不合格</option><option value="rework">返工</option></select></label>
                 </div>
-                {definitions.length > 0 && <ol className="list-decimal pl-5" aria-label="实测值录入顺序">
-                    {definitions.map(({ id, unit, min, max }) => <li key={id}>
-                        {id}{unit && ` (${unit})`}{min != null && ` · 下限 ${min}`}{max != null && ` · 上限 ${max}`}
-                    </li>)}
-                </ol>}
-                <label className="st-field">实测值（按工艺规定顺序，每行一项）
+                {definitions.length > 0 ? <div className="st-fields" aria-label="实测值录入顺序">
+                    {definitions.map(({ id, name, label, unit, min, max }) => <label className="st-field" key={id}>
+                        {label || name || id}{unit && ` (${unit})`}{min != null && ` · 下限 ${min}`}{max != null && ` · 上限 ${max}`}
+                        <input name="measurements" required inputMode="decimal" autoComplete="off" />
+                    </label>)}
+                </div> : <label className="st-field">实测值（按工艺规定顺序，每行一项）
                     <textarea name="measurements" required rows={4} />
-                </label>
+                </label>}
                 <label className="st-field">手录原因<textarea name="reason" required maxLength={1500} /></label>
                 <label className="st-field">原始记录文件<input type="file" name="original" required /></label>
                 <Button disabled={busy} type="submit">提交手录及原件</Button>

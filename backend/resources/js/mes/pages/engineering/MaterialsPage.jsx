@@ -1,4 +1,6 @@
 import React, { useEffect, useId, useState } from 'react';
+import { trackingLabels, trackingOptions } from './tracking.js';
+import { useDebouncedSearch } from './useDebouncedSearch.js';
 import { api } from '../../lib/api.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
@@ -23,7 +25,6 @@ const tabs = [
     { value: 'types', label: '物料分类' },
     { value: 'aliases', label: '计量单位别名' },
 ];
-const trackingLabels = { serial: '序列号 (SN)', batch: '批次', none: '无需追溯' };
 const initialFilters = { q: '', tracking_type: '', material_type_id: '', is_active: '' };
 
 function CatalogFilters({ filters, onChange, types, disabled }) {
@@ -38,7 +39,7 @@ function CatalogFilters({ filters, onChange, types, disabled }) {
                 value={filters.q} onChange={change} />
             <Select label="追溯方式" name="tracking_type" value={filters.tracking_type} onChange={change}>
                 <option value="">全部</option>
-                {Object.entries(trackingLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                {trackingOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
             </Select>
             <Select label="物料分类" name="material_type_id" value={filters.material_type_id} onChange={change}>
                 <option value="">全部</option>
@@ -58,6 +59,7 @@ function CatalogFilters({ filters, onChange, types, disabled }) {
 function MaterialCatalog({ canWrite, mutation }) {
     const [filters, setFilters] = useState(initialFilters);
     const [page, setPage] = useState(1);
+    const search = useDebouncedSearch(setPage);
     const [selection, setSelection] = useState([]);
     const [dialog, setDialog] = useState(null);
     const [notice, setNotice] = useState('');
@@ -65,7 +67,7 @@ function MaterialCatalog({ canWrite, mutation }) {
     const materialTypes = types.data ?? [];
     const typeNames = new Map(materialTypes.map((type) => [type.id, type.name]));
     const params = new URLSearchParams({ page });
-    for (const [key, value] of Object.entries(filters)) {
+    for (const [key, value] of Object.entries({ ...filters, q: search.query })) {
         if (value.trim()) params.set(key, value.trim());
     }
     const list = usePolledResource(({ signal }) => api(`${endpoint}?${params}`, { signal }), {
@@ -190,7 +192,7 @@ function MaterialCatalog({ canWrite, mutation }) {
                     <Button variant="ghost" aria-label={`编辑物料 ${row.code}`} disabled={busy || types.loading}
                         onClick={() => open('edit', row)}>编辑</Button>
                     <Button variant="ghost" disabled={busy} onClick={() => toggle(row)}>{row.is_active ? '停用' : '启用'}</Button>
-                    <Button variant="ghost" className="text-red-700" disabled={busy} onClick={() => open('delete', row)}>删除</Button>
+                    <Button variant="danger" disabled={busy} onClick={() => open('delete', row)}>删除</Button>
                 </div>
             ),
         });
@@ -198,7 +200,15 @@ function MaterialCatalog({ canWrite, mutation }) {
 
     return (
         <div className="mes-form">
-            <CatalogFilters filters={filters} types={materialTypes} disabled={mutation.busy} onChange={(next) => browse(1, next)} />
+            <CatalogFilters filters={{ ...filters, q: search.input }} types={materialTypes} disabled={mutation.busy} onChange={(next) => {
+                if (next === initialFilters) search.reset();
+                else if (next.q !== search.input) {
+                    search.setInput(next.q);
+                    select([]);
+                    return;
+                }
+                browse(1, next);
+            }} />
             <EngineeringError error={types.error} title="读取物料分类失败" onRetry={types.reload} />
             <EngineeringError error={list.error} title="读取物料目录失败" onRetry={list.refresh} />
             {!dialog && <EngineeringError error={mutation.error} title="物料操作失败" />}
@@ -228,7 +238,7 @@ function MaterialCatalog({ canWrite, mutation }) {
                 </ConfirmDialog>
             )}
             {canWrite && dialog && dialog.mode !== 'delete' && (
-                <AnimatedModal open size="lg" title={record ? '编辑物料' : '新建物料'} onClose={close}>
+                <AnimatedModal open busy={mutation.busy} size="lg" title={record ? '编辑物料' : '新建物料'} onClose={close}>
                     <div onSubmitCapture={record ? undefined : create}>
                         <MaterialEditForm material={record ?? { is_active: true }} materialTypes={materialTypes}
                             mutation={mutation} canWrite={canWrite} onCancel={close}

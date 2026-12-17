@@ -12,7 +12,7 @@ import TerminalReworkPanel from './TerminalReworkPanel.jsx';
 import InlineTestPanel from './InlineTestPanel.jsx';
 import InlinePackagingPanel, { packagingScanMode } from './InlinePackagingPanel.jsx';
 import MaterialBindChecklist from './MaterialBindChecklist.jsx';
-import { inspectionModel, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
+import { inspectionModel, inspectionRowId, itemKey, itemValue, roleName, scaledDecimal } from './inspectionState.js';
 import { CredentialForm, Pulse, StationModal } from './TerminalUI.jsx';
 
 function CrewPanel({ job, busy, crewCheckin, crewCheckout }) {
@@ -233,7 +233,8 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
                         onClick={() => setHoldOpen(true)}>提交 NG 冻结并登记异常</Button>
                     <Button variant="secondary" onClick={openBadPart}>登记坏件</Button>
                 </div>
-                {!canHold && <p className="mes-muted">请先保存检验记录。</p>}
+                {!canHold && <p className="mes-muted">{!job.mine && !job.next?.can_ipqc
+                    ? '请由当前作业人或有复核权限的质检员提交冻结。' : '请先保存检验记录。'}</p>}
                 {holdOpen && canHold && <NgHoldModal {...{ job, request, busy }} close={() => setHoldOpen(false)} />}
             </>}
         {gaps.length > 0 && <InlineAlert tone="warning" title="待补齐的完工条件">
@@ -270,6 +271,27 @@ function CancelMisscan({ job, busy, action }) {
             </form>
         </StationModal>
     </>;
+}
+
+function reconcileDrafts(inspection, drafts, ipqc = false) {
+    if (!inspection || !Object.keys(drafts).length) return drafts;
+    const rows = ipqc ? inspection.ipqc_items : inspection.items;
+    const pending = { ...drafts };
+    for (const sheet of inspection.sheets) {
+        for (const item of sheet.parameters.items) {
+            const key = itemKey(sheet.id, item.id);
+            const draft = drafts[key];
+            if (!draft) continue;
+            const row = rows?.find((entry) => entry.action_id === sheet.id && entry.item_id === item.id);
+            const saved = itemValue(item, row);
+            if ((row?.note ?? '') !== (draft.note ?? '').trim()) continue;
+            // Compare the scaled values as well, since large decimals can share the same JS Number.
+            const numeric = item.type === 'numeric' && Number(saved) === Number(draft.value)
+                && scaledDecimal(saved) !== null && scaledDecimal(saved) === scaledDecimal(draft.value);
+            if (draft.value === '' || numeric || saved === draft.value) delete pending[key];
+        }
+    }
+    return Object.keys(pending).length === Object.keys(drafts).length ? drafts : pending;
 }
 
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
@@ -315,18 +337,9 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
         return () => clearTimeout(timer);
     }, [highlight]);
     useEffect(() => {
-        if (!job.inspection || !Object.keys(drafts).length) return;
-        const recorded = Object.keys(drafts).filter((key) => {
-            const row = job.inspection.items.find((item) => itemKey(item.action_id, item.item_id) === key);
-            if (!row) return false;
-            const [actionId, itemId] = key.split(':');
-            const item = job.inspection.sheets.find((sheet) => sheet.id === actionId)?.parameters.items.find((item) => item.id === itemId);
-            if (!item) return false;
-            const value = itemValue(item, row);
-            return value === drafts[key].value && (row.note ?? '') === drafts[key].note;
-        });
-        if (recorded.length) dropDrafts(recorded);
-    }, [job.inspection, drafts]);
+        setDrafts((previous) => reconcileDrafts(job.inspection, previous));
+        setIpqcDrafts((previous) => reconcileDrafts(job.inspection, previous, true));
+    }, [job.inspection, drafts, ipqcDrafts]);
 
     function dropDrafts(keys) {
         setDrafts((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !keys.includes(key))));
@@ -349,7 +362,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
         </div>
         <div className="st-cockpit-grid">
             <SopDock job={job} sessionId={worker.session_id} />
-            {rework ? <TerminalReworkPanel key={job.rework_id} {...{ job, busy, request, openBadPart, binding }} />
+            {rework ? <TerminalReworkPanel key={job.rework_id} {...{ job, busy, action, request, openBadPart, binding, FeederFields }} />
                 : <section className="st-work st-stack" aria-label="本站作业">
                 <h3>本站作业</h3>
                 {job.waiting && <InlineAlert tone="warning" title="作业等待">{job.waiting}</InlineAlert>}

@@ -404,7 +404,7 @@ describe('工作台班报与人员设置', () => {
 });
 
 describe('生产电视大屏与出勤', () => {
-    it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
+    it('polls only the selected line every 15 seconds and suspends polling while paused or hidden', async () => {
         vi.useFakeTimers();
         const requests = await mount(<WallboardPage />, () => ok({ ...board, as_of: new Date().toISOString() }));
         const mark = container.querySelector('.mes-tv__title .mes-tv__brand[alt="AxisOne Skip"]');
@@ -417,24 +417,24 @@ describe('生产电视大屏与出勤', () => {
         await advance(14_999);
         expect(reads()).toBe(2);
         await advance(1);
-        expect(reads()).toBe(4);
+        expect(reads()).toBe(3);
         expect(container.querySelector('time').dateTime).not.toBe(first);
 
         await click('暂停轮询');
-        expect(reads()).toBe(4);
+        expect(reads()).toBe(3);
         await advance(30_000);
-        expect(reads()).toBe(4);
+        expect(reads()).toBe(3);
         await click('手动刷新');
         expect(reads()).toBe(5);
 
         await click('恢复轮询');
         const resumedReads = reads();
         await advance(15_000);
-        expect(reads()).toBe(resumedReads + 2);
+        expect(reads()).toBe(resumedReads + 1);
         vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
         await act(async () => document.dispatchEvent(new Event('visibilitychange')));
         await advance(30_000);
-        expect(reads()).toBe(resumedReads + 2);
+        expect(reads()).toBe(resumedReads + 1);
     });
 
     it('renders the dark TV KPIs and changes native fullscreen without navigating', async () => {
@@ -456,7 +456,7 @@ describe('生产电视大屏与出勤', () => {
         expect(wall.textContent).toContain('当日合格产量');
         expect(wall.querySelector('[aria-label="380"]')).toBeTruthy();
         expect(wall.querySelector('[aria-label="97.5%"]')).toBeTruthy();
-        expect(wall.textContent).toContain('实到 10 / 应到 12 人 · 定编 ×3.000');
+        expect(wall.textContent).toContain('实到 10 / 应到 12 人 · 工时系数 ×3.000');
         expect(wall.textContent).toContain('最长 12 分');
         expect(wall.querySelector('a[href="/"]').textContent).toBe('返回工作台');
         await click('深色 TV 大屏');
@@ -517,7 +517,7 @@ describe('生产电视大屏与出勤', () => {
             }
             return ok(latest);
         });
-        expect(field('定编系数').value).toBe('3.000');
+        expect(field('工时系数').value).toBe('3.000');
         await change(field('实到人数'), '11');
         await click('保存出勤');
         expect(container.textContent).toContain('出勤记录已更新');
@@ -819,6 +819,24 @@ describe('整机追溯', () => {
         if (hasRework) expect(container.textContent).toContain('处置 隔离区 QUAR-01 · 换件复检关闭');
         expect(container.textContent).not.toContain('暂无返工或坏件记录');
         expect(container.textContent.match(/BP-LINKED/g) ?? []).toHaveLength(hasRework ? 1 : 0);
+    });
+
+    it('内部追溯展示箱托、测试、IPQC 次数和隔离实物处置，未终检时不显示放行', async () => {
+        await mount(<TracePage />, () => ok({
+            type: 'serial', unit: { id: 7, sn: 'SN-21', order_id: 12, order_no: 'WO-12' },
+            packing: { pallet: 'PL-21', carton: 'CT-21', packed_at: stamp, fg_bin_code: 'BIN-21', receipt_document_no: 'RCPT-21' },
+            process_inspections: { ipqc_items: [{ id: 1, step_no: 1, cycle: 1 }], ipqc: [{ id: 2, step_no: 1, cycle: 1, passed: true }] },
+            tests: [{ id: 9, source: 'device', verdict: 'pass', tested_at: stamp, evidence: '/after-sales/test' }],
+            reworks: [{ id: 8, target_step: 3, reason: '修复压痕' }],
+            bad_part_cases: [{ id: 2, case_no: 'BP-12', quarantine_disposition: 'returned_to_supplier', disposition: '待处置' }],
+        }), { path: '/trace?q=SN-21&type=serial', permissions: ['view work orders'] });
+        for (const label of ['WO-12', 'CT-21', 'BIN-21', 'RCPT-21', '设备自动上报', 'IPQC 1 项 / 1 次', '修复压痕', '退回供应商']) {
+            expect(container.textContent).toContain(label);
+        }
+        expect(container.querySelector('a[href*="type=pallet"]').textContent).toBe('PL-21');
+        expect(container.textContent).not.toContain('FQC 放行');
+        expect(container.textContent).not.toContain('下载原件');
+        expect(container.textContent).not.toContain('待处置');
     });
 
     it('内部序列号查询默认展开嵌套用料视图并保留平铺清单', async () => {
@@ -1678,7 +1696,6 @@ describe('系统设置与总览', () => {
         const upload = field('上传 CSV 文件', drawer);
         Object.defineProperty(upload, 'files', { value: [file] });
         await act(async () => upload.dispatchEvent(new Event('change', { bubbles: true })));
-        await click('解析到待注册列表', drawer);
         expect(submit).not.toHaveBeenCalled();
         expect(button('逐行录入', drawer).getAttribute('aria-pressed')).toBe('true');
         expect(field('第 1 行 姓名', drawer).value).toBe('陈,小明');

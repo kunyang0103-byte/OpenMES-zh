@@ -11,12 +11,27 @@
     gap: .8rem 1.2rem; padding: .85rem clamp(1rem, 3vw, 2.5rem); border-bottom: 3px solid #369d93; }
 .st-station, .st-top-actions, .st-operator, .st-scan-label { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
 .st-station h1 { font-size: 1.24rem; line-height: 1.3; }
-.st-station h1 span { color: #c8e0ef; font-size: .85rem; margin-left: .4rem; }
+.st-station h1 > span { color: #c8e0ef; font-size: .85rem; margin-left: .4rem; }
 .st-brand, .st-scanner-icon { display: grid; place-items: center; width: 45px; height: 45px; border-radius: 8px; }
 .st-brand img { width: 100%; height: 100%; object-fit: contain; }
 .st-top .st-kicker { color: #b5ccdb; }
-.st-top .mes-button--ghost { color: #f8fafc; }
-.st-top .mes-button--ghost:hover:not(:disabled) { background: #29485b; }
+.st-station h1 .st-terminal-label { background: rgba(255,255,255,0.14); color: #f0f7ff; border: 1px solid rgba(255,255,255,0.24); vertical-align: middle; }
+.st-top-actions { justify-content: flex-end; }
+.st-top-actions .mes-button { white-space: nowrap; }
+.st-top-actions :is(.mes-button--ghost, .mes-button--secondary) { background: #ffffff10; color: #f0f7ff; border: 1px solid #ffffff40; }
+.st-top-actions :is(.mes-button--ghost, .mes-button--secondary):hover:not(:disabled) { background: #32546d; color: white; }
+.st-top-actions .mes-button--danger { background: #b42318; color: white; border: 1px solid #fda29b; }
+@media (min-width: 781px) and (max-width: 1350px) {
+    .st-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem 1rem; padding: .65rem 1rem; }
+    .st-station { align-self: start; overflow-wrap: anywhere; }
+    .st-top-actions { display: grid; grid-template-columns: repeat(5, auto); gap: .45rem; }
+    .st-top-actions .mes-button { padding-inline: .65rem; }
+    .st-operator { grid-column: span 2; justify-content: center; }
+}
+@media (min-width: 781px) and (max-width: 999px) {
+    .st-top { display: flex; }
+    .st-top-actions { width: 100%; }
+}
 .st-operator { background: #1d3b50; border-radius: 8px; padding: .45rem .6rem; min-height: 44px; }
 .st-workstation { display: grid; gap: .9rem; padding: .95rem clamp(1rem, 3vw, 2.5rem) 2rem; max-width: 1600px; margin: auto; }
 .st-guide { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem 1rem; color: #42596e; font-size: .925rem; }
@@ -73,7 +88,7 @@
 .st-lightbox[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; gap: .7rem; width: 100%; max-width: none;
     height: 100dvh; max-height: none; padding: 1rem; margin: 0; color: #fff; background: #102333; text-align: center; }
 .st-lightbox .mes-button-row { justify-content: center; }
-.st-lightbox button { min-height: 44px; padding: .5rem .85rem; border: 1px solid #7398ac; border-radius: .5rem; color: white; }
+.st-lightbox .mes-button { min-height: 44px; background: #1d3b50; padding: .5rem .85rem; border: 1px solid #7398ac; border-radius: .5rem; color: white; }
 .st-lightbox button:disabled { opacity: .45; }
 .st-lightbox button:hover:enabled { background: #285368; }
 .st-lightbox-canvas { display: grid; place-items: center; overflow: hidden; touch-action: none; user-select: none; cursor: grab; }

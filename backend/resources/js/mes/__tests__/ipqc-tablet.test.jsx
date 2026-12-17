@@ -75,7 +75,7 @@ beforeEach(() => {
         else if (path === quality + '/defect-codes') data = [{ id: 4, code: 'D-04', name: '裂纹', category: 'appearance', is_active: true }];
         else if (path === base + '/orders/units/17/shortages') data = [];
         else if (path === quality + '/ipqc-lookup' || path === quality + '/ipqc-units/17') data = {
-            unit_id: 17, step: 3,
+            unit_id: 17, step: 3, mutual_reauth_methods: ['pin'],
             unit: { ...row, id: 17 }, release: 9, order_no: row.order_no, line_name: row.line_name, product: '成品机',
             active_step: step, steps: [row, { step_no: 4, step_name: '复查' }],
         };
@@ -273,6 +273,7 @@ describe('平板过程巡检', () => {
         await change(width(), '2.20');
         await change(note(), '  复测两次  ');
         await click(button('不合格 / NG'));
+        expect(container.textContent).toContain('请先保存 IPQC 复核，再执行一键 NG 冻结。');
         expect(container.textContent).toContain('缺照 1');
         await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
         expect(requests.filter(({ path }) => path.endsWith('/ipqc-units/17'))).toHaveLength(2);
@@ -503,6 +504,7 @@ describe('平板过程巡检', () => {
         await click(button('互检签字'));
         if (reauth) {
             expect(writes()).toHaveLength(0);
+            expect([...find('select[name="quality_method"]').options].map((option) => option.value)).toEqual(['pin']);
             await change(find('input[name="quality_credential"]'), '测试输入');
             await click(button('确认签字'));
         }

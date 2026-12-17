@@ -7,6 +7,15 @@ use Illuminate\Validation\Validator;
 
 class RevisionRequest extends EngineeringRequest
 {
+    public function attributes(): array
+    {
+        return [
+            'revision_code' => '版本编码', 'process_template_id' => '工艺模板', 'description' => '版本说明',
+            'change_reason' => '变更原因', 'external_ref' => '外部参考号', 'effective_from' => '生效日期',
+            'effective_to' => '失效日期',
+        ];
+    }
+
     public function rules(): array
     {
         $revision = $this->route('revision');
@@ -46,7 +55,7 @@ class RevisionRequest extends EngineeringRequest
             $from = array_key_exists('effective_from', $data) ? $data['effective_from'] : $revision?->effective_from?->toDateString();
             $to = array_key_exists('effective_to', $data) ? $data['effective_to'] : $revision?->effective_to?->toDateString();
             if ($from !== null && $to !== null && $from > $to) {
-                $validator->errors()->add('effective_to', 'The effective end date must be on or after the start date.');
+                $validator->errors()->add('effective_to', '失效日期不得早于生效日期。');
             }
         }];
     }

@@ -23,10 +23,10 @@ abstract class EngineeringRequest extends FormRequest
     {
         return [function (Validator $validator) {
             foreach (array_diff(array_keys($this->all()), array_keys($this->rules())) as $field) {
-                $validator->errors()->add($field, 'This field is not accepted.');
+                $validator->errors()->add($field, '不支持此字段。');
             }
             if (($this->isMethod('PATCH') || $this->isMethod('PUT')) && $this->all() === []) {
-                $validator->errors()->add('_', 'Supply at least one field to update.');
+                $validator->errors()->add('_', '请至少填写一个要更新的字段。');
             }
         }];
     }
@@ -91,7 +91,7 @@ abstract class EngineeringRequest extends FormRequest
             };
             foreach ($fields as $path => $id) {
                 if (! $allowed->contains((int) $id)) {
-                    $validator->errors()->add($path, 'Select a valid reference in this organization.');
+                    $validator->errors()->add($path, '请选择本组织内有效的关联记录。');
                 }
             }
         }

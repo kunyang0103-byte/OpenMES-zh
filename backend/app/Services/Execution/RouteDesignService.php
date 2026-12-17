@@ -8,6 +8,7 @@ use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Support\TabRegistry;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -50,7 +51,11 @@ class RouteDesignService
 
     public function start(ProductRevision $revision, User $actor, ?int $version, ?int $lineId = null): void
     {
-        Execution::authorize($actor, Execution::ENGINEER);
+        // Product quick start can seed only its newly created revision. Forking
+        // an existing route and all edits still require the engineering grant.
+        if (! ($revision->wasRecentlyCreated && $version === null && $actor->can(TabRegistry::permission('product_engineering')))) {
+            Execution::authorize($actor, Execution::ENGINEER);
+        }
         Execution::require($revision->isReleased() && (bool) $revision->process_template_id, '请先通过产品模板发布产品版本。');
         DB::transaction(function () use ($revision, $actor, $version, $lineId) {
             ProcessTemplate::whereKey($revision->process_template_id)->lockForUpdate()->firstOrFail();
@@ -63,20 +68,23 @@ class RouteDesignService
         });
     }
 
-    public function applyBlueprint(ProductRevision $revision, User $actor, string $blueprint, ?int $lineId = null): object
+    public function applyBlueprint(ProductRevision $revision, User $actor, string $blueprint, ?int $lineId = null, ?string $editToken = null): ?object
     {
         Execution::authorize($actor, Execution::ENGINEER);
 
-        return DB::transaction(function () use ($revision, $actor, $blueprint, $lineId) {
+        return DB::transaction(function () use ($revision, $actor, $blueprint, $lineId, $editToken) {
             $template = ProcessTemplate::where('tenant_id', $actor->tenant_id)->lockForUpdate()->find($revision->process_template_id);
             $revision = $this->lockRevision($revision, $actor);
             Execution::require($template && $template->id === $revision->process_template_id && $template->is_active
                 && $revision->productType->is_active, 'An active product and process template are required.');
             $query = self::versions($revision->id)->where('version', 0);
             $draft = (clone $query)->lockForUpdate()->first();
+            if ($draft ? ($editToken === null || ! hash_equals($draft->edit_token, $editToken)) : $editToken !== null) {
+                return null;
+            }
             $definition = $this->blueprints->design($blueprint, $revision, $actor, $lineId, $draft ? self::definition($draft) : []);
             if ($draft) {
-                $this->save($revision, $definition, $draft->edit_token, $actor);
+                $this->save($revision, $definition, $editToken, $actor);
             } else {
                 $this->insertDraft($revision, $actor, RouteDesignInput::route($definition, $actor->tenant_id));
             }

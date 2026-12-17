@@ -64,6 +64,7 @@ beforeEach(() => {
         static revokeObjectURL() {}
     });
     localStorage.clear();
+    sessionStorage.clear();
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -175,6 +176,35 @@ describe('工位物料绑定与签收', () => {
         id: 12, code: 'SEAL', name: '密封圈', tracking_type: 'batch',
         installed: 2, required: 2, bound_identifiers: ['LOT-01'],
     };
+
+    it('已签收返工单能复扫在装和替换预装件，且保留返工登记入口', async () => {
+        const job = { ...jobBase, mode: 'rework_claimed', rework_id: 21, installed_components: [],
+            next: { kind: 'stock_feeders', name: '核对预装模块', feeders: [{ key: 'module', label: '模块', quantity: 2 }] } };
+        await mountTerminal({ job }, (path) => {
+            if (path === '/station-terminal/action') return Response.json({ job: { ...job, next: null }, status: 'recorded' });
+        });
+        expect((await button('完成返工修复并提交复测')).disabled).toBe(false);
+        await write('input[name=module]:first-of-type', 'PA-U-OLD');
+        const second = container.querySelectorAll('input[name=module]')[1];
+        await act(async () => { second.value = 'PA-U-NEW'; });
+        await click('核对预装件');
+        const requests = calls('/station-terminal/action');
+        expect(requests).toHaveLength(1);
+        expect(JSON.parse(requests[0][1].body)).toMatchObject({
+            kind: 'stock_feeders', stock_feeders: { module: ['PA-U-OLD', 'PA-U-NEW'] }, unit: 7, cycle: 2,
+        });
+    });
+
+    it('返工时欠料授权不能替代实物绑定，扫码按钮点击后回到主扫码框', async () => {
+        const job = { ...jobBase, mode: 'rework_claimed', rework_id: 22, installed_components: [],
+            next: { kind: 'material', materials: [{ ...serial, authorized_short_qty: 1 }] } };
+        await mountTerminal({ job });
+        const scanButton = await button('扫描核心件 SN');
+        expect(container.textContent).not.toContain('主管授权欠料放行');
+        expect((await button('完成返工修复并提交复测')).disabled).toBe(true);
+        await act(async () => { scanButton.focus(); scanButton.click(); });
+        expect(document.activeElement).toBe(container.querySelector('#st-scan'));
+    });
 
     it('仅剩核心件待绑时提示逐件扫码，已完成的批次件不开放按批录入', async () => {
         await mountTerminal({ job: { ...jobBase, materials: [], next: { kind: 'material', materials: [serial, batch] } } });
@@ -354,6 +384,29 @@ describe('fixed station terminal', () => {
         });
     });
 
+    it('清空未保存录入或恢复同值时解除未保存提示，保留大数最后一位的修改', async () => {
+        const inspection = sheet({ rows: [measurement('123456789012.000001', 'ok')] });
+        await mountTerminal({ job: { ...jobBase, inspection } });
+        const selector = 'input[aria-label="螺钉 1 扭矩"]';
+        const save = await button('保存检验记录');
+        await write(selector, '123456789012.000002');
+        expect(save.disabled).toBe(false);
+        await write(selector, '');
+        expect(save.disabled).toBe(true);
+    });
+
+    it('IPQC 草稿与已保存值仅尾零不同，允许继续签认', async () => {
+        const inspection = sheet({ rows: [measurement('21', 'ok')] });
+        inspection.sheets[0].parameters.items[0].ipqc_verify = true;
+        inspection.ipqc_items = [{ ...measurement('20.000000', 'ok'), recorded_by_name: '专检员甲' }];
+        await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } });
+        const selector = 'input[aria-label="螺钉 1 扭矩 IPQC复核"]';
+        await write(selector, '19.5');
+        expect((await button('保存 IPQC 复核')).disabled).toBe(false);
+        await write(selector, '20.0');
+        expect(container.textContent).not.toContain('保存 IPQC 复核');
+    });
+
     it('非主操的 IPQC 复核人可提交已保存的 NG 冻结', async () => {
         const inspection = sheet({ rows: [measurement('21', 'ok')], gate: { ng_ipqc_items: [reference] } });
         inspection.sheets[0].parameters.items[0].ipqc_verify = true;
@@ -442,8 +495,9 @@ describe('fixed station terminal', () => {
         expect(container.querySelector('.st-operator').textContent).toContain(worker.name);
     });
 
-    it('renders only the inline test tools for a manual device-test task and posts multipart evidence', async () => {
-        await mountTerminal({ job: { ...jobBase, next: { kind: 'test', mode: 'manual', test: {
+    it.each([false, true])('手录设备测试按工艺顺序上传原件与测项，已定义测项为 %s', async (structured) => {
+        const definitions = structured ? [{ id: 'left', label: '左侧扭矩', min: 15, unit: 'N·m' }, { id: 'right', label: '右侧扭矩' }] : [];
+        await mountTerminal({ job: { ...jobBase, next: { kind: 'test', mode: 'manual', measurement_definitions: definitions, test: {
             task: 'a1c4c432-cd79-4a6a-ad16-9fb400da58c8', can_test: true, mine: true, started: true, reports: [],
         } } } }, (path) => {
             if (path.endsWith('/test/manual')) return data({ id: 99 });
@@ -453,7 +507,13 @@ describe('fixed station terminal', () => {
         const form = container.querySelector('input[name="run_key"]').form;
         form.elements.run_key.value = 'RUN-123';
         form.elements.ended_at.value = '2026-12-06T20:15';
-        form.elements.measurements.value = '18.000000\n19.000000';
+        if (structured) {
+            const fields = form.querySelectorAll('input[name=measurements]');
+            expect(fields).toHaveLength(2);
+            expect(fields[0].labels[0].textContent).toContain('左侧扭矩 (N·m) · 下限 15');
+            fields[0].value = '18.000000';
+            fields[1].value = '19.000000';
+        } else form.elements.measurements.value = '18.000000\n19.000000';
         form.elements.reason.value = '获准手录';
         const original = new File(['Torque 18, 19'], 'measurements.txt', { type: 'text/plain' });
         Object.defineProperty(form.elements.original, 'files', { value: [original] });
@@ -604,6 +664,37 @@ describe('mobile photo grant', () => {
         expect(photo.type).toBe('image/jpeg');
     });
 
+    it('压缩超过 8 MiB 的 JPEG 后再上传并释放图像资源', async () => {
+        const bitmap = { width: 8000, height: 4000, close: vi.fn() };
+        vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
+        const drawImage = vi.fn();
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage });
+        vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['jpeg'], { type })));
+        const photo = new File(['camera'], 'large.jpg', { type: 'image/jpeg' });
+        Object.defineProperty(photo, 'size', { value: 8 * 1024 * 1024 + 1 });
+        await selectCameraFile(photo);
+        expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 4000, 2000);
+        expect(bitmap.close).toHaveBeenCalledOnce();
+        await click('上传照片');
+        expect(calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo').size).toBe(4);
+    });
+
+    it('相机重载后可在同一标签页恢复短期凭证，服务端撤销后立即清理', async () => {
+        window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
+        let revoked = false;
+        stub(() => revoked ? Response.json({}, { status: 410 }) : data({ remaining_uploads: 1, expires_at: expiry }));
+        await act(async () => root.render(<MobileUploadPage />));
+        expect(location.hash).toBe('');
+        await act(async () => root.render(<MobileUploadPage key="reloaded" />));
+        expect(calls('/api/mes/v1/mobile-upload/info')).toHaveLength(2);
+        revoked = true;
+        await act(async () => root.render(<MobileUploadPage key="revoked" />));
+        expect(container.textContent).toContain('上传链接已失效');
+        await act(async () => root.render(<MobileUploadPage key="expired" />));
+        expect(calls('/api/mes/v1/mobile-upload/info')).toHaveLength(3);
+        expect(container.textContent).toContain('缺少上传凭证');
+    });
+
     it('removes the fragment credential and sends it only in the inspection header', async () => {
         window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
         stub((path) => {
@@ -617,7 +708,7 @@ describe('mobile photo grant', () => {
         expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
         const camera = await until(() => container.querySelector('input[type="file"]'));
         expect(camera.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
-        expect(camera.getAttribute('capture')).toBe('environment');
+        expect(camera.hasAttribute('capture')).toBe(false);
         expect(container.textContent).toContain('••••1234');
         const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
         Object.defineProperty(camera, 'files', { value: [picture] });

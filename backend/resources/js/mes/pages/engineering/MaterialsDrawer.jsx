@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import { trackingLabels, trackingOptions } from './tracking.js';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { AnimatedDrawer, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
@@ -132,11 +133,11 @@ export function CodeNameFields({ record }) {
     );
 }
 
-export function SaveActions({ busy, onCancel, label = '保存', disabled = false }) {
+export function SaveActions({ busy, onCancel, label = '保存', disabled = false, disabledTitle }) {
     return (
         <div className="mes-dialog-actions">
             <Button variant="secondary" onClick={onCancel} disabled={busy}>取消</Button>
-            <Button type="submit" disabled={busy || disabled}>{busy ? '处理中…' : label}</Button>
+            <Button type="submit" disabled={busy || disabled} title={busy ? '正在处理，请稍候' : disabled ? disabledTitle : undefined}>{busy ? '处理中…' : label}</Button>
         </div>
     );
 }
@@ -150,7 +151,7 @@ export default function MaterialsDrawer({ open, onClose }) {
         onClose();
     }
     return (
-        <AnimatedDrawer open={open} title="物料主数据" onClose={close}>
+        <AnimatedDrawer open={open} busy={mutation.busy} title="物料主数据" onClose={close}>
             {open && (materialRead
                 ? <MaterialTabs canWrite={materialWrite} onClose={close} mutation={mutation} />
                 : <AccessDenied title="物料主数据" />)}
@@ -158,15 +159,8 @@ export default function MaterialsDrawer({ open, onClose }) {
     );
 }
 
-const trackingTypes = {
-    serial: { label: '核心件 · 序列号 (SN)', tone: 'teal' },
-    batch: { label: '一般件 · 批次', tone: 'neutral' },
-    none: { label: '一般件 · 无需追溯', tone: 'neutral' },
-};
-
 export function TrackingBadge({ type }) {
-    const tracking = trackingTypes[type];
-    return tracking ? <Badge tone={tracking.tone}>{tracking.label}</Badge> : null;
+    return trackingLabels[type] ? <Badge tone={type === 'serial' ? 'teal' : 'neutral'}>{trackingLabels[type]}</Badge> : null;
 }
 
 const tabs = [
@@ -265,11 +259,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                             {materialTypes.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
                         </Select>
                         <Input label="计量单位" name="unit_of_measure" defaultValue="pcs" maxLength={20} />
-                        <Select label="追溯方式" name="tracking_type" options={[
-                            { value: 'none', label: '无需追溯' },
-                            { value: 'batch', label: '批次' },
-                            { value: 'serial', label: '序列号（核心件，需逐件绑 SN）' },
-                        ]} />
+                        <Select label="追溯方式" name="tracking_type" options={trackingOptions} defaultValue="none" />
                         <Input label="说明" name="description" />
                     </fieldset>
                     <SaveActions busy={mutation.busy && !editing} disabled={Boolean(editing)} onCancel={onClose} label="创建物料" />

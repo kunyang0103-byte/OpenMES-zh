@@ -6,6 +6,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
 
 const metrics = [
@@ -51,7 +52,12 @@ function Balance({ balance }) {
     </>;
 }
 
-export default function ShiftHandoverTab({ user }) {
+export function ShiftHandoverTab() {
+    const { user } = useAuth();
+    return <ShiftHandoverPanel user={user} />;
+}
+
+export default function ShiftHandoverPanel({ user }) {
     return <ShiftHandover key={`${user?.tenant_id ?? 'g'}:${user?.id ?? 'anon'}`} />;
 }
 
@@ -81,8 +87,8 @@ function ShiftHandover() {
             });
             setNotes('');
             setNotice({ tone: 'ok', message: '交接班已确认，已保存现场快照。' });
-            if (page === 1) await history.refresh();
-            else setPage(1);
+            if (page !== 1) setPage(1);
+            await Promise.all([preview.refresh(), page === 1 && history.refresh()]);
         } catch (error) {
             setNotice({ tone: 'danger', message: errorText(error) });
         } finally {

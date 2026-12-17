@@ -18,6 +18,7 @@ beforeEach(() => {
 afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
 });
 
@@ -90,7 +91,10 @@ describe('MES navigation', () => {
         expect(container.querySelector('.mes-shell--collapsed')).toBeNull();
 
         const collapse = await find('button[aria-label="收起侧栏"]');
+        expect(collapse.title).toBe('收起侧栏');
         await act(async () => collapse.click());
+        expect(collapse.title).toBe('展开侧栏');
+        expect(collapse.textContent).toBe('展开侧栏');
         const mark = await find('.mes-shell--collapsed .mes-sidebar .mes-brand__mark img[alt="AxisOne Skip"]');
         expect(mark.getAttribute('src')).toBe('/logo_open_mes_mark.png');
     });
@@ -135,7 +139,99 @@ describe('MES navigation', () => {
         expect((await find('h1')).textContent).toBe('登录生产工作台');
         expect(window.location.pathname).toBe('/mes/login');
         expect(window.history.state.usr.from).toBe('/orders/123?tab=inspection');
+        expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/api/mes/v1/me', '/api/mes/v1/csrf-token']);
+    });
+
+    it.each([
+        [401, '/mes/shipping?tab=loading#order'], [409, '/mes/shipping'], [409, '/mes/unknown'],
+    ])('clears the previous route when explicit logout completes with %i at %s', async (status, source) => {
+        await mount(source, [], { fetcher: async (path) => {
+            if (path.endsWith('/me')) return Response.json({ data: { user: { id: 1 }, permissions: [] } });
+            if (path.endsWith('/csrf-token')) return Response.json({ data: { pin_enabled: false } });
+            return Response.json({ code: 'session_changed' }, { status });
+        } });
+        const logout = await find('button[aria-label="退出登录"]');
+        await act(async () => logout.click());
+        await find('input[name="password"]');
+        expect(window.location.pathname).toBe('/mes/login');
+        expect(window.history.state?.usr?.from).toBeUndefined();
+        expect(fetch.mock.calls.filter(([path]) => path.endsWith('/logout'))).toHaveLength(1);
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it.each(['/mes/terminal', '/mes/ipqc', '/mes/wallboard'])('offers a return path outside the shell on %s', async (path) => {
+        await mount(path, ['execution.engineer']);
+        const link = await find('.mes-standalone-message .mes-alert a');
+        expect(link.textContent).toBe('返回工作台');
+        expect(link.pathname).toBe('/mes/engineering/products');
+        expect(container.querySelector('.mes-shell')).toBeNull();
+        expect(document.title).toBe('访问受限');
+    });
+
+    it('uses the signed-in heading on an unknown workspace path and updates the browser title', async () => {
+        await mount('/mes/unknown', []);
+        expect((await find('main .mes-page-heading h1')).textContent).toBe('页面不存在');
+        expect(document.title).toContain('页面不存在');
+        expect(container.querySelector('main a').textContent).toBe('返回工作台');
+    });
+
+    it('waits for /me before resolving an unknown path and enforces a password change', async () => {
+        let resolveSession;
+        const session = new Promise((resolve) => { resolveSession = resolve; });
+        await mount('/mes/unknown', [], { fetcher: () => session });
+        expect(container.querySelector('h1')).toBeNull();
+        expect(container.querySelector('[role="status"]')).toBeTruthy();
+        await act(async () => resolveSession(Response.json({ data: { user: { id: 2 }, force_password_change: true } })));
+        expect((await find('h1')).textContent).toBe('更改初始密码');
+        expect(window.location.pathname).toBe('/mes/login');
+        expect(container.querySelector('a[href="/mes/terminal"]')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('closes the branded mobile drawer on a desktop resize', async () => {
+        vi.stubGlobal('innerWidth', 390);
+        await mount('/mes/unknown', ['execution.quality']);
+        const menu = await find('[aria-label="打开主导航"]');
+        await act(async () => menu.click());
+        await find('dialog.mes-mobile-nav[open] .mes-brand');
+        expect(container.querySelector('.mes-mobile-nav a[href="/mes/ipqc"]')).toBeTruthy();
+        vi.stubGlobal('innerWidth', 1100);
+        await act(async () => window.dispatchEvent(new Event('resize')));
+        expect(menu.getAttribute('aria-expanded')).toBe('false');
+    });
+
+    it.each(['Admin', 'Supervisor'])('shows role-based links and reloads scoped overview data for %s', async (role) => {
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        let resolveOverview;
+        const resource = new Promise((resolve) => { resolveOverview = resolve; });
+        const data = {
+            recent_active_work_orders: [{ id: 18, order_no: 'WO-18', status: 'BLOCKED' }],
+            open_quality_holds_count: 1, urgent_bad_part_cases_count: 2, pending_iqc_inspections_count: 3,
+            pending_material_vouchers_count: 4,
+        };
+        const home = vi.fn().mockReturnValueOnce(resource).mockImplementation(async () => Response.json({ data }));
+        await mount('/mes', [], { fetcher: async (path) => path.endsWith('/me') ? Response.json({ data: {
+            user: { id: 2, name: '主管', tenant_name: '装配厂' }, tenant_id: 1, organization: '旧名称', roles: [role], permissions: [],
+        } }) : home(path) });
+        await find('.mes-home-kpis .mes-skeleton');
+        expect(container.querySelector('.mes-org').textContent).toBe('装配厂');
+        expect(container.querySelector('main .mes-empty')).toBeNull();
+        expect(document.title).toContain('生产总览');
+        await act(async () => resolveOverview(Response.json({ data })));
+        expect((await find('main a[href="/mes/orders/18"]')).textContent).toBe('WO-18');
+        expect(container.querySelector('main li .mes-badge--danger').textContent).toBe('已冻结');
+        expect(container.querySelectorAll('.mes-home-kpis .mes-kpi')).toHaveLength(8);
+        expect(container.querySelector('nav[aria-label="端到端业务流程"] a[href="/mes/orders"]')).toBeTruthy();
+        for (const tab of ['holds', 'bad-parts', 'iqc']) {
+            const target = `a[href="/mes/quality?tab=${tab}"]`;
+            expect(container.querySelector(`.mes-home-kpis ${target}`)).toBeTruthy();
+            expect(container.querySelector(`main ul ${target}`).textContent).toContain('查看');
+        }
+        expect(container.querySelector('main a[href="/mes/warehouse/issues"]')).toBeNull();
+        const refresh = container.querySelector('main .mes-page-heading button');
+        await act(async () => refresh.click());
+        expect(home).toHaveBeenCalledTimes(2);
+        expect(home).toHaveBeenCalledWith('/api/mes/v1/home');
     });
 
     it('uses the dark lockup and mark on the login side and the light lockup on mobile', async () => {
@@ -186,7 +282,7 @@ describe('MES navigation', () => {
     });
 
     it.each([
-        ['/mes/maintenance', 'Engineer', 'execution.engineer', '工装与校准维保'],
+        ['/mes/maintenance', 'Engineer', 'execution.engineer', '工装与维保'],
     ])('opens %s with the corresponding permission', async (path, role, permission, heading) => {
         const permissions = [permission];
         await mount(path, permissions, { fetcher: async (url) => {
@@ -220,9 +316,9 @@ describe('MES navigation', () => {
         expect([...container.querySelectorAll('nav[aria-label="主导航"] a')].map((link) => link.pathname)).toEqual(['/mes/trace']);
     });
 
-    it('uses the server home for a function assigned to the base Operator role', async () => {
+    it.each(['Operator', 'Custom'])('uses the server home for an assigned %s role', async (role) => {
         await mount('/mes', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me' ? {
-            user: { id: 1 }, roles: ['Operator'], permissions: ['execution.ship'], default_home: '/mes/shipping',
+            user: { id: 1 }, roles: [role], permissions: ['execution.ship', 'execution.supervise'], default_home: '/mes/shipping',
         } : [] }) });
         expect((await find('main h1')).textContent).toBe('装车与发运');
         expect(window.location.pathname).toBe('/mes/shipping');
@@ -299,6 +395,40 @@ describe('MES navigation', () => {
 });
 
 describe('MES credential errors', () => {
+    it('respects disabled PIN, toggles password visibility and refreshes an already authenticated session', async () => {
+        let loggedIn = false;
+        const body = vi.fn();
+        await mount('/mes/login', [], { fetcher: async (path, options) => {
+            if (path.endsWith('/me')) return loggedIn
+                ? Response.json({ data: { user: { id: 1 }, roles: ['Admin'], permissions: [] } })
+                : Response.json({}, { status: 401 });
+            if (path.endsWith('/csrf-token')) return Response.json({ data: { pin_enabled: false } });
+            if (path.endsWith('/auth/login')) {
+                loggedIn = true;
+                body(JSON.parse(options.body));
+                return Response.json({ code: 'STATE_CONFLICT' }, { status: 409 });
+            }
+            return Response.json({ data: {} });
+        } });
+        const password = await find('input[name="password"]');
+        expect(container.querySelector('[role="tablist"]')).toBeNull();
+        await act(async () => container.querySelector('[aria-label="显示密码"]').click());
+        expect(password.type).toBe('text');
+        await act(async () => container.querySelector('[aria-label="隐藏密码"]').click());
+        expect(password.type).toBe('password');
+        await act(async () => {
+            const username = password.form.elements.username;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(username, 'demo');
+            username.dispatchEvent(new Event('input', { bubbles: true }));
+            password.value = 'example';
+            password.form.elements.remember.click();
+        });
+        await act(async () => password.form.requestSubmit());
+        expect(body).toHaveBeenCalledExactlyOnceWith({ username: 'demo', password: 'example', remember: true });
+        expect((await find('main h1')).textContent).toBe('生产总览');
+        expect(fetch.mock.calls.filter(([path]) => path.endsWith('/me'))).toHaveLength(2);
+    });
+
     it.each([
         ['password', 'login', '账号或密码错误。', 'wrong-password'],
         ['pin', 'pin', 'PIN 码错误或未启用 PIN 登录。', '012345'],
@@ -306,6 +436,7 @@ describe('MES credential errors', () => {
         const rejected = vi.fn();
         await mount('/mes/login', [], { fetcher: async (path, options) => {
             if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
+            if (path === '/api/mes/v1/csrf-token') return Response.json({ data: { csrf_token: 'fresh' } });
             expect(path).toBe(`/api/mes/v1/auth/${endpoint}`);
             rejected(JSON.parse(options.body));
             return Response.json({ ok: false, code: 'UNAUTHENTICATED', message }, { status: 401 });
@@ -373,7 +504,9 @@ describe('MES mobile upload grant', () => {
             expect(options.credentials).toBe('omit');
             return Response.json({ data: { item_label: '接线照片', remaining_uploads: 5 } });
         } });
-        expect((await find('input[type="file"]')).getAttribute('capture')).toBe('environment');
+        const fileInput = await find('input[type="file"]');
+        expect(fileInput.getAttribute('capture')).toBeNull();
+        expect(fileInput.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });

@@ -52,16 +52,16 @@ function OrderProgress({ order }) {
     );
 }
 
-function OrderState({ order, detail }) {
+function OrderState({ order }) {
     const [label, tone] = statuses[orderStatus(order.status)] ?? [order.status, 'neutral'];
-    const held = order.held_qty ?? detail?.units?.filter((unit) => unit.status === 'blocked').length;
-    const version = detail?.route?.route_version ?? detail?.route?.version;
+    const held = order.held_qty;
+    const version = order.route_version;
     return (
         <div className="mes-numeric flex flex-wrap gap-1.5">
             <Badge tone={tone}>{label}</Badge>
             {held > 0 && <Badge tone="danger">冻结 {held} 台</Badge>}
-            {Number(detail?.open_shortages_count) > 0 &&
-                <Badge tone="warning">带欠料 {detail.open_shortages_units} 台 / {detail.open_shortages_count} 项</Badge>}
+            {Number(order.open_shortages_count) > 0 &&
+                <Badge tone="warning">带欠料 {order.open_shortages_units} 台 / {order.open_shortages_count} 项</Badge>}
             {version != null && <Badge>路线 V{version}</Badge>}
             {!order.execution_release_id && <Badge>路线未下达</Badge>}
         </div>
@@ -95,6 +95,7 @@ const readinessColumns = [
 ];
 
 export function OrderReadiness({ orderId, collapsible = false, revision = 0 }) {
+    const auth = useAuth();
     const [expanded, setExpanded] = useState(!collapsible);
     const resource = usePolledResource(({ signal }) => api(`${MES_API}/orders/${orderId}/readiness`, { signal }), {
         deps: [orderId, revision], intervalMs: 0,
@@ -108,7 +109,7 @@ export function OrderReadiness({ orderId, collapsible = false, revision = 0 }) {
             {resource.data && <Badge tone={pending ? 'warning' : 'ok'}>已齐套 {items.length - pending} / {items.length} 项</Badge>}
             {Number(resource.data?.data?.pending_sign_count) > 0 &&
                 <Badge tone="warning">待签收 {resource.data.data.pending_sign_count} 笔</Badge>}
-            <Link className="mes-button mes-button--secondary" to={`/warehouse/issues?work_order_id=${orderId}`}>查看工单领退料单</Link>
+            {canAccessPage(pages.issues, auth) && <Link className="mes-button mes-button--secondary" to={`/warehouse/issues?work_order_id=${orderId}`}>查看工单领退料单</Link>}
             <Button variant="ghost" disabled={resource.loading} onClick={resource.refresh}>刷新诊断</Button>
         </div>
         {resource.error && <InlineAlert tone="danger">读取齐套诊断失败，请刷新诊断后重试。</InlineAlert>}
@@ -167,7 +168,6 @@ function OrdersList({ auth }) {
     const [page, setPage] = useState(1);
     const [result, setResult] = useState(null);
     const [lines, setLines] = useState({});
-    const [details, setDetails] = useState({});
     const [diagnosis, setDiagnosis] = useState(null);
     const [error, setError] = useState('');
     const [retry, setRetry] = useState(0);
@@ -209,7 +209,10 @@ function OrdersList({ auth }) {
                 const traveler = await fetchTraveler(orderId, signal).catch(() => null);
                 const order = traveler?.data?.order;
                 if (order && (!line || String(order.line?.id) === line) && (!status || orderStatus(order.status) === status)) {
-                    rows.unshift(order);
+                    const detail = traveler.data;
+                    rows.unshift({ ...order, held_qty: detail.units?.filter((unit) => unit.status === 'blocked').length,
+                        route_version: detail.route?.route_version ?? detail.route?.version,
+                        open_shortages_count: detail.open_shortages_count, open_shortages_units: detail.open_shortages_units });
                 }
             }
             if (signal.aborted) return;
@@ -221,21 +224,6 @@ function OrdersList({ auth }) {
         fetchOrders().catch((failure) => { if (!signal.aborted) setError(failure.message); });
         return () => controller.abort();
     }, [auth.user?.id, auth.user?.tenant_id, line, status, search, page, retry]);
-
-    useEffect(() => {
-        if (!result) return undefined;
-        const controller = new AbortController();
-        const { signal } = controller;
-        const rows = result.rows.filter((row) => row.execution_release_id);
-        setDetails({});
-        // The list exposes the release ID. The traveler exposes the frozen route version.
-        for (const row of rows) {
-            fetchTraveler(row.id, signal).then(({ data }) => {
-                if (!signal.aborted) setDetails((old) => ({ ...old, [row.id]: data }));
-            }).catch(() => {});
-        }
-        return () => controller.abort();
-    }, [result]);
 
     const product = (row) => row.product_type ?? row.productType;
     return (
@@ -282,7 +270,7 @@ function OrdersList({ auth }) {
                                                 <td>{product(row)?.name ?? product(row)?.code ?? '—'}</td>
                                                 <td>{row.line?.name ?? '—'}</td>
                                                 <td><OrderProgress order={row} /></td>
-                                                <td><OrderState order={row} detail={details[row.id]} /></td>
+                                                <td><OrderState order={row} /></td>
                                                 <td><OrderActions order={row} onReadiness={setDiagnosis} /></td>
                                             </tr>
                                         ))}</tbody>
@@ -295,7 +283,7 @@ function OrdersList({ auth }) {
                                     <Card key={row.id} title={row.order_no} className="mes-numeric">
                                         <div className="grid gap-3">
                                             <p>{product(row)?.name ?? product(row)?.code} · {row.line?.name ?? '未分配产线'}</p>
-                                            <OrderState order={row} detail={details[row.id]} />
+                                            <OrderState order={row} />
                                             <OrderProgress order={row} />
                                             <OrderActions order={row} onReadiness={setDiagnosis} />
                                         </div>

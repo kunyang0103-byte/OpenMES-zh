@@ -59,6 +59,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::get('orders/{workOrder}/labels/{format}', 'orderLabels')->whereIn('format', ['pdf', 'zpl'])->name('order-labels');
             Route::post('orders/{workOrder}/preparations', 'completePreparation')->name('order-preparation');
             Route::post('orders/units/{serialUnit}/label-confirm', 'label')->name('label-confirm');
+            Route::post('orders/units/{serialUnit}/label-cancel', 'cancelLabel')->name('label-cancel');
             Route::post('orders/units/{serialUnit}/label-reprint', 'label')->name('label-reprint');
             Route::post('orders/units/{serialUnit}/bind-final-sn', 'label')->name('bind-final-sn');
             Route::post('orders/execution/start', 'execute')->name('start');

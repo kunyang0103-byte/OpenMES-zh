@@ -204,7 +204,8 @@ export async function api(path, { body, headers, stationSession, ...options } = 
 
     const refreshed = await refreshCsrfToken(token);
     options.signal?.throwIfAborted();
-    if (isWrite) await verifyWriteSession(path, originalSession, options.signal);
+    // Ending an expired session must work even when /me no longer identifies the actor.
+    if (isWrite && path !== `${MES_API}/auth/logout`) await verifyWriteSession(path, originalSession, options.signal);
     options.signal?.throwIfAborted();
     updateCsrfToken(refreshed);
     return readJson(await send(refreshed));

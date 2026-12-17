@@ -71,13 +71,15 @@ class MachineCounterService
     public function configure(MachineCounter $counter, array $data, int $userId): void
     {
         DB::transaction(function () use ($counter, $data, $userId) {
-            $counter = MachineCounter::whereKey($counter->id)->lockForUpdate()->firstOrFail();
+            // Serialize configuration with line reassignment, which locks the connection first.
+            $connection = $counter->connection()->lockForUpdate()->firstOrFail();
+            $counter = MachineCounter::whereKey($counter->id)->where('machine_connection_id', $connection->id)->lockForUpdate()->firstOrFail();
+            $counter->setRelation('connection', $connection);
             $ws = Workstation::findOrFail($data['workstation_id']);
-            $connection = $counter->connection;
-            if (! $connection || (string) $connection->tenant_id !== (string) $ws->line?->tenant_id
+            if ((string) $connection->tenant_id !== (string) $ws->line?->tenant_id
                 || ($connection->line_id && $connection->line_id !== $ws->line_id)
                 || ($counter->machine_tag_id && $counter->tag?->workstation_id !== $ws->id)) {
-                $this->fail('The counter and workstation must belong to the same machine line.');
+                throw ValidationException::withMessages(['workstation_id' => '请选择计数点位关联的工位，并确保工位属于设备所在产线。']);
             }
             if ($counter->topic_mapping_id && strpbrk($counter->mapping?->topic?->topic_pattern ?? '', '+#') !== false) {
                 $this->fail('Use an exact MQTT topic for a production counter; wildcard topics can mix machines.');

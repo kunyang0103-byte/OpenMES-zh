@@ -223,7 +223,7 @@ function Verdict({ value }) {
 }
 
 function OrderLink({ id, children }) {
-    return id ? <Link to={`/orders/${id}`} className="font-semibold text-teal-800 underline">{children ?? `工单 #${id}`}</Link> : <>{children ?? '—'}</>;
+    return id ? <Link to={`/orders/${id}`} className="font-semibold text-teal-800 underline">{children ?? '查看工单'}</Link> : <>{children ?? '—'}</>;
 }
 
 function logisticsFacts(shipment) {
@@ -245,7 +245,7 @@ const bindingRow = (binding) => ({ ...binding.unit, order_no: binding.order_no ?
 const unitColumns = (serialLabel = '序列号', statusLabel = '状态') => [
     { key: 'sn', label: serialLabel, value: serialNumber, render: (row) => <TraceLink type="serial" value={serialNumber(row)} /> },
     { key: 'status', label: statusLabel, value: (row) => translateStatus(unitStatuses, row.status) },
-    { key: 'order_id', label: '生产工单', value: (row) => row.order_no ?? row.order_id, render: (row) => (
+    { key: 'order_id', label: '生产工单', value: (row) => row.order_no, render: (row) => (
         <OrderLink id={row.order_id}>{row.order_no}</OrderLink>
     ) },
 ];
@@ -350,7 +350,7 @@ function ComponentResult({ component, bindings = [] }) {
 }
 
 function InternalResult({ result }) {
-    const { type, unit, order, lot, pallet, part, shipment } = result;
+    const { type, unit, order, lot, pallet, part, shipment, packing } = result;
     if (type === 'component_sn') return <ComponentResult component={result.component} bindings={result.bindings} />;
     const historyColumns = [
         { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
@@ -361,7 +361,9 @@ function InternalResult({ result }) {
         { key: 'result', label: '结果', render: (row) => <Verdict value={row.result} /> },
     ];
     const bindingColumns = [
-        { key: 'serial_unit_id', label: '绑定单台 ID' }, { key: 'step_no', label: '工序', numeric: true },
+        { key: 'serial_no', label: '绑定整机', render: (row) => <TraceLink type="serial" value={serialNumber(row)} /> },
+        { key: 'order_no', label: '生产工单', render: (row) => <OrderLink id={row.order_id}>{row.order_no}</OrderLink> },
+        { key: 'step_no', label: '工序', numeric: true },
         { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.bound_at) },
         { key: 'detached_at', label: '解绑时间', value: (row) => dateTime(row.detached_at) },
     ];
@@ -372,16 +374,23 @@ function InternalResult({ result }) {
         }>
             {unit && <Facts fields={[
                 ['序列号', unit.sn ?? unit.serial_no], ['过程序列号', unit.psn], ['状态', translateStatus(unitStatuses, unit.status)],
-                ['序列号别名', result.aliases?.join(' · ')], ['装箱时间', dateTime(result.packing?.packed_at)],
+                ['序列号别名', result.aliases?.join(' · ')], ['生产工单', <OrderLink id={unit.order_id}>{unit.order_no}</OrderLink>],
+                ['箱码', packing?.carton ?? shipment?.carton_code], ['托盘码', <TraceLink type="pallet" value={packing?.pallet ?? shipment?.pallet_code} />],
+                ['装箱时间', dateTime(packing?.packed_at)], ['成品库位', packing?.fg_bin_code ?? shipment?.fg_bin_code],
+                ['MES 入库单号', packing?.receipt_document_no ?? shipment?.receipt_document_no], ['入库时间', dateTime(packing?.posted_at)],
+                ['发运时间', dateTime(packing?.shipped_at ?? shipment?.confirmed_at)],
             ]} />}
-            {order && <Facts fields={[['工单号', order.order_no], ['状态', translateStatus(orderStatuses, order.status)], ['产线 ID', order.line_id]]} />}
+            {order && <Facts fields={[['工单号', order.order_no], ['状态', translateStatus(orderStatuses, order.status)], ['产线', [order.line_code, order.line_name].filter(Boolean).join(' · ')]]} />}
             {lot && <Facts fields={[
                 ['物料编码', lot.material_code], ['物料名称', lot.material_name], ['追溯类型', trackingTypes[lot.tracking_type]],
-                ['物料 ID', lot.material_id], ['供应商批次', lot.supplier_lot_no], ['批次状态', translateStatus(lotStatuses, lot.status)],
+                ['供应商批次', lot.supplier_lot_no], ['批次状态', translateStatus(lotStatuses, lot.status)],
                 ['停用状态', result.active_stop ? '当前停用' : '—'],
             ]} />}
             {pallet && <Facts fields={[['托盘号', pallet.pallet_no], ['状态', translateStatus(palletStatuses, pallet.status)]]} />}
-            {part && <Facts fields={[['预装批次 ID', part.preassembly_batch_id], ['来源单台 ID', part.serial_unit_id], ['记录时间', dateTime(part.recorded_at)]]} />}
+            {part && <Facts fields={[
+                ['预装批次', part.batch_code], ['来源整机', <TraceLink type="serial" value={serialNumber(part)} />],
+                ['来源工单', <OrderLink id={part.order_id}>{part.order_no}</OrderLink>], ['记录时间', dateTime(part.recorded_at)],
+            ]} />}
         </Card>
         {type === 'lot' && <LotUsage result={result} />}
         {['work_order', 'pallet'].includes(type) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns()} rows={result.units ?? []} /></Card>}
@@ -391,13 +400,15 @@ function InternalResult({ result }) {
                 <Facts fields={[
                     ['发运单号', shipment.shipment_no], ['发运状态', translateStatus(shipmentStatuses, shipment.status)],
                     ['ERP 销售单号', shipment.sales_order_ref ?? shipment.erp_reference], ['销售行号', shipment.sales_order_line],
-                    ['客户', shipment.customer_name], ...logisticsFacts(shipment),
+                    ['客户', shipment.customer_name], ['目的地', shipment.destination], ...logisticsFacts(shipment),
                     ['MES 出库单号', shipment.issue_document_no], ['发运确认时间', dateTime(shipment.confirmed_at)],
                 ]} />
             </Card>}
             <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} />
             <OrderConsumableBatches batches={result.order_consumable_batches} internal />
             {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
+            <TestReports tests={result.tests ?? []} serial={serialNumber(unit)} internal />
+            <ReworkHistory rows={result.reworks ?? []} badPartCases={result.bad_part_cases ?? []} />
             <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
         </>}
     </div>;
@@ -529,7 +540,7 @@ function ProcessInspections({ process, serial, internal = false }) {
             return <section key={group.id} className="rounded-md border border-slate-200">
                 <h3><button type="button" className="flex w-full min-h-11 min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-semibold tabular-nums [overflow-wrap:anywhere]"
                     aria-expanded={open} aria-controls={panel} onClick={() => setExpanded(open ? null : group.id)}>
-                    <span>工序 {group.step ?? '—'} · 循环 {group.cycle ?? '—'}</span><span className="text-sm mes-muted">{group.results.length} 项检验 · {group.photos.length} 张原图 {open ? '▾' : '▸'}</span>
+                    <span>工序 {group.step ?? '—'} · 循环 {group.cycle ?? '—'}</span><span className="text-sm mes-muted">{group.results.length} 项检验 · IPQC {group.ipqcItems.length} 项 / {group.ipqc.length} 次 · {group.photos.length} 张原图 {open ? '▾' : '▸'}</span>
                 </button></h3>
                 <div id={panel} hidden={!open}>{open && <div className="grid gap-3 border-t border-slate-200 p-3">
                     {group.passes.map((pass, index) => <div key={pass.id ?? index} className="grid gap-1 text-sm">
@@ -557,7 +568,7 @@ function ProcessInspections({ process, serial, internal = false }) {
                 </p>
             ))}
         </div>}
-        <div className="grid gap-2 rounded-md bg-slate-50 p-3"><p><strong>FQC 放行</strong> · {process.fqc_by_name ?? '—'} · {dateTime(process.fqc_at)}</p><CheckAnswers checks={process.fqc_results} /></div>
+        {process.fqc_at && <div className="grid gap-2 rounded-md bg-slate-50 p-3"><p><strong>FQC 放行</strong> · {process.fqc_by_name ?? '—'} · {dateTime(process.fqc_at)}</p><CheckAnswers checks={process.fqc_results} /></div>}
         <AnimatedModal open={Boolean(photo)} title={photo?.name} onClose={() => setPhoto(null)}>
             {photo && <div className="mes-trace-photo grid gap-2">
                 <style>{'.mes-overlay__panel:has(.mes-trace-photo){width:min(100%,72rem)}'}</style>
@@ -577,15 +588,21 @@ const measurementColumns = [
     { key: 'verdict', label: '判定', render: (row) => <Verdict value={row.verdict ?? row.passed} /> },
 ];
 
-function TestReports({ tests, serial }) {
+const testSources = {
+    device: '设备自动上报', device_report: '设备测试报告', manual: '人工录入', approved_manual_report: '人工报告已审核',
+    simulation: '模拟测试', legacy: '历史记录',
+};
+const quarantineDispositions = { scrapped: '报废', returned_to_supplier: '退回供应商', reinspected_ok: '复检合格回库' };
+
+function TestReports({ tests, serial, internal = false }) {
     return <Card title="测试报告与原件" className="grid gap-3">
         {!tests.length && <EmptyState title="暂无测试报告" />}
         {tests.map((test) => <section key={test.id} className="grid gap-2 rounded-md border border-slate-200 p-3">
             <header className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
-                <h3 className="font-semibold">{test.run_key ?? `报告 #${test.id}`} · 循环 {test.cycle ?? '—'} <Verdict value={test.verdict} /></h3>
-                {test.evidence && <a className="mes-button mes-button--secondary" href={fileUrl(`evidence/${test.id}`, serial)} target="_blank" rel="noopener"><Download size={16} />下载原件</a>}
+                <h3 className="font-semibold">{test.run_key ?? '测试报告'} · 循环 {test.cycle ?? '—'} <Verdict value={test.verdict} /></h3>
+                {!internal && test.evidence && <a className="mes-button mes-button--secondary" href={fileUrl(`evidence/${test.id}`, serial)} target="_blank" rel="noopener"><Download size={16} />下载原件</a>}
             </header>
-            <p className="text-sm mes-muted">工序 {test.step_no ?? '—'} · 来源 {test.source ?? '—'} · {dateTime(test.tested_at)}{test.filename && ` · ${test.filename}`}</p>
+            <p className="text-sm mes-muted">工序 {test.step_no ?? '—'} · 来源 {testSources[test.source] ?? '—'} · {dateTime(test.tested_at)}{test.filename && ` · ${test.filename}`}</p>
             {(test.sha256 ?? test.evidence_sha256) && <code className="w-fit max-w-full break-all rounded bg-slate-100 px-2 py-1 text-xs">SHA-256 {test.sha256 ?? test.evidence_sha256}</code>}
             {test.measurements?.length > 0 && <DataTable label="测试测量值" columns={measurementColumns}
                 rows={test.measurements.map((row, index) => ({ ...row, tableKey: index }))} searchable={false} rowKey={(row) => row.tableKey} />}
@@ -609,8 +626,8 @@ function reworkCases(row) {
 
 function BadPartCase({ item }) {
     return <div className="rounded border-l-4 border-amber-400 bg-amber-50 p-2">
-        <strong>坏件 {item.case_no ?? `#${item.id}`}</strong> <Badge tone="warning">{badPartStatuses[item.status] ?? '状态未知'}</Badge>
-        <p className="text-sm">缺陷 {defectReasons(item.defect_reason ?? item.reason).map(displayValue).join('、') || '—'}　处置 {item.disposition ?? '—'}　关闭 {dateTime(item.closed_at)}</p>
+        <strong>坏件 {item.case_no ?? '未编号'}</strong> <Badge tone="warning">{badPartStatuses[item.status] ?? '状态未知'}</Badge>
+        <p className="text-sm">缺陷 {defectReasons(item.defect_reason ?? item.reason).map(displayValue).join('、') || '—'}　处置 {quarantineDispositions[item.quarantine_disposition] ?? item.disposition ?? '—'}　关闭 {dateTime(item.closed_at)}</p>
     </div>;
 }
 
@@ -641,7 +658,8 @@ function ShippedDossier({ data }) {
         <Card className="border-t-4 border-t-teal-600" title={<span className="flex items-center gap-2"><PackageCheck size={21} />{serial}</span>} actions={<Badge tone="ok">已发运</Badge>}>
             <Facts fields={[
                 ['产品', data.product], ['版本', data.product_revision ?? data.revision_code ?? data.revision], ['生产工单', data.order],
-                ['发运时间', dateTime(data.shipped_at)], ['FQC 签署', process.fqc_by_name], ['FQC 签署时间', dateTime(process.fqc_at)],
+                ['发运时间', dateTime(data.shipped_at)],
+                ...(process.fqc_at ? [['FQC 签署', process.fqc_by_name], ['FQC 签署时间', dateTime(process.fqc_at)]] : []),
             ]} />
         </Card>
         <MaterialTreeView serial={serial} tree={data.material_tree ?? []} materials={data.materials ?? []} />

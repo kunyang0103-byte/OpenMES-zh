@@ -5,6 +5,7 @@ import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { canAccessPage, pages } from '../../lib/navigation.js';
 import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -93,6 +94,8 @@ async function readTraveler(orderId, unit, step, signal) {
 const WorkstationMapContext = createContext(new Map());
 
 function OrderTraveler({ orderId }) {
+    const auth = useAuth();
+    const canControl = canAccessPage(pages.orders, auth);
     const [params, setParams] = useSearchParams();
     const { toast } = useToast();
     const requestedUnit = params.get('unit') ?? params.get('unit_id');
@@ -182,20 +185,24 @@ function OrderTraveler({ orderId }) {
     }
 
     const reload = useCallback(() => setRefresh((value) => value + 1), []);
+    const reloadPhoto = useCallback(async (signal) => {
+        const result = await readTraveler(orderId, requestedUnit, requestedStep, signal);
+        if (!signal.aborted) setState((current) => current?.key === key ? { key, ...result } : current);
+    }, [key, orderId, requestedUnit, requestedStep]);
     return (
         <PageTransition className="mes-stack mes-numeric">
             <header className="mes-page-heading">
                 <div><Link to="/orders" className="mes-button mes-button--ghost"><ArrowLeft size={17} />生产工单</Link></div>
                 <h1>电子流转卡</h1>
                 {data?.order && <div className="mes-button-row">
-                    <Button variant="secondary" onClick={() => setControlOpen(true)}>工单控制与变更</Button>
+                    {canControl && <Button variant="secondary" onClick={() => setControlOpen(true)}>工单控制与变更</Button>}
                     <Button variant="secondary" onClick={() => setDocsOpen(true)}>工程图纸 / 3D</Button>
                 </div>}
             </header>
             <AnimatedDrawer open={docsOpen} title="工单冻结工程图纸与 3D 模型" onClose={() => setDocsOpen(false)}>
                 {docsOpen && <OrderEngineeringDocsCard workOrderId={Number(orderId)} mode="personal" />}
             </AnimatedDrawer>
-            {data?.order && <WorkOrderControlDrawer open={controlOpen} workOrderId={Number(orderId)}
+            {canControl && data?.order && <WorkOrderControlDrawer open={controlOpen} workOrderId={Number(orderId)}
                 onClose={() => setControlOpen(false)} onChanged={reload} />}
             {state?.error && !loading && (
                 <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={reload}>重试</Button>}>
@@ -206,7 +213,7 @@ function OrderTraveler({ orderId }) {
             {data && (
                 <TravelerContent data={data} orderId={orderId} tab={tab} loading={loading || switching} selectUnit={selectUnit}
                     onTab={(value) => selectSecondary('tab', value)} onStep={(value) => selectSecondary('step', value)}
-                    reload={reload} onBatchResult={setBatchResult} />
+                    reload={reload} reloadPhoto={reloadPhoto} onBatchResult={setBatchResult} />
             )}
             <AnimatedModal open={Boolean(batchResult)} title="批量生成结果" onClose={() => setBatchResult(null)}>
                 {batchResult && <BatchLaunchResult orderId={orderId} result={batchResult} />}
@@ -463,7 +470,7 @@ function BatchLaunchResult({ orderId, result }) {
     </div>;
 }
 
-function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTab, reload, onBatchResult }) {
+function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTab, reload, reloadPhoto, onBatchResult }) {
     const { toast } = useToast();
     const auth = useAuth();
     const canManageLotSequences = auth.role === 'admin' || auth.can('execution.engineer') || auth.can('tab:production');
@@ -488,7 +495,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     const operate = auth.can('execution.operate');
     const scope = `${unit?.id}:${current?.number}:${progress?.cycle}`;
     useEffect(() => { setPreview(null); }, [scope]);
-    const receipt = usePhotoReceipt(preview, data.inspections?.find((row) => same(row.step, current?.number)), reload);
+    const receipt = usePhotoReceipt(preview, data.inspections?.find((row) => same(row.step, current?.number)), reloadPhoto);
     const setAction = (config) => setActionState(config ? { ...config, scope } : null);
     const wsMap = new Map((data.workstations ?? []).map((ws) => [String(ws.id), ws]));
 
@@ -593,7 +600,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     <div className="mes-button-row">
                         {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}>批量生成 SN</Button>}
                         {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} onClick={() => setPrintLabels(true)}>批量打印标签</Button>}
-                        {operate && <Button variant="secondary" disabled={loading || ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase())} onClick={() => setAction({
+                        {operate && <Button variant="secondary" disabled={loading || launchLimit === 0 || ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase())} onClick={() => setAction({
                             title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
                             fields: <>
                                 <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
@@ -606,6 +613,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             body: (fields) => ({ station_id: fields.station_id, psn: optional(fields.psn), sn: optional(fields.sn) }),
                             onSuccess: (result) => selectUnit(result.id),
                         })}><ScanLine size={17} />首站发号/建台</Button>}
+                        {operate && launchLimit === 0 && <span className="mes-muted">工单已无可建台数量，请核对计划数量和已发号台数。</span>}
                         {label?.can_print && <a className="mes-button mes-button--secondary" href={`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
                         {label?.can_confirm && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
                             'label-confirm', '贴码回扫确认', <><StationField choices={label.reprint_stations?.readable} station={label.station_id ?? station} /><Input label="实物标签条码" name="scan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
@@ -628,7 +636,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                                 (fields) => ({ ...identity, ...fields, code: pendingSn, action_id: bind.id }),
                             )}>回扫确认最终 SN</Button>
                             <Button variant="secondary" disabled={loading} onClick={() => setAction({
-                                title: '取消待确认 SN', path: `/operator/execution/process-inspection/${unit.id}`,
+                                title: '取消待确认 SN', path: `${unitPath}/label-cancel`, receipt: true,
                                 fields: <>{stationField}<p>确认取消本台预留的最终 SN {pendingSn}？</p></>,
                                 body: (fields) => ({ ...identity, ...fields, kind: 'cancel_bind_final_sn' }),
                             })}>取消待确认 SN</Button>
@@ -737,6 +745,10 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
     const unavailable = loading || resource.loading || Boolean(resource.error);
     const editable = !['completed', 'scrapped', 'shipped'].includes(unit.status) && !data.packing?.packed_at;
     const options = shortageOptions(data, rows, identity.step);
+    const previousCycle = (row) => {
+        const step = data.steps?.find((step) => same(step.number, row.step_no));
+        return step?.cycle != null && row.cycle != null && !same(step.cycle, row.cycle);
+    };
 
     function authorize() {
         setAction({
@@ -803,7 +815,8 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
             { key: 'reason', label: '原因', render: (row) => <>{row.reason}{row.cancel_reason && <p>撤销原因 · {row.cancel_reason}</p>}</> },
             { key: 'actions', label: '操作', sortable: false, render: (row) => row.status === 'open' && canResolve
                 ? <div className="mes-button-row">
-                    {editable && <Button disabled={unavailable} onClick={() => change(row, true)}>扫码补齐</Button>}
+                    {previousCycle(row) ? <span>第 {row.cycle} 轮放行已失效，请联系主管撤销。</span>
+                        : editable && <Button disabled={unavailable} onClick={() => change(row, true)}>扫码补齐</Button>}
                     {canAuthorize && <Button variant="danger" disabled={unavailable} onClick={() => change(row, false)}>撤销放行</Button>}
                 </div> : '—' },
         ]} />}
@@ -811,7 +824,7 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
 }
 
 function usePhotoReceipt(preview, inspection, reload) {
-    const inFlight = useRef(false);
+    const inFlight = useRef(null);
     const expires = preview?.expires ? Date.parse(preview.expires) : Infinity;
     const [expiredAt, setExpiredAt] = useState(null);
     const expired = expiredAt === expires || Date.now() >= expires;
@@ -819,12 +832,21 @@ function usePhotoReceipt(preview, inspection, reload) {
         && photo.action_id === preview.actionId && photo.item_id === preview.itemId
         && !preview.existingIds.includes(photo.id));
 
-    // reload schedules a traveler fetch. Its response replaces the inspection snapshot.
-    useEffect(() => { inFlight.current = false; }, [inspection, preview]);
-    const refresh = useCallback(() => {
+    useEffect(() => () => {
+        inFlight.current?.abort();
+        inFlight.current = null;
+    }, [preview, reload]);
+    const refresh = useCallback(async () => {
         if (inFlight.current) return;
-        inFlight.current = true;
-        reload();
+        const controller = new AbortController();
+        inFlight.current = controller;
+        try {
+            await reload(controller.signal);
+        } catch {
+            // Preserve the QR and retry on the next tick after a transient read failure.
+        } finally {
+            if (inFlight.current === controller) inFlight.current = null;
+        }
     }, [reload]);
     useEffect(() => {
         if (!preview?.token || received || expired) return;
@@ -890,10 +912,10 @@ function enteredRecords(values, fields) {
 
 function scanFields(rows, prefix) {
     return rows.map((row) => <Input key={row.key} label={row.label ?? row.key} name={`${prefix}-${row.key}`} scanner maxLength={prefix === 'stock' ? 700 : 100} required
-        hint={prefix === 'stock' ? '多件可用空格分隔扫描码' : undefined} />);
+        hint={prefix === 'stock' ? `请扫描全部 ${row.quantity} 件，含原件，多个件码用空格分隔` : undefined} />);
 }
 
-function CrewCheckinFields({ stationField }) {
+function CrewCheckinFields({ stationField, people }) {
     const [method, setMethod] = useState('badge');
     const [role, setRole] = useState('assistant');
     return <>
@@ -903,7 +925,11 @@ function CrewCheckinFields({ stationField }) {
         <Select name="method" label="核验方式" value={method} onChange={(event) => setMethod(event.target.value)}
             options={[{ value: 'badge', label: '扫描员工牌' }, { value: 'pin', label: '个人 PIN' }, { value: 'password', label: '个人密码' }]} />
         {method === 'badge' ? <Input name="badge_code" label="协同人员工牌" scanner required maxLength={100} /> : <>
-            <Input name="user_id" label="协同人员用户 ID" type="number" min="1" required />
+            {people?.length ? <Select name="user_id" label="协同人员" required defaultValue="">
+                <option value="" disabled>请选择协作者或监护人</option>
+                {people.map((person) => <option key={person.id} value={person.id}>{person.name} · {person.username}</option>)}
+            </Select> : <Input name="user_id" label="协同人员账号编号" inputMode="numeric" pattern="[1-9][0-9]*" required
+                hint="请向班组长确认账号编号，也可切换为扫描员工牌。" />}
             <Input name="credential" label={method === 'pin' ? '个人 PIN' : '个人密码'} type="password" autoComplete="off" required maxLength={512} />
         </>}
     </>;
@@ -975,7 +1001,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
         : !progress?.timed && (progress?.station_choices?.length ?? 0) > 1 ? '认领工位' : '开工';
     const stockFeeders = meta.stock_feeders ?? [];
     const feeders = meta.feeders ?? [];
-    const savedStock = record.stock_feeders;
+    const stockPending = stockFeeders.some((row) => (record.stock_feeders?.[row.key]?.length ?? 0) < Number(row.quantity));
     const crewCheckins = progress?.crew_checkins ?? [];
     const minOperators = progress?.min_operators ?? step.min_operators ?? 1;
     const safetyNotes = progress?.safety_notes ?? step.safety_notes;
@@ -1061,7 +1087,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                         </div>)}
                         {working && <div><Button variant="secondary" onClick={() => actionTitle('协同 / 监护人员签到', 'crew-checkin', {
                             idempotent: true,
-                            fields: <CrewCheckinFields stationField={stationField} />,
+                            fields: <CrewCheckinFields stationField={stationField} people={data.crew_operators ?? data.rework_operators} />,
                             body: (values) => ({
                                 ...identity, station_id: values.station_id, role: values.role, method: values.method,
                                 ...(values.method === 'badge' ? { badge_code: values.badge_code }
@@ -1069,6 +1095,9 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                             }),
                         })}>协作者签到</Button></div>}
                     </div>}
+                    {working && rework?.status === 'claimed' && stockPending && <InlineAlert tone="warning">
+                        预装件尚未补齐。拆下的原件经质量判定后，可在工位终端扫码换件，也可登记返工处理后在“完工确认”中复扫在装原件与替换件。
+                    </InlineAlert>}
                     <div className="mes-button-row">
                         {operate && (progress?.state === 'ready' || progress?.needs_resume) && <Button onClick={() => {
                             actionTitle(startTitle, 'start', {
@@ -1083,13 +1112,13 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                                 <CheckList checks={fields.checks} />
                                 <RecordFields fields={fields.fields} />
                                 {scanFields(feeders, 'feeder')}
-                                {!savedStock && scanFields(stockFeeders, 'stock')}
+                                {stockPending && scanFields(stockFeeders, 'stock')}
                             </>,
                             body: (values, form) => ({
                                 ...identity, station_id: values.station_id, checks: form.getAll('checks'),
                                 records: enteredRecords(values, fields.fields),
                                 feeders: Object.fromEntries(feeders.map((row) => [row.key, values[`feeder-${row.key}`]])),
-                                stock_feeders: savedStock ? undefined : Object.fromEntries(stockFeeders.map((row) => [row.key, values[`stock-${row.key}`].trim().split(/\s+/)])),
+                                stock_feeders: stockPending ? Object.fromEntries(stockFeeders.map((row) => [row.key, values[`stock-${row.key}`].trim().split(/\s+/)])) : undefined,
                             }),
                         })}>完工确认</Button>}
                     </div>
@@ -1143,6 +1172,8 @@ function Verdict({ value }) {
 }
 
 const recordedValue = (row, item) => displayInspectionDecimal(row?.numeric_value, item?.precision) ?? row?.text_value ?? '';
+const displayValue = (item, value) => item.type === 'boolean' && ['true', 'false'].includes(String(value))
+    ? String(value) === 'true' ? '是 / 合格' : '否 / 不合格' : value || '—';
 const roleLabel = (role) => role === 'self' ? '自检签名' : role === 'supervisor' ? '主管签认' : '互检签名';
 
 function PhotoThumbnails({ photos, setPreview, onInvalidate }) {
@@ -1189,7 +1220,7 @@ function InspectionHistory({ state, setPreview }) {
                                                 const rows = (snapshot.items ?? []).filter(matches);
                                                 return <td key={snapshot.cycle}>
                                                     {rows.length ? rows.map((row, index) => <div key={row.id ?? index} className="mb-1 flex flex-wrap items-center gap-2">
-                                                        <span>{recordedValue(row, item) || '—'} {item.unit}</span><Verdict value={row.verdict} />
+                                                        <span>{displayValue(item, recordedValue(row, item))} {item.unit}</span><Verdict value={row.verdict} />
                                                         {row.note && <span>{row.note}</span>}
                                                     </div>) : '—'}
                                                     <PhotoThumbnails photos={(snapshot.evidences ?? []).filter(matches)} setPreview={setPreview} />
@@ -1214,8 +1245,6 @@ function InspectionHistory({ state, setPreview }) {
 }
 
 function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }) {
-    const auth = useAuth();
-    const personalMutual = !auth.user?.badge_assigned;
     const [draft, setDraft] = useState({});
     const [ipqcDraft, setIpqcDraft] = useState({});
     const params = sheet.parameters;
@@ -1226,12 +1255,14 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
     const changed = params.items.filter((row) => Object.hasOwn(draft, row.id));
     const ipqcChanged = params.items.filter((row) => row.ipqc_verify && Object.hasOwn(ipqcDraft, row.id));
 
+    const dirty = changed.length > 0 || ipqcChanged.length > 0;
+    const encode = (item, source) => {
+        const { value, note } = source[item.id];
+        return { item_id: item.id, value: value === '' ? null : value, note: note?.trim() || undefined };
+    };
+
     function save() {
-        const items = changed.map((item) => ({
-            item_id: item.id,
-            value: draft[item.id] === '' ? null : draft[item.id],
-            note: state.items?.find((row) => row.action_id === sheet.id && row.item_id === item.id)?.note ?? undefined,
-        }));
+        const items = changed.map((item) => encode(item, draft));
         setAction(actionConfig('record', '保存过程检验',
             <>{stationField}<p>记录 {items.length} 项检验结果。</p></>,
             (values) => ({ ...values, action_id: sheet.id, items }),
@@ -1240,11 +1271,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
     }
 
     function saveIpqc() {
-        const items = ipqcChanged.map((item) => ({
-            item_id: item.id,
-            value: ipqcDraft[item.id] === '' ? null : ipqcDraft[item.id],
-            note: state.ipqc_items?.find((row) => row.action_id === sheet.id && row.item_id === item.id)?.note ?? undefined,
-        }));
+        const items = ipqcChanged.map((item) => encode(item, ipqcDraft));
         setAction(actionConfig('record', '保存 IPQC 复核',
             <>{stationField}<p>专检复核 {items.length} 项。</p></>,
             (values) => ({ ...values, action_id: sheet.id, inspector_role: 'ipqc', items }),
@@ -1273,10 +1300,14 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                     const row = state.items?.find((record) => record.action_id === sheet.id && record.item_id === item.id);
                     const ipqcRow = state.ipqc_items?.find((record) => record.action_id === sheet.id && record.item_id === item.id);
                     const edited = Object.hasOwn(draft, item.id);
-                    const value = edited ? draft[item.id] : String(recordedValue(row, item));
+                    const value = edited ? draft[item.id].value : String(recordedValue(row, item));
+                    const note = draft[item.id]?.note ?? row?.note ?? '';
+                    const update = (patch) => setDraft((old) => ({ ...old, [item.id]: { value, note, ...patch } }));
                     const verdict = edited ? inspectVerdict(item, value) : row?.verdict;
                     const ipqcEdited = Object.hasOwn(ipqcDraft, item.id);
-                    const ipqcValue = ipqcEdited ? ipqcDraft[item.id] : String(recordedValue(ipqcRow, item));
+                    const ipqcValue = ipqcEdited ? ipqcDraft[item.id].value : String(recordedValue(ipqcRow, item));
+                    const ipqcNote = ipqcDraft[item.id]?.note ?? ipqcRow?.note ?? '';
+                    const updateIpqc = (patch) => setIpqcDraft((old) => ({ ...old, [item.id]: { value: ipqcValue, note: ipqcNote, ...patch } }));
                     const ipqcVerdict = ipqcEdited ? inspectVerdict(item, ipqcValue) : ipqcRow?.verdict;
                     const choices = item.type === 'enum' ? item.options : item.type === 'boolean' ? ['true', 'false'] : null;
                     const photos = (state.evidences ?? []).filter((photo) => photo.action_id === sheet.id && photo.item_id === item.id);
@@ -1298,34 +1329,42 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                             )}
                             {working && choices && <div className="mes-button-row" role="group" aria-label={item.label}>
                                 {choices.map((choice) => <Button key={choice} variant={choice === value ? 'primary' : 'secondary'} aria-pressed={choice === value}
-                                    onClick={() => setDraft((old) => ({ ...old, [item.id]: choice }))}>
-                                    {item.type === 'boolean' ? choice === 'true' ? '是 / OK' : '否 / NG' : choice}
+                                    onClick={() => update({ value: choice })}>
+                                    {displayValue(item, choice)}
                                 </Button>)}
                             </div>}
                             {working && !choices && <Input aria-label={item.label} value={value} inputMode={item.type === 'numeric' ? 'decimal' : undefined}
                                 maxLength={item.type === 'numeric' ? 20 : 2000} aria-invalid={verdict === 'invalid'}
-                                onChange={(event) => setDraft((old) => ({ ...old, [item.id]: event.target.value }))} />}
-                            {!working && <p>{value || '—'}</p>}
-                            {row?.note && <p className="mes-muted">{row.note}</p>}
+                                onChange={(event) => update({ value: event.target.value })} />}
+                            {!working && <p>{displayValue(item, value)}</p>}
+                            {working ? <Input label={`${item.label}备注`} maxLength={2000} value={note}
+                                onChange={(event) => update({ note: event.target.value })} />
+                                : row?.note && <p className="mes-muted">{row.note}</p>}
+                            {row?.recorded_at && <p className="mes-muted">{row.recorded_by_name} · {formatDateTime(row.recorded_at)}</p>}
                             {item.ipqc_verify && (
                                 <div className="grid gap-2 rounded-md border border-slate-200 bg-slate-50 p-2 text-sm">
                                     <div className="mes-button-row">
                                         <span>IPQC 复核</span>
                                         <Verdict value={ipqcVerdict} />
-                                        {!canIpqc && ipqcValue && <span>{ipqcValue}{item.unit ? ` ${item.unit}` : ''}</span>}
+                                        {!canIpqc && ipqcValue && <span>{displayValue(item, ipqcValue)}{item.unit ? ` ${item.unit}` : ''}</span>}
                                     </div>
                                     {canIpqc && row && row.verdict !== 'pending' && (choices ? (
                                         <div className="mes-button-row" role="group" aria-label={`${item.label} IPQC 复核`}>
                                             {choices.map((choice) => <Button key={choice} variant={choice === ipqcValue ? 'primary' : 'secondary'} aria-pressed={choice === ipqcValue}
-                                                onClick={() => setIpqcDraft((old) => ({ ...old, [item.id]: choice }))}>
-                                                {item.type === 'boolean' ? choice === 'true' ? '是 / OK' : '否 / NG' : choice}
+                                                onClick={() => updateIpqc({ value: choice })}>
+                                                {displayValue(item, choice)}
                                             </Button>)}
                                         </div>
                                     ) : (
                                         <Input aria-label={`${item.label} IPQC 复核`} value={ipqcValue} inputMode={item.type === 'numeric' ? 'decimal' : undefined}
                                             maxLength={item.type === 'numeric' ? 20 : 2000} aria-invalid={ipqcVerdict === 'invalid'}
-                                            onChange={(event) => setIpqcDraft((old) => ({ ...old, [item.id]: event.target.value }))} />
+                                            onChange={(event) => updateIpqc({ value: event.target.value })} />
                                     ))}
+                                    {canIpqc && row && row.verdict !== 'pending'
+                                        ? <Input label={`${item.label}复核备注`} maxLength={2000} value={ipqcNote}
+                                            onChange={(event) => updateIpqc({ note: event.target.value })} />
+                                        : ipqcRow?.note && <p className="mes-muted">{ipqcRow.note}</p>}
+                                    {ipqcRow?.recorded_at && <p className="mes-muted">{ipqcRow.recorded_by_name} · {formatDateTime(ipqcRow.recorded_at)}</p>}
                                 </div>
                             )}
                             <PhotoThumbnails photos={photos} setPreview={setPreview} onInvalidate={canCapture ? (photo) => setAction(actionConfig(
@@ -1350,26 +1389,27 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                     );
                 })}
                 <div className="mes-button-row">
-                    {working && <Button disabled={!changed.length || changed.some((item) => inspectVerdict(item, draft[item.id]) === 'invalid')} onClick={save}>保存过程检验</Button>}
-                    {canIpqc && ipqcChanged.length > 0 && <Button variant="secondary" disabled={ipqcChanged.some((item) => inspectVerdict(item, ipqcDraft[item.id]) === 'invalid')} onClick={saveIpqc}>保存 IPQC 复核</Button>}
+                    {working && <Button disabled={!changed.length || changed.some((item) => inspectVerdict(item, draft[item.id].value) === 'invalid')} onClick={save}>保存过程检验</Button>}
+                    {canIpqc && ipqcChanged.length > 0 && <Button variant="secondary" disabled={ipqcChanged.some((item) => inspectVerdict(item, ipqcDraft[item.id].value) === 'invalid')} onClick={saveIpqc}>保存 IPQC 复核</Button>}
+                    {dirty && signatureRoles.length > 0 && <span className="mes-muted">请先保存检验修改后再签认</span>}
                     {signatureRoles.map((role) => {
-                        const signed = signatures.find((row) => row.role_type === role && !row.invalidated_at);
+                        const stale = state.gate?.stale_signatures?.some((ref) => ref.action_id === sheet.id && ref.role_type === role);
+                        const signed = !dirty && !stale && signatures.find((row) => row.role_type === role && !row.invalidated_at);
                         if (signed) return <Badge key={role} tone="ok">{roleLabel(role)} · {signed.signer_name ?? `#${signed.signer_id}`} · {formatDateTime(signed.signed_at)}</Badge>;
                         const enabled = role === 'self' ? working : role === 'supervisor' ? canSupervise : mutual;
                         if (!enabled) return null;
                         return (
-                            <Button key={role} variant="secondary" onClick={() => setAction(actionConfig(
+                            <Button key={role} variant="secondary" disabled={dirty} onClick={() => setAction(actionConfig(
                                 'sign', roleLabel(role), <>
                                     {stationField}
-                                    {role === 'mutual' && personalMutual && <PersonalSignFields reauth={params.mutual_reauth} />}
-                                    {role === 'mutual' && !personalMutual && <MutualSignFields reauth={Boolean(params.mutual_reauth)} />}
+                                    {role === 'mutual' && <MutualSignFields reauth={Boolean(params.mutual_reauth)} />}
                                     {role === 'supervisor' && <PersonalSignFields supervisor />}
                                 </>, ({ badge_code, quality_credential, ...values }) => ({
                                     quality_method: 'session', ...values, action_id: sheet.id, role,
                                     ...(badge_code?.trim() ? { badge_code } : {}),
                                     ...(quality_credential ? { quality_credential } : {}),
                                 }),
-                            ))}>{roleLabel(role)}</Button>
+                            ))}>{roleLabel(role)}{stale && '（需重签）'}</Button>
                         );
                     })}
                 </div>
@@ -1458,6 +1498,35 @@ function useUnitTrace(unit) {
     return trace;
 }
 
+function ReturnVoucherFields({ orderId }) {
+    const [voucher, setVoucher] = useState('');
+    const [query, setQuery] = useState('');
+    const vouchers = usePolledResource(({ signal }) => api(`${MES_API}/warehouse/vouchers?${new URLSearchParams({
+        work_order_id: orderId, per_page: 100, ...(query.trim() && { q: query.trim() }),
+    })}`, { signal }), { deps: [orderId, query], intervalMs: 0 });
+    const detail = usePolledResource(({ signal }) => api(`${MES_API}/warehouse/vouchers/${voucher}`, { signal }),
+        { enabled: Boolean(voucher), deps: [voucher], intervalMs: 0 });
+    const transfers = (detail.data?.data?.execution_transfers ?? []).filter((item) => Number(item.returnable_qty) > 0);
+    return <>
+        <Input label="搜索领料单" value={query} maxLength={100} onChange={(event) => {
+            setQuery(event.target.value);
+            setVoucher('');
+        }} />
+        <Select label="领料单" name="voucher_id" value={voucher} required onChange={(event) => setVoucher(event.target.value)}>
+            <option value="">{vouchers.loading ? '正在读取领料单…' : '请按单号选择领料单'}</option>
+            {(vouchers.data?.data?.vouchers ?? []).map((item) => <option key={item.id} value={item.id}>{item.voucher_no}</option>)}
+        </Select>
+        <Select key={voucher} label="交接记录" name="transfer_id" required defaultValue="">
+            <option value="">{detail.loading ? '正在读取交接记录…' : voucher && !transfers.length ? '该单没有可退批次' : '请选择实收批次'}</option>
+            {transfers.map((item) => <option key={item.id} value={item.id}>
+                {item.lot} · 可退 {item.returnable_qty} · {formatDateTime(item.signed_at)}
+            </option>)}
+        </Select>
+        {(vouchers.error || detail.error) && <InlineAlert tone="warning" actions={<Button variant="secondary"
+            onClick={vouchers.error ? vouchers.refresh : detail.refresh}>重试</Button>}>领料单或交接记录读取失败。</InlineAlert>}
+    </>;
+}
+
 function MaterialsPanel({ data, identity, progress, stationField, operate, setAction }) {
     const auth = useAuth();
     const trace = useUnitTrace(data.unit);
@@ -1486,6 +1555,8 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                             {bom.map((row) => (
                                 <li key={`${row.id}-${row.revision}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 p-2">
                                     <strong>{row.code}{row.revision && ` · 版本 ${row.revision}`}</strong>
+                                    {row.tracking_type && <Badge tone="teal">{{ serial: '核心件 · 扫SN', batch: '批次追溯', none: '免追溯' }[row.tracking_type] ?? '追溯方式待核对'}</Badge>}
+                                    {Number(row.authorized_short_qty) > 0 && <Badge tone="warning">已授权欠料 {row.authorized_short_qty}</Badge>}
                                     <span>{row.installed} / {row.required}{row.invalid > 0 && <Badge tone="danger" className="ml-2">{row.invalid} 条无效绑定</Badge>}</span>
                                 </li>
                             ))}
@@ -1528,7 +1599,10 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                         {inWork && <Button onClick={() => materialAction('bind', '绑定组件', <>
                             {stationField}<Input name="lot" label="实际批次码 / 组件 SN" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                             <Input name="quantity" label="实装数量" type="number" min="0.0001" max="999999999" step="0.0001" defaultValue="1" required />
-                            <Input name="substitute_approval_id" label="已批准代料单 ID（选填）" type="number" min="1" />
+                            <Select name="substitute_approval_id" label="已批准代料单（选填）">
+                                <option value="">默认主料 / 自动匹配代料</option>
+                                {data.substitute_approvals?.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                            </Select>
                         </>, { idempotent: true })}>绑定组件</Button>}
                         {inWork && progress.station_id && data.current?.stations && <Button variant="secondary" onClick={() => materialAction('return-station', '退回工位认领', <>
                             {stationField}<Input name="reason" label="退回原因" maxLength={1500} required />
@@ -1536,9 +1610,7 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                         {auth.can('receiving.receive') && <Button variant="secondary" onClick={() => setAction({
                             title: '退回未用工位物料', context: order.order_no, path: `${MES_API}/warehouse/returns`,
                             fields: <>
-                                <Link className="text-teal-800 underline" to={`/warehouse/issues?${new URLSearchParams({ work_order_id: order.id })}`} target="_blank">查找本工单领料单</Link>
-                                <Input name="voucher_id" label="领料单 ID" type="number" min="1" required />
-                                <Input name="transfer_id" label="交接记录 ID" type="number" min="1" required />
+                                <ReturnVoucherFields orderId={order.id} />
                                 <Input name="lot" label="退回批次码" scanner required maxLength={100} />
                                 <Input name="quantity" label="退回数量" type="number" min="0.0001" max="999999999" step="0.0001" required />
                                 <Input name="reference" label="退料单号" required maxLength={100} />
@@ -1663,7 +1735,7 @@ function TestingPanel({ data, identity, progress, stationField, setAction, auth,
                         </section>
                     ))}
                     {legacy.map((row) => (
-                        <p key={row.id}>第 {row.cycle} 轮 · {row.run_key} · {verdictLabel[row.verdict] ?? row.verdict} · {row.tested_at}{row.reason && ` · ${row.reason}`}</p>
+                        <p key={row.id}>第 {row.cycle} 轮 · {row.run_key} · {verdictLabel[row.verdict] ?? row.verdict} · {formatDateTime(row.tested_at)}{row.reason && ` · ${row.reason}`}</p>
                     ))}
                 </div>
             </Card>
@@ -1721,9 +1793,7 @@ export function ReworkTransfers({ work, context, operators, can, userId, onDone,
         setAction({
             title, path: `${quality}/rework/${command}`, context: `${context.serial ?? ''} · 返工 #${work.id}`,
             fields: <>
-                {command === 'reassign' && (operators == null && !can('execution.quality')
-                    ? <Input name="target_user_id" label="接收返工人员编号" type="number" min="1" required />
-                    : <ReworkTargetField operators={operators} unitId={context.unit_id} claimedBy={work.claimed_by} />)}
+                {command === 'reassign' && <ReworkTargetField operators={operators} unitId={context.unit_id} claimedBy={work.claimed_by} />}
                 {command === 'handover' && <StationField label="原签收工位" choices={choices} station={station} />}
                 <Input name="reason" label="原因 / 说明" maxLength={1500} required pattern=".*\S.*" />
             </>,
@@ -1872,7 +1942,7 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                             <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
                             <Input name="scanned_unit" label="扫描需返工的 SN / PSN" scanner maxLength={UNIT_IDENTIFIER_MAX_LENGTH} required />
                         </>, (values) => ({ ...values, unit_id: unitId }))}>签收返工</Button>}
-                        {operate && rework?.status === 'claimed' && <Button variant="secondary" onClick={() => command('rework/repair', '登记返工处理', <>
+                        {operate && rework?.status === 'claimed' && auth.user?.id != null && same(rework.claimed_by, auth.user.id) && <Button variant="secondary" onClick={() => command('rework/repair', '登记返工处理', <>
                             <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
                             <Input name="reason" label="实际返工和换件记录" maxLength={1500} required />
                         </>, (values) => ({ ...values, unit_id: unitId }))}>登记返工处理</Button>}
@@ -1939,7 +2009,14 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
     const canScan = canStore && data.fqc?.passed && !data.putaway && (!packStep || packaging.state === 'sealed');
     const label = data.unit_label;
     const sn = data.unit.sn ?? data.unit.serial_no;
-    const effectiveStation = progress?.station_id ?? (stationId ? Number(stationId) : defaultStation);
+    const inlinePack = usePolledResource(
+        ({ signal }) => api(`${orders}/units/${identity.unit_id}/packaging`, { signal }),
+        { enabled: Boolean(packStep && (operate || canUnpack) && packaging.state !== 'shipped'), deps: [identity.unit_id, packRev], intervalMs: 0 },
+    );
+    const inlineState = inlinePack.data?.data;
+    const stationChoices = progress?.station_choices?.length ? progress.station_choices : inlineState?.station_choices ?? [];
+    const effectiveStation = progress?.station_id ?? inlineState?.station_id ?? (stationChoices.length === 1
+        ? Number(stationChoices[0]) : stationChoices.length ? stationChoices.find((id) => same(id, stationId)) : defaultStation);
     const serialLabel = `/packaging/labels/serial-unit/${data.unit.id}`;
     const labelQuery = new URLSearchParams();
     if (label?.station_id ?? effectiveStation) labelQuery.set('station_id', label?.station_id ?? effectiveStation);
@@ -1953,15 +2030,9 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
         packaging.pallet_id && ['托盘 ZPL 标签', `/packaging/labels/pallet/${packaging.pallet_id}/zpl`],
     ].filter(Boolean);
 
-    const inlinePack = usePolledResource(
-        ({ signal }) => api(`${orders}/units/${identity.unit_id}/packaging`, { signal }),
-        { enabled: Boolean(packStep && operate && packaging.state !== 'shipped'), deps: [identity.unit_id, packRev], intervalMs: 0 },
-    );
-    const inlineState = inlinePack.data?.data;
     const openCartons = inlineState?.cartons ?? [];
     const openPallets = inlineState?.pallets ?? [];
     const canPalletize = Boolean(packaging.carton_id && !packaging.pallet_id);
-    const stationChoices = progress?.station_choices ?? inlineState?.station_choices ?? [];
     const stationOptions = stationChoices.map((id) => {
         const ws = wsMap.get(String(id));
         return { value: String(id), label: ws ? `${ws.code} · ${ws.name}` : `工位 #${id}` };
@@ -2004,8 +2075,10 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                     <div className="mt-3 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
                         {packError && <InlineAlert tone="danger">{packError}</InlineAlert>}
                         {operate && !data.fqc?.passed && <InlineAlert tone="warning">请先完成 FQC 终检放行，再在本页办理装箱或装托。</InlineAlert>}
-                        {!progress?.station_id && stationOptions.length > 0 && (
-                            <Select label="包装工位" value={stationId} onChange={(event) => setStationId(event.target.value)}
+                        {!effectiveStation && <p className="mes-muted">请先选择包装工位</p>}
+                        {inlinePack.error && <InlineAlert tone="danger" actions={<Button onClick={inlinePack.refresh}>重新读取</Button>}>包装工位读取失败。</InlineAlert>}
+                        {!progress?.station_id && !inlineState?.station_id && stationOptions.length > 0 && (
+                            <Select label="包装工位" value={effectiveStation ?? ''} onChange={(event) => setStationId(event.target.value)}
                                 options={stationOptions.length > 1 ? [{ value: '', label: '请选择工位' }, ...stationOptions] : stationOptions} />
                         )}
                         {operate && data.fqc?.passed && <>
@@ -2101,7 +2174,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                         title: '扫码上架', context: serial(data.unit), path: `${orders}/execution/store-product`,
                         fields: <>
                             <Input name="bin" label="成品库位码" scanner maxLength={100} required />
-                            {packStep && <StationField choices={progress?.station_choices} station={effectiveStation} label="包装工位" />}
+                            {packStep && <StationField choices={stationChoices} station={effectiveStation} label="包装工位" />}
                             <CheckList checks={fields.checks} /><RecordFields fields={fields.fields} />
                             {scanFields(feeders, 'feeder')}
                         </>,

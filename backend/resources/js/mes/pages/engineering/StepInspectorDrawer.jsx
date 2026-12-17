@@ -6,7 +6,8 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { newOperationId } from '../../lib/api.js';
-import { ActionParameters, choices, moveItem, numberOrNull, OrderButtons, referenceChoices } from './InspectionSheetBuilder.jsx';
+import { ActionParameters, choices, IntegerInput, moveItem, numberOrNull, OrderButtons, referenceChoices } from './InspectionSheetBuilder.jsx';
+import { upstreamSteps } from './routeGraphHelper.js';
 import RouteSopMediaSection from './RouteSopMediaSection.jsx';
 
 export const actionLabels = {
@@ -44,8 +45,8 @@ function WorkTask({ task, patch, stations, capabilities, requireStation, preasse
             <div className="rd-grid">
                 <Input label="预装件编码" maxLength={100} {...field('item_code')} />
                 <Input label="预装件版本" maxLength={80} {...field('revision')} />
-                <Input label="预装数量" type="number" min="1" max="20" value={task.quantity ?? 1}
-                    onChange={(event) => patch({ quantity: numberOrNull(event.target.value) })} />
+                <IntegerInput label="预装数量" min={1} max={20} value={task.quantity ?? 1}
+                    onChange={(quantity) => patch({ quantity })} />
             </div>
             <label className="rd-check"><input type="checkbox" checked={task.requires_quality ?? false}
                 onChange={(event) => patch({ requires_quality: event.target.checked })} />预装件需要质检</label>
@@ -64,8 +65,8 @@ function TestReportConfig({ value, onChange, readOnly }) {
                 else onChange(null);
             }} />
         {value?.mode && <>
-            <Input label="最少报告份数" type="number" min="1" max="20" value={value.min_reports ?? 1}
-                onChange={(event) => patch({ min_reports: numberOrNull(event.target.value) })} />
+            <IntegerInput label="最少报告份数" min={1} max={20} value={value.min_reports ?? 1}
+                onChange={(min_reports) => patch({ min_reports })} />
             {measurements.map((item, index) => {
                 const field = (key) => ({ value: item[key] ?? '', onChange: (event) => {
                     patch({ measurements: measurements.map((entry, i) => i === index ? { ...entry, [key]: event.target.value } : entry) });
@@ -104,7 +105,7 @@ function ActionEntry({ action, version, frozen, testReport, step, index, readOnl
                 onMove={onMove} onDelete={onDelete} />}
         </header>
         <ActionParameters kind={kind} value={parameters} onChange={(params) => patch({ parameters: params })} crafts={data.crafts}
-            readOnly={readOnly} onPresetStart={onPresetStart} />
+            readOnly={readOnly} presets={data.inspection_presets} onPresetStart={onPresetStart} />
         {kind === 'device_test' && <TestReportConfig value={testReport ?? action.test_report}
             onChange={(test_report) => patch({ test_report })} readOnly={readOnly} />}
         {action.depends_on?.length > 0 && <small>前置动作 {action.depends_on.join('、')}</small>}
@@ -133,7 +134,10 @@ const omitEmpty = (obj, key, value) => {
 
 function ConditionEditor({ step, graph, condition, onCondition }) {
     const options = graph.options ?? [];
-    if (!options.length) return null;
+    if (!options.length) return condition ? <div className="rd-fields">
+        <small>原选配项已删除，请移除失效条件。</small>
+        <Button variant="danger" onClick={() => onCondition(null)}>移除此条件</Button>
+    </div> : null;
     const isMulti = Boolean(condition?.rules);
     const rules = isMulti ? condition.rules
         : condition?.option ? [{ option: condition.option, operator: 'eq', equals: condition.equals }] : [];
@@ -165,6 +169,7 @@ function ConditionEditor({ step, graph, condition, onCondition }) {
                     const next = optMap.get(event.target.value);
                     onCondition(next ? { step_id: step.id, option: next.id, equals: next.selected ?? next.values?.[0]?.id ?? '' } : null);
                 }} />
+            {condition && !currentOption && <Button variant="danger" onClick={() => onCondition(null)}>移除此条件</Button>}
             {currentOption && <div className="rd-row">
                 <Select label="适用选配值" value={condition.equals}
                     options={(currentOption.values ?? []).map(({ id, label }) => ({ value: id, label: label || id }))}
@@ -236,7 +241,7 @@ function StringListEditor({ label, items = [], onChange, placeholder, quickItems
     </div>;
 }
 
-function Inspector({ step, revisionId, data, design, problems, readOnly, onClose, onChange, onRename, onRemove, onCondition, onSaveTemplate, onPresetStart }) {
+function Inspector({ step, revisionId, data, design, problems, readOnly, busy, onClose, onChange, onRename, onRemove, onCondition, onSaveTemplate, onPresetStart }) {
     const reduced = useReducedMotion();
     const assignedBinding = step.capability_id ? 'capability' : step.station_id ? 'station' : null;
     const [emptyBinding, setEmptyBinding] = useState(assignedBinding ?? 'capability');
@@ -259,16 +264,25 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
         patch({ actions: [...step.actions, { id: 'act_' + newOperationId().replaceAll('-', ''), action_version_id: version.id }] });
         setActionId('');
     };
-    const otherSteps = design.steps.filter((other) => other.id !== step.id);
+    const kindOf = (action) => action.kind ?? actions.find(({ id }) => id === action.action_version_id)?.kind;
+    const canRoute = (list) => list.some((action) => ['inspection_sheet', 'check_item', 'device_test'].includes(kindOf(action)));
+    const upstream = upstreamSteps(graph.edges, step.id);
+    const label = design.steps.find((row) => row.actions.some((action) => kindOf(action) === 'unit_label_confirm'));
+    const priorSteps = design.steps.filter((row) => upstream.has(row.id)
+        && !row.actions.some((action) => kindOf(action) === 'order_preparation')
+        && (!label || upstreamSteps(graph.edges, row.id).has(label.id)));
     const tools = step.tools ?? [];
     const consumables = step.consumables ?? [];
     const failureRouting = step.failure_routing;
+    const target = failureRouting?.target_step_id;
+    const cascadeSteps = design.steps.filter(({ id }) => id === step.id || (upstream.has(id)
+        && (id === target || upstreamSteps(graph.edges, id).has(target))));
 
     return <motion.aside className="rd-inspector" aria-label="工序属性" initial={reduced ? false : { x: 24, opacity: 0 }}
         animate={{ x: 0, opacity: 1 }} exit={{ x: 24, opacity: 0 }} transition={{ duration: 0.18 }}>
         <header className="rd-panel-heading rd-row">
             <div><h2>工序属性</h2><small>{data.selected_version > 0 ? '只读快照' : step.id}</small></div>
-            <Button variant="ghost" aria-label="关闭工序属性" onClick={onClose}><X size={18} /></Button>
+            <Button variant="ghost" aria-label="关闭工序属性" disabled={busy} onClick={onClose}><X size={18} /></Button>
         </header>
         <div className="rd-panel-body rd-fields">
             {problems.length > 0 && <InlineAlert tone="danger"><ul>{problems.map((problem) => <li key={problem}>{problem}</li>)}</ul></InlineAlert>}
@@ -313,8 +327,8 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                         onChange={(event) => patchClean('join_mode', event.target.value === 'all' ? null : event.target.value)} />
                 </div>
                 <ConditionEditor step={step} graph={graph} condition={condition} onCondition={onCondition} />
-                <Input label="IPQC 巡检频率" hint="每生产 N 台巡检一次，0 表示关闭。" type="number" min="0" max="999999"
-                    value={step.ipqc_every ?? 0} onChange={(event) => patch({ ipqc_every: numberOrNull(event.target.value) })} />
+                <IntegerInput label="IPQC 巡检频率" hint="每生产 N 台巡检一次，0 表示关闭。" min={0} max={999999}
+                    value={step.ipqc_every ?? 0} onChange={(ipqc_every) => patch({ ipqc_every })} />
 
                 <details className="rd-box rd-fields">
                     <summary><strong>富图文 SOP、工具与辅料</strong></summary>
@@ -334,8 +348,8 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                                     onChange={(e) => patchClean('tools', tools.map((t, i) => i === idx ? omitEmpty(t, 'model', e.target.value) : t))} />
                             </div>
                             <div className="rd-row">
-                                <Input label="数量" type="number" min="1" max="999" value={tool.quantity ?? 1}
-                                    onChange={(e) => patchClean('tools', tools.map((t, i) => i === idx ? { ...t, quantity: numberOrNull(e.target.value) ?? 1 } : t))} />
+                                <IntegerInput label="数量" min={1} max={999} value={tool.quantity ?? 1}
+                                    onChange={(quantity) => patchClean('tools', tools.map((t, i) => i === idx ? { ...t, quantity } : t))} />
                                 <Button variant="ghost" onClick={() => patchClean('tools', tools.filter((_, i) => i !== idx))}><Trash2 size={14} />删除</Button>
                             </div>
                         </div>)}
@@ -368,63 +382,72 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                 <details className="rd-box rd-fields">
                     <summary><strong>安全定岗与持证门禁</strong></summary>
                     <div className="rd-grid">
-                        <Input label="最少上岗人数（双人监护设为 2）" type="number" min="1" max="10"
-                            value={step.min_operators ?? 1}
-                            onChange={(e) => {
-                                const count = numberOrNull(e.target.value);
-                                patchClean('min_operators', !count || count <= 1 ? null : count);
-                            }} />
+                        <IntegerInput label="最少上岗人数（双人监护设为 2）" min={1} max={10}
+                            value={step.min_operators ?? 1} onChange={(count) => patchClean('min_operators', count === 1 ? null : count)} />
                         <Input label="岗位定编人数（可选）" type="number" min="1" max="50"
                             value={step.role_headcount ?? ''}
                             onChange={(e) => patchClean('role_headcount', numberOrNull(e.target.value))} />
                     </div>
                     <StringListEditor label="上岗必持资质证书" items={step.required_certifications ?? []}
                         onChange={(list) => patchClean('required_certifications', list)}
-                        quickItems={['电工证', '焊工证', '行车工证']} placeholder="如 ELECTRICIAN" />
+                        quickItems={['电工证', '焊工证', '行车工证']} placeholder="如 电工证" />
                     <StringListEditor label="可交叉顶岗工位（可选）" items={step.cross_role_stations ?? []}
                         onChange={(list) => patchClean('cross_role_stations', list)} placeholder="如 管路预装岗" />
                 </details>
 
-                <details className="rd-box rd-fields">
+                {step.quality_disposition?.mode === 'rework_retest' && <Select label="返工后复测的返工工序"
+                    value={step.quality_disposition.target_step_id ?? ''}
+                    options={[{ value: '', label: '请选择返工工序' }, ...priorSteps
+                        .filter((row) => !row.actions.some((action) => ['device_test', 'pack_to_stock'].includes(kindOf(action))))
+                        .map((row) => ({ value: row.id, label: `${row.number} · ${row.name || row.id}` }))]}
+                    onChange={(event) => patch({ quality_disposition: {
+                        ...step.quality_disposition, target_step_id: event.target.value || null,
+                    } })} />}
+                {canRoute(frozen?.actions ?? step.actions) && <details className="rd-box rd-fields">
                     <summary><strong>NG 异常流转与级联重检</strong></summary>
                     <Select label="NG 触发后处置路由" value={failureRouting?.mode ?? ''}
-                        options={choices({ '': '默认（冻结待质量处理）', quality_review: '进入质量评审冻结', direct_recheck: '原位复检关闭', route_back: '回退到指定前置工序' })}
+                        options={[...choices({ '': '默认（冻结待质量处理）', quality_review: '进入质量评审冻结', direct_recheck: '原位复检关闭' }),
+                            { value: 'route_back', label: '回退到指定前置工序', disabled: !priorSteps.length }]}
                         onChange={(event) => {
                             const mode = event.target.value;
                             if (!mode) { patchClean('failure_routing', null); return; }
                             patchClean('failure_routing', {
                                 ...(failureRouting ?? {}),
                                 mode,
-                                ...(mode === 'route_back' ? {} : { target_step_id: undefined }),
+                                ...(mode === 'route_back' ? {} : { target_step_id: undefined, cascade_recheck_step_ids: undefined }),
                             });
                         }} />
                     {failureRouting?.mode === 'route_back' && (
                         <Select label="回退目标工序" value={failureRouting.target_step_id ?? ''}
-                            options={[{ value: '', label: '请选择目标工序' }, ...otherSteps.map((s) => ({ value: s.id, label: `${s.number} · ${s.name || s.id}` }))]}
-                            onChange={(e) => patchClean('failure_routing', omitEmpty(failureRouting, 'target_step_id', e.target.value))} />
+                            options={[{ value: '', label: '请选择目标工序' }, ...priorSteps.map((s) => ({ value: s.id, label: `${s.number} · ${s.name || s.id}` }))]}
+                            onChange={(e) => {
+                                const id = e.target.value;
+                                const retained = failureRouting.cascade_recheck_step_ids?.filter((key) =>
+                                    key === step.id || key === id || upstreamSteps(graph.edges, key).has(id));
+                                patchClean('failure_routing', omitEmpty({ ...failureRouting, cascade_recheck_step_ids: retained }, 'target_step_id', id));
+                            }} />
                     )}
                     {failureRouting && <>
-                        <div className="rd-fields">
+                        {failureRouting.mode === 'route_back' && <div className="rd-fields">
                             <span className="text-sm font-medium">联动失效重检工序</span>
-                            {otherSteps.length === 0 && <small className="mes-muted">需有其他工序才可配置联动重检。</small>}
-                            {otherSteps.map((other) => {
+                            {cascadeSteps.map((other) => {
                                 const selectedList = failureRouting.cascade_recheck_step_ids ?? [];
                                 const checked = selectedList.includes(other.id);
                                 return <label key={other.id} className="rd-check">
-                                    <input type="checkbox" checked={checked} onChange={(e) => {
+                                    <input type="checkbox" checked={checked} disabled={!checked && selectedList.length >= 20} onChange={(e) => {
                                         const nextList = e.target.checked ? [...selectedList, other.id] : selectedList.filter((id) => id !== other.id);
                                         patchClean('failure_routing', omitEmpty(failureRouting, 'cascade_recheck_step_ids', nextList));
                                     }} />{other.number} · {other.name || other.id}
                                 </label>;
                             })}
-                        </div>
+                        </div>}
                         <label className="rd-check">
                             <input type="checkbox" checked={Boolean(failureRouting.allow_concession)}
                                 onChange={(e) => patchClean('failure_routing', { ...failureRouting, allow_concession: e.target.checked })} />
                             允许主管/质量凭证受控让步放行（需写审批单号）
                         </label>
                     </>}
-                </details>
+                </details>}
             </fieldset>
             <h3>动作列表</h3>
             {step.actions.map((action, index) => <ActionEntry key={action.id} {...{ action, index, step, readOnly, data, stations }}
@@ -435,7 +458,10 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                 onChange={(changes) => patch((current) => ({ actions: current.actions.map((item) =>
                     item.id === action.id ? { ...item, ...changes } : item) }))}
                 onMove={(to) => patch({ actions: moveItem(step.actions, index, to) })}
-                onDelete={() => patch({ actions: step.actions.filter(({ id }) => id !== action.id) })} />)}
+                onDelete={() => {
+                    const remaining = step.actions.filter(({ id }) => id !== action.id);
+                    patch({ actions: remaining, ...(!canRoute(remaining) && { failure_routing: undefined }) });
+                }} />)}
             {!readOnly && <>
                 <div className="rd-row">
                     <Select label="标准动作版本" value={actionId} onChange={(event) => setActionId(event.target.value)}

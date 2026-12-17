@@ -243,10 +243,11 @@ describe('发料与签收', () => {
         expect(container.textContent).toContain('发料 ERP 自动发料');
     });
 
-    it('手工发料仅返回发料人编号时保留编号', async () => {
+    it.each([['陈师傅', '陈师傅'], [null, '—']])('手工发料人姓名为 %s 时隐藏内部编号', async (name, label) => {
         await mount(<MaterialVouchersPage />, ['receiving.receive'], (request) =>
-            warehouse(request, { ...voucher, issued_at: '2026-01-01', issued_by: 8, lines: [] }));
-        expect(container.textContent).toContain('发料 #8');
+            warehouse(request, { ...voucher, issued_at: '2026-01-01', issued_by: 8, issued_by_name: name, lines: [] }));
+        expect(container.textContent).toContain(`发料 ${label}`);
+        expect(container.textContent).not.toContain('发料 #8');
         expect(container.textContent).not.toContain('ERP 自动发料');
     });
 
@@ -278,14 +279,14 @@ describe('发料与签收', () => {
         };
         checkMode('summary');
         expect(modal.querySelectorAll('tbody tr')).toHaveLength(1);
-        for (const text of ['物料项数 1', '应备总数 6.0000', '已发数量 4.0000', '待备数量 2.0000',
+        for (const text of ['物料项数 1', '应备总数 6', '已发数量 4', '待备数量 2',
             jobs.join('、'), 'RAW-01', '主材扫码绑定', 'LOT-DEMO-01 / WH-DEMO / BIN-DEMO', '10、20']) {
             expect(modal.textContent).toContain(text);
         }
         await click('按 ERP 任务号展开', modal);
         checkMode('by_job');
         expect([...modal.querySelectorAll('tbody tr')].map((row) => row.cells[1].textContent)).toEqual(jobs);
-        expect(modal.querySelector('tbody tr').cells[7].textContent).toBe('2.000');
+        expect(modal.querySelector('tbody tr').cells[7].textContent).toBe('2');
         expect(modal.textContent).toContain('请勿跨任务重复相加');
         await click('打印备料单', modal);
         expect(print).toHaveBeenCalledOnce();

@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Engineering;
 
+use App\Http\Controllers\Api\Mes\Engineering\RouteVersionController;
 use App\Services\Execution\StandardActions;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -19,6 +20,8 @@ class ListRequest extends EngineeringRequest
     public function rules(): array
     {
         return [
+            ...($this->route()?->getControllerClass() === RouteVersionController::class
+                ? ['quality_review_status' => 'sometimes|in:pending'] : []),
             'page' => 'sometimes|integer|min:1|max:2147483647',
             'per_page' => 'sometimes|integer|between:1,100',
             'q' => 'sometimes|nullable|string|max:120',
@@ -36,7 +39,12 @@ class ListRequest extends EngineeringRequest
 
     public function attributes(): array
     {
-        return ['tracking_type' => '追溯方式', 'material_type_id' => '物料分类'];
+        return [
+            'page' => '页码', 'per_page' => '每页条数', 'q' => '搜索内容', 'is_active' => '启用状态',
+            'tracking_type' => '追溯方式', 'material_type_id' => '物料分类', 'lifecycle_status' => '生命周期状态',
+            'template_step_id' => '模板工序', 'line_id' => '产线', 'capability_id' => '工位能力',
+            'segment_id' => '标准动作', 'kind' => '动作类型', 'quality_review_status' => '质量签核状态',
+        ];
     }
 
     public function filter(Builder $query, bool $search = true, bool $active = true): Builder

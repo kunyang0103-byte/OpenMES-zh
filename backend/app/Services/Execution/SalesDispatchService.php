@@ -66,12 +66,14 @@ class SalesDispatchService
             Execution::require(! isset($entries[$card->id]) && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '同一 SN 已列入发运计划。');
             $pallet = $unit->pallet ?? $unit->carton?->pallet;
             $carton = $unit->carton;
-            $package = app(FinishedGoodsService::class)->requireSealedPackage($unit);
+            $package = app(FinishedGoodsService::class)->requireDispatchPackage($unit);
             $container = $this->container($package);
             $key = $container['unit_type'].'/'.$container['identifier'];
             if (! isset($containers[$key])) {
                 $containers[$key] = $container;
-                $containerUnits[$key] = $this->units($pallet, $carton)->pluck('id')->all();
+                $members = $this->units($pallet, $carton, lock: true);
+                $this->assertNoScrap($members);
+                $containerUnits[$key] = $members->pluck('id')->all();
             }
             $entries[$card->id] = ['sales_line_id' => $line->id, 'card_id' => $card->id, 'serial_unit_id' => $unit->id];
             $counts[$line->id] = ($counts[$line->id] ?? 0) + 1;
@@ -133,9 +135,9 @@ class SalesDispatchService
     public function scanPackage(string $barcode, User $actor, ?string $salesOrder = null): array
     {
         Execution::authorize($actor, Execution::SHIP);
-        $barcode = trim($barcode);
-        $pallet = Pallet::where('tenant_id', $actor->tenant_id)->where('pallet_no', $barcode)->first();
-        $carton = $pallet ? null : UnitCarton::where('tenant_id', $actor->tenant_id)->where('carton_no', $barcode)->first();
+        $barcode = strtoupper(trim($barcode));
+        $pallet = Pallet::where('tenant_id', $actor->tenant_id)->whereRaw('UPPER(pallet_no) = ?', [$barcode])->first();
+        $carton = $pallet ? null : UnitCarton::where('tenant_id', $actor->tenant_id)->whereRaw('UPPER(carton_no) = ?', [$barcode])->first();
         if ($carton?->pallet) {
             $pallet = $carton->pallet;
         }
@@ -144,12 +146,13 @@ class SalesDispatchService
             Execution::require((bool) $unit, '未找到该条码。请扫描已封箱或封托的标签，也可扫描整机 SN。');
             $this->shippingOrder((int) $unit->work_order_id, $actor);
             $this->assertNotDispatched($unit);
-            app(FinishedGoodsService::class)->requireSealedPackage($unit);
+            app(FinishedGoodsService::class)->requireDispatchPackage($unit);
             $carton = $unit->carton;
             $pallet = $unit->pallet ?? $carton?->pallet;
         }
         $units = $this->units($pallet, $carton)->where('tenant_id', $actor->tenant_id);
         Execution::require($units->isNotEmpty() && $units->count() <= Shipment::MAX_ITEMS, '容器没有整机或超过单张发运清单的台数。');
+        $this->assertNoScrap($units);
         $rows = [];
         $remaining = 's.quantity - (select count(*) from execution_dispatch_units d where d.sales_line_id = s.id)';
         foreach ($units as $unit) {
@@ -157,7 +160,7 @@ class SalesDispatchService
             $this->assertNotDispatched($unit);
             Execution::require($order->execution_release_id && $unit->serial_no, '容器内存在没有成品 SN 的逐台整机或普通物料。');
             $finished = app(FinishedGoodsService::class);
-            $package = $finished->requireSealedPackage($unit);
+            $package = $finished->requireDispatchPackage($unit);
             $finished->assertStored($unit);
             $card = Execution::card($unit);
             $plan = Execution::plan($card->release_id);
@@ -176,6 +179,13 @@ class SalesDispatchService
         $container = $this->container($package);
 
         return [...$container, 'rows' => $rows];
+    }
+
+    private function assertNoScrap(iterable $units): void
+    {
+        foreach ($units as $unit) {
+            Execution::require($unit->status !== SerialUnit::STATUS_SCRAPPED, '托盘或箱内包含已报废整机，请移出后再发运。');
+        }
     }
 
     private function assertNotDispatched(SerialUnit $unit): void
@@ -213,7 +223,7 @@ class SalesDispatchService
             return collect();
         }
 
-        return SerialUnit::where('status', '!=', SerialUnit::STATUS_SCRAPPED)
+        return SerialUnit::query()
             ->when($pallet, fn ($q) => $q->where(fn ($where) => $where->where('pallet_id', $pallet->id)
                 ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id'))))
             ->when(! $pallet, fn ($q) => $q->where('carton_id', $carton->id))->orderBy('id')
@@ -222,7 +232,9 @@ class SalesDispatchService
 
     public function assertShippingDocument(?Pallet $pallet, ?UnitCarton $carton): void
     {
-        foreach ($this->units($pallet, $carton, lock: true) as $unit) {
+        $units = $this->units($pallet, $carton, lock: true);
+        $this->assertNoScrap($units);
+        foreach ($units as $unit) {
             Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
             if (! $unit->workOrder?->execution_release_id) {
                 continue;
@@ -236,7 +248,7 @@ class SalesDispatchService
         }
     }
 
-    public function reason(Shipment $shipment, ?Pallet $pallet, ?UnitCarton $carton): ?string
+    public function reason(Shipment $shipment, ?Pallet $pallet, ?UnitCarton $carton, bool $checkManifest = true): ?string
     {
         if (! $pallet && ! $carton) {
             return null;
@@ -244,6 +256,12 @@ class SalesDispatchService
         $units = $this->units($pallet, $carton);
         if ($units->contains(fn ($unit) => \App\Services\Quality\MaterialLotStopService::holds($unit))) {
             return \App\Services\Quality\MaterialLotStopService::MESSAGE;
+        }
+        if (app(UnitShortageService::class)->openCountsForUnits($units->modelKeys()) !== []) {
+            return '托盘或箱内存在未关闭的欠料记录，请先补齐。';
+        }
+        if (! $checkManifest) {
+            return null;
         }
         $manifest = DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id);
         $managed = $manifest->exists();

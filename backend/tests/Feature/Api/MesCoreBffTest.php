@@ -13,6 +13,7 @@ use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Auth\MesLoginDestination;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Traceability\ShippedUnitTrace;
@@ -59,6 +60,8 @@ class MesCoreBffTest extends TestCase
             ->assertHeader('Cache-Control', 'no-store, private');
         $this->post(self::API.'/auth/login', ['username' => 'unknown'])->assertUnprocessable()
             ->assertJsonValidationErrors('password')->assertHeaderMissing('Location');
+        $this->postJson(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad', 'tenant_id' => 1])
+            ->assertUnprocessable()->assertJsonPath('errors.tenant_id.0', '不允许提交此字段。');
         $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])->assertUnauthorized()
             ->assertJsonPath('message', '账号或密码错误。')->assertHeaderMissing('Location');
     }
@@ -147,6 +150,52 @@ class MesCoreBffTest extends TestCase
 
         $this->postJson(self::API.'/auth/login', ['username' => $admin->username, 'password' => 'password'])->assertOk()
             ->assertJsonPath('data.session.resume_path', null);
+    }
+
+    public function test_workspace_login_consumes_only_permitted_deep_links(): void
+    {
+        config(['execution.default_ui' => 'mes']);
+        $resolver = app(MesLoginDestination::class);
+        $request = request();
+        $request->setLaravelSession(app('session.store'));
+        $supervisor = $this->actor('Supervisor');
+        $staff = $this->actor('Custom');
+        $terminal = $this->actor('Operator', ['account_type' => 'workstation']);
+        $afterSales = $this->actor(ShippedUnitTrace::ROLE);
+
+        foreach ([
+            [$supervisor, '/mes', true],
+            [$supervisor, '/mes/quality?tab=analytics', true],
+            [$supervisor, '/mes/maintenance', true],
+            [$supervisor, '/mes/connectivity', true],
+            [$staff, '/mes/settings?tab=security', true],
+            [$staff, '/mes/orders', false],
+            [$staff, '/mes/ipqc', false],
+            [$afterSales, '/mes/settings', false],
+            [$terminal, '/mes/settings', false],
+            [$terminal, '/mes/terminal', true],
+        ] as [$actor, $target, $allowed]) {
+            $request->session()->put('url.intended', $target);
+            $this->assertSame($allowed ? $target : null, $resolver->resolve($request, $actor), $target);
+            $this->assertNull($resolver->resolve($request, $actor));
+        }
+
+        foreach ([
+            'tab:materials' => '/mes/engineering/materials',
+            'tab:product_engineering' => '/mes/engineering/products',
+            'tab:structure' => '/mes/engineering/lines',
+            'tab:machine_counters' => '/mes/connectivity',
+            'approve work order changes' => '/mes/orders',
+            'edit work orders' => '/mes/lineside',
+            Execution::SUPERVISE => '/mes/quality?tab=analytics',
+            Execution::QUALITY => '/mes/ipqc',
+            Execution::MATERIAL_SIGN => '/mes/warehouse/issues',
+            Execution::DEVICE => '/mes/terminal',
+        ] as $permission => $target) {
+            $staff->syncPermissions([Permission::findOrCreate($permission, 'web')]);
+            $request->session()->put('url.intended', $target);
+            $this->assertSame($target, $resolver->resolve($request, $staff), $permission);
+        }
     }
 
     public function test_spa_login_only_resumes_allowed_same_origin_destinations_for_after_sales(): void
@@ -754,6 +803,41 @@ class MesCoreBffTest extends TestCase
         $this->actingAs($foreignAdmin)->deleteJson(self::API."/settings/qualifications/{$qualId}")->assertNotFound();
         $this->actingAs($tenantAdmin)->deleteJson(self::API."/settings/qualifications/{$qualId}")->assertOk();
         $this->assertDatabaseMissing('execution_qualifications', ['id' => $qualId]);
+    }
+
+    public function test_home_checks_role_or_permission_on_each_read_and_scopes_orders_to_tenant_and_line(): void
+    {
+        $path = self::API.'/home';
+        $this->getJson($path)->assertUnauthorized()->assertJsonMissingPath('data');
+        $admin = $this->actor('Admin');
+        $tenant = $admin->tenant_id;
+        $supervisor = $this->actor('Supervisor', ['tenant_id' => $tenant]);
+        $staff = $this->actor('Operator', ['tenant_id' => $tenant]);
+        $own = Line::factory()->create(['tenant_id' => $tenant]);
+        $other = Line::factory()->create(['tenant_id' => $tenant]);
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $staff->lines()->attach($own);
+        foreach ([$own, $other, $foreign] as $line) {
+            WorkOrder::factory()->inProgress()->create(['tenant_id' => $line->tenant_id, 'line_id' => $line->id]);
+        }
+
+        // The overview has no input fields. Query parameters cannot select a tenant or line.
+        $spoofed = $path."?tenant_id={$foreign->tenant_id}&line_id={$other->id}";
+        foreach ([$admin, $supervisor] as $manager) {
+            $this->actingAs($manager)->getJson($spoofed)->assertOk()
+                ->assertJsonPath('data.active_work_orders_count', 2)->assertJsonCount(2, 'data.recent_active_work_orders')
+                ->assertJsonMissing(['line_id' => $foreign->id]);
+        }
+        $this->actingAs($staff)->getJson($spoofed)->assertForbidden()->assertJsonMissingPath('data');
+        foreach ([Execution::SUPERVISE, 'manage system settings'] as $permission) {
+            $grant = Permission::findOrCreate($permission, 'web');
+            $staff->givePermissionTo($grant);
+            $snapshot = $this->getJson($spoofed)->assertOk()->assertJsonPath('data.active_work_orders_count', 1)
+                ->assertJsonPath('data.recent_active_work_orders.0.line_id', $own->id)->json('data');
+            $this->getJson($path)->assertOk()->assertJsonPath('data', $snapshot);
+            $staff->revokePermissionTo($grant);
+            $this->getJson($path)->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertJsonMissingPath('data');
+        }
     }
 
     public function test_home_overview_counts_cross_midnight_night_shift_output_and_open_reworks(): void

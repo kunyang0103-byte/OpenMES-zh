@@ -56,11 +56,12 @@ function SignatureForm({ summary, endpoint, payload, busy, onVerified }) {
         return () => controller.abort();
     }, [endpoint, payload, attempt]);
 
+    const ticking = remaining > 0;
     useEffect(() => {
-        if (!challenge || remaining <= 0) return;
+        if (!challenge || !ticking) return;
         const timer = setInterval(() => setRemaining(Math.max(0, Math.ceil((challenge.deadline - Date.now()) / 1000))), 250);
         return () => clearInterval(timer);
-    }, [challenge, remaining]);
+    }, [challenge, ticking]);
 
     function renew() {
         setChallenge(null);

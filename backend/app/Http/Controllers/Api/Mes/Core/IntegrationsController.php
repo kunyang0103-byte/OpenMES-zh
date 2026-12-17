@@ -124,7 +124,7 @@ class IntegrationsController
 
     public function testWebhook(WebhookSettingsRequest $request, int $webhook): JsonResponse
     {
-        return DB::transaction(function () use ($request, $webhook) {
+        $result = DB::transaction(function () use ($request, $webhook) {
             $hook = $this->hooks($request->user()->tenant_id)->lockForUpdate()->findOrFail($webhook);
             if (! $hook->is_active) {
                 return $this->fail('inactive', '请先启用该 Webhook 后再发送测试推送。');
@@ -143,10 +143,37 @@ class IntegrationsController
                 'status' => WebhookDelivery::STATUS_PENDING,
                 'attempts' => 0,
             ]);
-            DB::afterCommit(fn () => DeliverWebhookJob::dispatch($delivery->id));
+            DB::afterCommit(function () use ($delivery) {
+                try {
+                    DeliverWebhookJob::dispatch($delivery->id);
+                } catch (\Throwable) {
+                    // The sync queue rethrows even after failed() has persisted the attempt.
+                    WebhookDelivery::whereKey($delivery->id)
+                        ->whereIn('status', [WebhookDelivery::STATUS_PENDING, 'delivering'])
+                        ->update(['status' => WebhookDelivery::STATUS_FAILED, 'error' => '测试推送失败，请检查队列和目标地址。']);
+                }
+            });
 
-            return $this->ok(['delivery' => $this->presentDelivery($delivery)], '测试推送已加入队列。', status: 201);
+            return $delivery;
         });
+
+        if ($result instanceof JsonResponse) {
+            return $result;
+        }
+
+        $delivery = $result->fresh() ?? $result;
+        $error = $delivery->status === WebhookDelivery::STATUS_FAILED
+            ? ($delivery->response_code ? 'HTTP '.$delivery->response_code : '推送失败，请检查目标地址、网络连接和队列。')
+            : null;
+        $message = match ($delivery->status) {
+            WebhookDelivery::STATUS_FAILED => '测试推送已发送，目标返回错误：'.$error,
+            WebhookDelivery::STATUS_SUCCESS => '测试推送已发送，目标已接收。',
+            default => '测试推送已加入队列。',
+        };
+
+        return $this->ok(['delivery' => [
+            ...$this->presentDelivery($delivery), 'last_error' => $error, 'error' => $error,
+        ]], $message, status: 201);
     }
 
     public function webhookDeliveries(WebhookSettingsRequest $request, int $webhook): JsonResponse

@@ -8,16 +8,20 @@ use App\Models\ExecutionMaterialVoucher;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\Pallet;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
+use App\Models\ShipmentItem;
 use App\Models\StockDocument;
 use App\Models\Tenant;
+use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Traceability\ShippedPackingList;
 use App\Services\Traceability\ShippedUnitTrace;
 use Carbon\CarbonImmutable;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -59,6 +63,41 @@ class MesTraceEnhancementsTest extends TestCase
             'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now(),
         ]);
         $this->signedAt = CarbonImmutable::now()->subDay()->startOfSecond();
+    }
+
+    public function test_carton_only_pallet_search_and_packing_list_use_business_codes_and_localized_html(): void
+    {
+        $pallet = Pallet::factory()->closed()->for($this->order)->create(['tenant_id' => $this->tenantId, 'pallet_no' => 'PL-TRACE']);
+        $box = UnitCarton::factory()->closed()->create(['tenant_id' => $this->tenantId, 'pallet_id' => $pallet->id, 'carton_no' => 'CT-TRACE']);
+        $this->unit->update(['carton_id' => $box->id, 'pallet_id' => null, 'packed_at' => now()]);
+        $this->signInAs($this->issuer)->getJson(self::SEARCH.'?type=work_order&q=wo-trace')->assertOk()
+            ->assertJsonPath('data.order.line_code', $this->order->line->code)
+            ->assertJsonPath('data.units.0.order_no', 'WO-TRACE');
+        $this->getJson(self::SEARCH.'?type=pallet&q=pl-trace')->assertOk()->assertJsonCount(1, 'data.units')
+            ->assertJsonPath('data.units.0.sn', 'FG-TRACE')->assertJsonPath('data.units.0.order_no', 'WO-TRACE');
+        $this->unit->history()->create(['result' => 'pass', 'processed_at' => now(), 'parameters' => ['event' => 'test', 'source' => 'device']]);
+        $result = $this->getJson(self::SEARCH.'?type=serial&q=FG-TRACE')->assertOk()
+            ->assertJsonPath('data.packing.carton', 'CT-TRACE')->assertJsonPath('data.packing.pallet', 'PL-TRACE')
+            ->assertJsonPath('data.tests.0.source', 'device')->assertJsonPath('data.reworks', []);
+        $this->assertMatchesRegularExpression('/T.*(Z|[+-]\\d{2}:\\d{2})$/', $result->json('data.tests.0.tested_at'));
+        $packing = app(ShippedPackingList::class);
+        $item = ShipmentItem::factory()->forPallet($pallet)->make(['tenant_id' => $this->tenantId, 'loaded_at' => now()]);
+        $matches = new \ReflectionMethod($packing, 'matches');
+        $this->assertTrue($matches->invoke($packing, $item, $this->unit->refresh()));
+        $item->tenant_id = null;
+        $this->assertFalse($matches->invoke($packing, $item, $this->unit));
+        $html = (new \ReflectionMethod($packing, 'html'))->invoke($packing, [
+            'serial' => 'FG-<TRACE>', 'shipment' => 'SHIP-01', 'shipped_at' => now()->toIso8601String(),
+            'carton' => 'CT-TRACE', 'pallet' => 'PL-TRACE',
+        ]);
+        foreach (['出厂装箱单', '成品序列号', '发运单号', '发运时间', '托盘号', '箱号', '数量', 'FG-&lt;TRACE&gt;', 'Noto Sans CJK SC', 'DejaVu Sans'] as $label) {
+            $this->assertStringContainsString($label, $html);
+        }
+        $bytes = $packing->download($this->unit)->getContent();
+        $this->assertStringStartsWith('%PDF-', $bytes);
+        $this->assertSame($bytes, $packing->download($this->unit)->getContent());
+        $this->issuer->lines()->detach();
+        $this->getJson(self::SEARCH.'?type=pallet&q=pl-trace')->assertNotFound();
     }
 
     public function test_shipped_serial_separates_consumable_batches_from_installed_parts_and_redacts_after_sales(): void

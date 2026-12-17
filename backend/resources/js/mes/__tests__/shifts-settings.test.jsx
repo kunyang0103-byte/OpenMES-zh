@@ -3,9 +3,17 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MotionConfig } from 'motion/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
+import { ToastProvider } from '../components/ui/ToastProvider.jsx';
+import SettingsPage from '../pages/settings/SettingsPage.jsx';
+import { CertificationsSettings } from '../pages/settings/CapabilitiesSettings.jsx';
+import ShiftTimeReportTab from '../pages/settings/ShiftTimeReportTab.jsx';
+import WallboardPage from '../pages/wallboard/WallboardPage.jsx';
+import BatchUserEditor from '../pages/settings/BatchUserEditor.jsx';
 import ShiftsTab from '../pages/settings/ShiftsTab.jsx';
 
-vi.mock('../lib/auth.jsx', () => ({ useAuth: () => ({ user: { id: 4, tenant_id: null } }) }));
+const auth = vi.hoisted(() => ({}));
+vi.mock('../lib/auth.jsx', async (original) => ({ ...await original(), useAuth: () => auth }));
 
 const api = '/api/mes/v1/settings/shifts';
 const line = { id: 7, code: 'L07', name: '整机装配' };
@@ -19,6 +27,7 @@ let root;
 let restoreDialog;
 
 beforeEach(() => {
+    Object.assign(auth, { user: { id: 4, tenant_id: null }, role: 'admin', can: () => true });
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
     const prototype = HTMLDialogElement.prototype;
@@ -41,6 +50,7 @@ beforeEach(() => {
 afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.useRealTimers();
     restoreDialog();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -83,7 +93,191 @@ async function change(name, value) {
     });
 }
 
+const ok = (data, meta) => Response.json({ ok: true, data, meta });
+const board = { business_date: '2026-12-17', lines: [{ line, shift }] };
+
+async function show(component, path = '/') {
+    await act(async () => root.render(<MemoryRouter initialEntries={[path]}><MotionConfig reducedMotion="always">
+        <ToastProvider>{component}</ToastProvider>
+    </MotionConfig></MemoryRouter>));
+}
+
 describe('班次时段设置', () => {
+    it('拒绝零时长和超出双库范围的排序号', async () => {
+        const write = vi.fn();
+        await mount({ write });
+        await click('编辑');
+        expect(field('排序号').max).toBe('32767');
+        await change('结束时间', '20:00');
+        await click('保存班次');
+        expect(container.textContent).toContain('开始时间和结束时间不能相同');
+        await change('结束时间', '08:00');
+        await change('排序号', '32768');
+        await click('保存班次');
+        expect(container.textContent).toContain('排序号必须为 0 至 32767');
+        expect(write).not.toHaveBeenCalled();
+    });
+
+    it('按工厂营业日标识过期证书，编辑保留人员、代码和证书编号', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-16T16:01:00Z'));
+        const cert = { id: 21, user_id: 5, user_name: '赵工', cert_code: 'ELEC', cert_name: '电工证', cert_no: 'E-7', valid_until: '2026-12-16' };
+        const writes = [];
+        vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+            if (url.endsWith('/people')) return ok([{ id: 5, name: '赵工', username: 'Z5' }]);
+            if (options.method === 'POST') { writes.push(JSON.parse(options.body)); return ok({}); }
+            return ok([cert, { ...cert, id: 22, cert_code: 'WELD', valid_until: '2026-12-17' }], { factory_date: '2026-12-17' });
+        }));
+        await show(<CertificationsSettings />);
+        expect(container.querySelector('tbody tr').textContent).toContain('已过期');
+        expect(container.querySelector('tbody tr:last-child').textContent).toContain('有效');
+        await click('编辑/续期');
+        expect(field('员工').value).toBe('5');
+        expect(field('资质代码').disabled).toBe(true);
+        expect(field('证书编号（可选）').value).toBe('E-7');
+        await change('有效期至', '2027-12-16');
+        await click('保存资质证书');
+        expect(writes).toEqual([{ user_id: 5, cert_code: 'ELEC', cert_name: '电工证', cert_no: 'E-7', valid_until: '2027-12-16' }]);
+        await click('状态');
+        const first = container.querySelector('tbody tr').textContent;
+        await click('状态');
+        expect(container.querySelector('tbody tr').textContent).not.toBe(first);
+    });
+
+    it('审计日志翻译对象、动作和字段，扩展类型也不泄漏类名', async () => {
+        const rows = [
+            { id: 1, entity_type: 'App\\Models\\StationTerminal', action: 'terminal_bound',
+                changes: [{ field: 'workstation_id', before: 3, after: 4 }] },
+            { id: 2, entity_type: 'App\\Models\\StationBadge', action: 'badge_assigned' },
+            { id: 3, entity_type: 'App\\Models\\LinesideWarehouse', action: 'created' },
+            { id: 4, entity_type: 'App\\Models\\NewType', action: 'custom_action' },
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => ok(rows)));
+        await show(<SettingsPage />, '/settings?tab=audit');
+        const audit = container.querySelector('table[aria-label="审计日志"]').textContent;
+        for (const text of ['工位终端', '绑定工位终端', '工位编号', '发放工牌', '线边仓', '其他业务对象']) expect(audit).toContain(text);
+        expect(audit).not.toMatch(/App|badge_assigned|workstation_id|terminal_bound|custom_action/);
+    });
+
+    it('系统配置权限可打开有服务端授权的管理页，不开放管理员专属账号接口', async () => {
+        Object.assign(auth, { role: 'custom', can: (key) => key === 'manage system settings' });
+        vi.stubGlobal('fetch', vi.fn(async () => ok([], { lines: [] })));
+        await show(<SettingsPage />, '/settings?tab=shifts');
+        const tabs = container.querySelector('[aria-label="设置模块"]').textContent;
+        for (const text of ['班次设置', 'Webhook 回调', 'API 密钥', '标签模板', '回收站']) expect(tabs).toContain(text);
+        expect(tabs).not.toContain('工作台账号与权限');
+    });
+
+    it('切换组织或用户时清除 PIN 状态、成功提示和未提交的输入', async () => {
+        vi.stubGlobal('fetch', vi.fn(async (path, init) => path.endsWith('/account-pin')
+            ? ok({ has_pin: init.method === 'PUT', pin_login_enabled: true }) : ok({ enabled: false })));
+        await show(<SettingsPage />, '/settings?tab=security');
+        await change('确认当前密码', 'fixture');
+        await change('新 PIN 码（4–8 位数字）', '0123');
+        await click('设置 PIN 码');
+        expect(container.textContent).toContain('个人 PIN 登录码已保存');
+        for (const actor of [{ id: 4, tenant_id: 2 }, { id: 7, tenant_id: 2 }]) {
+            await change('新 PIN 码（4–8 位数字）', '4567');
+            auth.user = actor;
+            await show(<SettingsPage />, '/settings?tab=security');
+            expect(container.textContent).toContain('个人 PIN 未设置');
+            expect(container.textContent).not.toContain('个人 PIN 登录码已保存');
+            expect(field('新 PIN 码（4–8 位数字）').value).toBe('');
+        }
+    });
+
+    it('仅轮询筛选结果，暂停不读取，手动刷新两份数据并提示未排班', async () => {
+        vi.useFakeTimers();
+        const requests = vi.fn(async (path) => ok(path.includes('shift=') ? { ...board, lines: [] } : board));
+        vi.stubGlobal('fetch', requests);
+        await show(<WallboardPage />);
+        await change('产线', '7');
+        expect(requests).toHaveBeenCalledTimes(2);
+        await act(async () => vi.advanceTimersByTimeAsync(15000));
+        expect(requests).toHaveBeenCalledTimes(3);
+        expect(requests.mock.lastCall[0]).toContain('line_id=7');
+        await click('暂停轮询');
+        await act(async () => vi.advanceTimersByTimeAsync(30000));
+        expect(requests).toHaveBeenCalledTimes(3);
+        await click('手动刷新');
+        expect(requests).toHaveBeenCalledTimes(5);
+        expect(requests.mock.calls.slice(-2).map(([path]) => path)).toEqual(['/api/mes/v1/wallboard', '/api/mes/v1/wallboard?line_id=7']);
+        await change('班次', '白班');
+        expect(container.textContent).toContain('未安排“白班”');
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it('按当前版本保存出勤，提示成功并刷新产线目录和筛选结果', async () => {
+        const snapshot = { ...board, lines: [{ line, shift, staffing: { crew_multiplier: 3, version: 4 } }] };
+        const fetcher = vi.fn(async (path, init) => init.method === 'PUT' ? ok({ version: 5 }) : ok(snapshot));
+        vi.stubGlobal('fetch', fetcher);
+        await show(<WallboardPage />);
+        await change('产线', '7');
+        await click('班组出勤填报');
+        expect(field('工时系数').value).toBe('3.000');
+        await change('工时系数', '2.5');
+        await click('保存出勤');
+        const [, save] = fetcher.mock.calls.find(([, options]) => options.method === 'PUT');
+        expect(JSON.parse(save.body)).toMatchObject({ line_id: 7, shift_id: 9, crew_multiplier: '2.500', version: 4 });
+        expect(save.headers.get('Idempotency-Key')).toBeTruthy();
+        expect(container.textContent).toContain('班组出勤已保存。');
+        expect(fetcher.mock.calls.slice(-2).map(([path]) => path)).toEqual(['/api/mes/v1/wallboard', '/api/mes/v1/wallboard?line_id=7']);
+    });
+
+    it('独立主管须填写驳回原因，校验错误可直接修改重试，切换租户重置表单', async () => {
+        const pending = { id: 21, user_id: 7, requested_by: 8, user_name: '李工', requested_by_name: '王工',
+            workstation_code: 'WS-01', work_order_no: 'WO-2', serial_no: 'SN-2', reason: '漏记' };
+        const writes = [];
+        vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+            if (path.endsWith('/wallboard')) return ok(board);
+            if (options.method === 'POST') {
+                writes.push([path, JSON.parse(options.body)]);
+                if (writes.length === 1) return Response.json({ errors: { note: ['原因不够具体'] } }, { status: 422 });
+                return ok({});
+            }
+            const night = { id: shift.id, name: shift.name, start: '2026-12-17T20:00:00+08:00', end: '2026-12-18T08:00:00+08:00' };
+            return ok({ line, shifts: [{ shift: night, segments: [{ id: 9, user_id: 7 }] }],
+                pending_corrections: writes.length === 2 ? [] : [pending, { ...pending, id: 22, requested_by: 4 }] });
+        }));
+        await show(<ShiftTimeReportTab />);
+        for (const label of ['李工', '王工', 'WS-01', 'WO-2', 'SN-2']) expect(container.textContent).toContain(label);
+        expect([...container.querySelectorAll('button')].filter((item) => item.textContent === '驳回')).toHaveLength(1);
+        await click('驳回');
+        await click('确认驳回');
+        expect(container.textContent).toContain('请填写驳回原因');
+        expect(writes).toHaveLength(0);
+        await change('驳回原因', '待核实');
+        await click('确认驳回');
+        expect(container.textContent).toContain('原因不够具体');
+        await change('驳回原因', '  与交接记录不一致  ');
+        await click('确认驳回');
+        expect(writes.at(-1)).toEqual(['/api/mes/v1/reports/shift-time/corrections/21/reject', { note: '与交接记录不一致' }]);
+        expect(button('驳回')).toBeUndefined();
+        await change('补正原因', '暂存');
+        auth.user = { id: 4, tenant_id: 3 };
+        auth.can = (key) => key === 'execution.operate';
+        await show(<ShiftTimeReportTab />);
+        expect(field('补正原因').value).toBe('');
+        expect(button('发起补正')).toBeUndefined();
+    });
+
+    it('上传 CSV 自动解析并清理空白，提交失败后在底部展示行号', async () => {
+        const requests = vi.fn(async () => Response.json({ errors: { 'users.0.username': ['账号已存在'] } }, { status: 422 }));
+        vi.stubGlobal('fetch', requests);
+        await show(<BatchUserEditor roles={[]} catalog={{ lines: [], stations: [] }} />);
+        await change('统一初始密码', ' initial ');
+        await click('文本粘贴 / CSV 导入');
+        const input = field('上传 CSV 文件');
+        Object.defineProperty(input, 'files', { value: [{ text: async () => ' 姓名 ,登录账号,邮箱,密码\n 李工 , user1 , , sample ' }] });
+        await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+        expect(field('第 1 行 姓名').value).toBe('李工');
+        await click('注册用户');
+        expect(JSON.parse(requests.mock.lastCall[1].body)).toMatchObject({
+            default_password: 'initial', users: [{ name: '李工', username: 'user1', email: null, password: 'sample' }],
+        });
+        expect(button('注册用户').previousElementSibling.textContent).toContain('第 1 行 登录账号：账号已存在');
+    });
+
     it('显示跨午夜时间、生效星期、产线和状态，并按名称、产线和状态筛选', async () => {
         const requests = await mount();
         const row = container.querySelector('tbody tr');

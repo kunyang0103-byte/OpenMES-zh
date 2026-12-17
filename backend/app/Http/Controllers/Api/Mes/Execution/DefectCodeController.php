@@ -57,9 +57,11 @@ class DefectCodeController
 
     public function destroy(DefectCodeRequest $request, int $defectCode): JsonResponse
     {
-        $code = ExecutionDefectCode::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($defectCode);
-        $code->delete();
+        return DB::transaction(function () use ($request, $defectCode) {
+            $code = ExecutionDefectCode::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($defectCode);
+            $code->delete();
 
-        return ExecutionJson::success(['id' => $code->id]);
+            return ExecutionJson::success(['id' => $code->id]);
+        }, 3);
     }
 }

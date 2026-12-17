@@ -16,7 +16,8 @@ import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { openBoundTerminal } from '../../lib/navigation.js';
 import { UnitAliasesPanel } from '../engineering/MaterialMasterTabs.jsx';
-import ShiftHandoverTab from '../wallboard/ShiftHandoverTab.jsx';
+import { ShiftHandoverTab } from '../wallboard/ShiftHandoverTab.jsx';
+import { actionLabel, auditValue, entityLabel, fieldLabel } from './auditLabels.js';
 import ApiKeysTab from './ApiKeysTab.jsx';
 import WebhooksTab from './WebhooksTab.jsx';
 import BatchUserEditor from './BatchUserEditor.jsx';
@@ -216,6 +217,9 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
                 <p className="mes-muted" id={loginHint}>当前状态：{previouslyEnabled ? '已开通密码登录' : '仅工牌'}。
                     {ownAccount && '不能关闭自己的工作台登录。'}</p>
             </div>}
+            {profile && previouslyEnabled && !passwordLogin && <InlineAlert tone="warning">
+                保存后将关闭工作台登录、清除该账号的 PIN 并撤销访问令牌，请提前告知使用人。
+            </InlineAlert>}
             <div className="grid gap-3 sm:grid-cols-2">
                 <Input label="姓名" name="name" maxLength={255} required defaultValue={profile?.name} />
                 <Input label="登录账号" name="username" maxLength={50} required defaultValue={profile?.username} autoComplete="off" />
@@ -360,13 +364,13 @@ function ErpStatus() {
     </Card>;
 }
 
-const actions = { created: '新增', updated: '修改', deleted: '删除' };
 const auditColumns = [
     { key: 'created_at', label: '时间', value: (row) => localTime(row.created_at) }, { key: 'user', label: '操作人', value: (row) => row.user?.name },
-    { key: 'action', label: '动作', value: (row) => actions[row.action] ?? row.action }, { key: 'entity_type', label: '对象类型' }, { key: 'entity_id', label: '对象 ID', numeric: true },
+    { key: 'action', label: '动作', value: (row) => actionLabel(row.action) },
+    { key: 'entity_type', label: '对象类型', value: (row) => entityLabel(row.entity_type) }, { key: 'entity_id', label: '对象 ID', numeric: true },
     { key: 'changes', label: '变更内容', sortable: false, render: (row) => row.changes?.length ? <details>
         <summary>{row.changes.length} 项变更</summary>
-        <ul>{row.changes.map(({ field, before, after }) => <li key={field} className="break-all">{field} · {String(before ?? '—')} → {String(after ?? '—')}</li>)}</ul>
+        <ul>{row.changes.map(({ field, before, after }) => <li key={field} className="break-all">{fieldLabel(field)} · {auditValue(before)} → {auditValue(after)}</li>)}</ul>
     </details> : '—' },
 ];
 
@@ -464,7 +468,7 @@ function PinSettings() {
                 <Input label="确认当前密码" name="current_password" type="password" autoComplete="current-password" maxLength={512}
                     required error={error?.details?.errors?.current_password?.[0]} />
                 <Input label="新 PIN 码（4–8 位数字）" name="pin" type="password" inputMode="numeric" autoComplete="off"
-                    pattern="[0-9]{4,8}" maxLength={8} required error={error?.details?.errors?.pin?.[0]} />
+                    pattern="[0-9]{4,8}" title="请输入 4 至 8 位数字" maxLength={8} required error={error?.details?.errors?.pin?.[0]} />
             </fieldset>
             <div className="mes-button-row">
                 <Button type="submit" value="save" disabled={busy}>{pin.has_pin ? '更改 PIN 码' : '设置 PIN 码'}</Button>
@@ -490,26 +494,29 @@ export default function SettingsPage() {
     const id = useId();
     const admin = role === 'admin';
     const supervisor = role === 'supervisor' || can('execution.supervise');
+    const managesSettings = admin || can('manage system settings');
+    const managesIntegrations = managesSettings && !['supervisor', 'operator', 'workstation', 'after-sales'].includes(role)
+        && user?.account_type !== 'workstation';
     const canManageLotSequences = admin || can('execution.engineer') || can('tab:production');
     const tabs = [
         { value: 'terminals', label: '工位终端', component: TerminalSettings, allowed: admin },
         { value: 'workers', label: '车间工人与工牌', component: WorkersSettings, allowed: admin || supervisor },
         { value: 'crafts', label: '特殊技能库', component: CraftCatalog, allowed: !admin && !supervisor && can('execution.engineer') },
         { value: 'users', label: '工作台账号与权限', component: UserSettings, allowed: admin },
-        { value: 'shifts', label: '班次设置', component: ShiftsTab, allowed: admin || supervisor },
+        { value: 'shifts', label: '班次设置', component: ShiftsTab, allowed: managesSettings || supervisor },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
         { value: 'handovers', label: '交接班记录', component: ShiftHandoverTab, allowed: admin || supervisor },
-        { value: 'labels', label: '标签模板', component: LabelTemplatesTab, allowed: admin },
+        { value: 'labels', label: '标签模板', component: LabelTemplatesTab, allowed: managesSettings },
         { value: 'lot-sequences', label: '发号规则', component: LotSequencesTab, allowed: canManageLotSequences },
         { value: 'unit-aliases', label: '计量单位别名', component: UnitAliasesSettings, allowed: admin || can('execution.engineer') || can('tab:materials') },
         { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },
-        { value: 'webhooks', label: 'Webhook 回调', component: WebhooksTab, allowed: admin },
-        { value: 'api-keys', label: 'API 密钥', component: ApiKeysTab, allowed: admin },
+        { value: 'webhooks', label: 'Webhook 回调', component: WebhooksTab, allowed: managesIntegrations },
+        { value: 'api-keys', label: 'API 密钥', component: ApiKeysTab, allowed: managesIntegrations },
         { value: 'audit', label: '审计日志', component: AuditLogs, allowed: admin },
-        { value: 'trash', label: '回收站', component: TrashTab, allowed: admin },
+        { value: 'trash', label: '回收站', component: TrashTab, allowed: managesIntegrations },
         { value: 'security', label: '账号安全', component: AccountSecurity, allowed: Boolean(user?.id) },
     ].filter((tab) => tab.allowed);
-    const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : canManageLotSequences ? 'lot-sequences' : 'security';
+    const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : managesSettings ? 'shifts' : canManageLotSequences ? 'lot-sequences' : 'security';
     const active = tabs.find(({ value }) => value === selected) ?? tabs.find(({ value }) => value === defaultTab) ?? tabs[0];
     const Panel = active?.component;
     const productId = searchParams.get('product_id') ?? '';
@@ -530,8 +537,14 @@ export default function SettingsPage() {
     return <PageTransition className="mes-stack">
         <header className="mes-page-heading"><h1 className="flex items-center gap-2"><Settings size={24} />系统设置</h1></header>
         {active ? <>
-            <AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={selectTab} />
-            <div role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}>
+            <div className="mes-settings-tabs">
+                <style>{`
+                    .mes-settings-tabs .mes-tabs { flex-wrap:wrap; overflow:visible; gap:.25rem; }
+                    .mes-settings-tabs .mes-tabs > button { flex:1 1 9.5rem; padding-inline:.5rem; white-space:normal; }
+                `}</style>
+                <AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={selectTab} />
+            </div>
+            <div key={`${user?.tenant_id}:${user?.id}`} role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}>
                 {active.value === 'lot-sequences'
                     ? <LotSequencesTab key={`${productId}:${purpose}:${autoCreate}`} initialProductId={productId} initialPurpose={purpose} autoCreate={autoCreate} />
                     : active.value === 'workers' ? <WorkersSettings key={workersTab} initialTab={workersTab} /> : <Panel />}

@@ -111,14 +111,14 @@ export default function QualityPage() {
                 {canSummary && <Button variant="secondary" disabled={summary.loading} onClick={refresh}>刷新总览</Button>}
             </header>
             {canSummary && <div className="flex flex-wrap gap-2" aria-label="质量总览" aria-busy={summary.loading}>
-                {tabs.filter((item) => item.kpi).map(({ value, kpi, countLabel }) => (
+                {available.filter((item) => item.kpi).map(({ value, kpi, countLabel }) => (
                     <Badge key={value} tone={value === 'holds' && summary.data?.[kpi] ? 'warning' : 'info'} className="mes-numeric">
                         {countLabel} <strong className="ml-1">{summary.data?.[kpi] ?? '—'}</strong>
                     </Badge>
                 ))}
-                <Badge tone={summary.data?.rework_queue ? 'warning' : 'info'} className="mes-numeric">
+                {available.some((item) => item.value === 'holds') && <Badge tone={summary.data?.rework_queue ? 'warning' : 'info'} className="mes-numeric">
                     进行中返工 <strong className="ml-1">{summary.data?.rework_queue ?? '—'}</strong>
-                </Badge>
+                </Badge>}
             </div>}
             {summary.error && <InlineAlert tone="danger" title="质量总览读取失败">{qualityError(summary.error)}</InlineAlert>}
             {!!available.length && <AnimatedTabs tabs={available} value={selected?.value} onChange={select} label="质量工作台" id="quality" />}
@@ -142,7 +142,7 @@ export default function QualityPage() {
 function RouteReviewTab({ onChange }) {
     const [page, setPage] = useState(1);
     const [revision, setRevision] = useState(0);
-    const routes = useQualityQuery(`${ROUTES_API}?page=${page}&per_page=20`, revision);
+    const routes = useQualityQuery(`${ROUTES_API}?quality_review_status=pending&page=${page}&per_page=20`, revision);
     const pending = routes.data?.filter((row) => row.quality_review_status === 'pending') ?? [];
 
     return (

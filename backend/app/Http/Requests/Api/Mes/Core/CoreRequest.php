@@ -15,7 +15,7 @@ abstract class CoreRequest extends FormRequest
 
         $validator->after(function (Validator $validator): void {
             foreach (array_diff(array_keys($this->all()), array_keys($validator->getRules()), $this->transportFields()) as $field) {
-                $validator->errors()->add($field, 'This field is not accepted.');
+                $validator->errors()->add($field, '不允许提交此字段。');
             }
         });
     }

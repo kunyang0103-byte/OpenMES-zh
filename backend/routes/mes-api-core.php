@@ -40,6 +40,7 @@ Route::prefix('api/mes/v1')
                 Route::get('/', 'index')->name('shift-time');
                 Route::post('corrections', 'store')->name('corrections.store');
                 Route::post('corrections/{id}/approve', 'approve')->where('id', '[1-9][0-9]{0,15}')->name('corrections.approve');
+                Route::post('corrections/{id}/reject', 'reject')->where('id', '[1-9][0-9]{0,15}')->name('corrections.reject');
             });
 
             Route::prefix('settings')->name('settings.')->controller(SettingsController::class)

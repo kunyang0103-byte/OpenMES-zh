@@ -121,6 +121,22 @@ class MesConnectivityBffTest extends TestCase
         $this->assertSame('10.0.0.8', MachineConnection::findOrFail($id)->modbusConnection->host);
     }
 
+    public function test_certificate_flags_preserve_blanks_and_require_explicit_clear(): void
+    {
+        $this->actingAs($this->actor());
+        foreach (['mqtt' => 'ca_cert', 'opcua' => 'client_cert'] as $protocol => $field) {
+            $url = self::DEVICES.'/'.$this->createDevice($protocol);
+            $value = Str::random(64);
+            $this->patchJson($url, [$protocol => [$field => $value]])->assertOk()->assertJsonPath("data.has_$field", true)
+                ->assertJsonMissingPath("data.$protocol.$field")->assertDontSee($value);
+            $this->patchJson($url, [$protocol => [$field => '']])->assertOk()->assertJsonPath("data.has_$field", true);
+            $this->patchJson($url, [$protocol => [$field => $value, "clear_$field" => true]])->assertUnprocessable()
+                ->assertJsonValidationErrors("$protocol.$field");
+            $this->getJson(self::DEVICES)->assertOk()->assertDontSee($value);
+            $this->patchJson($url, [$protocol => ["clear_$field" => true]])->assertOk()->assertJsonPath("data.has_$field", false);
+        }
+    }
+
     public function test_port_limits_match_storage_for_each_protocol(): void
     {
         $this->actingAs($this->actor());
@@ -210,6 +226,10 @@ class MesConnectivityBffTest extends TestCase
         $tags = self::DEVICES.'/'.$this->createDevice('modbus', ['line_id' => $station->line_id]).'/tags';
         $body = ['name' => '良品数', 'address' => '40001', 'signal_type' => 'good_count', 'workstation_id' => $station->id];
         $tag = $this->postJson($tags, $body)->assertCreated()->json('data.id');
+        $otherLine = Line::factory()->create();
+        $otherStation = Workstation::factory()->for($otherLine)->create();
+        $this->patchJson(dirname($tags), ['line_id' => $otherLine->id])->assertUnprocessable()->assertJsonValidationErrors('line_id');
+        $this->patchJson($tags.'/'.$tag, ['workstation_id' => $otherStation->id])->assertUnprocessable()->assertJsonValidationErrors('workstation_id');
         $this->patchJson($tags.'/'.$tag, ['name' => '更新点位'])->assertOk();
         $this->getJson($tags)->assertOk()->assertJsonPath('data.0.name', '更新点位');
         $other = self::DEVICES.'/'.$this->createDevice('opcua').'/tags';
@@ -219,6 +239,10 @@ class MesConnectivityBffTest extends TestCase
         $counter = $this->postJson(self::COUNTERS.'/register', $source)->assertCreated()->json('data.id');
         $this->postJson(self::COUNTERS.'/register', $source)->assertOk()->assertJsonPath('data.id', $counter);
         $url = self::COUNTERS.'/'.$counter;
+        $this->getJson(self::COUNTERS)->assertOk()->assertJsonPath('data.0.line_id', $station->line_id)
+            ->assertJsonPath('data.0.tag_workstation_id', $station->id);
+        $this->patchJson($url, ['mode' => 'cumulative', 'kind' => 'good', 'workstation_id' => $otherStation->id, 'note' => '越线'])
+            ->assertUnprocessable()->assertJsonValidationErrors('workstation_id');
         $this->postJson($url.'/simulate', ['value' => 1])->assertNotFound();
         $this->patchJson($url, ['mode' => 'cumulative', 'kind' => 'good', 'workstation_id' => $station->id, 'note' => '关联工位'])->assertOk();
         $this->postJson($url.'/reset', ['note' => '校准'])->assertOk();
@@ -229,7 +253,8 @@ class MesConnectivityBffTest extends TestCase
         $payload = ['value' => 7, 'event_id' => 'sample-7'];
         $reading = $this->postJson($url.'/simulate', $payload)->assertOk()->assertJsonPath('data.status', 'unassigned')->json('data.id');
         $this->postJson($url.'/simulate', $payload)->assertOk()->assertJsonPath('data.id', $reading);
-        $this->getJson($url.'/readings')->assertOk()->assertJsonPath('data.0.id', $reading);
+        $this->getJson($url.'/readings')->assertOk()->assertJsonPath('data.0.id', $reading)
+            ->assertJsonPath('data.0.kind', 'good')->assertJsonMissingPath('data.0.payload');
         $review = $url."/readings/$reading/review";
         $decision = ['decision' => 'dismiss', 'note' => '排除校准数据'];
         $this->postJson($review, $decision)->assertOk();

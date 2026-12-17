@@ -104,7 +104,6 @@ class Pallet extends Model
             }
 
             if ($pallet->isDirty('status') && $target === PalletStatus::Shipped) {
-                app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument($pallet, null);
                 $hasInvalidUnit = SerialUnit::where(fn ($q) => $q->where('pallet_id', $pallet->id)
                     ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id')))
                     ->whereIn('status', [SerialUnit::STATUS_BLOCKED, SerialUnit::STATUS_SCRAPPED])
@@ -112,6 +111,7 @@ class Pallet extends Model
                 if ($hasInvalidUnit) {
                     throw new \DomainException("托盘 {$pallet->pallet_no} 包含冻结或报废整机，禁止发运。");
                 }
+                app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument($pallet, null);
             }
             if ($target === PalletStatus::Shipped && $pallet->shipped_at === null) {
                 $pallet->shipped_at = now();

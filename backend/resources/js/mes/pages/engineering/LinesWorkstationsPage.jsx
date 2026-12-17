@@ -91,7 +91,9 @@ function WorkstationForm({ station, line, capabilities, crafts, canAssignCrafts,
         if (!station || changedAdditional) body.execution_capability_ids = additional;
         if (canAssignCrafts && station) {
             const changedBindings = bindings.filter((binding, index) => !sameIds(binding.craft_ids, station.craft_bindings[index].craft_ids));
-            if (changedBindings.length) body.craft_bindings = changedBindings;
+            if (changedBindings.length) {
+                body.craft_bindings = changedBindings.map(({ qualification_id, craft_ids }) => ({ qualification_id, craft_ids }));
+            }
         }
         onSave(body);
     }
@@ -131,7 +133,7 @@ function WorkstationForm({ station, line, capabilities, crafts, canAssignCrafts,
                         <div className="mt-3 grid gap-3">
                             <EngineeringError error={crafts.error} title="读取工种目录" onRetry={crafts.reload} />
                             {crafts.data && bindings.map((binding) => (
-                                <MultiChoice key={binding.qualification_id} label={`操作员工种 · 授权记录 #${binding.qualification_id}`}
+                                <MultiChoice key={binding.qualification_id} label={`操作员工种 · ${binding.user_name ? binding.user_name + ' · ' : ''}授权记录 #${binding.qualification_id}`}
                                     values={binding.craft_ids} options={crafts.data} empty="暂无作业工种"
                                     onChange={(values) => setBindings((previous) => previous.map((entry) => entry.qualification_id === binding.qualification_id
                                         ? { ...entry, craft_ids: values } : entry))} />
@@ -179,11 +181,12 @@ function LineForm({ line, warehouses, mutation, onSave, onCancel }) {
             onSave(payload);
         }}>
             <EngineeringError error={mutation.error} title="保存产线" />
+            {warehouses.loading && <p className="mes-muted" role="status">正在加载可用仓库…</p>}
             <EngineeringError error={warehouses.error} title="读取可用仓库" onRetry={warehouses.reload} />
             <fieldset disabled={mutation.busy} className="mes-form">
                 <CodeNameFields record={line} />
                 <Input label="说明" name="description" defaultValue={line?.description} />
-                <Select label="默认参考原料仓（可选）" value={warehouseId}
+                <Select label="默认参考原料仓（可选）" disabled={warehouses.loading} value={warehouseId}
                     onChange={(event) => setWarehouseId(event.target.value)}
                     hint="设置后发料单会优先推荐该仓批次，仍允许从其他启用原料仓跨仓发料。"
                     options={options} />
@@ -221,7 +224,8 @@ export function LinesWorkstationsPage() {
     const [query, setQuery] = useState('');
     const [selectedId, setSelectedId] = useState(null);
     const [editor, setEditor] = useState(null);
-    const [removeLine, setRemoveLine] = useState(null);
+    const [removal, setRemoval] = useState(null);
+    const removalLabel = removal?.station ? '删除工位' : '删除产线';
 
     const term = query.trim().toLowerCase();
     const visibleLines = (lines.data ?? []).filter((line) => [line.code, line.name].some((value) => value.toLowerCase().includes(term)));
@@ -304,6 +308,9 @@ export function LinesWorkstationsPage() {
                     onClick={() => write(`/workstations/${station.id}/toggle-active`, 'POST', undefined, lines.reload)}>
                     {station.is_active ? '停用工位' : '启用工位'}
                 </Button>
+                <Button variant="danger" disabled={!permissions.production || busy}
+                    title={!permissions.production ? '需要生产管理权限' : busy ? '正在处理，请稍候' : undefined}
+                    onClick={() => { mutation.clearError(); setRemoval({ station: true, row: station }); }}>删除工位</Button>
             </div>
         ) },
     ];
@@ -312,8 +319,8 @@ export function LinesWorkstationsPage() {
         { key: 'code', label: '能力编码' },
         { key: 'name', label: '能力名称' },
         { key: 'description', label: '说明' },
-        { key: 'scope', label: '范围', render: (capability) => <Badge>{capability.scope === 'system' ? '系统预置' : '本组织'}</Badge> },
-        { key: 'is_active', label: '状态', render: (capability) => <ActiveBadge active={capability.is_active} /> },
+        { key: 'scope', label: '范围', value: (row) => row.scope === 'system' ? '系统预置' : '本组织', render: (capability) => <Badge>{capability.scope === 'system' ? '系统预置' : '本组织'}</Badge> },
+        { key: 'is_active', label: '状态', value: (row) => row.is_active ? '启用' : '停用', render: (capability) => <ActiveBadge active={capability.is_active} /> },
         { key: 'actions', label: '操作', sortable: false, render: (capability) => {
             const system = capability.scope === 'system';
             const blocked = !permissions.capabilityWrite || system || busy;
@@ -336,8 +343,12 @@ export function LinesWorkstationsPage() {
                 <p>每个物理工位默认绑定 1 台固定 PC 终端。产线划定作业范围，工序按设备能力匹配工位，操作员按工种和有效证书上岗。</p>
             </header>
             {!permissions.read ? <AccessDenied title="产线与工位" /> : <>
-                <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="产线配置范围" onChange={setTab} />
-                {!editor && !removeLine && <EngineeringError error={mutation.error} title="产线配置操作失败" />}
+                <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="产线配置范围" onChange={(next) => {
+                    if (busy) return;
+                    mutation.clearError();
+                    setTab(next);
+                }} />
+                {!editor && !removal && <EngineeringError error={mutation.error} title="产线配置操作失败" />}
                 <section role="tabpanel" id={`${tabId}-panel-lines`} aria-labelledby={`${tabId}-tab-lines`} hidden={tab !== 'lines'}>
                     <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
                         <Card title="产线列表" className="min-w-0" actions={<Button title={configureTitle} disabled={!permissions.configure || busy}
@@ -384,9 +395,9 @@ export function LinesWorkstationsPage() {
                                         onClick={() => write(`${linePath}/toggle-active`, 'POST', undefined, lines.reload)}>
                                         {selected.is_active ? '停用产线' : '启用产线'}
                                     </Button>
-                                    <Button variant="ghost" title={!permissions.production ? '需要生产管理权限' : undefined}
+                                    <Button variant="danger" title={!permissions.production ? '需要生产管理权限' : undefined}
                                         disabled={!permissions.production || busy}
-                                        onClick={() => { mutation.clearError(); setRemoveLine(selected); }}>删除产线</Button>
+                                        onClick={() => { mutation.clearError(); setRemoval({ row: selected }); }}>删除产线</Button>
                                 </div>
                                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3">
                                     <strong className="text-sm">适用产品型号</strong>
@@ -420,7 +431,7 @@ export function LinesWorkstationsPage() {
                     </Card>
                 </section>
             </>}
-            <AnimatedDrawer open={Boolean(editor)} title={editor && titles[editor.kind][editor.row ? 1 : 0]} onClose={closeEditor}>
+            <AnimatedDrawer busy={mutation.busy} open={Boolean(editor)} title={editor && titles[editor.kind][editor.row ? 1 : 0]} onClose={closeEditor}>
                 {editor?.kind === 'station' && <WorkstationForm station={editor.row} line={editor.line} capabilities={capabilities}
                     crafts={crafts} canAssignCrafts={permissions.supervise} mutation={mutation} onSave={save} onCancel={closeEditor} />}
                 {editor?.kind === 'products' && <LineProductsForm line={editor.line} mutation={mutation} onSave={save} onCancel={closeEditor} />}
@@ -428,14 +439,14 @@ export function LinesWorkstationsPage() {
                 {editor?.kind === 'capability' && <DirectoryForm editor={editor}
                     mutation={mutation} onSave={save} onCancel={closeEditor} />}
             </AnimatedDrawer>
-            <ConfirmDialog open={Boolean(removeLine)} title="删除产线" confirmLabel="删除" busy={mutation.busy} destructive
-                onCancel={() => { mutation.clearError(); setRemoveLine(null); }}
-                onConfirm={() => write(`/lines/${removeLine.id}`, 'DELETE', undefined, () => {
-                    setRemoveLine(null);
+            <ConfirmDialog open={Boolean(removal)} title={removalLabel} confirmLabel="删除" busy={mutation.busy} destructive
+                onCancel={() => { mutation.clearError(); setRemoval(null); }}
+                onConfirm={() => write(`/${removal.station ? 'workstations' : 'lines'}/${removal.row.id}`, 'DELETE', undefined, () => {
+                    setRemoval(null);
                     lines.reload();
                 })}>
-                <p>确定删除产线 {removeLine?.code} 吗？</p>
-                <EngineeringError error={mutation.error} title="删除产线" />
+                <p>确定{removalLabel} {removal?.row.code} · {removal?.row.name} 吗？</p>
+                <EngineeringError error={mutation.error} title={removalLabel} />
             </ConfirmDialog>
         </PageTransition>
     );

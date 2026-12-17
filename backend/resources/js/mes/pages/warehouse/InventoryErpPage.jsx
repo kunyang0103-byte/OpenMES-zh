@@ -89,7 +89,7 @@ function TableResult({ resource, rows, columns, label }) {
     </>;
 }
 
-function MaterialInventory() {
+function MaterialInventory({ canSupplement }) {
     const [status, setStatus] = useState('');
     const [lotId, setLotId] = useState(null);
     const resource = useInventoryList('inventory/materials', status ? { status } : {});
@@ -97,7 +97,7 @@ function MaterialInventory() {
         { key: 'lot_number', label: '批次号', render: (row) => <strong>{row.lot_number}</strong> },
         { key: 'material', label: '物料 / 版本', value: (row) => row.material?.code, render: (row) => <>{row.material?.code} {row.material?.name}<br />{row.revision ?? '—'}</> },
         { key: 'supplier_lot_no', label: '供应商批号' },
-        { key: 'bin', label: '仓库 / 库位', sortable: false, render: (row) => <>{row.warehouse?.code ?? '—'} / {row.bin?.code ?? '—'}</> },
+        { key: 'bin', label: '仓库 / 库位', sortable: false, render: (row) => <>{row.warehouse?.code ?? '—'} / {row.bin?.code ?? '—'}{row.bin?.is_quarantine && '（隔离区）'}</> },
         { key: 'quantity_available', label: '批次可用量', numeric: true, render: (row) => `${qty(row.quantity_available)} ${row.unit_of_measure ?? ''}` },
         { key: 'on_hand_qty', label: '在库量', numeric: true, render: (row) => qty(row.on_hand_qty) },
         { key: 'expiry_date', label: '有效期至', render: (row) => <span className="mes-numeric">{row.expiry_date?.slice(0, 10) ?? '—'}</span> },
@@ -109,7 +109,7 @@ function MaterialInventory() {
                 {Number(row.serial_pool?.serial_deficit) > 0
                     ? <Badge tone="warning">缺 {row.serial_pool.serial_deficit} 个 SN</Badge>
                     : <Badge tone="teal">SN 已录 {row.serial_pool?.available_registered ?? 0}</Badge>}
-                <Button variant="secondary" onClick={() => setLotId(row.id)}>补录 / 打印 SN</Button>
+                {canSupplement && <Button variant="secondary" onClick={() => setLotId(row.id)}>补录 / 打印 SN</Button>}
             </div> : '—' },
     ];
 
@@ -118,10 +118,11 @@ function MaterialInventory() {
             <Select label="批次状态" value={status} onChange={(event) => { setStatus(event.target.value); resource.setPage(1); }}>
                 <option value="">库存批次</option><option value="released">可用</option><option value="received">待核</option>
                 <option value="quarantined">隔离冻结</option><option value="held">质量冻结</option>
+                <option value="consumed">已用完</option><option value="expired">已过期</option><option value="rejected">已拒收</option>
             </Select>
         </FilterForm>
         <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="原料批次库存" />
-        <LotSerialSupplementModal open={Boolean(lotId)} lotId={lotId} onClose={() => setLotId(null)} onSaved={resource.refresh} />
+        <LotSerialSupplementModal open={canSupplement && Boolean(lotId)} lotId={lotId} onClose={() => setLotId(null)} onSaved={resource.refresh} />
     </div>;
 }
 
@@ -188,13 +189,14 @@ function WarehouseBins({ canManage }) {
     const [status, setStatus] = useState('true');
     const [drawer, setDrawer] = useState(null);
     const [notice, setNotice] = useState('');
-    const resource = useInventoryList('bins', { is_active: status });
+    const [warehouseId, setWarehouseId] = useState('');
+    const resource = useInventoryList('bins', { is_active: status, ...(warehouseId && { warehouse_id: warehouseId }) });
     const rows = resource.data?.data ?? [];
     const warehouses = resource.data?.meta?.warehouses ?? [];
     const columns = [
         { key: 'warehouse', label: '仓库', value: (row) => row.warehouse?.code, render: (row) => row.warehouse ? `${row.warehouse.code} · ${row.warehouse.name}` : `#${row.warehouse_id}` },
         { key: 'code', label: '库位编码', render: (row) => <strong>{row.code}</strong> },
-        { key: 'name', label: '库位名称' },
+        { key: 'name', label: '库位名称', render: (row) => <>{row.name}{row.is_quarantine && '（隔离区）'}</> },
         { key: 'type', label: '库位类型', render: (row) => row.is_quarantine || row.type === 'quarantine'
             ? <Badge tone="danger"><ShieldAlert size={16} aria-hidden="true" />待处理隔离区</Badge> : warehouseKinds[row.type] ?? '普通库位' },
         { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
@@ -202,8 +204,12 @@ function WarehouseBins({ canManage }) {
     ];
 
     return <div className="mes-form">
-        <div className="mes-page-heading--row">
+        <div className="mes-page-heading--row items-end" style={{ alignItems: 'end' }}>
             <FilterForm resource={resource} label="搜索库位" placeholder="编码或名称">
+                <Select label="筛选仓库" value={warehouseId} onChange={(event) => { setWarehouseId(event.target.value); resource.setPage(1); }}>
+                    <option value="">全部仓库</option>
+                    {warehouses.map((row) => <option key={row.id} value={row.id}>{row.code} · {row.name}</option>)}
+                </Select>
                 <Select label="库位启用状态" value={status} onChange={(event) => { setStatus(event.target.value); resource.setPage(1); }}>
                     <option value="true">已启用</option><option value="false">已停用</option>
                 </Select>
@@ -441,7 +447,7 @@ function ErpReconciliation({ canManage = false }) {
             {row.manual_reconcile?.erp_notes && <p>{row.manual_reconcile.erp_notes}</p>}
             <p className="mes-muted mes-numeric">
                 {dateTime(row.manual_reconciled_at ?? row.manual_reconcile?.recorded_at)}
-                {row.manual_reconcile?.recorded_by != null && ` · #${row.manual_reconcile.recorded_by}`}
+                {row.reconciled_by_name && ` · ${row.reconciled_by_name}`}
             </p>
         </> : '—' },
         { key: 'actions', label: '操作', sortable: false, render: (row) => !hasErpReceipt(row) &&
@@ -467,7 +473,7 @@ function ErpReconciliation({ canManage = false }) {
 
 export default function InventoryErpPage() {
     const { can, role, user } = useAuth();
-    const roles = (user?.roles ?? []).map((item) => String(item).toLowerCase().replaceAll(' ', '-'));
+    const roles = (user?.roles ?? []).map((item) => String(item?.key ?? item?.slug ?? item?.name ?? item).toLowerCase().replace(/[\s_]+/g, '-'));
     const canManage = can('*') || role === 'admin' || role === 'warehouse-manager'
         || roles.includes('admin') || roles.includes('warehouse-manager');
     const [tab, setTab] = useState('materials');
@@ -477,7 +483,7 @@ export default function InventoryErpPage() {
         <header className="mes-page-heading"><h1>库存查询</h1></header>
         <AnimatedTabs id="inventory" tabs={tabs} value={tab} onChange={setTab} label="库存与 ERP" />
         <div role="tabpanel" id={`inventory-panel-${tab}`} aria-labelledby={`inventory-tab-${tab}`}>
-            {tab === 'materials' && <MaterialInventory />}
+            {tab === 'materials' && <MaterialInventory canSupplement={canManage || can('receiving.receive')} />}
             {tab === 'finished' && <FinishedGoods />}
             {tab === 'bins' && <WarehouseBins canManage={canManage} />}
             {tab === 'erp' && <ErpReconciliation canManage={canManage} />}

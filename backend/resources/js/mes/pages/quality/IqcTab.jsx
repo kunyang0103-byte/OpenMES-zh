@@ -34,7 +34,7 @@ export default function IqcTab({ onChange = () => {}, can = unrestricted }) {
     }
 
     return (
-        <Card title="来料检验" actions={can('execution.quality') && <Button variant="secondary" onClick={() => setPlansOpen(true)}>来料检验方案 Plans</Button>}>
+        <Card title="来料检验" actions={can('execution.quality') && <Button variant="secondary" onClick={() => setPlansOpen(true)}>来料检验方案</Button>}>
             <div className="mes-button-row mb-3">
                 <Select label="检验状态" value={status} options={[{ value: '', label: '全部' }, ...options(statuses)]}
                     onChange={(event) => { setStatus(event.target.value); setPage(1); }} />
@@ -128,7 +128,8 @@ function InspectionDrawer({ id, onChange, can }) {
                     <Input name="notes" label="处置说明" maxLength={2000} />
                     <Button type="submit" disabled={busy}>提交处置</Button>
                 </form>}
-                <ReceivingResolution inspection={row} onChange={onChange} />
+                {['inspections.disposition', 'receiving.receive', 'receiving.close', 'execution.engineer'].some((grant) => can(grant))
+                    && <ReceivingResolution inspection={row} onChange={onChange} can={can} />}
             </>}
         </div>
     );
@@ -191,6 +192,9 @@ function Criterion({ result, endpoint, disabled, onSaved, onDirty }) {
 
 function Sampling({ sample, path, pending, onSaved }) {
     const [file, setFile] = useState(null);
+    const [defects, setDefects] = useState(sample.defective_qty ?? '');
+    const photoRequired = Boolean(sample.photo_required && !sample.photo?.url);
+    const photoUrl = `${path}/sampling/photo${sample.photo?.sha256 ? `?v=${encodeURIComponent(sample.photo.sha256)}` : ''}`;
     const [preview, setPreview] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
@@ -230,14 +234,15 @@ function Sampling({ sample, path, pending, onSaved }) {
             <h3 className="font-semibold">SIP 抽样</h3>
             <p className="text-sm mes-muted mes-numeric">应抽 {sample.required_qty} · 接收上限 {sample.accept_count} · 拒收下限 {sample.reject_count}</p>
             {sample.recorded_at && <p className="text-sm mes-numeric">已抽 {sample.sampled_qty} · 不良 {sample.defective_qty} · {sample.defect_category ?? '—'}</p>}
-            {(preview || sample.photo?.url) && <img src={preview || `${path}/sampling/photo`} alt={preview ? '待上传抽样照片' : '已上传抽样照片'}
+            {(preview || sample.photo?.url) && <img src={preview || photoUrl} alt={preview ? '待上传抽样照片' : '已上传抽样照片'}
                 className="max-h-52 w-full rounded object-contain bg-mes-canvas" />}
             {pending && <form className="grid gap-2" onSubmit={save}>
+                <p className="text-sm mes-muted">不良数必填{Number(defects) > 0 && '，不良类别必填'}{photoRequired && '，须上传抽样照片'}。</p>
                 <Input name="sampled_qty" label="实际抽样数" type="number" readOnly value={sample.required_qty} />
-                <Input name="defective_qty" label="不良数" type="number" min="0" max={sample.required_qty} defaultValue={sample.defective_qty ?? ''} required />
-                <Input name="defect_category" label="不良类别" defaultValue={sample.defect_category ?? ''} maxLength={100} />
+                <Input name="defective_qty" label="不良数" type="number" min="0" max={sample.required_qty} value={defects} onChange={(event) => setDefects(event.target.value)} required />
+                <Input name="defect_category" label="不良类别" required={Number(defects) > 0} pattern=".*\S.*" defaultValue={sample.defect_category ?? ''} maxLength={100} />
                 <Input name="notes" label="抽样备注" defaultValue={sample.notes ?? ''} maxLength={1200} />
-                <Input name="photo" label="抽样照片" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => setFile(event.target.files[0] ?? null)} />
+                <Input name="photo" label="抽样照片" type="file" required={photoRequired} accept="image/jpeg,image/png,image/webp" onChange={(event) => setFile(event.target.files[0] ?? null)} />
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 <Button type="submit" variant="secondary" disabled={busy}>保存抽样记录</Button>
             </form>}
@@ -245,8 +250,10 @@ function Sampling({ sample, path, pending, onSaved }) {
     );
 }
 
-function ReceivingResolution({ inspection, onChange }) {
-    const query = useQualityQuery(inspection.lot_number
+function ReceivingResolution({ inspection, onChange, can }) {
+    const disposition = can('inspections.disposition');
+    const canReadReceipts = disposition || can('receiving.receive') || can('receiving.close') || can('execution.quality');
+    const query = useQualityQuery(canReadReceipts && inspection.lot_number
         ? `${MES_API}/warehouse/receiving/receipts?q=${encodeURIComponent(inspection.lot_number)}&per_page=100` : null);
     const receipt = query.data?.find((row) => row.inspection_id === inspection.id);
     const [receiptId, setReceiptId] = useState('');
@@ -300,7 +307,7 @@ function ReceivingResolution({ inspection, onChange }) {
                     : <Input label="关联收货单 ID" type="number" min="1" value={receiptId} onChange={(event) => setReceiptId(event.target.value)} />}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-                <form className="grid gap-2 border-t border-mes-border pt-3" onSubmit={propose}>
+                {disposition && <form className="grid gap-2 border-t border-mes-border pt-3" onSubmit={propose}>
                     <label className="flex gap-2"><input type="checkbox" checked={split} onChange={(event) => setSplit(event.target.checked)} /> 按实物批次分拣</label>
                     <label className="flex gap-2"><input name="deviation" type="checkbox" /> 提请让步接收会签</label>
                     {split ? <>
@@ -313,19 +320,19 @@ function ReceivingResolution({ inspection, onChange }) {
                     </> : <Input name="quantity" label="可接收数量" type="number" min="0.001" step="0.001" required />}
                     <Input name="reason" label="分拣 / 让步原因" maxLength={1500} required />
                     <Button type="submit" disabled={busy || !resolvedId}>保存收货处置</Button>
-                </form>
+                </form>}
                 <div className="mes-button-row">
-                    <Button variant="secondary" disabled={busy || !resolvedId} onClick={() => send('approve-resolution', { side: 'engineering' })}>工艺会签</Button>
-                    <Button variant="secondary" disabled={busy || !resolvedId} onClick={() => send('approve-resolution', { side: 'purchasing' })}>采购会签</Button>
+                    {can('execution.engineer') && <Button variant="secondary" disabled={busy || !resolvedId} onClick={() => send('approve-resolution', { side: 'engineering' })}>工艺会签</Button>}
+                    {can('receiving.close') && <Button variant="secondary" disabled={busy || !resolvedId} onClick={() => send('approve-resolution', { side: 'purchasing' })}>采购会签</Button>}
+                    {disposition && <Button variant="secondary" disabled={busy || !resolvedId} onClick={() => send('allow-return')}>批准供应商退货</Button>}
                 </div>
-                <form className="grid gap-2 border-t border-mes-border pt-3" onSubmit={returnToSupplier}>
-                    <Button variant="secondary" disabled={busy || !resolvedId} onClick={() => send('allow-return')}>批准供应商退货</Button>
+                {can('receiving.receive') && <form className="grid gap-2 border-t border-mes-border pt-3" onSubmit={returnToSupplier}>
                     <Input name="reference" label="实物退货单号" maxLength={100} required />
                     <Input name="supplier_batch" label="供应商批次（如有）" maxLength={100} />
                     <Input name="quantity" label="退货数量" type="number" min="0.001" step="0.001" required />
                     <Input name="reason" label="退货原因" maxLength={1500} required />
                     <Button type="submit" disabled={busy || !resolvedId}>登记实物退货</Button>
-                </form>
+                </form>}
             </div>
         </details>
     );

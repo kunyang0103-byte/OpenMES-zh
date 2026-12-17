@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api, MES_API, setApiSession } from './api.js';
+import { currentPage, toMesRoute } from './navigation.js';
 
 const AuthContext = createContext(null);
 
@@ -29,8 +30,15 @@ export function resolvePrimaryRole(roles) {
     return Object.keys(roleHomes).find((role) => names.includes(role)) ?? names.find(Boolean) ?? '';
 }
 
-export function resolveRoleHome(roles) {
+export function resolveRoleHome(roles, serverHome, accountType) {
     const role = resolvePrimaryRole(roles);
+    if (role === 'after-sales') return roleHomes[role][0];
+    const functionalHome = !Object.hasOwn(roleHomes, role) || ['operator', 'tester', 'receiving'].includes(role)
+        || accountType === 'workstation';
+    if (functionalHome && typeof serverHome === 'string') {
+        const path = serverHome.split(/[?#]/, 1)[0];
+        if (/^\/mes\/[a-z0-9-]+(?:\/[a-z0-9-]+)*\/?$/.test(path) && currentPage(toMesRoute(path))) return serverHome;
+    }
     return Object.hasOwn(roleHomes, role) ? roleHomes[role][0] : '/mes';
 }
 
@@ -55,9 +63,7 @@ function normalizeSession(response) {
     const afterSales = data.is_after_sales || user.is_after_sales || (Array.isArray(roles) ? roles : [roles]).some((role) => roleName(role) === 'after-sales');
     const role = afterSales ? 'after-sales' : resolvePrimaryRole(roles);
     const serverHome = data.default_home ?? data.default_path ?? user.default_home ?? user.default_path;
-    // Production accounts can share the Operator role with distinct functional grants.
-    const home = ['operator', 'tester'].includes(role) && typeof serverHome === 'string' && serverHome.startsWith('/mes/')
-        ? serverHome : resolveRoleHome(role);
+    const home = resolveRoleHome(role, serverHome, user.account_type ?? data.account_type);
     const permissions = data.permissions ?? user.permissions ?? [];
     return {
         status: data.force_password_change || user.force_password_change ? 'password-change' : 'authenticated',
@@ -65,7 +71,7 @@ function normalizeSession(response) {
         role,
         home,
         resumePath: data.resume_path,
-        org: data.organization ?? data.org ?? data.tenant ?? user.organization ?? user.org ?? user.tenant
+        org: data.tenant_name ?? user.tenant_name ?? data.organization ?? data.org ?? data.tenant ?? user.organization ?? user.org ?? user.tenant
             ?? (data.tenant_id ? `组织 #${data.tenant_id}` : null),
         permissions: new Set(permissions.map((permission) => (
             typeof permission === 'string' ? permission : permission?.key ?? permission?.name
@@ -127,15 +133,15 @@ export function AuthProvider({ children, enabled = true }) {
         setSession({ status: 'password-change', user: null });
     }, []);
 
-    const logout = useCallback(async () => {
+    const logout = useCallback(async (sourceKey) => {
         try {
             await api(`${MES_API}/auth/logout`, { method: 'POST', body: {} });
         } catch (error) {
-            if (error.status !== 401) throw error;
+            if (![401, 409].includes(error.status)) throw error;
         }
         request.current?.abort();
         setApiSession(null);
-        setSession(guestSession);
+        setSession(sourceKey ? { ...guestSession, signedOutKey: sourceKey } : guestSession);
     }, []);
 
     const value = useMemo(() => ({

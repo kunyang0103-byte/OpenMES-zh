@@ -22,7 +22,7 @@ const day = 24 * hour;
 // Use the plant's wall clock for both the grid and datetime-local controls.
 const clock = value => Date.parse(`${value.slice(0, 16)}Z`);
 const stamp = time => new Date(time).toISOString().slice(0, 16);
-const display = value => value?.slice(0, 16).replace('T', ' ') || '未排定';
+export const displayPlantTime = value => value?.slice(0, 16).replace('T', ' ') || '未排定';
 const errorText = error => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
 
 function windowOf(order, fallback) {
@@ -121,10 +121,19 @@ function Changes({ lines, canEdit, onClose, onSaved }) {
     const [error, setError] = useState('');
     const [conflictId, setConflictId] = useState(null);
     const rows = history.data?.data ?? [];
+    // History is newest first. A later undo can restore an earlier snapshot.
+    const latest = new Map();
+    const orderKey = log => log.work_order_id ?? log.order_no;
+    for (const log of rows) {
+        if (!latest.has(orderKey(log))) latest.set(orderKey(log), log.after);
+    }
+    const superseded = log => log.superseded || log.can_undo === false || Object.entries(log.after).some(
+        ([key, value]) => JSON.stringify(latest.get(orderKey(log))?.[key]) !== JSON.stringify(value),
+    );
     function summary(snapshot) {
         const name = lines.find(line => line.id === snapshot.line_id)?.name ?? '未分配产线';
-        const start = display(snapshot.planned_start_at || snapshot.due_date);
-        const end = display(snapshot.planned_end_at || snapshot.end_date);
+        const start = displayPlantTime(snapshot.planned_start_at || snapshot.due_date);
+        const end = displayPlantTime(snapshot.planned_end_at || snapshot.end_date);
         return `${name} · ${start} 至 ${end} · 优先级 ${snapshot.priority ?? '—'} · 附加时段 ${snapshot.placements?.length ?? 0} 个`;
     }
 
@@ -152,10 +161,11 @@ function Changes({ lines, canEdit, onClose, onSaved }) {
             {(error || history.error) && <InlineAlert tone="danger" title="变更记录提示">{error || errorText(history.error)}</InlineAlert>}
             {!rows.length && !history.error && <p>{history.loading ? '正在读取记录…' : '暂无排程变更。'}</p>}
             {rows.map(log => <Card key={log.id} title={log.order_no}>
-                <p className="mes-muted">{display(log.created_at)} · {log.user || '系统'} · {log.action === 'undo' ? '撤销' : '调整排程'}</p>
+                <p className="mes-muted">{displayPlantTime(log.created_at)} · {log.user || '系统'} · {log.action === 'undo' ? '撤销' : '调整排程'}</p>
                 <p>变更前　{summary(log.before)}</p>
                 <p>变更后　{summary(log.after)}</p>
-                {log.undone_at ? <Badge>已撤销</Badge> : canEdit && <Button variant="secondary" disabled={busy}
+                {log.undone_at ? <Badge>已撤销</Badge> : canEdit && <Button variant="secondary" disabled={busy || superseded(log)}
+                    title={superseded(log) ? '已有更新的排程变更，无法直接撤销此记录。' : undefined}
                     onClick={() => undo(log.id)}>{conflictId === log.id ? '确认强制撤销' : '撤销'}</Button>}
             </Card>)}
         </div>
@@ -163,13 +173,14 @@ function Changes({ lines, canEdit, onClose, onSaved }) {
 }
 
 function Timeline({ board, openEditor }) {
+    const { toast } = useToast();
     const from = clock(`${board.range_start}T00:00`);
     const to = clock(`${board.range_end}T00:00`) + day;
     const daily = board.view_mode === 'daily';
     const step = daily ? 2 * hour : day;
     const ticks = Array.from({ length: (to - from) / step }, (_, i) => stamp(from + i * step));
     const grid = { display: 'grid', gridTemplateColumns: '21rem minmax(0, 1fr)', alignItems: 'stretch' };
-    const labelStyle = { position: 'sticky', left: 0, zIndex: 1, background: 'white', padding: '.5rem', borderBottom: '1px solid #e2e8f0' };
+    const labelStyle = { position: 'sticky', left: 0, zIndex: 1, background: 'white', padding: '.5rem', borderRight: '1px solid var(--color-mes-border)', borderBottom: '1px solid #e2e8f0' };
     const percent = time => `${(time - from) * 100 / (to - from)}%`;
     const grouped = new Map(board.lines.map(line => [line.id, []]));
     function place(id, start, end, data) {
@@ -188,7 +199,11 @@ function Timeline({ board, openEditor }) {
     function drop(event, line) {
         event.preventDefault();
         const order = board.work_orders.find(item => String(item.id) === event.dataTransfer.getData('text/plain'));
-        if (!order || !board.can_edit || (order.execution_release_id != null && line.id !== order.line_id)) return;
+        if (!order || !board.can_edit) return;
+        if (order.execution_release_id != null && line.id !== order.line_id) {
+            toast('该工单已锁版，不能跨产线拖动。请到工单控制发起在制变更申请。', { tone: 'warning' });
+            return;
+        }
         const rect = event.currentTarget.getBoundingClientRect();
         const snap = daily ? hour / 4 : hour;
         const start = from + Math.floor((event.clientX - rect.left) / rect.width * (to - from) / snap) * snap;
@@ -199,7 +214,7 @@ function Timeline({ board, openEditor }) {
     return <div className="mes-table mes-table__scroll" aria-label="产线排程时间轴">
         <div style={{ minWidth: 336 + ticks.length * (daily ? 72 : 94) }}>
             <div style={{ ...grid, position: 'sticky', top: 0, background: '#edf2f7', zIndex: 3 }}>
-                <strong style={labelStyle}>工单与维保窗口</strong>
+                <strong style={{ ...labelStyle, background: '#edf2f7' }}>工单与维保窗口</strong>
                 <div style={{ display: 'grid', gridTemplateColumns: `repeat(${ticks.length}, 1fr)` }}>
                     {ticks.map(tick => <span key={tick} style={{ padding: '.6rem', borderLeft: '1px solid #cbd5e1' }}>
                         {daily ? tick.slice(11) : tick.slice(5, 10)}
@@ -218,7 +233,7 @@ function Timeline({ board, openEditor }) {
                     {items.map(({ order, event, segment, start, end }, index) => {
                         const editable = order && !segment && board.can_edit;
                         const approximate = order && !segment && (!order.planned_start_at || !order.planned_end_at);
-                        const title = `${approximate ? '参考时段 · ' : ''}${display(stamp(start))} 至 ${display(stamp(end))}`;
+                        const title = `${approximate ? '参考时段 · ' : ''}${displayPlantTime(stamp(start))} 至 ${displayPlantTime(stamp(end))}`;
                         const color = event ? '#d97706' : segment ? '#64748b' : '#0f766e';
                         return <div key={index} style={grid}>
                             <div style={labelStyle}>
@@ -279,10 +294,13 @@ function ScheduleBoard({ user }) {
                     <Button variant="secondary" disabled={!board} onClick={() => setStart(board.nav_prev)}>上一周期</Button>
                     <Button variant="secondary" onClick={() => start ? setStart('') : resource.refresh()}>今天</Button>
                     <Button variant="secondary" disabled={!board} onClick={() => setStart(board.nav_next)}>下一周期</Button>
-                    <Select label="产线筛选" value={lineId} onChange={e => setLineId(e.target.value)}>
-                        <option value="">全部产线</option>
-                        {lines.map(line => <option key={line.id} value={line.id}>{line.name}</option>)}
-                    </Select>
+                    <div className="flex items-center gap-2">
+                        <label htmlFor="schedule-line-filter">产线筛选</label>
+                        <Select id="schedule-line-filter" value={lineId} onChange={e => setLineId(e.target.value)}>
+                            <option value="">全部产线</option>
+                            {lines.map(line => <option key={line.id} value={line.id}>{line.name}</option>)}
+                        </Select>
+                    </div>
                 </div>
                 {resource.error && <InlineAlert tone="danger" title="排程读取失败">{errorText(resource.error)}</InlineAlert>}
                 {!board && resource.loading && <p>正在读取排程…</p>}
@@ -298,7 +316,7 @@ function ScheduleBoard({ user }) {
         </Card>
         {board && <Card title={`待排产工单池（${board.backlog_orders.length}）`}>
             {!board.backlog_orders.length && <p className="mes-muted">当前范围没有待排产的工单。</p>}
-            {board.backlog_orders.map(order => <div className="mes-button-row" key={order.id}>
+            {board.backlog_orders.map(order => <div className="mes-button-row justify-between border-b border-slate-200 py-3 last:border-0" key={order.id}>
                 <OrderLabel order={order} />
                 {board.can_edit && <Button variant="secondary" disabled={!lines.length} onClick={() => {
                     const [a, b] = windowOf(order, board.range_start);

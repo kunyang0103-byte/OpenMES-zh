@@ -121,7 +121,11 @@ class WorkerProvisioning
                 $worker?->update(['name' => $data['name']]);
             }
             if (isset($data['line_ids'])) {
-                $this->lockLines($actor, $data['line_ids']);
+                if ($data['line_ids'] === []) {
+                    throw ValidationException::withMessages(['line_ids' => '请选择至少一条产线。']);
+                }
+                $assigned = $user->lines()->where('lines.tenant_id', $actor->tenant_id)->pluck('lines.id')->all();
+                $this->lockLines($actor, $data['line_ids'], assigned: $assigned);
                 $user->lines()->sync($data['line_ids']);
             }
             if (isset($data['can_operate_station']) || isset($data['can_material_sign'])) {
@@ -186,17 +190,18 @@ class WorkerProvisioning
         }, 3);
     }
 
-    private function lockLines(User $actor, array $ids, bool $activeOnly = true): void
+    private function lockLines(User $actor, array $ids, bool $activeOnly = true, array $assigned = []): void
     {
-        if (count($this->lockedLineIds($actor, $ids, $activeOnly)) !== count($ids)) {
+        if (count($this->lockedLineIds($actor, $ids, $activeOnly, $assigned)) !== count($ids)) {
             throw ValidationException::withMessages(['line_ids' => $activeOnly ? '请选择本组织内已启用的产线。' : '请选择本组织内的产线。']);
         }
     }
 
-    private function lockedLineIds(User $actor, array $ids, bool $activeOnly = true): array
+    private function lockedLineIds(User $actor, array $ids, bool $activeOnly = true, array $assigned = []): array
     {
         return Line::where('tenant_id', $actor->tenant_id)->whereKey($ids)
-            ->when($activeOnly, fn ($lines) => $lines->where('is_active', true))->orderBy('id')->lockForUpdate()->pluck('id')->all();
+            ->when($activeOnly, fn ($lines) => $lines->where(fn ($line) => $line->where('is_active', true)->orWhereIn('id', $assigned)))
+            ->orderBy('id')->lockForUpdate()->pluck('id')->all();
     }
 
     private function lockTargets(User $actor, array $ids): Collection

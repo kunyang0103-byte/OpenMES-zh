@@ -8,12 +8,26 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { formatDateTime } from '../../lib/format.js';
 import { usePolledResource } from '../../lib/realtime.js';
 
 const orderStates = {
-    PENDING: '待接单', ACCEPTED: '已接单', IN_PROGRESS: '生产中', PAUSED: '已暂停', BLOCKED: '已阻塞',
-    CHANGE_HOLD: '变更冻结', DONE: '已完工', CANCELLED: '已取消', REJECTED: '已拒收',
+    PENDING: '待接单', ACCEPTED: '已接单', IN_PROGRESS: '生产中', PAUSED: '已暂停', BLOCKED: '异常阻塞',
+    CHANGE_HOLD: '变更冻结', DONE: '已完工', CANCELLED: '已取消', REJECTED: '已驳回',
 };
+const stopTypes = {
+    OPERATIONAL: '运营/产线暂停', MATERIAL_SHORTAGE: '物料短缺', MACHINE_FAILURE: '设备故障',
+    QUALITY_HOLD: '质量冻结', ENGINEERING_CHANGE: '工程变更', OTHER: '其他原因',
+};
+const changeTypes = { CHANGE: '工程/计划变更', CANCEL: '取消工单' };
+const effectivePoints = [
+    { value: 'next_batch', code: 'NEXT_BATCH', label: '从下一批次生效' },
+    { value: 'remaining', code: 'REMAINING_QUANTITY', label: '对剩余数量生效' },
+    { value: 'immediate', code: 'IMMEDIATE', label: '立即生效' },
+];
+function typeLabel(types, value, label) {
+    return types[value] ?? (/[\u4e00-\u9fff]/.test(label) ? label : '其他');
+}
 const statuses = { SUBMITTED: '待审批', APPROVED: '已通过', DRAFT: '草稿', REJECTED: '已驳回', APPLIED: '已生效', CANCELLED: '已撤回' };
 const fields = {
     planned_qty: '计划数量', due_date: '交期', line_id: '产线编号', product_revision_id: '产品版本编号',
@@ -57,25 +71,33 @@ function Feedback({ resource, write }) {
     </>;
 }
 
-function ChangeRow({ change, write, onSelectOrder }) {
+function ChangeRow({ change, write, onSelectOrder, order, permissions }) {
+    const [effective, setEffective] = useState(null);
+    const point = effectivePoints.find((item) => [item.code, item.value].includes(effective ?? change.effective_from)) ?? effectivePoints[0];
     const [rejecting, setRejecting] = useState(false);
     const [reason, setReason] = useState('');
-    const { id, status, can, is_requester: mine } = change;
+    const { id, status, is_requester: mine } = change;
+    const can = {
+        edit: change.can?.edit && (!permissions || permissions.edit),
+        approve: change.can?.approve && (!permissions || permissions.approve),
+    };
     const { run, busy } = write;
     const review = status === 'SUBMITTED' && can.approve && !mine;
     const active = ['DRAFT', 'SUBMITTED', 'APPROVED'].includes(status);
     const proposal = Object.entries(change.proposed ?? {}).filter(([key]) => fields[key]);
     const cancellation = change.type === 'CANCEL';
+    const applying = status === 'APPROVED' && can.approve;
+    const mustStop = !cancellation && order?.status === 'IN_PROGRESS';
 
     return <article className="mes-card grid gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
             <strong>{change.code} · {change.title}</strong>
-            <Badge>{statuses[status] ?? change.status_label}</Badge>
+            <Badge>{statuses[status] ?? '状态未知'}</Badge>
         </div>
         {onSelectOrder && <div><Button variant="secondary" onClick={() => onSelectOrder(change.work_order_id)}>
             查看工单 {change.order_no}
         </Button></div>}
-        <p>{change.type_label} · {change.reason}</p>
+        <p>{typeLabel(changeTypes, change.type, change.type_label)} · {change.reason}</p>
         {cancellation && <InlineAlert tone="warning">本申请将取消工单或未上线的生产范围，请核对后操作。</InlineAlert>}
         <dl className="grid gap-1">
             {proposal.map(([key, value]) => <div key={key} className="flex flex-wrap gap-2">
@@ -84,6 +106,9 @@ function ChangeRow({ change, write, onSelectOrder }) {
             </div>)}
         </dl>
         {change.rejection_reason && <p>驳回原因 · {change.rejection_reason}</p>}
+        {applying && !cancellation && <Select label="变更生效时点" name="effective_from" options={effectivePoints}
+            hint={mustStop ? '请先暂停生产，再应用变更。' : '有执行或消耗记录的批次不能立即变更。'}
+            value={point.value} disabled={busy} onChange={(event) => setEffective(event.target.value)} />}
         {status === 'SUBMITTED' && mine && <p className="mes-muted">请由其他有权限人员审批此申请。</p>}
         <div className="flex flex-wrap gap-2">
             {status === 'DRAFT' && can.edit && <Button disabled={busy} onClick={() => run(() =>
@@ -93,8 +118,10 @@ function ChangeRow({ change, write, onSelectOrder }) {
                     api(`${MES_API}/work-orders/change-requests/${id}/approve`, { method: 'POST' }))}>审批通过</Button>
                 <Button variant="secondary" disabled={busy} onClick={() => setRejecting(!rejecting)}>{rejecting ? '取消驳回' : '驳回'}</Button>
             </>}
-            {status === 'APPROVED' && can.approve && <Button variant={cancellation ? 'danger' : 'primary'} disabled={busy}
-                onClick={() => run(() => api(`${MES_API}/work-orders/change-requests/${id}/apply`, { method: 'POST' }))}>
+            {applying && <Button variant={cancellation ? 'danger' : 'primary'} disabled={busy || mustStop}
+                onClick={() => run(() => api(`${MES_API}/work-orders/change-requests/${id}/apply`, {
+                    method: 'POST', body: cancellation ? undefined : { effective_from: point.code },
+                }))}>
                 应用生效
             </Button>}
             {active && can.edit && <Button variant="secondary" disabled={busy} onClick={() => run(() =>
@@ -157,7 +184,9 @@ function StopForm({ order, options, write }) {
 
     return <form className="grid gap-3" onSubmit={submit}>
         {held ? <Input label="恢复备注" name="notes" maxLength={2000} /> : <>
-            <Select label="暂停类型" name="type" options={options.stop_types} required />
+            <Select label="暂停类型" name="type" options={options.stop_types.map((item) => ({
+                ...item, label: typeLabel(stopTypes, item.value, item.label),
+            }))} required />
             <Input label="暂停原因" name="reason" maxLength={2000} required />
             <label className="flex items-center gap-2">
                 <input type="checkbox" name="requires_change" />需要变更审批，应用变更后才能恢复
@@ -177,7 +206,10 @@ function ChangeForm({ order, options, write }) {
         for (const field of ['planned_qty', 'line_id', 'product_revision_id']) {
             if (data.get(field)) proposed[field] = Number(data.get(field));
         }
-        if (data.get('due_date')) proposed.due_date = data.get('due_date');
+        for (const field of ['due_date', 'description', 'production_notes']) {
+            const value = data.get(field)?.trim();
+            if (value) proposed[field] = value;
+        }
         if (!Object.keys(proposed).length) {
             setError('请至少填写一项拟变更内容。');
             return;
@@ -191,9 +223,12 @@ function ChangeForm({ order, options, write }) {
     return <Card title="发起变更单">
         <form className="grid gap-3" onSubmit={create}>
             <Select label="变更类型" name="type" options={options.change_types.map(item => item.value === 'CANCEL'
-                ? { ...item, label: '取消工单（由外部系统发起）', disabled: true } : item)} />
+                ? { ...item, label: '取消工单（由外部系统发起）', disabled: true }
+                : { ...item, label: typeLabel(changeTypes, item.value, item.label) })} />
             <Input label="变更标题" name="title" maxLength={255} required />
             <Input label="变更原因" name="reason" maxLength={5000} required />
+            <Input label="拟变更说明" name="description" maxLength={5000} />
+            <Input label="拟变更生产备注" name="production_notes" maxLength={5000} />
             {locked && <InlineAlert>工单已锁版。如需调整数量、产线或版本，请使用计划与授权或逐台工程变更。</InlineAlert>}
             <div className="grid gap-3 sm:grid-cols-2">
                 <Input type="date" label="拟变更交期" name="due_date" />
@@ -227,21 +262,21 @@ function Control({ id, onChanged }) {
         {order && <>
             <Card title={order.order_no} actions={<Badge>{orderStates[order.status] ?? '状态未知'}</Badge>} className="grid gap-3">
                 <p className="mes-muted">已生产 {order.produced_qty} / 计划 {order.planned_qty} · 版本 {order.snapshot_version ?? '—'}</p>
-                {stop && <InlineAlert tone="warning" title={stop.type_label}>
+                {stop && <InlineAlert tone="warning" title={typeLabel(stopTypes, stop.type, stop.type_label)}>
                     {stop.reason} · 已暂停 {stop.duration_minutes} 分钟
                     {stop.requires_change && <p>请先审批并应用变更单，再恢复生产。</p>}
                 </InlineAlert>}
-                {data.can.edit && <StopForm key={order.status} order={order} options={data.form_options} write={write} />}
+                {data.can?.edit && <StopForm key={order.status} order={order} options={data.form_options} write={write} />}
             </Card>
-            {data.can.edit && !['CANCELLED', 'DONE', 'REJECTED'].includes(order.status)
+            {data.can?.edit && !['CANCELLED', 'DONE', 'REJECTED'].includes(order.status)
                 && <ChangeForm order={order} options={data.form_options} write={write} />}
             <h3 className="font-semibold">关联变更单 · {data.change_requests.length}</h3>
             {!data.change_requests.length && <p className="mes-muted">本工单尚无变更记录。</p>}
-            {data.change_requests.map(change => <ChangeRow key={change.id} change={change} write={write} />)}
+            {data.change_requests.map(change => <ChangeRow key={change.id} change={change} order={order} permissions={data.can} write={write} />)}
             {!!data.stops.length && <details>
                 <summary>暂停记录 · {data.stops.length}</summary>
                 {data.stops.map(item => <p key={item.id} className="my-2">
-                    {new Date(item.stopped_at).toLocaleString('zh-CN')} · {item.type_label} · {item.reason} · {item.duration_minutes} 分钟
+                    {formatDateTime(item.stopped_at)} · {typeLabel(stopTypes, item.type, item.type_label)} · {item.reason} · {item.duration_minutes} 分钟
                     {item.resumed_at ? '（已结束）' : '（暂停中）'} {item.resume_notes}
                 </p>)}
             </details>}
@@ -251,6 +286,6 @@ function Control({ id, onChanged }) {
 
 export default function WorkOrderControlDrawer({ open, workOrderId, onClose, onChanged }) {
     return <AnimatedDrawer open={open} title="工单暂停与变更" size="lg" onClose={onClose}>
-        {workOrderId && <Control key={workOrderId} id={workOrderId} onChanged={onChanged} />}
+        {open && workOrderId && <Control key={workOrderId} id={workOrderId} onChanged={onChanged} />}
     </AnimatedDrawer>;
 }

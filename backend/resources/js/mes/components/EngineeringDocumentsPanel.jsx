@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, MES_API } from '../lib/api.js';
+import { api, ApiError, MES_API } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
+import { localizeApiErrorData } from '../lib/errorMessages.js';
 import { usePolledResource } from '../lib/realtime.js';
 import { stationHeaders } from '../pages/terminal/terminalApi.js';
 import Button from './ui/Button.jsx';
@@ -16,22 +17,25 @@ const formats = {
 
 function message(error) {
     const detail = Object.values(error?.details?.errors ?? {}).flat()[0] ?? error?.message;
+    if (typeof detail === 'string' && /[\u4e00-\u9fff]/.test(detail)) return detail;
     return ({
         401: '请重新登录或刷卡。', 403: '当前人员无权访问该文档。',
-        404: '未找到工程文档，请刷新列表。', 409: '工位会话已变化，请重新刷卡。',
+        404: '未找到工程文档，请刷新列表。', 409: '文档状态已变化，请刷新后重试。',
         413: '文件过大，请减小文件后重试。', 429: '操作频繁，请稍后重试。',
-    })[error?.status] ?? (/[\u4e00-\u9fff]/.test(detail) ? detail : '操作失败，请重试。');
+    })[error?.status] ?? '操作失败，请重试。';
 }
 
 export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, packageType, loading, error, onRetry, onClose }) {
     const dialog = useRef(null);
+    const pressedInside = useRef(false);
     const [full, setFull] = useState(false);
     const [failed, setFailed] = useState(false);
     useLayoutEffect(() => {
         if (!open) return;
         const element = dialog.current;
-        element.showModal();
-        return () => element.close();
+        if (typeof element.showModal === 'function') element.showModal();
+        else element.open = true;
+        return () => element.close?.();
     }, [open]);
     useEffect(() => { setFailed(false); }, [viewerUrl, downloadUrl, loading]);
     if (!open) return null;
@@ -41,6 +45,11 @@ export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, pa
 
     return (
         <dialog ref={dialog} aria-label={title} className="mes-overlay" style={full ? { padding: 0 } : undefined}
+            onPointerDownCapture={(event) => { pressedInside.current = event.target !== event.currentTarget; }}
+            onClick={(event) => {
+                if (!pressedInside.current && event.target === event.currentTarget) onClose();
+                pressedInside.current = false;
+            }}
             onCancel={(event) => { event.preventDefault(); onClose(); }}>
             <section className="mes-overlay__panel mes-overlay__panel--xl"
                 style={{ display: 'grid', gridTemplateRows: 'auto minmax(0,1fr)', height: full ? '100%' : '80dvh',
@@ -48,13 +57,13 @@ export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, pa
                 <header className="mes-overlay__header flex-wrap">
                     <h2 className="break-all">{title}</h2>
                     <div className="flex flex-wrap gap-2">
-                        <Button variant="secondary" onClick={onRetry} disabled={loading}>重新获取预览链接</Button>
+                        <Button variant="secondary" onClick={onRetry} disabled={loading}>重试加载</Button>
                         <Button variant="secondary" onClick={() => setFull(!full)}>{full ? '退出全屏' : '全屏'}</Button>
                         <Button onClick={onClose}>关闭</Button>
                     </div>
                 </header>
-                {loading ? <p role="status" className="mes-loading">正在获取预览链接…</p>
-                    : unavailable ? <InlineAlert tone="danger">{error || '预览加载失败，请重新获取预览链接。'}</InlineAlert>
+                {loading ? <p role="status" className="mes-loading">正在加载文档预览…</p>
+                    : unavailable ? <InlineAlert tone="danger">{error || '预览加载失败，请重试。'}</InlineAlert>
                         : interactive ? <iframe className="size-full" sandbox="allow-scripts" referrerPolicy="no-referrer"
                             src={viewerUrl} title={title} onError={() => setFailed(true)} />
                             : packageType === 'image' ? <img className="size-full object-contain" src={downloadUrl} alt={title} onError={() => setFailed(true)} />
@@ -88,7 +97,11 @@ async function readFile({ workOrderId, mode, session }, id, signal) {
     } else {
         response = await fetch(`${MES_API}/engineering/documents/${id}/download`, options);
     }
-    if (!response.ok) throw Object.assign(new Error('文件读取失败。'), { status: response.status });
+    if (!response.ok) {
+        const details = /[/+]json\b/i.test(response.headers.get('content-type') ?? '')
+            ? localizeApiErrorData(await response.json().catch(() => null)) : null;
+        throw new ApiError(details?.message ?? details?.error?.message ?? '', { status: response.status, details });
+    }
     return response.blob();
 }
 
@@ -143,7 +156,7 @@ function DocumentList({ list, scope, manage }) {
             link.href = URL.createObjectURL(blob);
             link.download = doc.original_filename;
             link.click();
-            setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            setTimeout(() => URL.revokeObjectURL(link.href), 15_000);
         } catch (error) {
             if (!signal.aborted) setFailure(message(error));
         } finally {
@@ -154,7 +167,7 @@ function DocumentList({ list, scope, manage }) {
     return (
         <>
             {failure && <InlineAlert tone="danger">{failure}</InlineAlert>}
-            {list.error ? <InlineAlert tone="danger" actions={<Button onClick={list.refresh}>重试</Button>}>{message(list.error)}</InlineAlert>
+            {list.error ? <InlineAlert tone="danger" actions={<Button onClick={list.refresh}>重试加载</Button>}>{message(list.error)}</InlineAlert>
                 : !rows.length ? <p role="status" className="mes-muted">{list.loading ? '正在加载工程文档…'
                     : scope.workOrderId ? '此工单未冻结工程文档。' : '暂无工程文档。'}</p>
                     : <ul className="grid gap-3">{rows.map((doc) => {

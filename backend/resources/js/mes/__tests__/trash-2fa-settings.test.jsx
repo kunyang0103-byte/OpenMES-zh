@@ -138,6 +138,24 @@ describe('个人双因素认证', () => {
         expect(container.textContent).not.toContain(newCodes[0]);
     });
 
+    it('停用密码错误后返回密码框，可更正后重新确认', async () => {
+        api.mockResolvedValueOnce({ data: { enabled: true, recovery_codes_remaining: 8 } })
+            .mockRejectedValueOnce({ status: 422, details: { errors: { current_password: ['当前密码错误。'] } } })
+            .mockResolvedValueOnce(disabled);
+        await render(<TwoFactorCard />);
+        await fill('[name="current_password"]', 'wrong', 1);
+        await click('停用双因素认证');
+        await click('确认停用');
+        const input = container.querySelectorAll('[name="current_password"]')[1];
+        expect(input.value).toBe('');
+        expect(input.closest('.mes-field').textContent).toContain('当前密码错误。');
+        expect(input.disabled).toBe(false);
+        await fill('[name="current_password"]', 'second', 1);
+        await click('停用双因素认证');
+        await click('确认停用');
+        expect(container.textContent).toContain('双因素认证已停用');
+    });
+
     it('无效验证码允许重试，切换账号后清除密钥和恢复码', async () => {
         api.mockResolvedValueOnce(disabled).mockResolvedValueOnce(setup)
             .mockRejectedValueOnce({ status: 422, details: { errors: { code: ['动态验证码无效。'] } } })

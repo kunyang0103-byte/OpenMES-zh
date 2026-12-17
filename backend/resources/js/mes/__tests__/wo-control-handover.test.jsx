@@ -16,7 +16,7 @@ const line = { id: 7, name: '装配一线' };
 const can = { edit: true, approve: true };
 const draft = {
     id: 42, code: 'CR/2026/0042', work_order_id: 5, order_no: 'WO-005', title: '增加计划',
-    reason: '客户追加', type: 'CHANGE', type_label: '变更', proposed: { planned_qty: 25 }, status: 'DRAFT', can,
+    reason: '客户追加', type: 'CHANGE', type_label: 'Change', proposed: { planned_qty: 25 }, status: 'DRAFT', can,
 };
 const success = (data, meta) => Response.json({ ok: true, data, meta });
 const failure = message => Response.json({ ok: false, errors: { control: [message] } }, { status: 422 });
@@ -67,15 +67,16 @@ async function fill(label, value) {
 
 function control(status, change) {
     const stop = status === 'IN_PROGRESS' ? null : {
-        id: 12, stopped_at: '2026-06-10T08:00:00+08:00', type_label: '作业停工', duration_minutes: 10,
+        id: 12, stopped_at: '2026-06-10T08:00:00+08:00', type: 'OPERATIONAL', type_label: 'Operational stop', duration_minutes: 10,
         requires_change: status === 'CHANGE_HOLD', reason: '等待审批',
     };
     return success({
         can, work_order: { id: 5, order_no: 'WO-005', status, planned_qty: 20, produced_qty: 3 },
         active_stop: stop, stops: stop ? [stop] : [], change_requests: change ? [change] : [],
         form_options: {
-            stop_types: [{ value: 'OPERATIONAL', label: '作业停工' }],
-            change_types: [{ value: 'CHANGE', label: '变更' }],
+            stop_types: ['OPERATIONAL', 'MATERIAL_SHORTAGE', 'MACHINE_FAILURE', 'QUALITY_HOLD', 'ENGINEERING_CHANGE', 'OTHER']
+                .map(value => ({ value, label: value === 'OPERATIONAL' ? 'Operational stop' : value })),
+            change_types: [{ value: 'CHANGE', label: 'Change' }, { value: 'CANCEL', label: 'Cancel' }],
             lines: [line], product_revisions: [{ id: 9, revision_code: 'R2' }],
         },
     });
@@ -97,11 +98,16 @@ describe('工单控制与交接班', () => {
             }
             return success({});
         });
+        for (const label of ['运营/产线暂停', '物料短缺', '设备故障', '质量冻结', '工程变更', '其他原因', '工程/计划变更', '取消工单']) {
+            expect(container.textContent).toContain(label);
+        }
+        expect(container.textContent).not.toMatch(/Operational stop|Change|Cancel|MACHINE_FAILURE/);
         await fill('暂停原因', '等待审批');
         await act(async () => container.querySelector('[name="requires_change"]').click());
         await click('暂停工单');
         expect(writes[0]).toEqual([`${orders}/5/stop`, { type: 'OPERATIONAL', reason: '等待审批', requires_change: true }]);
         expect(container.textContent).toContain('变更冻结');
+        expect(container.textContent).not.toContain('Operational stop');
         await fill('恢复备注', '复核完成');
         await click('恢复生产');
         expect(container.querySelector('[role="alert"]').textContent).toContain('请先审批并应用变更单再恢复生产。');
@@ -127,6 +133,8 @@ describe('工单控制与交接班', () => {
         await fill('变更原因', '客户追加');
         await click('发起变更单');
         expect(container.textContent).toContain('请至少填写一项拟变更内容');
+        await fill('拟变更说明', '追加订单');
+        await fill('拟变更生产备注', '优先装配');
         await fill('拟变更交期', '2027-05-12');
         await fill('拟变更数量', '25');
         await fill('拟变更产线', '7');
@@ -134,14 +142,28 @@ describe('工单控制与交接班', () => {
         await click('发起变更单');
         expect(writes[0]).toEqual([`${orders}/5/change-requests`, {
             title: '增加计划', reason: '客户追加', type: 'CHANGE',
-            proposed: { due_date: '2027-05-12', planned_qty: 25, line_id: 7, product_revision_id: 9 },
+            proposed: { description: '追加订单', production_notes: '优先装配', due_date: '2027-05-12', planned_qty: 25, line_id: 7, product_revision_id: 9 },
         }]);
         await click('提交审批');
         await click('审批通过');
+        expect(container.textContent).not.toContain('Change');
+        await fill('变更生效时点', 'remaining');
         await click('应用生效');
+        expect(writes.at(-1)[1]).toEqual({ effective_from: 'REMAINING_QUANTITY' });
         expect(writes.slice(1).map(([url]) => url)).toEqual([`${changes}/42/submit`, `${changes}/42/approve`, `${changes}/42/apply`]);
         expect(button('应用生效')).toBeUndefined();
         expect(container.textContent).toContain('已生效');
+    });
+
+    it('只读工单禁止暂停、发起变更和审批，关闭时不请求控制接口', async () => {
+        const requests = await mount(<WorkOrderControlDrawer open={false} workOrderId={5} />, () => control('IN_PROGRESS'));
+        expect(requests).not.toHaveBeenCalled();
+        await mount(<WorkOrderControlDrawer open workOrderId={5} />, async () => {
+            const { data } = await control('IN_PROGRESS', { ...draft, status: 'APPROVED' }).json();
+            return success({ ...data, can: { edit: false, approve: false } });
+        });
+        expect(container.textContent).toContain('WO-005');
+        for (const label of ['暂停工单', '发起变更单', '应用生效', '撤回']) expect(button(label)).toBeUndefined();
     });
 
     it('队列按状态筛选，禁止自批，支持跳转工单和填写驳回原因', async () => {
@@ -167,7 +189,7 @@ describe('工单控制与交接班', () => {
         await click('驳回');
         await fill('驳回原因', '数量不符');
         await click('确认驳回');
-        expect(writes).toEqual([[`${changes}/42/apply`, undefined], [`${changes}/42/reject`, { reason: '数量不符' }]]);
+        expect(writes).toEqual([[`${changes}/42/apply`, { effective_from: 'NEXT_BATCH' }], [`${changes}/42/reject`, { reason: '数量不符' }]]);
     });
 
     it('按产线预览当班差异与现场余额，确认后刷新台账并提示重复提交', async () => {

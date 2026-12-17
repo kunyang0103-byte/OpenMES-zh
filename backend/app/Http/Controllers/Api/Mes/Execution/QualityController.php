@@ -13,17 +13,23 @@ use App\Models\InspectionResult;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\MaterialType;
+use App\Models\ProductRevision;
 use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\IpqcQueueService;
 use App\Services\Execution\PreassemblyInventory;
+use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\ReceivingResolutionService;
+use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\StationActionSequence;
+use App\Services\Execution\StationAssignments;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\WorkOrderPlanService;
@@ -70,12 +76,13 @@ class QualityController
             ->whereIn('work_order_id', $this->orders($actor)->select('id'))->select('id'));
     }
 
-    private function pendingFqc(User $actor)
+    private function pendingFqc(User $actor, ?int $unitId = null)
     {
-        $query = $this->cards($actor)->whereNull('fqc_at')->whereIn('serial_unit_id',
-            SerialUnit::where('tenant_id', $actor->tenant_id)->whereNotNull('serial_no')
-                ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
-                ->whereNotIn('id', MaterialLotStopService::heldUnits())->select('id'))
+        $query = $this->cards($actor)->when($unitId !== null, fn ($q) => $q->where('serial_unit_id', $unitId))
+            ->whereNull('fqc_at')->whereIn('serial_unit_id',
+                SerialUnit::where('tenant_id', $actor->tenant_id)->whereNotNull('serial_no')
+                    ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
+                    ->whereNotIn('id', MaterialLotStopService::heldUnits())->select('id'))
             ->whereNotExists(fn ($q) => $q->from('work_orders as w')->whereColumn('w.id', 'execution_cards.work_order_id')
                 ->whereIn('w.status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED, ...WorkOrder::HELD_STATUSES]))
             ->whereNotExists(fn ($q) => $q->from(PreassemblyInventory::BATCHES.' as b')->whereColumn('b.work_order_id', 'execution_cards.work_order_id'))
@@ -98,18 +105,48 @@ class QualityController
         return $query->whereIn('execution_cards.id', $ready);
     }
 
+    public function canViewFqcEvidence(User $actor, int $unitId, int $cardId): bool
+    {
+        return Execution::can($actor, Execution::FINAL) && $this->pendingFqc($actor, $unitId)->where('id', $cardId)->exists();
+    }
+
+    private function routeApprovals(User $actor): int
+    {
+        if (! Execution::can($actor, Execution::QUALITY)) {
+            return 0;
+        }
+        $designs = app(RouteDesignService::class);
+        $total = 0;
+        ProductRevision::selectable()->with(['productType', 'processTemplate'])
+            ->whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->whereHas('processTemplate', fn ($q) => $q->where('tenant_id', $actor->tenant_id)
+                ->whereColumn('process_templates.product_type_id', 'product_revisions.product_type_id'))
+            ->whereIn('id', DB::table('execution_route_versions')->where('version', 0)->select('product_revision_id'))
+            ->chunkById(100, function ($revisions) use ($designs, $actor, &$total) {
+                $drafts = DB::table('execution_route_versions')->where('version', 0)
+                    ->whereIn('product_revision_id', $revisions->modelKeys())->get()->keyBy('product_revision_id');
+                foreach ($revisions as $revision) {
+                    if ($draft = $drafts->get($revision->id)) {
+                        $review = $designs->inspection($revision, $draft, $actor);
+                        if (! isset($review['errors']) && $review['requires_quality'] && ! $review['reviewed']) {
+                            $total++;
+                        }
+                    }
+                }
+            });
+
+        return $total;
+    }
+
     public function summary(Request $request)
     {
         $actor = $request->user();
         abort_unless(Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL), 403);
-        $routes = DB::table('execution_route_versions as v')->join('product_revisions as r', 'r.id', '=', 'v.product_revision_id')
-            ->join('product_types as p', 'p.id', '=', 'r.product_type_id')->where('p.tenant_id', $actor->tenant_id)
-            ->where('v.version', 0)->whereNull('v.quality_fingerprint');
         $cards = $this->cards($actor)->select('id');
 
         return ExecutionJson::success([
             'pending_iqc' => Inspection::where('tenant_id', $actor->tenant_id)->where('status', Inspection::STATUS_PENDING)->count(),
-            'route_approvals' => $routes->count(),
+            'route_approvals' => $this->routeApprovals($actor),
             'open_holds' => $this->holdRows($actor)->whereNull('cleared_at')->count(),
             'active_bad_parts' => BadPartController::visible($actor)->whereNotIn('status', ['closed', 'cancelled'])->count(),
             'pending_ipqc' => Execution::can($actor, Execution::QUALITY) ? $this->ipqcQueueService->summaryCount($actor) : 0,
@@ -158,14 +195,26 @@ class QualityController
 
     public function ipqcLookup(ExecutionRequest $request)
     {
-        return ExecutionJson::success($this->ipqcQueueService->lookupBySerial($request->user(), $request->validated('q'),
-            $request->boolean('all_steps')));
+        $detail = $this->ipqcQueueService->lookupBySerial($request->user(), $request->validated('q'), $request->boolean('all_steps'));
+
+        return $this->ipqcDetail($request->user(), $detail);
     }
 
     public function ipqcUnit(ExecutionRequest $request, int $serialUnit)
     {
-        return ExecutionJson::success($this->ipqcQueueService->unitDetail($request->user(), $serialUnit,
-            $request->integer('step') ?: null, $request->integer('cycle') ?: null, $request->boolean('all_steps')));
+        $detail = $this->ipqcQueueService->unitDetail($request->user(), $serialUnit,
+            $request->integer('step') ?: null, $request->integer('cycle') ?: null, $request->boolean('all_steps'));
+
+        return $this->ipqcDetail($request->user(), $detail);
+    }
+
+    private function ipqcDetail(User $actor, array $detail)
+    {
+        $detail['mutual_reauth_methods'] = array_values(array_filter([
+            filled($actor->pin) ? 'pin' : null, $actor->canLoginWorkbench() ? 'password' : null,
+        ]));
+
+        return ExecutionJson::success($detail);
     }
 
     public function iqc(ExecutionRequest $request)
@@ -260,7 +309,7 @@ class QualityController
         $type = (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
         abort_unless(in_array($type, ['image/jpeg', 'image/png', 'image/webp'], true), 409);
 
-        return response($bytes, 200, ['Content-Type' => $type, 'X-Content-Type-Options' => 'nosniff']);
+        return response($bytes, 200, ['Content-Type' => $type, 'X-Content-Type-Options' => 'nosniff', 'Cache-Control' => 'private, no-store']);
     }
 
     private function authorizeInspectionRead(User $actor, Inspection $inspection): void
@@ -524,9 +573,11 @@ class QualityController
         $impact = $trace->whereUsed($lot, exactBindings: true);
         $ids = collect([...$impact['direct_units'], ...$impact['parent_units']])->pluck('id');
         $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $this->orders($actor)->select('id'))
-            ->whereIn('id', $ids)->orderBy('id')->get()->map(OrderTravelerController::unitData(...));
+            ->whereIn('id', $ids)->with('workOrder:id,order_no')->orderBy('id')->get()
+            ->map(fn (SerialUnit $unit) => OrderTravelerController::unitData($unit) + ['order_no' => $unit->workOrder?->order_no]);
 
-        return ExecutionJson::success(['lot' => $lot, 'affected_units' => $units, 'active_stop' => MaterialLotStopService::open($lot->id)->first(),
+        return ExecutionJson::success(['lot' => $lot, 'affected_units' => $units, 'truncated' => $impact['truncated'],
+            'active_stop' => MaterialLotStopService::open($lot->id)->first(),
             'history' => DB::table('execution_lot_stops')->where('material_lot_id', $lot->id)->latest('id')->get()]);
     }
 
@@ -706,12 +757,90 @@ class QualityController
     {
         $actor = $request->user();
         Execution::authorize($actor, Execution::FINAL);
+        // A focused request returns only the inspection evidence for a still-eligible card.
+        if ($request->query->has('unit_id')) {
+            $id = filter_var($request->query('unit_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (! $id) {
+                throw ValidationException::withMessages(['unit_id' => '请选择有效的终检整机。']);
+            }
+
+            return ExecutionJson::success($this->fqcDetail($actor, $this->pendingFqc($actor, $id)->firstOrFail()));
+        }
+
         $page = $this->pendingFqc($actor)->join('serial_units as u', 'u.id', '=', 'execution_cards.serial_unit_id')
-            ->when($request->validated('q'), fn ($q, $value) => $q->whereLike('u.serial_no', "%$value%"))
+            ->join('work_orders as w', 'w.id', '=', 'execution_cards.work_order_id')
+            ->join('product_types as p', 'p.id', '=', 'w.product_type_id')
+            ->where('p.tenant_id', $actor->tenant_id)->whereColumn('u.work_order_id', 'w.id')
+            ->when($request->filled('q'), fn ($q) => $q->where(fn ($match) => $match
+                ->whereLike('u.serial_no', '%'.$request->validated('q').'%')
+                ->orWhereLike('u.psn', '%'.$request->validated('q').'%')
+                ->orWhereLike('w.order_no', '%'.$request->validated('q').'%')))
             ->orderBy('execution_cards.id')->paginate($request->perPage(), [
                 'execution_cards.id as card_id', 'u.id as unit_id', 'u.serial_no as sn', 'u.psn', 'u.work_order_id', 'execution_cards.release_id',
+                'w.order_no', 'p.code as product_code', 'p.name as product_name',
             ]);
+        $plans = DB::table('execution_releases')->whereIn('id', $page->getCollection()->pluck('release_id'))
+            ->pluck('plan', 'id')->map(fn ($plan) => json_decode($plan, true, flags: JSON_THROW_ON_ERROR));
+        $completed = DB::table('execution_passes')->whereIn('card_id', $page->getCollection()->pluck('card_id'))
+            ->whereNotNull('finished_at')->whereNull('invalidated_at')->get(['card_id', 'step_no'])->groupBy('card_id');
 
-        return ExecutionJson::page($page);
+        return ExecutionJson::page($page->through(function ($row) use ($plans, $completed) {
+            $plan = $plans[$row->release_id];
+            $steps = array_column(Execution::unitSteps($plan), 'number');
+
+            return [...(array) $row, 'revision' => $plan['revision'] ?? null, 'total_steps' => count($steps),
+                'completed_steps' => count(array_intersect($steps, $completed->get($row->card_id, collect())->pluck('step_no')->all()))];
+        }));
+    }
+
+    private function fqcDetail(User $actor, object $card): array
+    {
+        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $card->work_order_id)->findOrFail($card->serial_unit_id);
+        $plan = Execution::plan($card->release_id);
+        $sheets = app(ProcessInspectionService::class);
+        $completed = DB::table('execution_passes')->where('card_id', $card->id)->whereNull('invalidated_at')
+            ->whereNotNull('finished_at')->pluck('step_no');
+        $steps = $inspections = [];
+        foreach (Execution::unitSteps($plan) as $step) {
+            $number = $step['number'];
+            $cycle = Execution::stepCycle($card, $number);
+            $actions = StationActionSequence::actions($step);
+            $steps[] = ['number' => $number, 'name' => $step['name'] ?? null, 'cycle' => $cycle,
+                'state' => $completed->contains($number) ? 'completed' : 'waiting',
+                'station_choices' => isset($step['stations']) || isset($step['station']) ? StationAssignments::stationIds($step) : [],
+                'traveler' => ['pack_to_stock' => $step['traveler']['pack_to_stock'] ?? false],
+                'actions' => array_map(fn ($action) => ['kind' => $action['kind']], $actions)];
+            if (ProcessInspectionService::sheets($actions)) {
+                $state = OrderTravelerController::presentSheetState($unit, $sheets->getSheetState($card, $number, $cycle), includeRecorders: true);
+                $photo = fn ($row) => [...$row, 'url' => route('mes-execution.trace-evidence', ['evidence' => $row['id'], 'fqc' => 1], false)];
+                $state['evidences'] = $state['evidences']->map($photo);
+                foreach ($state['previous_cycles'] as $i => $history) {
+                    $state['previous_cycles'][$i]['evidences'] = $history['evidences']->map($photo);
+                }
+                $inspections[] = ['step' => $number, ...$state];
+            }
+        }
+
+        return [
+            'order' => $unit->workOrder->only('id', 'order_no'), 'steps' => $steps,
+            'route' => ['steps' => $steps, 'fqc' => $plan['fqc'] ?? []],
+            'workstations' => Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
+                ->whereIn('id', collect($steps)->pluck('station_choices')->flatten()->unique())->get(['id', 'code', 'name']),
+            'inspections' => $inspections, 'ipqc_records' => $sheets->ipqcRecords($card, $actor),
+            'materials' => $unit->components()->where('tenant_id', $actor->tenant_id)->with('material:id,code,name')
+                ->get(['id', 'material_id', 'identifier', 'quantity', 'bound_at', 'unbound_at']),
+            'tests' => DB::table('execution_tests')->where('card_id', $card->id)->orderBy('id')
+                ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'tested_at', 'reason'])
+                ->each(function ($test) {
+                    $test->tested_at = $test->tested_at ? \Carbon\CarbonImmutable::parse($test->tested_at, 'UTC')->toIso8601String() : null;
+                }),
+            'holds' => DB::table('execution_holds')->where('batch_id', $card->batch_id)
+                ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))
+                ->get(['id', 'kind', 'step_no', 'reason', 'disposition_type', 'concession_ref', 'cleared_at', 'clear_reason']),
+            'reworks' => DB::table('execution_reworks')->where('card_id', $card->id)
+                ->get(['id', 'target_step', 'test_step', 'status', 'reason', 'repair_notes']),
+            'bad_part_cases' => ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)
+                ->get(['id', 'case_no', 'status', 'defect_reason', 'quarantine_disposition']),
+        ];
     }
 }

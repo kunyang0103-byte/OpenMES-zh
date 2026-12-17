@@ -68,7 +68,10 @@ function BadgeManager({ worker, busy, setBusy, onChanged }) {
                 }} />}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         </ConfirmDialog>
-        <AnimatedModal open={Boolean(issued)} title="已生成工牌码" onClose={() => setIssued('')}>
+        {issued && <AnimatedModal open title="已生成工牌码" onClose={() => {
+            if (copyStatus === '已复制') setIssued('');
+            else setCopyStatus('请先妥善保存工牌码，再点击“已保存，关闭”。');
+        }}>
             <div className="grid gap-3">
                 <p>新工牌码仅在此处显示一次，请在关闭前复制。</p>
                 <Input label="新工牌码" value={issued} readOnly onFocus={(event) => event.currentTarget.select()} />
@@ -76,9 +79,10 @@ function BadgeManager({ worker, busy, setBusy, onChanged }) {
                     try { await navigator.clipboard.writeText(issued); setCopyStatus('已复制'); }
                     catch { setCopyStatus('请手动选中并复制工牌码。'); }
                 }}>复制工牌码</Button>
+                <Button onClick={() => setIssued('')}>已保存，关闭</Button>
                 {copyStatus && <p role="status">{copyStatus}</p>}
             </div>
-        </AnimatedModal>
+        </AnimatedModal>}
     </section>;
 }
 
@@ -101,6 +105,7 @@ function EnableWorkbench({ worker, busy, setBusy, onSaved }) {
     return <details className="border-t pt-4">
         <summary className="cursor-pointer font-semibold">开通工作台密码登录</summary>
         <form onSubmit={enable} className="mt-3 grid gap-3">
+            {worker.has_pin && <InlineAlert tone="warning">开通工作台登录会清除现有签名 PIN，请提醒工人登录后在“账号安全”中重新设置。</InlineAlert>}
             <Input label="初始密码" name="password" type="password" autoComplete="new-password" maxLength={512} required disabled={busy} />
             <label><input type="checkbox" name="force_password_change" defaultChecked disabled={busy} /> 首次登录时修改密码</label>
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
@@ -132,7 +137,10 @@ export default function WorkerEditor({ worker, canManage, lines, crafts, onClose
         event.preventDefault();
         if (busy) return;
         const fields = new FormData(event.currentTarget);
-        if (creating && !access.line_ids.length) { setError('请至少选择一条所属产线。'); return; }
+        if (canManage && (creating || assignedLineIds.length > 0 || lines.length > 0) && !access.line_ids.length) {
+            setError('请至少选择一条所属产线。');
+            return;
+        }
         const pin = canSetPin ? fields.get('pin') : null;
         if (creating && !access.can_operate_station && !access.can_material_sign) { setError('请至少选择一项工牌用途。'); return; }
         setError('');

@@ -51,8 +51,6 @@ class WallboardController extends Controller
         foreach ($lines as $line) {
             $window = $this->selectedWindow($line, $day, $filters, $shifts);
             if (! $window && (isset($filters['shift_id']) || isset($filters['shift']))) {
-                abort_if(isset($filters['line_id']), 404);
-
                 continue;
             }
             $shift = $window ? self::shiftRef($window) : null;
@@ -296,7 +294,7 @@ class WallboardController extends Controller
             $payload = ["\u{6A21}\u{677F}" => 'execution_shift_staffing', "\u{7248}\u{672C}" => 1, "\u{884C}" => array_map(
                 fn ($row) => array_combine(["\u{751F}\u{4EA7}\u{65E5}\u{671F}", "\u{4EA7}\u{7EBF}\u{7F16}\u{7801}",
                     isset($row['shift_code']) ? "\u{73ED}\u{6B21}\u{7F16}\u{7801}" : "\u{73ED}\u{6B21}",
-                    "\u{73ED}\u{7EC4}\u{4EBA}\u{6570}", "\u{73ED}\u{7EC4}\u{7CFB}\u{6570}"], array_values($row)), $rows)];
+                    '实到人数', '工时系数'], array_values($row)), $rows)];
         }
 
         return response()->json($payload, headers: ['Content-Disposition' => 'attachment; filename="shift-staffing.json"']);
@@ -329,7 +327,7 @@ class WallboardController extends Controller
             if ($receipt->value !== '') {
                 [$previous, $status, $body] = json_decode($receipt->value, true, flags: JSON_THROW_ON_ERROR);
                 if (! hash_equals($previous, $digest)) {
-                    $this->conflict('IDEMPOTENCY_MISMATCH', 'This idempotency key was used for different input.');
+                    $this->conflict('IDEMPOTENCY_MISMATCH', '本次提交标识已用于其他内容，请核对数据后重新提交。');
                 }
                 $lineIds = $request->routeIs('mes.core.staffing.import')
                     ? array_unique(array_column($body['data']['rows'], 'line_id'))

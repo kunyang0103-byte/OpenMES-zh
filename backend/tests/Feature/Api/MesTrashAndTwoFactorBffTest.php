@@ -4,6 +4,9 @@ namespace Tests\Feature\Api;
 
 use App\Models\Issue;
 use App\Models\Line;
+use App\Models\LinesideStocktake;
+use App\Models\LinesideWarehouse;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\ScrapReason;
 use App\Models\Shift;
@@ -15,6 +18,7 @@ use App\Services\Traceability\ShippedUnitTrace;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use PragmaRX\Google2FA\Google2FA;
 use Spatie\Permission\Models\Role;
@@ -49,7 +53,7 @@ class MesTrashAndTwoFactorBffTest extends TestCase
         $this->assertSoftDeleted($child);
 
         $this->getJson(self::TRASH.'?type=material_lots&q=restore')->assertOk()
-            ->assertJsonPath('data.selected_type', 'material_lots')->assertJsonPath('data.counts.material_sublots', 2)
+            ->assertJsonPath('data.selected_type', 'material_lots')->assertJsonMissingPath('data.counts.material_sublots')
             ->assertJsonPath('data.type_labels.material_lots', '物料批次')->assertJsonCount(1, 'data.items')
             ->assertJsonPath('data.items.0.label', 'LOT-RESTORE')->assertJsonPath('data.items.0.deleted_by', $admin->name);
         $this->getJson(self::TRASH.'?q='.rawurlencode('回收管理员'))->assertOk()->assertJsonCount(3, 'data.items');
@@ -59,6 +63,40 @@ class MesTrashAndTwoFactorBffTest extends TestCase
         $this->assertNotSoftDeleted($lot);
         $this->assertNotSoftDeleted($child);
         $this->assertSoftDeleted($earlier);
+        $this->postJson($path)->assertNotFound();
+    }
+
+    public function test_lineside_trash_filters_counts_by_label_and_scopes_nested_restores(): void
+    {
+        $owner = User::factory()->admin()->create();
+        $foreign = User::factory()->admin()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $this->actingAs($owner);
+        $line = Line::factory()->create();
+        $warehouse = LinesideWarehouse::create(['code' => 'LS1', 'name' => '装配线边仓', 'scope' => 'workshop']);
+        $material = Material::factory()->create();
+        $common = ['lineside_warehouse_id' => $warehouse->id, 'line_id' => $line->id];
+        $balance = DB::table('lineside_balances')->insertGetId([...$common, 'material_id' => $material->id, 'category' => 'consumable']);
+        $stocktake = LinesideStocktake::create([...$common, 'stocktake_no' => 'ST-01', 'scope' => 'full']);
+        $detail = $stocktake->lines()->create([
+            'balance_id' => $balance, 'material_id' => $material->id, 'material_code' => 'MAT-1', 'material_name' => '耗材',
+            'category' => 'consumable', 'book_qty' => 0,
+        ]);
+        $stocktake->delete();
+        $warehouse->delete();
+        LinesideWarehouse::create(['code' => 'LS2', 'name' => '测试仓', 'scope' => 'workshop'])->delete();
+        $this->getJson(self::TRASH)->assertOk()->assertJsonPath('data.counts.lineside_warehouses', 2)
+            ->assertJsonPath('data.counts.lineside_stocktakes', 1)->assertJsonPath('data.counts.lineside_stocktake_lines', 1)
+            ->assertJsonFragment(['type_label' => '线边仓盘点明细', 'id' => $detail->id]);
+        $this->getJson(self::TRASH.'?q='.rawurlencode('装配'))->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.counts.lineside_warehouses', 1)->assertJsonMissingPath('data.counts.lineside_stocktakes');
+        $this->getJson(self::TRASH.'?type=lineside_warehouses&q=ST-01')->assertOk()->assertJsonCount(0, 'data.items')
+            ->assertJsonPath('data.counts.lineside_stocktakes', 1)->assertJsonMissingPath('data.counts.lineside_warehouses');
+        $path = self::TRASH."/lineside_stocktakes/$stocktake->id/restore";
+        $this->actingAs($foreign)->getJson(self::TRASH)->assertOk()->assertJsonCount(0, 'data.items');
+        $this->postJson($path)->assertNotFound();
+        $this->actingAs($owner)->postJson(self::TRASH."/lineside_warehouses/$warehouse->id/restore")->assertOk();
+        $this->postJson($path)->assertOk();
+        $this->assertNotSoftDeleted($detail);
         $this->postJson($path)->assertNotFound();
     }
 
@@ -160,6 +198,30 @@ class MesTrashAndTwoFactorBffTest extends TestCase
         $this->actingAs(User::factory()->admin()->create())->postJson(self::TRASH."/shifts/$shift->id/restore")->assertNotFound();
         $this->assertSoftDeleted($entry);
         $this->assertSoftDeleted($shift);
+    }
+
+    public function test_worker_line_changes_can_retain_an_inactive_assignment_but_cannot_add_one(): void
+    {
+        $admin = User::factory()->admin()->for(Tenant::factory())->create();
+        $scope = ['tenant_id' => $admin->tenant_id];
+        $existing = Line::factory()->create($scope + ['is_active' => true]);
+        $active = Line::factory()->create($scope + ['is_active' => true]);
+        $inactive = Line::factory()->inactive()->create($scope);
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id, 'is_active' => true]);
+        $path = '/api/mes/v1/settings/workers';
+        $this->actingAs($admin)->postJson($path, [
+            'employee_code' => 'G0137', 'name' => '王工', 'line_ids' => [$existing->id],
+        ])->assertCreated();
+        $worker = User::where('username', 'G0137')->sole();
+        $existing->update(['is_active' => false]);
+        $path .= '/'.$worker->id;
+        $this->patchJson($path, ['line_ids' => [$active->id, $existing->id]])->assertOk();
+        foreach ([[], [$active->id, $inactive->id], [$foreign->id]] as $invalid) {
+            $this->patchJson($path, ['line_ids' => $invalid])->assertUnprocessable()->assertJsonValidationErrors('line_ids');
+        }
+        $this->assertEqualsCanonicalizing([$active->id, $existing->id], $worker->lines()->pluck('lines.id')->all());
+        $this->patchJson($path, ['line_ids' => [$active->id]])->assertOk();
+        $this->patchJson($path, ['line_ids' => [$existing->id]])->assertUnprocessable()->assertJsonValidationErrors('line_ids');
     }
 
     public function test_personal_two_factor_setup_real_login_rotation_consumption_and_disable(): void

@@ -46,6 +46,7 @@ class ShippedUnitTrace
             'workOrder.productRevision' => fn ($q) => $q->withTrashed()->whereHas('productType', fn ($product) => $product->withTrashed()
                 ->where('tenant_id', $unit->tenant_id)),
             'carton' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
+            'carton.pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
             'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
         ]);
         $card = $this->card($unit);
@@ -55,7 +56,7 @@ class ShippedUnitTrace
         $revision = $plan['revision'] ?? null;
         [$materials, $tree] = $this->materialsAndTree($unit);
 
-        return [
+        return $this->isoTimes([
             'serial' => $unit->serial_no,
             'order' => $unit->workOrder?->order_no,
             'product' => $unit->workOrder?->productType?->name,
@@ -69,8 +70,45 @@ class ShippedUnitTrace
             'reworks' => $card ? $this->reworks($unit, $card->id) : [],
             'bad_part_cases' => $card ? $this->unitBadPartCases($unit, $card->id) : [],
             'shipment' => $this->shipment($unit, $card),
-            'packing' => ['carton' => $unit->carton?->carton_no, 'pallet' => $unit->pallet?->pallet_no],
+            'packing' => ['carton' => $unit->carton?->carton_no, 'pallet' => $unit->pallet?->pallet_no ?? $unit->carton?->pallet?->pallet_no],
             'shipped_at' => $unit->shipped_at->toIso8601String(),
+        ]);
+    }
+
+    /** Query-builder timestamps otherwise reach the browser as timezone-less SQL values. */
+    public function isoTimes(mixed $value, mixed $key = null): mixed
+    {
+        if (in_array($key, ['measurements', 'parameters', 'checks', 'production_record', 'observations', 'fqc_results'], true)) {
+            return $value;
+        }
+        if ($value instanceof Collection) {
+            return $value->map($this->isoTimes(...));
+        }
+        if (is_array($value) || $value instanceof \stdClass) {
+            $result = [];
+            foreach ($value as $field => $item) {
+                $result[$field] = $this->isoTimes($item, $field);
+            }
+
+            return is_array($value) ? $result : (object) $result;
+        }
+        if (is_string($key) && str_ends_with($key, '_at') && is_string($value)
+            && preg_match('/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/', $value)) {
+            // Device runs are explicitly persisted in UTC. Other query-builder dates use plant wall time.
+            return CarbonImmutable::parse($value, $key === 'tested_at' ? 'UTC' : config('app.timezone'))->toIso8601String();
+        }
+
+        return $value;
+    }
+
+    public function qualityHistoryForInternal(SerialUnit $unit): array
+    {
+        $card = $this->card($unit);
+
+        return [
+            'tests' => $this->tests($unit, $card, internal: true),
+            'reworks' => $card ? $this->reworks($unit, $card->id) : [],
+            'bad_part_cases' => $card ? $this->unitBadPartCases($unit, $card->id) : [],
         ];
     }
 
@@ -87,6 +125,7 @@ class ShippedUnitTrace
 
     private function shipment(SerialUnit $unit, ?object $card, bool $confirmedOnly = true): ?array
     {
+        $pallet = $unit->pallet ?? $unit->carton?->pallet;
         $operator = $confirmedOnly ? '=' : '!=';
         $status = $confirmedOnly ? ShipmentStatus::Confirmed->value : ShipmentStatus::Cancelled->value;
         $manifest = $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
@@ -103,7 +142,7 @@ class ShippedUnitTrace
             unset($manifest['sales_line_id'], $manifest['issue_document_id']);
         } elseif ($unit->pallet || $unit->carton) {
             $item = ShipmentItem::where('tenant_id', $unit->tenant_id)->whereNotNull('loaded_at')
-                ->where(fn ($q) => $q->where('pallet_id', $unit->pallet?->id ?? 0)->orWhere('carton_id', $unit->carton?->id ?? 0))
+                ->where(fn ($q) => $q->where('pallet_id', $pallet?->id ?? 0)->orWhere('carton_id', $unit->carton?->id ?? 0))
                 ->withWhereHas('shipment', fn ($q) => $q->where('tenant_id', $unit->tenant_id)->where('status', $operator, $status))
                 ->latest('loaded_at')->latest('id')->first();
             if ($shipment = $item?->shipment) {
@@ -122,7 +161,7 @@ class ShippedUnitTrace
             ->on('l.id', '=', 's.location_id')->where('l.tenant_id', $unit->tenant_id))
             ->where('s.card_id', $card->id)->first(['s.stock_document_id', 'l.code']) : null;
         $documents = StockDocument::withTrashed()->where('tenant_id', $unit->tenant_id);
-        $palletDocuments = $unit->pallet ? (clone $documents)->where('pallet_id', $unit->pallet->id)
+        $palletDocuments = $pallet ? (clone $documents)->where('pallet_id', $pallet->id)
             ->whereNotNull('posted_at')->latest('posted_at')->get(['type', 'document_no']) : collect();
         // The internal history eager-loads only the order number and product.
         $order = $confirmedOnly ? $unit->workOrder : $unit->workOrder()->where('tenant_id', $unit->tenant_id)
@@ -142,14 +181,14 @@ class ShippedUnitTrace
                 ? (clone $documents)->whereKey($issueId)->value('document_no')
                 : $palletDocuments->firstWhere('type', StockDocument::TYPE_PRODUCT_ISSUE)?->document_no,
             'fg_bin_code' => $stock?->code,
-            'pallet_code' => $unit->pallet?->pallet_no,
+            'pallet_code' => $pallet?->pallet_no,
             'carton_code' => $unit->carton?->carton_no,
             'packing_list_available' => $hasPackingList,
-            'packing_list_url' => $hasPackingList ? route('after-sales.packing-list', ['serial' => $unit->serial_no], false) : null,
+            'packing_list_url' => $confirmedOnly && $hasPackingList ? route('after-sales.packing-list', ['serial' => $unit->serial_no], false) : null,
         ];
     }
 
-    private function tests(SerialUnit $unit, ?object $card): Collection
+    private function tests(SerialUnit $unit, ?object $card, bool $internal = false): Collection
     {
         $history = $unit->history();
         if (! $card) {
@@ -169,7 +208,7 @@ class ShippedUnitTrace
         $reports = $this->recordedTestReports($unit, $card->id)
             ?->get(['r.history_id', 'r.filename', 'r.sha256', 'r.manual_record'])->keyBy('history_id') ?? collect();
 
-        return $runs->map(function ($run) use ($reports, $records, $unit) {
+        return $runs->map(function ($run) use ($reports, $records, $unit, $internal) {
             $report = $reports->get($run->history_id);
             $sha256 = $report?->sha256 ?? ($run->evidence_path ? $run->evidence_sha256 : null);
             $measurements = $this->measurements($records->get($run->history_id)?->parameters ?? []);
@@ -180,7 +219,7 @@ class ShippedUnitTrace
             return [
                 ...$metadata, 'filename' => $report?->filename, 'evidence_sha256' => $sha256, 'sha256' => $sha256,
                 'measurements' => $measurements ?: ($manual['measurements'] ?? []),
-                'evidence' => ($report || $sha256) ? route('after-sales.evidence', ['serial' => $unit->serial_no, 'test' => $run->id]) : null,
+                'evidence' => ! $internal && ($report || $sha256) ? route('after-sales.evidence', ['serial' => $unit->serial_no, 'test' => $run->id]) : null,
             ];
         });
     }
@@ -341,7 +380,7 @@ class ShippedUnitTrace
                 continue;
             }
             $columns = Schema::getColumnListing($table);
-            $fields = ['id', 'case_no', 'status', 'reason', 'defect_reason', 'disposition', 'closed_at'];
+            $fields = ['id', 'case_no', 'status', 'reason', 'defect_reason', 'disposition', 'quarantine_disposition', 'closed_at'];
             if ($table === 'execution_bad_part_cases') {
                 $fields[] = 'quarantine_bin_code';
             }
@@ -373,7 +412,7 @@ class ShippedUnitTrace
         return DB::table($table)->where('tenant_id', $unit->tenant_id)
             ->where('serial_unit_id', $unit->id)->where('card_id', $cardId)->whereNull('deleted_at')
             ->orderBy('id')->get(array_intersect(
-                ['id', 'case_no', 'status', 'rework_id', 'defect_reason', 'reason', 'disposition', 'closed_at', 'quarantine_bin_code'],
+                ['id', 'case_no', 'status', 'rework_id', 'defect_reason', 'reason', 'disposition', 'quarantine_disposition', 'closed_at', 'quarantine_bin_code'],
                 Schema::getColumnListing($table),
             ))->map(fn ($row) => (array) $this->withBadPartDisposition($row) + ['reason' => null]);
     }
@@ -382,7 +421,13 @@ class ShippedUnitTrace
     {
         $bin = trim($case->quarantine_bin_code ?? '');
         unset($case->quarantine_bin_code);
-        if (blank($case->disposition ?? null)) {
+        $case->disposition = match ($case->quarantine_disposition ?? null) {
+            'scrapped' => '报废',
+            'returned_to_supplier' => '退回供应商',
+            'reinspected_ok' => '复检合格回库',
+            default => $case->disposition ?? null,
+        };
+        if (blank($case->disposition)) {
             $case->disposition = match ($case->status ?? null) {
                 'closed' => ($bin !== '' ? "隔离区 {$bin} · " : '').'换件复检关闭',
                 'retested' => '换件已复检',

@@ -72,7 +72,7 @@ class MaintenanceController
             'workstation_type_name' => $tool->workstationType?->name,
             'next_service_at' => $date?->toDateString(),
             'calibration_status' => match (true) {
-                $date === null => 'unscheduled',
+                $tool->status === Tool::STATUS_RETIRED || $date === null => 'unscheduled',
                 $date->lt($now->startOfDay()) => 'overdue',
                 $date->lte($now->copy()->addDays(7)) => 'due_soon',
                 default => 'ok',

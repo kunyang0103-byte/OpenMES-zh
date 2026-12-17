@@ -2,14 +2,19 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\Batch;
 use App\Models\Line;
+use App\Models\ProductRevision;
+use App\Models\SerialUnit;
 use App\Models\Shift;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -85,12 +90,10 @@ class MesShiftBffTest extends TestCase
         $this->patchJson(self::API.'/'.$id, ['_token' => ''])->assertUnprocessable()->assertJsonValidationErrors('_');
         $this->patchJson(self::API.'/'.$id, ['tenant_id' => 1])->assertUnprocessable()->assertJsonValidationErrors(['_', 'tenant_id']);
         $this->patchJson(self::API.'/'.$id, ['sort_order' => 32767])->assertOk()->assertJsonPath('data.sort_order', 32767);
-        $upperBound = $this->patchJson(self::API.'/'.$id, ['sort_order' => 65535]);
-        if (Schema::getColumnType('shifts', 'sort_order') === 'int2') {
-            $upperBound->assertUnprocessable()->assertJsonValidationErrors('sort_order');
-        } else {
-            $upperBound->assertOk()->assertJsonPath('data.sort_order', 65535);
-        }
+        $this->patchJson(self::API.'/'.$id, ['sort_order' => 32768])->assertUnprocessable()->assertJsonValidationErrors('sort_order');
+        $this->postJson(self::API, [...self::NIGHT, 'start_time' => '08:00'])->assertUnprocessable()->assertJsonValidationErrors('end_time');
+        $this->patchJson(self::API.'/'.$id, ['end_time' => '08:00'])->assertUnprocessable()->assertJsonValidationErrors('end_time');
+        $this->patchJson(self::API.'/'.$id, ['start_time' => '20:00'])->assertUnprocessable()->assertJsonValidationErrors('end_time');
         $this->postJson(self::API, [...self::NIGHT, 'code' => 'DAY'])->assertUnprocessable()
             ->assertJsonPath('errors.code.0', '班次编码已存在，请使用其他编码。');
         $other = $this->postJson(self::API, self::NIGHT)->assertCreated()->json('data.id');
@@ -196,6 +199,71 @@ class MesShiftBffTest extends TestCase
             }
         }
         $this->assertDatabaseHas('shifts', ['id' => $shared->id, 'deleted_at' => null, 'line_id' => null, 'is_active' => true]);
+    }
+
+    public function test_wallboard_distinguishes_unscheduled_shifts_from_inaccessible_lines_and_shifts(): void
+    {
+        $line = Line::factory()->create(['tenant_id' => null, 'is_active' => true]);
+        $other = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id, 'is_active' => true]);
+        $this->actingAs($this->actor('Admin'));
+        $this->postJson(self::API, [...self::DAY, 'line_id' => $line->id])->assertCreated();
+        $path = '/api/mes/v1/wallboard?date=2026-12-16&line_id=';
+        $this->getJson($path.$line->id.'&shift='.rawurlencode('夜班'))
+            ->assertOk()->assertJsonCount(0, 'data.lines')->assertJsonPath('data.available_shifts.1', '夜班');
+        $this->getJson($path.$line->id.'&shift=DAY')->assertOk()->assertJsonCount(1, 'data.lines');
+        $this->getJson($path.$line->id.'&shift_id=9999999')->assertNotFound();
+        $this->getJson($path.$other->id.'&shift=DAY')->assertNotFound();
+    }
+
+    public function test_rejection_requires_independent_supervisor_and_reason_and_cannot_be_overwritten(): void
+    {
+        $base = '/api/mes/v1/reports/shift-time';
+        $this->postJson($base.'/corrections/1/reject')->assertUnauthorized();
+        $tenant = Tenant::factory()->create()->id;
+        $permission = Permission::findOrCreate(Execution::SUPERVISE, 'web');
+        $requester = $this->actor('Supervisor', $tenant)->givePermissionTo($permission);
+        $reviewer = $this->actor('Supervisor', $tenant)->givePermissionTo($permission);
+        $worker = $this->actor('Supervisor', $tenant)->givePermissionTo($permission);
+        $foreign = $this->actor('Supervisor')->givePermissionTo($permission);
+        $line = Line::factory()->create(['tenant_id' => $tenant]);
+        $station = Workstation::factory()->for($line)->create();
+        $order = WorkOrder::factory()->create(['line_id' => $line->id, 'tenant_id' => $tenant]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant]);
+        $day = now()->subDay()->toDateString();
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => ProductRevision::factory()->create()->id, 'version' => 1,
+            'plan' => Execution::json(['steps' => [['number' => 1, 'station' => $station->id]]]), 'created_at' => "$day 06:00:00",
+        ]);
+        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+        $card = DB::table('execution_cards')->insertGetId([
+            'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+            'release_id' => $release, 'ordinal' => 1, 'created_at' => "$day 08:00:00",
+        ]);
+        $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card, 'step_no' => 1, 'cycle' => 1]);
+        $id = $this->actingAs($requester)->postJson($base.'/corrections', [
+            'serial_unit_id' => $unit->id, 'pass_id' => $pass, 'kind' => 'person', 'user_id' => $worker->id,
+            'started_at' => "$day 09:00:00", 'ended_at' => "$day 10:00:00", 'reason' => '漏记工时',
+        ])->assertCreated()->assertJsonPath('data.requested_by_name', $requester->name)->json('data.id');
+        $path = "$base/corrections/$id/reject";
+        $note = ['note' => '与交接记录不一致'];
+        $this->postJson($path, $note)->assertForbidden();
+        $this->actingAs($worker)->postJson($path, $note)->assertForbidden();
+        $this->actingAs($this->actor('Operator', $tenant))->postJson($path, $note)->assertForbidden();
+        $this->actingAs($foreign)->postJson($path, $note)->assertNotFound();
+        $this->actingAs($reviewer)->postJson($path, ['note' => '  '])->assertUnprocessable()->assertJsonValidationErrors('note');
+        $this->postJson($path, ['note' => str_repeat('字', 1001)])->assertUnprocessable()->assertJsonValidationErrors('note');
+        $report = "$base?line_id=$line->id&business_date=$day";
+        $this->getJson($report)->assertOk()->assertJsonPath('data.pending_corrections.0.user_name', $worker->name)
+            ->assertJsonPath('data.pending_corrections.0.work_order_no', $order->order_no)
+            ->assertJsonPath('data.pending_corrections.0.serial_no', $unit->serial_no ?? $unit->psn)
+            ->assertJsonPath('data.pending_corrections.0.workstation_code', $station->code);
+        $decision = $this->postJson($path, $note)->assertOk()->assertJsonPath('data.state', 'rejected')
+            ->assertJsonPath('data.reviewed_by', $reviewer->id)->assertJsonPath('data.review_note', $note['note']);
+        $this->postJson($path, ['note' => '重试'])->assertOk()->assertExactJson($decision->json());
+        $this->postJson("$base/corrections/$id/approve")->assertConflict()->assertJsonPath('message', '该工时补正已被驳回。');
+        $this->assertDatabaseCount('execution_time_segments', 0);
+        $this->getJson($report)->assertOk()->assertJsonCount(0, 'data.pending_corrections');
     }
 
     private function actor(string $role, ?int $tenantId = null, string $accountType = 'user'): User

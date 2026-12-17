@@ -321,7 +321,9 @@ class EnrichedAfterSalesTraceTest extends TestCase
         $this->getJson($url)->assertOk()->assertJsonPath('data.reworks', [])->assertJsonCount(1, 'data.bad_part_cases')
             ->assertJsonPath('data.bad_part_cases.0', [
                 'id' => $id, 'case_no' => 'BAD-PART-STANDALONE', 'status' => 'closed', 'rework_id' => null,
-                'defect_reason' => 'Broken connector', 'closed_at' => $case['closed_at'], 'disposition' => '换件复检关闭', 'reason' => null,
+                'defect_reason' => 'Broken connector', 'quarantine_disposition' => null,
+                'closed_at' => \Carbon\CarbonImmutable::parse($case['closed_at'], config('app.timezone'))->toIso8601String(),
+                'disposition' => '换件复检关闭', 'reason' => null,
             ]);
     }
 

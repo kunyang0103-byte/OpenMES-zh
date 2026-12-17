@@ -43,10 +43,18 @@ export function LabelReprintModal({ job, request, busy, close, previewReprint })
     </StationModal>;
 }
 
+// Keep only recent clear markers so a poll cannot immediately requeue a printed label.
+function pruneQueue(queue) {
+    const cleared = Object.entries(queue).filter(([, job]) => job.cleared)
+        .sort(([, a], [, b]) => (b.clearedAt ?? 0) - (a.clearedAt ?? 0));
+    for (const [id] of cleared.slice(100)) delete queue[id];
+    return queue;
+}
+
 export function useLabelQueue(stationId) {
     const storageKey = 'mes:station-labels:' + stationId;
     const [stored, setStored] = useState(() => {
-        try { return JSON.parse(localStorage.getItem(storageKey)) ?? {}; } catch { return {}; }
+        try { return pruneQueue(JSON.parse(localStorage.getItem(storageKey)) ?? {}); } catch { return {}; }
     });
     useEffect(() => {
         try { localStorage.setItem(storageKey, JSON.stringify(stored)); } catch { /* Browser storage can be blocked. */ }
@@ -63,8 +71,8 @@ export function useLabelQueue(stationId) {
         return changed ? next : previous;
     }), []);
     const jobs = Object.values(stored).filter((job) => !job.cleared);
-    return { jobs, add, clearPrinted: () => setStored((previous) => Object.fromEntries(Object.entries(previous)
-        .map(([id, job]) => [id, job.status === 'printed' ? { cleared: true } : job]))) };
+    return { jobs, add, clearPrinted: () => setStored((previous) => pruneQueue(Object.fromEntries(Object.entries(previous)
+        .map(([id, job]) => [id, job.status === 'printed' ? { cleared: true, clearedAt: Date.now() } : job])))) };
 }
 
 export default function LabelPrintQueueDrawer({ open, close, queue, preview, show, sessionId, mark, busy }) {

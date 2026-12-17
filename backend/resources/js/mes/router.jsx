@@ -42,8 +42,24 @@ function Loading() {
     return <div className="mes-loading" role="status">正在加载…</div>;
 }
 
+function RouteTitle({ standaloneGrant }) {
+    const auth = useAuth();
+    const { pathname, search } = useLocation();
+    const page = currentPage(pathname);
+    const denied = auth.status === 'authenticated' && page && !canAccessRoute(page, auth, search);
+    let title = page?.title ?? '页面不存在';
+    if (standaloneGrant) title = '上传检验照片';
+    else if (auth.status === 'loading') title = '正在加载';
+    else if (auth.status === 'password-change') title = '更改初始密码';
+    else if (pathname.replace(/\/$/, '') === '/login') title = '登录生产工作台';
+    useEffect(() => {
+        document.title = denied ? accessDeniedTitle : `${title} · AxisOne Skip 生产执行系统`;
+    }, [denied, title]);
+    return null;
+}
+
 function RequireSession({ children }) {
-    const { status, error, refresh } = useAuth();
+    const { status, error, refresh, signedOutKey } = useAuth();
     const location = useLocation();
     if (status === 'loading') return <Loading />;
     if (status === 'error') return (
@@ -56,7 +72,10 @@ function RequireSession({ children }) {
         </div>
     );
     if (status !== 'authenticated') {
-        return <Navigate to="/login" replace state={{ from: location.pathname === '/' ? undefined : `${location.pathname}${location.search}${location.hash}` }} />;
+        // A logout can publish the guest session before the shell's navigation commits.
+        const state = signedOutKey === location.key || location.pathname === '/'
+            ? null : { from: `${location.pathname}${location.search}${location.hash}` };
+        return <Navigate to="/login" replace state={state} />;
     }
     return children;
 }
@@ -66,18 +85,13 @@ function RequirePermission({ page, children, allowGuest = false }) {
     const { search } = useLocation();
     const view = page === pages.trace ? new URLSearchParams(search).get('view') : null;
     const allowed = (allowGuest && auth.status === 'guest') || canAccessRoute(page, auth, search);
-    useEffect(() => {
-        if (allowed) return;
-        const previous = document.title;
-        document.title = accessDeniedTitle;
-        return () => { document.title = previous; };
-    }, [allowed]);
     if (allowed) return children;
     const title = view === 'internal' ? '内部追溯' : page.title;
+    const standalone = [pages.terminal, pages.ipqc, pages.wallboard].includes(page);
     return (
-        <PageTransition className="mes-stack">
+        <PageTransition className={standalone ? 'mes-standalone-message' : 'mes-stack'}>
             <header className="mes-page-heading"><h1>{accessDeniedTitle}</h1></header>
-            <AccessDenied title={title} />
+            <AccessDenied title={title} home={auth.status === 'authenticated' ? auth.home : null} />
         </PageTransition>
     );
 }
@@ -89,9 +103,9 @@ function HomeEntry() {
 }
 
 function Workspace() {
-    const { status } = useAuth();
-    const { pathname } = useLocation();
-    if (status !== 'authenticated' && !currentPage(pathname)) return <Outlet />;
+    const { status, signedOutKey } = useAuth();
+    const { pathname, key } = useLocation();
+    if (status === 'guest' && signedOutKey !== key && !currentPage(pathname)) return <Outlet />;
     return <RequireSession><MesShell /></RequireSession>;
 }
 
@@ -113,6 +127,7 @@ export function MesRoutes() {
     return (
         <AuthProvider enabled={!standaloneGrant}>
             <ToastProvider>
+                <RouteTitle standaloneGrant={standaloneGrant} />
                 <Routes>
                     <Route path="/login" element={<RouteContent><LoginPage /></RouteContent>} />
                     <Route path="/terminal" element={<TerminalEntry />} />

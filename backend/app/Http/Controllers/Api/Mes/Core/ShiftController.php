@@ -131,6 +131,10 @@ class ShiftController
                     $data['days_of_week'] ??= range(1, 7);
                 }
                 $shift->fill($data);
+                // PATCH may supply only one boundary. Compare against the locked record.
+                if (substr($shift->start_time, 0, 5) === substr($shift->end_time, 0, 5)) {
+                    throw ValidationException::withMessages(['end_time' => '开始时间和结束时间不能相同。']);
+                }
                 if ($id === null || $shift->isDirty('line_id')) {
                     $this->assertScope($tenantId, $shift->line_id);
                 }

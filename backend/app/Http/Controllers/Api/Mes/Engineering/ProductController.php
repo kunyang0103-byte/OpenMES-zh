@@ -17,7 +17,6 @@ use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
-use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -52,11 +51,14 @@ class ProductController extends Controller
     public function quickStart(QuickStartRequest $request, RouteDesignService $routes): JsonResponse
     {
         $actor = $request->user();
-        Execution::authorize($actor, Execution::ENGINEER);
+        // EngineeringEndpoint already checked the product-engineering grant.
         $data = $request->validated();
 
         return DB::transaction(function () use ($routes, $actor, $data) {
             $product = ProductType::where('tenant_id', $actor->tenant_id)->where('code', $data['code'])->lockForUpdate()->first();
+            if (! $product && ($data['reuse_existing_product'] ?? false) && blank($data['name'] ?? null)) {
+                throw ValidationException::withMessages(['code' => '请选择本组织内已有且已启用的产品。']);
+            }
             if ($product && (! ($data['reuse_existing_product'] ?? false) || ! $product->is_active)) {
                 return Api::error(409, 'STATE_CONFLICT', 'Use a new product code or select an existing active product for reuse.');
             }

@@ -421,7 +421,7 @@ class MaterialVoucherService
             if (! $this->hasIssuedMaterial($voucher)) {
                 $voucher->update([
                     'status' => Voucher::CANCELLED,
-                    'cancelled_reason' => 'Cancelled with the work order plan. '.$reason,
+                    'cancelled_reason' => '随工单计划取消：'.$reason,
                 ]);
             }
         }
@@ -583,6 +583,31 @@ class MaterialVoucherService
                 ))->simplified(), BigRational::zero());
 
                 return (string) $total->dividedBy(10000)->toScale(4, RoundingMode::HalfUp);
+            });
+    }
+
+    /** Net quantities in primary BOM units for the production request picker. */
+    public function issuedForOrders(User $actor, Collection $orders): Collection
+    {
+        return DB::table('execution_transfers as t')
+            ->join('execution_material_voucher_lines as l', 'l.id', '=', 't.voucher_line_id')
+            ->join('execution_material_vouchers as v', 'v.id', '=', 'l.voucher_id')
+            ->leftJoin('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
+            ->where('v.tenant_id', $actor->tenant_id)->where('l.tenant_id', $actor->tenant_id)
+            ->whereNull('v.deleted_at')->whereNull('l.deleted_at')->whereColumn('t.work_order_id', 'v.work_order_id')
+            ->whereIn('t.work_order_id', $orders->pluck('id'))->whereIn('t.release_id', $orders->pluck('execution_release_id'))
+            ->get(['t.*', 'l.material_id', 'l.material_revision', 'l.step_no', 'a.primary_quantity', 'a.actual_quantity'])
+            ->groupBy('work_order_id')->map(function ($rows) {
+                return $rows
+                    ->groupBy(fn ($row) => Execution::json([$row->material_id, $row->material_revision, $row->step_no]))
+                    ->map(function ($group) {
+                        $row = $group->first();
+
+                        return [
+                            'material_id' => $row->material_id, 'material_revision' => $row->material_revision, 'step_no' => $row->step_no,
+                            'issued_qty' => (string) $this->lineTotals($group)['netIssued']->dividedBy(10000)->toScale(4, RoundingMode::HalfUp),
+                        ];
+                    })->values();
             });
     }
 

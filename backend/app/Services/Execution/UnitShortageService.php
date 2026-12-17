@@ -227,13 +227,20 @@ class UnitShortageService
             return [];
         }
         $rows = ExecutionUnitShortage::whereIn('card_id', $cardIds)->where('status', ExecutionUnitShortage::STATUS_OPEN)
-            ->orderBy('id')->get(['id', 'card_id', 'cycle', 'step_no', 'material_id', 'material_revision', 'kind', 'qty_short', 'qty_resolved', 'reason']);
+            ->join('execution_cards as c', 'c.id', '=', 'execution_unit_shortages.card_id')
+            ->orderBy('execution_unit_shortages.id')->get(['execution_unit_shortages.id', 'card_id', 'execution_unit_shortages.cycle',
+                'step_no', 'material_id', 'material_revision', 'kind', 'qty_short', 'qty_resolved', 'reason',
+                'c.cycle as card_cycle', 'c.operation_cycles']);
         $map = [];
         foreach ($rows as $row) {
-            $key = Execution::json([$row->cycle, $row->step_no, $row->material_id, $row->material_revision]);
+            $cycle = Execution::stepCycle((object) ['cycle' => $row->card_cycle, 'operation_cycles' => $row->operation_cycles], $row->step_no);
+            $key = Execution::json([$cycle, $row->step_no, $row->material_id, $row->material_revision]);
             $remaining = self::remaining($row);
-            $map[$row->card_id][$key]['authorized_short_qty'] = round(($map[$row->card_id][$key]['authorized_short_qty'] ?? 0) + $remaining, 4);
+            $previous = (int) $row->cycle !== $cycle;
+            $credit = $previous ? 0 : $remaining;
+            $map[$row->card_id][$key]['authorized_short_qty'] = round(($map[$row->card_id][$key]['authorized_short_qty'] ?? 0) + $credit, 4);
             $map[$row->card_id][$key]['open_shortages'][] = [
+                'cycle' => $row->cycle, 'previous_cycle' => $previous,
                 'id' => $row->id, 'kind' => $row->kind, 'remaining_qty' => $remaining, 'reason' => $row->reason,
             ];
         }

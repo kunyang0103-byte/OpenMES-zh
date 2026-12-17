@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
 import Button from '../../components/ui/Button.jsx';
+import { useDebouncedSearch } from './useDebouncedSearch.js';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
@@ -10,9 +11,8 @@ import { actionLabels } from './StepInspectorDrawer.jsx';
 
 const endpoint = MES_API + '/engineering/standard-actions';
 
-function ActionForm({ initial, executors, crafts, onSaved, onCancel }) {
+function ActionForm({ initial, executors, crafts, presets, busy, setBusy, onSaved, onCancel }) {
     const [draft, setDraft] = useState(initial);
-    const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const field = (key) => ({
         value: draft[key] ?? '',
@@ -45,7 +45,7 @@ function ActionForm({ initial, executors, crafts, onSaved, onCancel }) {
                 ...Object.entries(executors).map(([kind, executor]) => ({ value: kind, label: actionLabels[kind] ?? executor.label }))]}
                 onChange={(event) => setDraft({ ...draft, kind: event.target.value, parameters: {} })} />
             <label className="mes-field">说明<textarea className="mes-input" rows="2" maxLength={1000} {...field('description')} /></label>
-            <ActionParameters kind={draft.kind} value={draft.parameters} crafts={crafts}
+            <ActionParameters kind={draft.kind} value={draft.parameters} crafts={crafts} presets={presets}
                 onChange={(parameters) => setDraft((current) => ({ ...current, parameters }))} />
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             <div className="mes-button-row">
@@ -57,8 +57,9 @@ function ActionForm({ initial, executors, crafts, onSaved, onCancel }) {
 }
 
 export default function StandardActionsDrawer({ open, onClose, canEdit, data, onSaved }) {
-    const [query, setQuery] = useState('');
     const [page, setPage] = useState(1);
+    const { input, setInput, query } = useDebouncedSearch(setPage);
+    const [busy, setBusy] = useState(false);
     const [listing, setListing] = useState(null);
     const [form, setForm] = useState(null);
     const [error, setError] = useState('');
@@ -78,13 +79,13 @@ export default function StandardActionsDrawer({ open, onClose, canEdit, data, on
         return () => controller.abort();
     }, [open, page, query, refresh]);
 
-    return <AnimatedDrawer open={open} title="标准动作库" onClose={() => { setForm(null); onClose(); }}>
+    return <AnimatedDrawer open={open} size="lg" title="标准动作库" busy={busy} onClose={() => { setForm(null); onClose(); }}>
         <div className="rd-fields">
-            <Input label="搜索动作名称或编码" value={query} maxLength={120}
-                onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
-            {canEdit && <Button variant="secondary" onClick={() => setForm({ code: '', name: '', kind: '', parameters: {} })}>新建标准动作</Button>}
+            <Input label="搜索动作名称或编码" value={input} maxLength={120}
+                onChange={(event) => setInput(event.target.value)} />
+            {canEdit && <Button variant="secondary" disabled={busy} onClick={() => setForm({ code: '', name: '', kind: '', parameters: {} })}>新建标准动作</Button>}
             {form && <ActionForm key={form.id ?? 'new'} initial={form} executors={listing?.meta?.executors ?? data.executors ?? {}}
-                crafts={data.crafts} onCancel={() => setForm(null)} onSaved={(action) => {
+                crafts={data.crafts} presets={data.inspection_presets} busy={busy} setBusy={setBusy} onCancel={() => setForm(null)} onSaved={(action) => {
                     onSaved(action);
                     setForm(null);
                     setRefresh((count) => count + 1);
@@ -99,7 +100,7 @@ export default function StandardActionsDrawer({ open, onClose, canEdit, data, on
                 <div className="rd-fields">
                     {version.description && <p>{version.description}</p>}
                     <ActionParameters kind={version.kind} value={version.parameters} crafts={data.crafts} readOnly />
-                    {canEdit && <Button variant="secondary" onClick={() => setForm(version)}>基于 v{version.version} 追加版本</Button>}
+                    {canEdit && <Button variant="secondary" disabled={busy} onClick={() => setForm(version)}>基于 v{version.version} 追加版本</Button>}
                 </div>
             </details>)}
             {listing?.meta?.last_page > 1 && <div className="rd-row">

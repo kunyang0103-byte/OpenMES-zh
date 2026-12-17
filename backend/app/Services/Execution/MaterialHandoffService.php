@@ -6,6 +6,7 @@ use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionMaterialVoucherLine;
 use App\Models\MaterialLot;
 use App\Models\PurchaseReceipt;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\StockDocument;
@@ -68,6 +69,39 @@ class MaterialHandoffService
         return $receipt?->material_revision ?? ($lot->extra_data['revision'] ?? null);
     }
 
+    /** Resolve bins for imports, inspected receipts and direct put-away. Unlocated legacy stock remains usable. */
+    public static function issueLocations(Collection $lots, ?int $tenant, bool $lock = false): Collection
+    {
+        if ($lots->isEmpty()) {
+            return collect();
+        }
+        $receipts = PurchaseReceipt::where('tenant_id', $tenant)->whereIntegerInRaw('inspection_id', $lots->pluck('inspection_id')->filter())
+            ->get(['inspection_id', 'material_revision', 'receiving_location_id'])->keyBy('inspection_id');
+        $receiptBins = DB::table('stock_document_lines as l')->join('purchase_receipts as r', 'r.stock_document_id', '=', 'l.stock_document_id')
+            ->where('r.tenant_id', $tenant)->whereNull('l.deleted_at')->whereIntegerInRaw('l.material_lot_id', $lots->pluck('id'))
+            ->whereNotNull('r.receiving_location_id')->pluck('r.receiving_location_id', 'l.material_lot_id');
+        $binIds = $lots->mapWithKeys(fn ($lot) => [$lot->id => $lot->extra_data['receiving_location_id']
+            ?? $receipts->get($lot->inspection_id)?->receiving_location_id ?? $receiptBins->get($lot->id)]);
+        $bins = ReceivingLocation::where('tenant_id', $tenant)->whereIntegerInRaw('id', $binIds->filter()->unique())
+            ->where('is_active', true)->where('is_quarantine', false)
+            ->when($lock, fn ($q) => $q->lockForUpdate())->get()->keyBy('id');
+
+        $locations = collect();
+        foreach ($lots as $lot) {
+            $binId = $binIds->get($lot->id);
+            $bin = $bins->get($binId);
+            if ($binId !== null && (! $bin || $bin->warehouse_id !== $lot->warehouse_id)) {
+                continue;
+            }
+            $locations->put($lot->id, [
+                'bin_code' => $bin?->code,
+                'revision' => $receipts->get($lot->inspection_id)?->material_revision ?? $lot->extra_data['revision'] ?? null,
+            ]);
+        }
+
+        return $locations;
+    }
+
     private function lot(WorkOrder $order, string $code): MaterialLot
     {
         $lot = MaterialLot::where('tenant_id', $order->tenant_id)->where('lot_number', $code)->lockForUpdate()->first();
@@ -81,7 +115,11 @@ class MaterialHandoffService
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
         $order = WorkOrder::query()->whereKey($order->id)->lockForUpdate()->firstOrFail();
         Execution::require($order->consumption_mode === null || $order->consumption_mode === 'execution_handoff',
-            sprintf('工单 %s 已采用「%s」消耗模式，不能再进行执行发料。', $order->order_no, $order->consumption_mode));
+            sprintf('工单 %s 已采用「%s」消耗模式，不能再进行执行发料。', $order->order_no, match ($order->consumption_mode) {
+                'backflush' => '托盘倒冲',
+                'allocation' => '预分配领料',
+                default => '其他',
+            }));
         if ($order->consumption_mode === null) {
             Execution::require(! StockDocument::query()
                 ->where('work_order_id', $order->id)
@@ -111,7 +149,9 @@ class MaterialHandoffService
                 ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->exists(), '历史锁版当前无在制台可使用替代料。');
         }
         $plan = Execution::plan($releaseId);
-        $revision = $this->revision($lot);
+        $location = self::issueLocations(collect([$lot]), $order->tenant_id, lock: true)->get($lot->id);
+        Execution::require($location !== null, '批次位于隔离区或库位不可用，不能发料。');
+        $revision = $location['revision'];
         Execution::require($lot->status === MaterialLot::STATUS_RELEASED && $lot->warehouse_id, '批次未放行、未上架或实物版本与 BOM 不符。');
         $approval = $approvalId === null ? null : $this->substitutes->match(
             $order, $releaseId, $approvalId, $lot->material_id, $revision

@@ -14,13 +14,13 @@ import { useToast } from '../components/ui/ToastProvider.jsx';
 
 export function Brand({ variant = 'dark' }) {
     return (
-        <div className="mes-brand">
+        <span className="mes-brand">
             <span className="mes-brand__full">
                 <img className="mes-brand__logo" src={variant === 'light' ? '/logo_open_mes.png' : '/logo_open_mes_dark.png'} alt="AxisOne Skip" />
                 <small className="mes-brand__sub">生产执行系统</small>
             </span>
             <span className="mes-brand__mark"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></span>
-        </div>
+        </span>
     );
 }
 
@@ -71,9 +71,11 @@ function SidebarNav({ onNavigate }) {
     return (
         <LayoutGroup id={id}>
             <nav className="mes-navigation" aria-label="主导航">
-                {(home === '/mes' || role === 'supervisor') && canAccessPage(pages.home, { hasAny, role }) && (
+                {(home === '/mes' || role === 'supervisor') && canAccessPage(pages.home, { hasAny, role, user }) && (
                     <SidebarLink page={pages.home} pathname={pathname} onNavigate={onNavigate} />
                 )}
+                {onNavigate && [pages.ipqc, pages.terminal, pages.wallboard].filter((page) => canAccessPage(page, { hasAny, role, user }))
+                    .map((page) => <SidebarLink key={page.path} page={page} pathname={pathname} onNavigate={onNavigate} />)}
                 {visibleGroups.map(({ id: groupId, title, icon: Icon, items }) => {
                     const open = expanded.has(groupId);
                     const controls = `${id}-${groupId}`;
@@ -126,7 +128,7 @@ function Shortcut({ page }) {
 
 export default function MesShell() {
     const { user, role, org, hasAny, logout } = useAuth();
-    const { pathname, search } = useLocation();
+    const { pathname, search, key } = useLocation();
     const navigate = useNavigate();
     const { toast } = useToast();
     const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined'
@@ -137,12 +139,26 @@ export default function MesShell() {
     const denied = page && !canAccessRoute(page, { hasAny, role, user }, search);
     const group = navigationGroups.find(({ items }) => items.includes(page === pages.order ? pages.orders : page));
     const orgName = (typeof org === 'string' ? org : org?.name ?? org?.code) || '默认组织';
+    const collapseLabel = collapsed ? '展开侧栏' : '收起侧栏';
+
+    useEffect(() => {
+        setMobileOpen(false);
+    }, [pathname, search]);
+
+    useEffect(() => {
+        if (!mobileOpen) return;
+        const closeOnDesktop = () => {
+            if (window.innerWidth > 760) setMobileOpen(false);
+        };
+        window.addEventListener('resize', closeOnDesktop);
+        return () => window.removeEventListener('resize', closeOnDesktop);
+    }, [mobileOpen]);
 
     async function signOut() {
         setSigningOut(true);
         try {
-            await logout();
-            navigate('/login', { replace: true });
+            await logout(key);
+            navigate('/login', { replace: true, state: null });
         } catch (error) {
             toast(error.message, { tone: 'danger' });
         } finally {
@@ -157,14 +173,18 @@ export default function MesShell() {
                 <Brand />
                 <SidebarNav />
                 <div className="mes-sidebar__footer">
-                    <Button variant="ghost" aria-label={collapsed ? '展开侧栏' : '收起侧栏'} aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}>
+                    <Button variant="ghost" aria-label={collapseLabel} title={collapseLabel} aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}>
                         {collapsed ? <PanelLeftOpen size={18} aria-hidden="true" /> : <PanelLeftClose size={18} aria-hidden="true" />}
-                        <span className="mes-nav-label">收起侧栏</span>
+                        <span className="mes-nav-label">{collapseLabel}</span>
                     </Button>
                 </div>
             </aside>
-            <AnimatedDrawer open={mobileOpen} title="主导航" onClose={() => setMobileOpen(false)}>
-                <div className="mes-mobile-nav"><SidebarNav onNavigate={() => setMobileOpen(false)} /></div>
+            <AnimatedDrawer open={mobileOpen} side="left" className="mes-mobile-nav" title={<><span className="sr-only">主导航</span><Brand /></>} onClose={() => setMobileOpen(false)}>
+                <div className="mes-mobile-nav__account">
+                    <span>{user?.name ?? user?.username} · {roleLabel(role)}</span>
+                    <span>{orgName}</span>
+                </div>
+                <SidebarNav onNavigate={() => setMobileOpen(false)} />
             </AnimatedDrawer>
             <div className="mes-workspace">
                 <header className="mes-topbar">
@@ -173,16 +193,16 @@ export default function MesShell() {
                     </Button>
                     <nav className="mes-breadcrumb" aria-label="页面位置">
                         {!denied && group && <><span>{group.title}</span><ChevronRight size={14} aria-hidden="true" /></>}
-                        {!denied && page === pages.order && canAccessPage(pages.orders, { hasAny, role }) && <>
+                        {!denied && page === pages.order && canAccessPage(pages.orders, { hasAny, role, user }) && <>
                             <Link to={pages.orders.path}>{pages.orders.title}</Link><ChevronRight size={14} aria-hidden="true" />
                         </>}
                         <span aria-current="page">{denied ? accessDeniedTitle : page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">
-                        {canAccessPage(pages.ipqc, { hasAny, role }) && <Shortcut page={pages.ipqc} />}
-                        {canAccessPage(pages.terminal, { hasAny, role }) && <Shortcut page={pages.terminal} />}
-                        {canAccessPage(pages.wallboard, { hasAny, role }) && <Shortcut page={pages.wallboard} />}
-                        <Badge className="mes-org"><Building2 size={14} aria-hidden="true" />{orgName}</Badge>
+                        {canAccessPage(pages.ipqc, { hasAny, role, user }) && <Shortcut page={pages.ipqc} />}
+                        {canAccessPage(pages.terminal, { hasAny, role, user }) && <Shortcut page={pages.terminal} />}
+                        {canAccessPage(pages.wallboard, { hasAny, role, user }) && <Shortcut page={pages.wallboard} />}
+                        <Badge className="mes-org" title={orgName}><Building2 size={14} aria-hidden="true" /><span>{orgName}</span></Badge>
                         <div className="mes-account">
                             <span className="mes-account__name" title={user?.name ?? user?.username}>{user?.name ?? user?.username}</span>
                             <Badge tone="teal">{roleLabel(role)}</Badge>

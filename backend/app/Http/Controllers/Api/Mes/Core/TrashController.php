@@ -6,6 +6,8 @@ use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\TrashRequest;
 use App\Models\EngineeringDocument;
+use App\Models\LinesideStocktake;
+use App\Models\LinesideWarehouse;
 use App\Models\User;
 use App\Models\WorkstationType;
 use App\Support\AccountRights;
@@ -69,6 +71,9 @@ class TrashController extends Controller
         'material_lots' => ['物料批次', 'tenant_id'],
         'material_sublots' => ['物料子批次', 'parentLot'],
         'lines' => ['产线', 'tenant_id'],
+        'lineside_warehouses' => ['线边仓', 'tenant_id'],
+        'lineside_stocktakes' => ['线边仓盘点单', 'lineside_warehouse'],
+        'lineside_stocktake_lines' => ['线边仓盘点明细', 'lineside_stocktake'],
         'workstations' => ['工位', 'tenant_id'],
         'workstation_devices' => ['工位设备', 'line'],
         'line_view_columns' => ['产线视图列', 'line'],
@@ -133,13 +138,16 @@ class TrashController extends Controller
         foreach ($registry as $type => $class) {
             $labels[$type] = self::TYPES[$type][0] ?? '其他记录';
             $query = $this->owned($class::onlyTrashed(), $tenantId);
-            $count = $query->count();
-            if (! $count) {
-                continue;
-            }
-            $counts[$type] = $count;
-            if ($selected !== null && $selected !== $type) {
-                continue;
+            $include = $selected === null || $selected === $type;
+            if ($term === '') {
+                $count = $query->count();
+                if (! $count) {
+                    continue;
+                }
+                $counts[$type] = $count;
+                if (! $include) {
+                    continue;
+                }
             }
 
             // 先匹配再截取，避免搜索不到较早删除的记录。
@@ -152,11 +160,17 @@ class TrashController extends Controller
                 if ($term !== '' && mb_stripos($label, $term) === false && mb_stripos((string) $deletedBy, $term) === false) {
                     continue;
                 }
+                if ($term !== '') {
+                    $counts[$type] = ($counts[$type] ?? 0) + 1;
+                    if (! $include || $matches >= self::MAX_ROWS) {
+                        continue;
+                    }
+                }
                 $items[] = [
                     'type' => $type, 'type_label' => $labels[$type], 'id' => $row->getKey(),
                     'label' => $label, 'deleted_at' => $row->deleted_at?->toIso8601String(), 'deleted_by' => $deletedBy,
                 ];
-                if (++$matches >= self::MAX_ROWS) {
+                if (++$matches >= self::MAX_ROWS && $term === '') {
                     break;
                 }
             }
@@ -220,6 +234,10 @@ class TrashController extends Controller
 
         return match ($owner) {
             'tenant_id' => $query->where('tenant_id', $tenantId),
+            'lineside_warehouse' => $query->where('tenant_id', $tenantId)->whereIn('lineside_warehouse_id',
+                LinesideWarehouse::withTrashed()->where('tenant_id', $tenantId)->select('id')),
+            'lineside_stocktake' => $query->where('tenant_id', $tenantId)->whereIn('stocktake_id',
+                $this->owned(LinesideStocktake::withTrashed(), $tenantId)->select('id')),
             'tenant_key' => $query->where('tenant_key', $tenantId ?? 0),
             'global' => $tenantId === null ? $query : $query->whereIn('id', []),
             'optional' => $this->optionalParents($query, self::OPTIONAL_PARENTS[$table], $tenantId),

@@ -155,18 +155,18 @@ class InventoryErpController extends Controller
                     : (clone $bins)->lockForUpdate()->findOrFail($id);
                 $warehouse = Warehouse::where('tenant_id', $actor->tenant_id)->findOrFail($input['warehouse_id'] ?? $bin->warehouse_id);
                 if (($input['is_quarantine'] ?? $bin->is_quarantine) && ! $warehouse->acceptsMaterials()) {
-                    throw ValidationException::withMessages(['is_quarantine' => 'Quarantine bins require a warehouse that holds materials.']);
+                    throw ValidationException::withMessages(['is_quarantine' => '隔离区须设置在可存放原料的仓库。']);
                 }
                 $code = $input['code'] ?? $bin->code;
                 if ((clone $bins)->where('code', $code)->when($id !== null, fn ($q) => $q->whereKeyNot($id))->exists()) {
-                    throw ValidationException::withMessages(['code' => 'This bin code is already in use.']);
+                    throw ValidationException::withMessages(['code' => '该库位编码已被占用。']);
                 }
                 $bin->fill($input)->save();
 
                 return $bin;
             });
         } catch (UniqueConstraintViolationException) {
-            throw ValidationException::withMessages(['code' => 'This bin code is already in use.']);
+            throw ValidationException::withMessages(['code' => '该库位编码已被占用。']);
         }
 
         return Json::success($this->presentBin($bin), $id === null ? 201 : 200);
@@ -211,7 +211,9 @@ class InventoryErpController extends Controller
             ->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
         $documentIds = $page->getCollection()->modelKeys();
         $vouchers = $this->documentVouchers($actor, $documentIds);
-        $reconciliations = $this->manualReconciliations()->whereIn('entity_id', $documentIds)
+        $reconciliations = $this->manualReconciliations()
+            ->with(['user' => fn ($q) => $q->withTrashed()->where('tenant_id', $actor->tenant_id)->select('id', 'name')])
+            ->whereIn('entity_id', $documentIds)
             ->latest('id')->get()->unique('entity_id')->keyBy('entity_id');
 
         return Json::success([
@@ -309,6 +311,7 @@ class InventoryErpController extends Controller
     private function presentDocument(StockDocument $doc, ?object $voucher, ?AuditLog $manual): array
     {
         $doc->loadMissing('workOrder:id,order_no');
+        $manual?->loadMissing(['user' => fn ($q) => $q->withTrashed()->where('tenant_id', $doc->tenant_id)->select('id', 'name')]);
         $evidence = $manual ? [
             'erp_reference' => $manual->after_state['erp_reference'],
             'erp_notes' => $manual->after_state['erp_notes'] ?? null,
@@ -320,6 +323,7 @@ class InventoryErpController extends Controller
             ...$doc->only('id', 'document_no', 'type', 'status', 'warehouse_id', 'work_order_id', 'posted_at', 'erp_reference', 'erp_synced_at'),
             'erp_status' => $doc->erp_synced_at ? 'acknowledged' : 'pending',
             'manual_reconciled' => $manual !== null,
+            'reconciled_by_name' => $manual?->user?->name,
             'manual_erp_reference' => $evidence['erp_reference'] ?? null,
             'manual_reconciled_at' => $evidence['recorded_at'] ?? null,
             'manual_reconcile' => $evidence,

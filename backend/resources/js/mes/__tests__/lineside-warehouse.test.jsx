@@ -202,10 +202,12 @@ describe('线边仓', () => {
     it('preserves manual movement keys across retries, rotates on edits and paginates filtered history', async () => {
         await mount(({ method, path, query }) => {
             if (method === 'POST') return writes().length < 3 ? failure(422, '现存量不足') : json({ id: 71 });
-            if (path === 'movements') return json([{ ...balance, line_name: '总装一线', movement_type: 'manual_consume', quantity_delta: '-1' }],
+            if (path === 'movements') return json([{ ...balance, line_name: '总装一线', movement_type: 'manual_consume', quantity_delta: '-1.0000',
+                work_order_no: 'WO-42', serial_no: 'UNIT-7', performed_by_name: '王师傅' }],
                 { page: Number(query.page), last_page: 2, total: 55 });
         });
         await click('手工录入/核销');
+        expect(get('dialog [name="material_code"]').list.options[0].value).toBe('M-01');
         await change('dialog [name="movement_type"]', 'manual_consume');
         await change('dialog [name="material_code"]', 'M-01');
         await change('dialog [name="quantity"]', '2.1234');
@@ -220,13 +222,18 @@ describe('线边仓', () => {
             quantity: '2.1234', reason: '换型', idempotency_key: expect.any(String) });
         expect(b.body).toEqual(a.body);
         expect(c.body.idempotency_key).not.toBe(a.body.idempotency_key);
-        expect(get('table[aria-label="异动记录"]').textContent).toContain('手工耗用');
+        const table = get('table[aria-label="异动记录"]');
+        for (const text of ['手工耗用', 'WO-42', 'UNIT-7', '王师傅']) expect(table.textContent).toContain(text);
+        expect(table.textContent).not.toContain('-1.0000');
         expect(get('table[aria-label="异动记录"]').textContent).toContain('总装一线');
         await change('[name="movement_type"]', 'manual_consume');
         await change('[name="project_ref"]', '项目甲');
         await click('查询流水');
         await click('下一页');
         expect(requests.at(-1).query).toEqual({ lineside_warehouse_id: '11', project_ref: '项目甲', movement_type: 'manual_consume', page: '2' });
+        await click('重置');
+        expect(requests.at(-1).query).toEqual({ lineside_warehouse_id: '11', page: '1' });
+        expect(get('[name="project_ref"]').value).toBe('');
     });
 
     it('creates selected stocktakes idempotently, saves by line ID and requires a full count before confirmation', async () => {
@@ -254,6 +261,8 @@ describe('线边仓', () => {
         expect(writes().at(-1)).toMatchObject({ path: 'stocktakes/62/counts', body: { lines: [{ id: 77, counted_qty: '0' }] } });
         expect(button('确认盘点').disabled).toBe(true);
         await change('[aria-label="M-02 实盘量"]', '4.125');
+        expect(button('确认盘点').title).toContain('先保存实盘量');
+        expect(get('dialog').textContent).toContain('已修改 1 项');
         await change('[aria-label="M-02 处置"]', 'scrap_writeoff');
         await click('保存实盘量');
         expect(writes().at(-1).body.lines).toEqual([{ id: 78, counted_qty: '4.125', disposition: 'scrap_writeoff', notes: '' }]);
@@ -278,7 +287,11 @@ describe('线边仓', () => {
         await click('确认盘点');
         await click('确认调账');
         expect(get('dialog [role="alert"]').textContent).toContain('账面已变更');
-        await click('返回检查');
+        const reads = () => requests.filter(({ path }) => path === 'stocktakes/62').length;
+        const previous = reads();
+        await click('刷新盘点单');
+        expect(reads()).toBe(previous + 1);
+        expect(button('刷新盘点单')).toBeUndefined();
         await click('取消盘点');
         await click('确认取消盘点');
         expect(writes()).toHaveLength(1);

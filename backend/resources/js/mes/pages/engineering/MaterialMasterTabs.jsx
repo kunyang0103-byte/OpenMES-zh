@@ -1,4 +1,5 @@
 import React, { useId, useState } from 'react';
+import { trackingOptions } from './tracking.js';
 import { api } from '../../lib/api.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
@@ -52,7 +53,7 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
     }
 
     return (
-        <form key={material.id} className="mes-form w-full" aria-label="编辑物料" onSubmit={save}>
+        <form key={material.id} className="mes-form w-full" aria-label={material.id ? '编辑物料' : '新建物料'} onSubmit={save}>
             <MasterError error={mutation.error} />
             <fieldset className="mes-form" disabled={!canWrite || mutation.busy}>
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -69,11 +70,7 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                         {missingType && <option value={material.material_type_id}>保留当前分类</option>}
                         {materialTypes.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
                     </Select>
-                    <Select label="追溯方式" name="tracking_type" defaultValue={material.tracking_type ?? 'none'}>
-                        <option value="none">不追踪</option>
-                        <option value="batch">按批次</option>
-                        <option value="serial">按序列号（核心件，需逐件绑 SN）</option>
-                    </Select>
+                    <Select label="追溯方式" name="tracking_type" defaultValue={material.tracking_type ?? 'none'} options={trackingOptions} />
                     <Input label="默认损耗率（%）" name="default_scrap_percentage" type="number" min="0" max="100" step="0.01"
                         defaultValue={material.default_scrap_percentage ?? ''} required={material.default_scrap_percentage != null} />
                     <Select label="启用状态" name="is_active" defaultValue={material.is_active ? '1' : '0'}>

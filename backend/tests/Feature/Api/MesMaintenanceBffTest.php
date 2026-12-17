@@ -64,7 +64,9 @@ class MesMaintenanceBffTest extends TestCase
                 ->assertCreated()->assertJsonPath('data.calibration_status', $state)->assertJsonPath('data.next_service_at', $date);
         }
         $this->postJson($base, [...self::TOOL, 'code' => 'OLD', 'status' => 'retired', 'next_service_at' => today()->subYear()->toDateString()])
-            ->assertCreated();
+            ->assertCreated()->assertJsonPath('data.calibration_status', 'unscheduled');
+        $this->getJson($base.'?q=OLD')->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.status', 'retired')->assertJsonPath('data.0.calibration_status', 'unscheduled');
         $this->patchJson($base.'/'.$id, ['code' => 'CAL-7'])->assertUnprocessable()->assertJsonValidationErrors('code');
         $this->getJson($base.'?per_page=2')->assertOk()->assertJsonCount(2, 'data')->assertJsonPath('meta.total', 4);
         $this->getJson(self::API.'/calibration-alerts')->assertOk()

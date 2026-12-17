@@ -12,7 +12,7 @@ export default function NotFoundPage() {
     const signedIn = status === 'authenticated';
     return (
         <PageTransition className={signedIn ? 'mes-stack' : 'mes-standalone-message'}>
-            <h1>页面不存在</h1>
+            <header className="mes-page-heading"><h1>页面不存在</h1></header>
             <Card>
                 <EmptyState
                     icon={FileQuestion}

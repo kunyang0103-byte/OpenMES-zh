@@ -31,7 +31,9 @@ class ShippingController
         $actor = $request->user();
         $search = $data['q'] ?? null;
         $orders = WorkOrder::forUser($actor)->where('tenant_id', $actor->tenant_id)->select('id');
-        $page = Shipment::where('tenant_id', $actor->tenant_id)->with(ShipmentPresenter::RELATIONS)
+        $page = Shipment::where('tenant_id', $actor->tenant_id)->with([...ShipmentPresenter::RELATIONS,
+            'items' => fn ($items) => $items->where('tenant_id', $actor->tenant_id)->with('pallet', 'carton', 'loadedBy:id,name')->orderBy('id'),
+        ])
             ->whereNotExists(DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
                 ->whereColumn('d.shipment_id', 'shipments.id')->whereNotIn('c.work_order_id', $orders)->select('d.id'))
             ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
@@ -40,7 +42,9 @@ class ShippingController
             ->when($search !== null, fn ($q) => $q->where(fn ($q) => $q->whereLike('shipment_no', "%$search%")
                 ->orWhereLike('erp_reference', "%$search%")->orWhereLike('carrier', "%$search%")->orWhereLike('vehicle_no', "%$search%")
                 ->orWhereLike('driver_name', "%$search%")->orWhereLike('erp_outbound_no', "%$search%")))
-            ->latest('id')->paginate($request->perPage())->through(fn (Shipment $s) => $this->shipment($s));
+            ->latest('id')->paginate($request->perPage());
+        $counts = $this->loading->unitCounts($page->getCollection()->flatMap(fn (Shipment $s) => $s->items));
+        $page->through(fn (Shipment $s) => $this->shipment($s, $counts));
 
         return ExecutionJson::page($page);
     }
@@ -98,7 +102,7 @@ class ShippingController
             $units = DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
                 ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
                 ->join('execution_sales_lines as l', 'l.id', '=', 'd.sales_line_id')
-                ->leftJoin('unit_cartons as b', 'b.id', '=', 'u.carton_id')->leftJoin('pallets as p', 'p.id', '=', 'u.pallet_id')
+                ->leftJoin('unit_cartons as b', 'b.id', '=', 'u.carton_id')->leftJoin('pallets as p', 'p.id', '=', DB::raw('COALESCE(u.pallet_id, b.pallet_id)'))
                 ->where('d.shipment_id', $row->id)->where('u.tenant_id', $actor->tenant_id)
                 ->orderBy('u.id')->get(['u.serial_no as serial', 'b.carton_no as carton', 'p.pallet_no as pallet', 'l.line_no as sales_line']);
 
@@ -125,17 +129,20 @@ class ShippingController
         return Shipment::where('tenant_id', $request->user()->tenant_id)->findOrFail($id);
     }
 
-    private function shipment(Shipment $shipment): array
+    private function shipment(Shipment $shipment, ?array $counts = null): array
     {
-        $items = $shipment->items()->where('tenant_id', $shipment->tenant_id)->with('pallet', 'carton', 'loadedBy:id,name')->orderBy('id')->get();
-        $counts = $this->loading->unitCounts($items);
+        $items = $counts === null
+            ? $shipment->items()->where('tenant_id', $shipment->tenant_id)->with('pallet', 'carton', 'loadedBy:id,name')->orderBy('id')->get()
+            : $shipment->items;
+        $counts ??= $this->loading->unitCounts($items);
+        $loaded = $items->whereNotNull('loaded_at')->count();
 
         return ShipmentPresenter::header($shipment) + [
             'sales_order' => $shipment->erp_reference,
-            'can_cancel' => Gate::allows('cancel', $shipment),
+            'can_cancel' => $shipment->isActive() && Gate::allows('cancel', $shipment),
             'items' => $items->map(fn ($item) => [...$item->only('id', 'unit_type', 'identifier', 'loaded_at'),
                 'unit_count' => $counts[$item->id] ?? 0, 'loaded_by' => $item->loadedBy?->only('id', 'name')]),
-            'totals' => $this->loading->totals($shipment),
+            'totals' => ['expected' => $items->count(), 'loaded' => $loaded, 'missing' => $items->count() - $loaded],
         ];
     }
 

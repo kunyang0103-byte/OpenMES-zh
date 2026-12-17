@@ -6,6 +6,16 @@ use App\Models\MaterialType;
 
 class MaterialRequest extends EngineeringRequest
 {
+    public function attributes(): array
+    {
+        return [
+            'code' => '物料编码', 'name' => '物料名称', 'description' => '规格说明',
+            'unit_of_measure' => '计量单位', 'tracking_type' => '追溯方式',
+            'default_scrap_percentage' => '默认损耗率', 'is_active' => '启用状态',
+            'material_type_id' => '物料分类',
+        ];
+    }
+
     public function rules(): array
     {
         return [

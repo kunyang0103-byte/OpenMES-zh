@@ -11,13 +11,54 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { localizeApiErrorData } from '../../lib/errorMessages.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { CheckOptions, ResourceError, useSettingsResource, validationMessage } from './CapabilitiesSettings.jsx';
 
 const endpoint = `${MES_API}/settings/label-templates`;
 const choices = (values) => Object.entries(values ?? {}).map(([value, label]) => ({ value, label }));
 
+// The shared API transport decodes JSON only. Keep PDF bytes in a Blob and
+// use the same session endpoints and error translations for preview requests.
+async function previewPdf({ id, draft }, user, signal) {
+    const headers = new Headers({ Accept: 'application/json, application/pdf' });
+    const path = draft ? `${endpoint}/preview-draft` : `${endpoint}/${id}/preview`;
+    const body = draft ? JSON.stringify(draft) : undefined;
+    if (draft) {
+        headers.set('Content-Type', 'application/json');
+        const token = document.querySelector('meta[name="csrf-token"]')?.content;
+        if (token) headers.set('X-CSRF-TOKEN', token);
+    }
+    const send = () => fetch(path, {
+        method: draft ? 'POST' : 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+        headers: new Headers(headers), signal, body,
+    });
+    let response = await send();
+    if (response.status === 419) {
+        const options = { cache: 'no-store', signal };
+        const refreshed = await api(`${MES_API}/csrf-token`, options);
+        const token = refreshed.data?.csrf_token ?? refreshed.csrf_token;
+        if (!token) throw new Error('无法刷新会话，请重新登录。');
+        const { data } = await api(`${MES_API}/me`, options);
+        const actor = data.user ?? data;
+        const tenant = data.tenant_id === undefined ? actor.tenant_id : data.tenant_id;
+        if (!actor.id || actor.id !== user?.id || tenant === undefined || tenant !== user.tenant_id) {
+            throw new Error('当前登录人员或组织已变化，请刷新后重新预览。');
+        }
+        signal.throwIfAborted();
+        headers.set('X-CSRF-TOKEN', token);
+        response = await send();
+    }
+    if (!response.ok) {
+        const details = localizeApiErrorData(await response.json().catch(() => null));
+        const message = validationMessage({ details, message: details?.message ?? details?.error?.message });
+        throw new Error(/\p{Script=Han}/u.test(message) ? message : '样张生成失败，请重试。');
+    }
+    return response.blob();
+}
+
 function PdfPreview({ preview, onClose }) {
+    const { user } = useAuth();
     const [url, setUrl] = useState('');
     const [error, setError] = useState('');
 
@@ -26,23 +67,7 @@ function PdfPreview({ preview, onClose }) {
         let objectUrl;
         async function load() {
             try {
-                const { id, draft } = preview;
-                const headers = new Headers({ Accept: 'application/pdf, application/json' });
-                if (draft) {
-                    headers.set('Content-Type', 'application/json');
-                    const token = document.querySelector('meta[name="csrf-token"]')?.content;
-                    if (token) headers.set('X-CSRF-TOKEN', token);
-                }
-                const response = await fetch(draft ? `${endpoint}/preview-draft` : `${endpoint}/${id}/preview`, {
-                    method: draft ? 'POST' : 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-                    headers, signal: controller.signal, body: draft ? JSON.stringify(draft) : undefined,
-                });
-                if (!response.ok) {
-                    const details = await response.json().catch(() => null);
-                    if (!controller.signal.aborted) setError(validationMessage({ details, message: details?.message }, '样张生成失败，请重试。'));
-                    return;
-                }
-                const blob = await response.blob();
+                const blob = await previewPdf(preview, user, controller.signal);
                 if (controller.signal.aborted) return;
                 if (blob.type.split(';')[0] !== 'application/pdf') {
                     setError('未收到有效的 PDF 文件，请刷新后重试。');
@@ -50,8 +75,9 @@ function PdfPreview({ preview, onClose }) {
                 }
                 objectUrl = URL.createObjectURL(blob);
                 setUrl(objectUrl);
-            } catch {
-                if (!controller.signal.aborted) setError('无法加载样张，请检查网络后重试。');
+            } catch (failure) {
+                if (!controller.signal.aborted) setError(/\p{Script=Han}/u.test(failure.message)
+                    ? failure.message : '无法加载样张，请检查网络后重试。');
             }
         }
         load();
@@ -59,7 +85,7 @@ function PdfPreview({ preview, onClose }) {
             controller.abort();
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [preview]);
+    }, [preview, user]);
 
     return <AnimatedModal open size="lg" title={preview.draft ? '草稿样张' : `样张预览 · ${preview.name}`} onClose={onClose}>
         {error ? <InlineAlert tone="danger">{error}</InlineAlert> : url

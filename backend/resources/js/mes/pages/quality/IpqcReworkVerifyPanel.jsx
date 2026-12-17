@@ -23,6 +23,7 @@ const actions = {
     unclaim: { title: '释放签收', reason: '释放说明（选填）' },
     retest: { title: '授权复测', reason: '复测原因' },
     clear: { title: '签字解冻', reason: '解冻原因' },
+    concession: { title: '让步放行', reason: '让步原因' },
     release: { title: '质量放行回库', reason: '放行原因' },
     reject: { title: '报废拒收', reason: '拒收原因' },
 };
@@ -42,7 +43,7 @@ function reworkError(failure) {
     return /\p{Script=Han}/u.test(message) ? message : '操作未完成，请核对当前冻结、返工或拆件状态后重试。';
 }
 
-export default function IpqcReworkVerifyPanel({ onChange }) {
+export default function IpqcReworkVerifyPanel({ onChange, onBusyChange }) {
     const [page, setPage] = useState(1);
     const [revision, setRevision] = useState(0);
     const [notice, setNotice] = useState('');
@@ -55,6 +56,12 @@ export default function IpqcReworkVerifyPanel({ onChange }) {
     useEffect(() => {
         if (holds.meta?.last_page && page > holds.meta.last_page) setPage(holds.meta.last_page);
     }, [page, holds.meta?.last_page]);
+
+    useEffect(() => {
+        if (!action) return;
+        onBusyChange?.(true);
+        return () => onBusyChange?.(false);
+    }, [action, onBusyChange]);
 
     function start(kind, row) {
         setNotice('');
@@ -139,6 +146,7 @@ function HoldCard({ row, disabled, start }) {
                 <Button variant="secondary" disabled={disabled} onClick={() => start('unclaim', row)}>释放签收</Button>
             </>}
             {canRetest && <Button disabled={disabled} onClick={() => start('retest', row)}>授权复测</Button>}
+            {row.allow_concession && <Button variant="secondary" disabled={disabled} onClick={() => start('concession', row)}>让步放行</Button>}
             {canClear && <Button disabled={disabled} onClick={() => start('clear', row)}>签字解冻</Button>}
         </div>
     </article>;
@@ -182,6 +190,7 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
     const signedEndpoint = {
         retest: `${QUALITY_API}/rework/authorize-retest`,
         clear: `${QUALITY_API}/holds/clear`,
+        concession: `${QUALITY_API}/holds/clear`,
         release: `${QUALITY_API}/salvage/${row.binding_id}/release`,
         reject: `${QUALITY_API}/salvage/${row.binding_id}/reject`,
     }[kind];
@@ -215,8 +224,13 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
         } else if (kind === 'retest') {
             body.report_id = report.id;
             body.step = report.step;
-        } else if (kind === 'clear') {
+        } else if (kind === 'clear' || kind === 'concession') {
             body.hold_id = row.id;
+            if (kind === 'concession') {
+                body.disposition = 'concession';
+                body.concession_ref = form.get('concession_ref').trim();
+                if (!body.concession_ref || !row.allow_concession) return;
+            }
         } else if (kind === 'release') {
             body.location = form.get('location').trim();
         }
@@ -266,6 +280,7 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
                         ...bins.map((bin) => ({ value: bin.code, label: describe(bin.code, bin.name, bin.warehouse_name) })),
                     ]} /> : <Input scanner name="location" label="可用物料库位" placeholder="扫描或输入回库库位码"
                         required pattern=".*\S.*" maxLength={100} />)}
+                    {kind === 'concession' && <Input name="concession_ref" label="让步审批单号" maxLength={200} required pattern=".*\S.*" />}
                     <Input name="reason" label={reason} maxLength={recovery ? 1000 : 1500} required={!managingClaim} pattern=".*\S.*" />
                     {limit && <InlineAlert tone="warning" title="已达到返工次数上限">{limit}</InlineAlert>}
                     {(limit || kind === 'retest') && <Input name="max_rework_override_reason" label="超限返工原因"
@@ -288,6 +303,7 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
                 {signing.serial && <p>整机 · {signing.serial}</p>}
                 {signing.report_id && <p>工序 {signing.step} · 失败报告 #{signing.report_id}</p>}
                 {signing.location && <p>回库库位 · {signing.location}</p>}
+                {signing.concession_ref && <p>让步审批单号 · {signing.concession_ref}</p>}
                 <p>{reason} · {signing.reason}</p>
                 {signing.max_rework_override_reason && <p>超限返工原因 · {signing.max_rework_override_reason}</p>}
                 {kind === 'retest' && !signing.max_rework_override_reason && <p className="mes-muted">

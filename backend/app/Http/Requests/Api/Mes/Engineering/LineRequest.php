@@ -8,6 +8,16 @@ use Illuminate\Validation\Rule;
 
 class LineRequest extends EngineeringRequest
 {
+    public function attributes(): array
+    {
+        return [
+            'code' => '产线编码', 'name' => '产线名称', 'description' => '产线说明',
+            'warehouse_id' => '原料仓库', 'is_active' => '启用状态',
+            'planning_efficiency_pct' => '计划效率', 'product_type_ids' => '适用产品',
+            'product_type_ids.*' => '产品编号',
+        ];
+    }
+
     public function rules(): array
     {
         if ($this->routeIs('mes.engineering.lines.product-types')) {

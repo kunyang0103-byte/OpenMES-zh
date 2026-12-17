@@ -14,7 +14,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
-import ScheduleGanttTab from './ScheduleGanttTab.jsx';
+import ScheduleGanttTab, { displayPlantTime } from './ScheduleGanttTab.jsx';
 import CapacityLoadTab from './CapacityLoadTab.jsx';
 
 const planning = `${MES_API}/planning`;
@@ -35,7 +35,6 @@ const remainingLaunch = (order) => Number(
     ?? order.unlaunched_qty
     ?? Math.max(0, Number(order.planned_qty ?? 0) - Number(order.launched_qty ?? 0)),
 );
-const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
 
 function VoucherLinks({ vouchers = [] }) {
@@ -171,7 +170,7 @@ function ReleaseForm({ options, onReleased }) {
                 ...(project.trim() && { erp_project_no: project.trim() }),
                 ...(split ? { splits } : { line_id: Number(lineId), quantity: total, ...optionalJobs(jobs) }),
                 ...(selectedSale && { sales_line_id: selectedSale.id, sales_order: selectedSale.order_no }),
-                ...(start && { planned_start_at: new Date(start).toISOString() }),
+                ...(start && { planned_start_at: start }),
             } });
             onReleased(data);
         } catch (failure) {
@@ -181,8 +180,12 @@ function ReleaseForm({ options, onReleased }) {
         }
     }
 
-    const canRelease = Boolean(reference.trim() && revisionId && (split ? splits.length > 1 && splits.every((entry) => entry.quantity > 0) : lineId && total > 0)
-        && (!salesOrder.trim() || selectedSale));
+    const releaseHint = !reference.trim() ? '请填写工单号或计划编号。'
+        : !revision ? '请选择已发布的产品版本。'
+            : split && (splits.length < 2 || splits.some((entry) => !(entry.quantity > 0))) ? '拆分工单至少需要两条产线，请分别填写计划数量。'
+                : !split && (!lineId || !(total > 0)) ? '请选择生产线并填写计划数量。'
+                    : salesOrder.trim() && !selectedSale ? '请查询销售行并选择匹配项，或清空销售单号。' : '';
+    const canRelease = !releaseHint;
 
     return <form className="mes-form" onSubmit={release}>
         {options.error && <InlineAlert tone="danger" title="无法读取下达选项">{errorText(options.error)}</InlineAlert>}
@@ -215,7 +218,7 @@ function ReleaseForm({ options, onReleased }) {
                 <Input label="计划数量" type="number" min="1" max="999999" step="1" value={quantity} required
                     onChange={(event) => setQuantity(event.target.value)} />
             </>}
-            <Input label="计划开始时间（选填）" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} />
+            <Input label="计划开始时间（选填）" hint="请按工厂当地时间填写。" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} />
             <Card title="ERP 协同关联（可选）" className="mes-form">
                 <Input label="ERP 项目号" placeholder="如：PRJ-2026-001" maxLength={100} value={project} onChange={(event) => setProject(event.target.value)} />
                 {split ? <p className="mes-muted">请在各产线的计划数量下填写对应的 ERP 任务号。</p>
@@ -244,12 +247,13 @@ function ReleaseForm({ options, onReleased }) {
             </InlineAlert>}
         </fieldset>
         {error && <InlineAlert tone="danger" title="操作失败">{error}</InlineAlert>}
-        <Button type="submit" disabled={busy || !canRelease}>{busy ? '处理中…' : '确认下达'}</Button>
+        {releaseHint && <p className="mes-muted" role="status">{releaseHint}</p>}
+        <Button type="submit" disabled={busy || !canRelease} title={releaseHint || undefined}>{busy ? '处理中…' : '确认下达'}</Button>
     </form>;
 }
 
 function AdjustmentForm({ order, action, onSaved }) {
-    const [key] = useState(newOperationId);
+    const [key, setKey] = useState(newOperationId);
     const [reason, setReason] = useState('');
     const [target, setTarget] = useState(String(order.planned_qty - 1));
     const [error, setError] = useState('');
@@ -277,8 +281,8 @@ function AdjustmentForm({ order, action, onSaved }) {
         <p className="mes-numeric">{order.order_no} · 已上线 {order.launched_qty} / 计划 {order.planned_qty} 台</p>
         {cancel ? <InlineAlert tone="warning" title="工单取消后，未发料的自动发料单将在同一事务中取消。" />
             : <Input label="调整后计划数量" type="number" min={order.launched_qty} max={order.planned_qty - 1} required value={target}
-                hint="减至 0 台时，系统取消工单及尚未发料的自动发料单。" onChange={(event) => setTarget(event.target.value)} />}
-        <Input label="变更原因" required maxLength={1500} value={reason} onChange={(event) => setReason(event.target.value)} />
+                hint="减至 0 台时，系统取消工单及尚未发料的自动发料单。" disabled={busy} onChange={(event) => { setTarget(event.target.value); setKey(newOperationId()); setError(''); }} />}
+        <Input label="变更原因" required maxLength={1500} value={reason} disabled={busy} onChange={(event) => { setReason(event.target.value); setKey(newOperationId()); setError(''); }} />
         {error && <InlineAlert tone="danger" title="计划调整失败">{error}</InlineAlert>}
         <Button type="submit" disabled={busy || !reason.trim()} variant={cancel ? 'danger' : 'primary'}>{cancel ? '确认取消工单' : '确认减量'}</Button>
     </form>;
@@ -406,7 +410,7 @@ function OrdersTab({ drawer, setDrawer }) {
     const [labelModal, setLabelModal] = useState(null);
     const [result, setResult] = useState(null);
     const [notice, setNotice] = useState('');
-    const options = usePolledResource(({ signal }) => api(`${planning}/options`, { signal }), { enabled: canPlan, intervalMs: 0 });
+    const options = usePolledResource(({ signal }) => api(`${planning}/options`, { signal }), { enabled: canPlan || can('edit work orders') || can('view work orders'), intervalMs: 0 });
     const orders = usePolledResource(({ signal }) => {
         const params = new URLSearchParams({ page });
         if (search) params.set('q', search);
@@ -440,7 +444,7 @@ function OrdersTab({ drawer, setDrawer }) {
         </div> },
         { key: 'sales_order', label: '销售行', render: (row) => row.sales_order ? `${row.sales_order}${row.sales_line_no ? ` · 行 ${row.sales_line_no}` : row.sales_line_id ? ` · 行 #${row.sales_line_id}` : ''}` : '—' },
         { key: 'vouchers', label: '自动发料单', sortable: false, render: (row) => row.vouchers?.length ? <VoucherLinks vouchers={row.vouchers} /> : '—' },
-        { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{dateTime(row.planned_start_at)}</time> },
+        { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{displayPlantTime(row.planned_start_at)}</time> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => {
             const canLaunch = row.status === 'ACCEPTED' && Boolean(row.can_batch_launch ?? canPlan) && remainingLaunch(row) > 0;
             const openLaunchModal = () => setLabelModal({ ...row, can_batch_launch: row.can_batch_launch ?? canPlan });
@@ -451,7 +455,7 @@ function OrdersTab({ drawer, setDrawer }) {
                 <Link className="mes-button mes-button--secondary" to={orderLink(row.id)}>查看流转卡</Link>
                 {can('edit work orders') && row.status !== 'CANCELLED' &&
                     <Button variant="secondary" onClick={() => setBinding(row)}>ERP 关联</Button>}
-                {active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
+                {!canLaunch && active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
                     <Button variant="secondary" onClick={() => setLabelModal(row)}>SN 标签</Button>}
                 {canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0 && <>
                     <Button variant="secondary" onClick={() => setAdjustment({ order: row, action: 'reduce-quantity' })}>减量</Button>

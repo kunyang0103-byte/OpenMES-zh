@@ -87,7 +87,7 @@ it('按导入顺序将巡检动作放在首个完工动作之前，保留前置�
     expect(current.steps[0].actions).toHaveLength(3);
 });
 
-it.each(['erp', 'trial'])('从 %s 来源导入领料清单，按物料、工序、供料方式更新且不重复', async (source) => {
+it.each(['erp', 'trial'])('从 %s 来源导入领料清单，同一物料和工序变更供料方式后仍只有一行', async (source) => {
     const erp = source === 'erp';
     const original = { id: 8, step_id: 'install', revision: 'B', qty: '1' };
     const current = { ...design, source, bom: erp ? [{ key: 'erp-1', step_id: 'install' }] : [original, original] };
@@ -107,11 +107,10 @@ it.each(['erp', 'trial'])('从 %s 来源导入领料清单，按物料、工序�
     const result = apply.mock.calls[0][0](current);
     expect(result.source).toBe('trial');
     expect(result.bom).toEqual([
-        { id: 8, step_id: 'install', qty: '4', supply_mode: 'factory_bind', ...(!erp && { revision: 'B' }) },
-        { id: 8, step_id: 'install', qty: '2', supply_mode: 'supplier_provided', supplier_qty: '3' },
+        { id: 8, step_id: 'install', qty: '2', supply_mode: 'supplier_provided', supplier_qty: '3', ...(!erp && { revision: 'B' }) },
         { id: 8, step_id: null, qty: '2', supply_mode: 'factory_bind' },
     ]);
-    expect(container.textContent).toContain(erp ? '新增 3 项，更新 0 项，未匹配 1 项' : '新增 2 项，更新 1 项，未匹配 1 项');
+    expect(container.textContent).toContain(erp ? '新增 2 项，更新 0 项，未匹配 1 项' : '新增 1 项，更新 1 项，未匹配 1 项');
 });
 
 it.each([false, true])('删除图片结果为 %s 时仅成功后解绑，取消关联不删除文件', async (success) => {
@@ -123,6 +122,8 @@ it.each([false, true])('删除图片结果为 %s 时仅成功后解绑，取消�
     vi.stubGlobal('fetch', fetcher);
     await act(async () => root.render(<RouteSopMediaSection revisionId={34} stepId="install" selectedIds={[91]} onChangeIds={changeIds} />));
     await click('删除文件');
+    expect(fetcher.mock.calls.some(([, options]) => options.method === 'DELETE')).toBe(false);
+    await click('确认删除文件');
     if (!success) {
         expect(changeIds).not.toHaveBeenCalled();
         expect(container.textContent).toContain('图片已被引用');
@@ -162,11 +163,12 @@ it.each([true, false])('切换来源须确认，仅上一份回执成功才使�
         return ok({ revision: { id: 34 }, product: {}, selected_version: 0, design: current,
             draft: { token: 'first', design: current }, erp_rows: [{ key: 'erp-1' }] });
     });
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
     await change(field('BOM 来源'), 'erp');
-    expect(confirm).toHaveBeenCalledWith('切换 BOM 来源将重置当前工序物料映射，是否继续？');
+    expect(container.textContent).toContain('切换后将重置当前工序的物料映射。');
+    await click('取消');
     expect(field('BOM 来源').value).toBe('trial');
     await change(field('BOM 来源'), 'erp');
+    await click('确认切换');
     await act(async () => {
         const save = button('保存草稿');
         save.click();
@@ -192,7 +194,7 @@ it.each([true, false])('切换来源须确认，仅上一份回执成功才使�
 
 it.each([
     ['Operator', '主管签认', 'session'], ['Supervisor', '互检签名', 'session'], ['Admin', '互检签名', 'password'],
-])('%s 的%s使用本人核验且不显示工牌', async (role, action, method) => {
+])('%s 的%s默认使用本人核验，仅互检允许其他员工刷牌', async (role, action, method) => {
     const unit = { id: 102, sn: 'SN-1', status: 'in_production' };
     const node = { number: 10, name: '装配' };
     const sheet = { id: 'check', kind: 'inspection_sheet', parameters: {
@@ -207,6 +209,12 @@ it.each([
     await click(action);
     const dialog = container.querySelector('dialog[open]');
     expect(dialog.querySelector('[name="quality_method"]').value).toBe(method);
-    expect(dialog.querySelector('[name="badge_code"], option[value="badge"]')).toBeNull();
+    if (action === '互检签名') {
+        expect(dialog.querySelector('option[value="badge"]')).toBeTruthy();
+        await change(dialog.querySelector('[name="quality_method"]'), 'badge');
+        expect(dialog.querySelector('[name="badge_code"]').required).toBe(true);
+    } else {
+        expect(dialog.querySelector('[name="badge_code"], option[value="badge"]')).toBeNull();
+    }
     if (method === 'password') expect(dialog.querySelector('option[value="session"]')).toBeNull();
 });

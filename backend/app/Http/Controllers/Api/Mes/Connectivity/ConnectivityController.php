@@ -119,6 +119,7 @@ class ConnectivityController extends Controller
 
         return $device->only(['id', 'protocol', 'name', 'description', 'line_id', 'is_active', 'last_connected_at', 'messages_received']) + [
             'status' => $device->liveStatus(), 'heartbeat_seconds' => $this->runtime->secondsSince($protocol, $device->id),
+            'has_ca_cert' => filled($config?->ca_cert), 'has_client_cert' => filled($config?->client_cert),
             'has_password' => filled($config?->password_encrypted), 'has_client_key' => filled($config?->client_key_encrypted),
             $protocol => $config?->only($fields) ?? [],
         ];
@@ -151,8 +152,12 @@ class ConnectivityController extends Controller
             if ($device->line_id !== null) {
                 $this->lines($tenant)->findOrFail($device->line_id);
                 if ($connection && $device->isDirty('line_id')) {
-                    abort_if($device->tags()->whereNotNull('workstation_id')->whereNotIn('workstation_id',
-                        $this->stations($tenant)->where('line_id', $device->line_id)->select('id'))->exists(), 404);
+                    $stations = $this->stations($tenant)->where('line_id', $device->line_id)->select('id');
+                    if ($device->tags()->whereNotNull('workstation_id')->whereNotIn('workstation_id', clone $stations)->exists()
+                        || MachineCounter::where('machine_connection_id', $device->id)->whereNotNull('workstation_id')
+                            ->whereNotIn('workstation_id', $stations)->exists()) {
+                        throw ValidationException::withMessages(['line_id' => '已有点位或计数器关联其他产线的工位，请先调整关联工位。']);
+                    }
                 }
             }
             $device->save();
@@ -162,18 +167,26 @@ class ConnectivityController extends Controller
             $relation = $device->{$protocol.'Connection'}();
             $config = $relation->first() ?? $relation->make();
             $settings = $data[$protocol] ?? [];
-            $config->fill(Arr::except($settings, ['password', 'clear_password', 'client_key', 'clear_client_key']));
+            $config->fill(Arr::except($settings, [
+                'password', 'clear_password', 'client_key', 'clear_client_key',
+                'ca_cert', 'clear_ca_cert', 'client_cert', 'clear_client_cert',
+            ]));
             $endpoint = match ($protocol) {
                 'mqtt' => 'broker_host', 'modbus' => 'host', 'opcua' => 'endpoint_url',
             };
             if (blank($config->{$endpoint})) {
                 throw ValidationException::withMessages([$protocol.'.'.$endpoint => '请填写设备地址。']);
             }
-            foreach (['password', 'client_key'] as $key) {
+            foreach (['password', 'client_key', 'ca_cert', 'client_cert'] as $key) {
+                $encrypted = in_array($key, ['password', 'client_key'], true);
+                $column = $encrypted ? $key.'_encrypted' : $key;
                 if ($settings['clear_'.$key] ?? false) {
-                    $config->{$key.'_encrypted'} = null;
+                    if (filled($settings[$key] ?? null)) {
+                        throw ValidationException::withMessages([$protocol.'.'.$key => '请勿同时填写新值并勾选清除。']);
+                    }
+                    $config->{$column} = null;
                 } elseif (filled($settings[$key] ?? null)) {
-                    $config->{$key.'_encrypted'} = Crypt::encryptString($settings[$key]);
+                    $config->{$column} = $encrypted ? Crypt::encryptString($settings[$key]) : $settings[$key];
                 }
             }
             $config->save();
@@ -318,7 +331,9 @@ class ConnectivityController extends Controller
             $row->fill($request->validated());
             if ($row->workstation_id !== null) {
                 $station = $this->stations($tenant)->findOrFail($row->workstation_id);
-                abort_if($device->line_id !== null && $device->line_id !== $station->line_id, 404);
+                if ($device->line_id !== null && $device->line_id !== $station->line_id) {
+                    throw ValidationException::withMessages(['workstation_id' => '请选择设备所属产线的工位。']);
+                }
             }
             if ($device->protocol === 'modbus') {
                 $row->register_type ??= 'holding';
@@ -352,12 +367,14 @@ class ConnectivityController extends Controller
             ? 'MQTT #'.$counter->topic_mapping_id : '已移除的点位');
 
         return $counter->only(['id', 'machine_connection_id', 'machine_tag_id', 'topic_mapping_id', 'workstation_id', 'batch_step_id',
-            'mode', 'kind', 'last_raw', 'last_read_at', 'configured_at', 'reset_required', 'is_simulated']) + ['label' => $label];
+            'mode', 'kind', 'last_raw', 'last_read_at', 'configured_at', 'reset_required', 'is_simulated']) + [
+                'label' => $label, 'line_id' => $counter->connection?->line_id, 'tag_workstation_id' => $counter->tag?->workstation_id,
+            ];
     }
 
     public function counters(ConnectivityRequest $request): JsonResponse
     {
-        return $this->ok($this->channels($request->user()->tenant_id)->with(['tag:id,name', 'mapping:id,description'])
+        return $this->ok($this->channels($request->user()->tenant_id)->with(['connection:id,line_id', 'tag:id,name,workstation_id', 'mapping:id,description'])
             ->latest('id')->get()->map(fn ($row) => $this->channelData($row)));
     }
 
@@ -401,8 +418,8 @@ class ConnectivityController extends Controller
     {
         $row = $this->channels($request->user()->tenant_id)->findOrFail($counter);
 
-        return $this->page($row->readings()->latest('id')->paginate($request->integer('per_page', 40), self::READING_FIELDS),
-            fn ($reading) => $reading->only(self::READING_FIELDS));
+        return $this->page($row->readings()->latest('id')->paginate($request->integer('per_page', 40), [...self::READING_FIELDS, 'payload']),
+            fn ($reading) => $reading->only(self::READING_FIELDS) + ['kind' => $reading->payload['kind'] ?? null]);
     }
 
     public function review(ConnectivityRequest $request, int $counter, int $reading): JsonResponse
