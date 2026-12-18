@@ -87,7 +87,7 @@ describe('MES navigation', () => {
     it('uses the AxisOne Skip lockup and collapsed sidebar mark', async () => {
         await mount('/mes/engineering/products', ['execution.engineer']);
         const logo = await find('.mes-sidebar .mes-brand__full img[alt="AxisOne Skip"]');
-        expect(logo.getAttribute('src')).toBe('/logo_open_mes_dark.png');
+        expect(logo.getAttribute('src')).toBe('/logo_open_mes.png');
         expect(container.querySelector('.mes-shell--collapsed')).toBeNull();
 
         const collapse = await find('button[aria-label="收起侧栏"]');
@@ -213,22 +213,22 @@ describe('MES navigation', () => {
         await mount('/mes', [], { fetcher: async (path) => path.endsWith('/me') ? Response.json({ data: {
             user: { id: 2, name: '主管', tenant_name: '装配厂' }, tenant_id: 1, organization: '旧名称', roles: [role], permissions: [],
         } }) : home(path) });
-        await find('.mes-home-kpis .mes-skeleton');
+        await find('.ws-stat-grid .mes-skeleton');
         expect(container.querySelector('.mes-org').textContent).toBe('装配厂');
         expect(container.querySelector('main .mes-empty')).toBeNull();
         expect(document.title).toContain('生产总览');
         await act(async () => resolveOverview(Response.json({ data })));
         expect((await find('main a[href="/mes/orders/18"]')).textContent).toBe('WO-18');
         expect(container.querySelector('main li .mes-badge--danger').textContent).toBe('已冻结');
-        expect(container.querySelectorAll('.mes-home-kpis .mes-kpi')).toHaveLength(8);
+        expect(container.querySelectorAll('.ws-stat-grid .ws-stat')).toHaveLength(8);
         expect(container.querySelector('nav[aria-label="端到端业务流程"] a[href="/mes/orders"]')).toBeTruthy();
         for (const tab of ['holds', 'bad-parts', 'iqc']) {
             const target = `a[href="/mes/quality?tab=${tab}"]`;
-            expect(container.querySelector(`.mes-home-kpis ${target}`)).toBeTruthy();
+            expect(container.querySelector(`.ws-stat-grid ${target}`)).toBeTruthy();
             expect(container.querySelector(`main ul ${target}`).textContent).toContain('查看');
         }
         expect(container.querySelector('main a[href="/mes/warehouse/issues"]')).toBeNull();
-        const refresh = container.querySelector('main .mes-page-heading button');
+        const refresh = container.querySelector('main .ws-tb-right button');
         await act(async () => refresh.click());
         expect(home).toHaveBeenCalledTimes(2);
         expect(home).toHaveBeenCalledWith('/api/mes/v1/home');
@@ -304,7 +304,7 @@ describe('MES navigation', () => {
 
     it('exposes the approval queue without loading order details for an approval-only account', async () => {
         await mount('/mes/orders', ['approve work order changes'], { role: 'Operator' });
-        expect((await find('main .mes-page-heading button')).textContent).toBe('变更审批队列');
+        expect((await find('main .ws-tb-right button')).textContent).toBe('变更审批队列');
         expect(container.querySelector('main form[role="search"]')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });

@@ -126,3 +126,23 @@
 .ipqc .st-lightbox-canvas:active { cursor: grabbing; }
 .ipqc .st-lightbox-canvas img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .ipqc .st-lightbox p { max-height: 15dvh; overflow: auto; }
+
+/* Desktop IPQC (embedded in 质量工作台): compact workbench density.
+   The standalone tablet page (.ipqc-standalone) keeps its 44–48px touch sizing above. */
+.ipqc:not(.ipqc-standalone) { --mes-touch: 32px; font-size: 13px; }
+.ipqc:not(.ipqc-standalone) h3, .ipqc:not(.ipqc-standalone) h4, .ipqc:not(.ipqc-standalone) .ipqc-serial { font-size: 14px; }
+.ipqc:not(.ipqc-standalone) .mes-input, .ipqc:not(.ipqc-standalone) .ipqc-item .mes-input { font-size: 13px; }
+.ipqc:not(.ipqc-standalone) .mes-alert a { min-height: 32px; }
+.ipqc:not(.ipqc-standalone) > .ipqc-tabs .mes-tabs { padding: 3px; gap: 2px; border-radius: 11px; background: var(--rd-surface-3); }
+.ipqc:not(.ipqc-standalone) > .ipqc-tabs .mes-tabs > button { min-height: 32px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+.ipqc:not(.ipqc-standalone) > .ipqc-tabs .mes-tab-indicator { background: #fff; box-shadow: var(--rd-sh-1); }
+.ipqc:not(.ipqc-standalone) > .ipqc-tabs .mes-tabs > button[aria-selected="true"] { color: var(--rd-ink); }
+.ipqc:not(.ipqc-standalone) :is(.ipqc-controls, .ipqc-filters) .mes-button { min-height: 32px; font-size: 13px; }
+.ipqc:not(.ipqc-standalone) .ipqc-scan .mes-input { min-height: 34px; font-size: 13px; }
+.ipqc:not(.ipqc-standalone) .ipqc-item [role="group"] button { font-size: 13px; }
+.ipqc:not(.ipqc-standalone) .ipqc-ticket { padding: .75rem; font-size: 13px; border-left-color: var(--rd-line-2); }
+.ipqc:not(.ipqc-standalone) .ipqc-ticket:hover, .ipqc:not(.ipqc-standalone) .ipqc-ticket[aria-pressed="true"] { background: var(--rd-brand-50); border-color: var(--rd-brand); }
+.ipqc:not(.ipqc-standalone) .ipqc-ticket[aria-pressed="true"] { box-shadow: 0 0 0 1px var(--rd-brand); }
+.ipqc:not(.ipqc-standalone) .ipqc-item { padding: .75rem; }
+.ipqc:not(.ipqc-standalone) .ipqc-sheet h3 { color: var(--rd-brand-700); }
+.ipqc:not(.ipqc-standalone) .ipqc-reference { background: var(--rd-surface-3); color: var(--rd-ink-2); }

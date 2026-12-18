@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { CalendarCheck, ChevronLeft, ChevronRight, History, ListPlus, RefreshCw } from 'lucide-react';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -11,6 +12,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 
 const views = { daily: '日视图', weekly: '周视图', monthly: '月视图' };
 const statuses = {
@@ -34,7 +36,7 @@ function windowOf(order, fallback) {
 function OrderLabel({ order }) {
     const [label, tone] = statuses[order.status] ?? ['待确认', 'neutral'];
     return <span className="mes-button-row">
-        <strong>{order.order_no}</strong> {order.product_name || '未指定产品'} · {Number(order.planned_qty)} 台
+        <strong className="mes-mono">{order.order_no}</strong> {order.product_name || '未指定产品'} · {Number(order.planned_qty)} 台
         <Badge tone={tone}>{label}</Badge>
         {order.has_material_shortage && <Badge tone="danger">缺料</Badge>}
         {order.execution_release_id != null && <Badge tone="info">已锁版</Badge>}
@@ -180,7 +182,7 @@ function Timeline({ board, openEditor }) {
     const step = daily ? 2 * hour : day;
     const ticks = Array.from({ length: (to - from) / step }, (_, i) => stamp(from + i * step));
     const grid = { display: 'grid', gridTemplateColumns: '21rem minmax(0, 1fr)', alignItems: 'stretch' };
-    const labelStyle = { position: 'sticky', left: 0, zIndex: 1, background: 'white', padding: '.5rem', borderRight: '1px solid var(--color-mes-border)', borderBottom: '1px solid #e2e8f0' };
+    const labelStyle = { position: 'sticky', left: 0, zIndex: 1, background: 'white', padding: '.5rem', borderRight: '1px solid var(--rd-line-2)', borderBottom: '1px solid var(--rd-line)' };
     const percent = time => `${(time - from) * 100 / (to - from)}%`;
     const grouped = new Map(board.lines.map(line => [line.id, []]));
     function place(id, start, end, data) {
@@ -213,10 +215,10 @@ function Timeline({ board, openEditor }) {
 
     return <div className="mes-table mes-table__scroll" aria-label="产线排程时间轴">
         <div style={{ minWidth: 336 + ticks.length * (daily ? 72 : 94) }}>
-            <div style={{ ...grid, position: 'sticky', top: 0, background: '#edf2f7', zIndex: 3 }}>
-                <strong style={{ ...labelStyle, background: '#edf2f7' }}>工单与维保窗口</strong>
+            <div style={{ ...grid, position: 'sticky', top: 0, background: 'var(--rd-surface-3)', zIndex: 3 }}>
+                <strong style={{ ...labelStyle, background: 'var(--rd-surface-3)', fontSize: 12 }}>工单与维保窗口</strong>
                 <div style={{ display: 'grid', gridTemplateColumns: `repeat(${ticks.length}, 1fr)` }}>
-                    {ticks.map(tick => <span key={tick} style={{ padding: '.6rem', borderLeft: '1px solid #cbd5e1' }}>
+                    {ticks.map(tick => <span key={tick} className="mes-mono" style={{ padding: '.6rem', borderLeft: '1px solid var(--rd-line-2)', color: 'var(--rd-ink-3)', fontSize: 11.5 }}>
                         {daily ? tick.slice(11) : tick.slice(5, 10)}
                     </span>)}
                 </div>
@@ -224,8 +226,8 @@ function Timeline({ board, openEditor }) {
             {board.lines.map(line => {
                 const items = grouped.get(line.id).sort((a, b) => a.start - b.start);
                 return <section key={line.id}>
-                    <div style={{ ...grid, background: '#f1f5f9' }}>
-                        <strong style={{ ...labelStyle, background: '#f1f5f9' }}>{line.name} · {items.length} 项</strong>
+                    <div style={{ ...grid, background: 'var(--rd-surface-2)' }}>
+                        <strong style={{ ...labelStyle, background: 'var(--rd-surface-2)' }}>{line.name} · {items.length} 项</strong>
                         <div onDragOver={e => e.preventDefault()} onDrop={e => drop(e, line)} style={{ padding: '.5rem' }}>
                             {!items.length && <span className="mes-muted">本周期暂无排程</span>}
                         </div>
@@ -234,7 +236,7 @@ function Timeline({ board, openEditor }) {
                         const editable = order && !segment && board.can_edit;
                         const approximate = order && !segment && (!order.planned_start_at || !order.planned_end_at);
                         const title = `${approximate ? '参考时段 · ' : ''}${displayPlantTime(stamp(start))} 至 ${displayPlantTime(stamp(end))}`;
-                        const color = event ? '#d97706' : segment ? '#64748b' : '#0f766e';
+                        const color = event ? 'var(--rd-amber)' : segment ? 'var(--rd-ink-3)' : 'var(--rd-brand)';
                         return <div key={index} style={grid}>
                             <div style={labelStyle}>
                                 {event ? <Badge tone="warning">维保 · {event.title}</Badge> : <OrderLabel order={order} />}
@@ -245,15 +247,16 @@ function Timeline({ board, openEditor }) {
                                 </div>}
                             </div>
                             <div onDragOver={e => e.preventDefault()} onDrop={e => drop(e, line)}
-                                style={{ position: 'relative', borderBottom: '1px solid #e2e8f0',
-                                    background: `linear-gradient(to right, #e2e8f0 1px, transparent 1px) 0 0 / ${100 / ticks.length}% 100%` }}>
+                                style={{ position: 'relative', borderBottom: '1px solid var(--rd-line)',
+                                    background: `linear-gradient(to right, var(--rd-line) 1px, transparent 1px) 0 0 / ${100 / ticks.length}% 100%` }}>
                                 <button type="button" disabled={!editable} draggable={Boolean(editable)}
                                     onDragStart={e => e.dataTransfer.setData('text/plain', String(order.id))}
                                     onClick={() => openEditor({ order, start, end })} title={title}
                                     aria-label={`${event?.title ?? order.order_no} ${title}`}
                                     style={{ position: 'absolute', top: '50%', transform: 'translateY(-50%)', left: percent(Math.max(from, start)),
                                         width: percent(from + Math.min(end, to) - Math.max(start, from)), minWidth: 3,
-                                        borderRadius: 6, background: color, color: 'white', height: 36,
+                                        borderRadius: 'var(--rd-r)', background: color, color: 'white', height: 32, padding: '0 .6rem',
+                                        fontSize: 12, fontWeight: 600, boxShadow: 'var(--rd-sh-2)',
                                         whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: editable ? 'grab' : 'default' }}>
                                     {event?.title ?? order.order_no}
                                 </button>
@@ -285,17 +288,34 @@ function ScheduleBoard({ user }) {
         resource.refresh();
     };
 
+    const today = () => start ? setStart('') : resource.refresh();
+    useWorkbenchCommands([
+        board && { id: 'schedule:prev', group: '甘特排程', title: '上一周期', icon: ChevronLeft, shortcut: '[', run: () => setStart(board.nav_prev) },
+        board && { id: 'schedule:next', group: '甘特排程', title: '下一周期', icon: ChevronRight, shortcut: ']', run: () => setStart(board.nav_next) },
+        { id: 'schedule:today', group: '甘特排程', title: '回到今天', icon: CalendarCheck, shortcut: 't', run: today },
+        { id: 'schedule:refresh', group: '甘特排程', title: '刷新排程', icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+        board && { id: 'schedule:changes', group: '甘特排程', title: '查看排程变更记录', icon: History, shortcut: 'h', run: () => setChanges(true) },
+        ...Object.entries(views).map(([key, label]) => ({
+            id: `schedule:mode:${key}`, group: '甘特排程', title: `切换为${label}`, icon: CalendarCheck,
+            hint: mode === key ? '当前' : undefined, run: () => setMode(key),
+        })),
+    ]);
+
     return <div className="mes-stack" style={{ minWidth: 0 }}>
-        <Card title="甘特排程" actions={<Button variant="secondary" disabled={!board} onClick={() => setChanges(true)}>变更记录</Button>}>
+        <Card title="甘特排程" actions={<Button variant="secondary" disabled={!board} title="变更记录（H）" onClick={() => setChanges(true)}><History size={14} aria-hidden="true" />变更记录</Button>}>
             <div className="mes-form">
-                <div className="mes-button-row">
-                    {Object.entries(views).map(([key, label]) => <Button key={key} variant={mode === key ? 'primary' : 'secondary'}
-                        aria-pressed={mode === key} onClick={() => setMode(key)}>{label}</Button>)}
-                    <Button variant="secondary" disabled={!board} onClick={() => setStart(board.nav_prev)}>上一周期</Button>
-                    <Button variant="secondary" onClick={() => start ? setStart('') : resource.refresh()}>今天</Button>
-                    <Button variant="secondary" disabled={!board} onClick={() => setStart(board.nav_next)}>下一周期</Button>
-                    <div className="flex items-center gap-2">
-                        <label htmlFor="schedule-line-filter">产线筛选</label>
+                <div className="ws-toolbar items-center">
+                    <div className="mes-button-row" role="group" aria-label="排程视图">
+                        {Object.entries(views).map(([key, label]) => <button type="button" key={key} className="ws-chip"
+                            aria-pressed={mode === key} onClick={() => setMode(key)}>{label}</button>)}
+                    </div>
+                    <div className="mes-button-row">
+                        <Button variant="secondary" disabled={!board} title="上一周期（[）" onClick={() => setStart(board.nav_prev)}><ChevronLeft size={14} aria-hidden="true" />上一周期</Button>
+                        <Button variant="secondary" title="今天（T）" onClick={today}>今天</Button>
+                        <Button variant="secondary" disabled={!board} title="下一周期（]）" onClick={() => setStart(board.nav_next)}>下一周期<ChevronRight size={14} aria-hidden="true" /></Button>
+                    </div>
+                    <div className="flex items-center gap-2 sm:ml-auto">
+                        <label htmlFor="schedule-line-filter" className="mes-muted text-xs font-semibold">产线筛选</label>
                         <Select id="schedule-line-filter" value={lineId} onChange={e => setLineId(e.target.value)}>
                             <option value="">全部产线</option>
                             {lines.map(line => <option key={line.id} value={line.id}>{line.name}</option>)}
@@ -306,7 +326,7 @@ function ScheduleBoard({ user }) {
                 {!board && resource.loading && <p>正在读取排程…</p>}
                 {board && <>
                     <div className="mes-button-row">
-                        <strong>{board.range_start} 至 {board.range_end}</strong>
+                        <strong className="mes-mono">{board.range_start} 至 {board.range_end}</strong>
                         {board.shifts.map(shift => <Badge key={shift.id}>{shift.name} {shift.start_time.slice(0, 5)}–{shift.end_time.slice(0, 5)}</Badge>)}
                     </div>
                     {board.can_edit && <p className="mes-muted">点击或拖动工单条可调整排程，时间以工厂当地时间为准。</p>}
@@ -316,12 +336,12 @@ function ScheduleBoard({ user }) {
         </Card>
         {board && <Card title={`待排产工单池（${board.backlog_orders.length}）`}>
             {!board.backlog_orders.length && <p className="mes-muted">当前范围没有待排产的工单。</p>}
-            {board.backlog_orders.map(order => <div className="mes-button-row justify-between border-b border-slate-200 py-3 last:border-0" key={order.id}>
+            {board.backlog_orders.map(order => <div className="mes-button-row justify-between border-b border-[var(--rd-line)] py-3 last:border-0" key={order.id}>
                 <OrderLabel order={order} />
                 {board.can_edit && <Button variant="secondary" disabled={!lines.length} onClick={() => {
                     const [a, b] = windowOf(order, board.range_start);
                     setEdit({ order, start: a, end: b, lineId: order.line_id ?? (lineId || lines[0]?.id) });
-                }}>排入排程</Button>}
+                }}><ListPlus size={14} aria-hidden="true" />排入排程</Button>}
             </div>)}
         </Card>}
         {edit && board?.can_edit && <OrderEditor edit={edit} lines={lines} onClose={() => setEdit(null)} onSaved={saved} />}

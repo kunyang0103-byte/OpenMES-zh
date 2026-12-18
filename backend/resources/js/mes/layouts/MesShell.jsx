@@ -1,7 +1,7 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import { LayoutGroup, motion } from 'motion/react';
 import {
-    Building2, ChevronDown, ChevronRight, ExternalLink, LogOut, Menu, PanelLeftClose, PanelLeftOpen,
+    Building2, ChevronDown, ChevronRight, ExternalLink, Keyboard, LogOut, Menu, PanelLeftClose, PanelLeftOpen, Search,
 } from 'lucide-react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, roleLabel } from '../lib/auth.jsx';
@@ -11,8 +11,13 @@ import { accessDeniedTitle } from '../components/ui/AccessDenied.jsx';
 import Badge from '../components/ui/Badge.jsx';
 import Button from '../components/ui/Button.jsx';
 import { useToast } from '../components/ui/ToastProvider.jsx';
+import CommandPalette from '../components/workbench/CommandPalette.jsx';
+import ShortcutsDialog from '../components/workbench/ShortcutsDialog.jsx';
+import { useWorkbench } from '../components/workbench/WorkbenchContext.jsx';
 
-export function Brand({ variant = 'dark' }) {
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform ?? '');
+
+export function Brand({ variant = 'light' }) {
     return (
         <span className="mes-brand">
             <span className="mes-brand__full">
@@ -140,6 +145,38 @@ export default function MesShell() {
     const group = navigationGroups.find(({ items }) => items.includes(page === pages.order ? pages.orders : page));
     const orgName = (typeof org === 'string' ? org : org?.name ?? org?.code) || '默认组织';
     const collapseLabel = collapsed ? '展开侧栏' : '收起侧栏';
+    const workbench = useWorkbench();
+    const displayName = user?.name ?? user?.username ?? '';
+
+    const paletteItems = useMemo(() => {
+        const access = { hasAny, role, user };
+        const items = [];
+        if (canAccessPage(pages.home, access) && (role === 'supervisor' || role === 'admin')) {
+            items.push({ id: 'page:home', group: '页面', title: pages.home.title, icon: pages.home.icon, run: () => navigate('/') });
+        }
+        for (const navGroup of navigationGroups) {
+            for (const item of navGroup.items) {
+                if (!canAccessPage(item, access)) continue;
+                items.push({
+                    id: `page:${item.path}`, group: '页面', title: item.title, hint: navGroup.title, icon: item.icon,
+                    keywords: item.path, run: () => navigate(item.path),
+                });
+            }
+        }
+        for (const item of [pages.settings, pages.ipqc, pages.terminal, pages.wallboard]) {
+            if (!canAccessPage(item, access)) continue;
+            items.push({ id: `page:${item.path}`, group: '页面', title: item.title, hint: item === pages.settings ? undefined : '现场终端', icon: item.icon, run: () => navigate(item.path) });
+        }
+        const pageCommands = workbench.commands.map((command) => ({ ...command, group: command.group ?? '当前页面' }));
+        return [
+            ...pageCommands,
+            ...items,
+            { id: 'shell:sidebar', group: '工作台', title: collapseLabel, icon: collapsed ? PanelLeftOpen : PanelLeftClose, run: () => setCollapsed((value) => !value) },
+            { id: 'shell:keys', group: '工作台', title: '查看键盘快捷键', icon: Keyboard, shortcut: '?', run: workbench.openShortcuts },
+            { id: 'shell:logout', group: '工作台', title: '退出登录', icon: LogOut, run: () => signOut() },
+        ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [hasAny, role, user, workbench.commands, collapsed, collapseLabel]);
 
     useEffect(() => {
         setMobileOpen(false);
@@ -199,12 +236,19 @@ export default function MesShell() {
                         <span aria-current="page">{denied ? accessDeniedTitle : page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">
+                        <button type="button" className="mes-command-trigger" aria-label="搜索页面与命令" aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'}
+                            title={`搜索页面与命令（${isMac ? '⌘' : 'Ctrl'}+K）`} onClick={workbench.openPalette}>
+                            <Search size={15} aria-hidden="true" />
+                            <span>搜索页面与命令…</span>
+                            <kbd className="mes-kbd">{isMac ? '⌘K' : 'Ctrl K'}</kbd>
+                        </button>
                         {canAccessPage(pages.ipqc, { hasAny, role, user }) && <Shortcut page={pages.ipqc} />}
                         {canAccessPage(pages.terminal, { hasAny, role, user }) && <Shortcut page={pages.terminal} />}
                         {canAccessPage(pages.wallboard, { hasAny, role, user }) && <Shortcut page={pages.wallboard} />}
                         <Badge className="mes-org" title={orgName}><Building2 size={14} aria-hidden="true" /><span>{orgName}</span></Badge>
                         <div className="mes-account">
-                            <span className="mes-account__name" title={user?.name ?? user?.username}>{user?.name ?? user?.username}</span>
+                            <span className="mes-avatar" aria-hidden="true">{displayName.slice(0, 1).toUpperCase() || '·'}</span>
+                            <span className="mes-account__name" title={displayName}>{displayName}</span>
                             <Badge tone="teal">{roleLabel(role)}</Badge>
                             <Button variant="ghost" className="mes-icon-button" aria-label="退出登录" title="退出登录" disabled={signingOut} onClick={signOut}>
                                 <LogOut size={18} aria-hidden="true" />
@@ -214,6 +258,8 @@ export default function MesShell() {
                 </header>
                 <main id="mes-content" className="mes-content" tabIndex={-1}><Outlet /></main>
             </div>
+            <CommandPalette items={paletteItems} />
+            <ShortcutsDialog />
         </div>
     );
 }

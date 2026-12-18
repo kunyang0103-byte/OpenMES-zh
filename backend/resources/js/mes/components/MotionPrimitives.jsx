@@ -68,7 +68,7 @@ export function AnimatedProgressBar({ value, max, label = '完成进度' }) {
     );
 }
 
-export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
+export function AnimatedTabs({ tabs, value, onChange, label, id: providedId, className = '' }) {
     const generatedId = useId();
     const id = providedId ?? generatedId;
     const focusIndex = Math.max(0, tabs.findIndex((tab) => tab.value === value));
@@ -89,9 +89,10 @@ export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
 
     return (
         <LayoutGroup id={id}>
-            <div className="mes-tabs" role="tablist" aria-label={label}>
+            <div className={`mes-tabs ${className}`.trim()} role="tablist" aria-label={label}>
                 {tabs.map((tab, index) => {
                     const active = tab.value === value;
+                    const Icon = tab.icon;
                     return (
                         <button
                             key={tab.value}
@@ -101,11 +102,17 @@ export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
                             aria-selected={active}
                             aria-controls={`${id}-panel-${tab.value}`}
                             tabIndex={index === focusIndex ? 0 : -1}
+                            title={tab.title}
                             onClick={() => onChange(tab.value)}
                             onKeyDown={(event) => onKeyDown(event, index)}
                         >
                             {active && <motion.span className="mes-tab-indicator" layoutId="tab" transition={spring} />}
+                            {Icon && <Icon size={15} aria-hidden="true" />}
                             <span>{tab.label}</span>
+                            {tab.count !== undefined && tab.count !== null && (
+                                <span className={`mes-count${tab.countTone ? ` mes-count--${tab.countTone}` : ''}`}
+                                    aria-label={tab.countLabel ?? `${tab.count} 项`}>{tab.count}</span>
+                            )}
                         </button>
                     );
                 })}

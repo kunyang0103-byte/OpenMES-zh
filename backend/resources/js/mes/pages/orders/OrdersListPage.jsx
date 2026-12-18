@@ -1,10 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
-import { LayoutGrid, List, Search } from 'lucide-react';
+import {
+    ArrowLeftRight, ClipboardCheck, ClipboardList, FileText, Inbox, LayoutGrid, List, PackageCheck, RefreshCw, Search, Wrench,
+} from 'lucide-react';
 import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
-import { AnimatedDrawer, AnimatedProgressBar, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedProgressBar, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -50,6 +55,12 @@ function OrderProgress({ order }) {
             <AnimatedProgressBar value={done} max={total} label={`${order.order_no} 完工进度`} />
         </div>
     );
+}
+
+export function OrderStatusBadge({ status }) {
+    if (!status) return null;
+    const [label, tone] = statuses[orderStatus(status)] ?? [status, 'neutral'];
+    return <Badge tone={tone}>{label}</Badge>;
 }
 
 function OrderState({ order }) {
@@ -147,6 +158,14 @@ export function OrderReadiness({ orderId, collapsible = false, revision = 0 }) {
     </div>;
 }
 
+function orderMenu(order, { navigate, onReadiness }) {
+    return [
+        { label: order.order_no },
+        { t: '打开电子流转卡', Icon: FileText, r: '双击', onClick: () => navigate(`/orders/${order.id}`) },
+        order.execution_release_id && { t: '齐套诊断', Icon: ClipboardCheck, onClick: () => onReadiness(order) },
+    ].filter(Boolean);
+}
+
 function OrderActions({ order, onReadiness }) {
     return <div className="mes-button-row">
         <Link className="mes-button mes-button--secondary whitespace-nowrap" to={`/orders/${order.id}`}>打开电子流转卡</Link>
@@ -165,16 +184,28 @@ function OrdersWorkspace({ auth }) {
     const queueOnly = canViewChanges && !canAccessPage(pages.order, auth);
     const [changeDrawerOpen, setChangeDrawerOpen] = useState(false);
 
+    const canIssues = canAccessPage(pages.issues, auth);
+    const canPreassembly = canAccessPage(pages.preassembly, auth);
+
+    useWorkbenchCommands([
+        canViewChanges && { id: 'orders:changes', group: '生产工单', title: '打开变更审批队列', icon: ArrowLeftRight, shortcut: 'c',
+            run: () => setChangeDrawerOpen(true) },
+        canIssues && { id: 'orders:issues', group: '生产工单', title: '前往领退料签收', icon: PackageCheck, run: () => navigate('/warehouse/issues') },
+        canPreassembly && { id: 'orders:preassembly', group: '生产工单', title: '前往预装作业', icon: Wrench, run: () => navigate('/preassembly') },
+    ]);
+
     return (
-        <PageTransition className="mes-stack">
-            <header className="mes-page-heading mes-page-heading--row">
-                <h1>生产工单</h1>
-                <div className="mes-button-row">
-                    {canViewChanges && <Button variant="secondary" onClick={() => setChangeDrawerOpen(true)}>变更审批队列</Button>}
-                    {canAccessPage(pages.issues, auth) && <Link className="mes-button mes-button--secondary" to="/warehouse/issues">领退料签收</Link>}
-                    {canAccessPage(pages.preassembly, auth) && <Link className="mes-button mes-button--secondary" to="/preassembly">预装作业</Link>}
-                </div>
-            </header>
+        <Workbench
+            icon={ClipboardList}
+            title="生产工单"
+            subtitle={queueOnly ? '在制变更审批' : '工单进度、齐套诊断与电子流转卡'}
+            actions={<>
+                {canViewChanges && <Button variant="secondary" title="变更审批队列（C）" onClick={() => setChangeDrawerOpen(true)}>变更审批队列</Button>}
+                {canIssues && <Link className="mes-button mes-button--secondary" to="/warehouse/issues"><PackageCheck size={14} aria-hidden="true" />领退料签收</Link>}
+                {canPreassembly && <Link className="mes-button mes-button--secondary" to="/preassembly"><Wrench size={14} aria-hidden="true" />预装作业</Link>}
+            </>}
+            bodyClassName="mes-numeric"
+        >
             {canViewChanges && <AnimatedDrawer open={changeDrawerOpen} title="在制变更审批队列" size="lg" onClose={() => setChangeDrawerOpen(false)}>
                 <ChangeRequestsPanel onSelectOrder={queueOnly ? undefined : (id) => {
                     setChangeDrawerOpen(false);
@@ -182,13 +213,16 @@ function OrdersWorkspace({ auth }) {
                 }} />
             </AnimatedDrawer>}
             {queueOnly
-                ? <EmptyState title="可查看变更审批队列" description="查看生产工单明细需要工单查看权限。" />
+                ? <section className="mes-card"><EmptyState title="可查看变更审批队列" description="查看生产工单明细需要工单查看权限。"
+                    actions={<Button variant="secondary" onClick={() => setChangeDrawerOpen(true)}><Inbox size={14} aria-hidden="true" />打开审批队列</Button>} /></section>
                 : <OrdersList auth={auth} />}
-        </PageTransition>
+        </Workbench>
     );
 }
 
 function OrdersList({ auth }) {
+    const navigate = useNavigate();
+    const menu = useContextMenu();
     const [draft, setDraft] = useState('');
     const [search, setSearch] = useState('');
     const [line, setLine] = useState('');
@@ -255,10 +289,39 @@ function OrdersList({ auth }) {
     }, [auth.user?.id, auth.user?.tenant_id, line, status, search, page, retry]);
 
     const product = (row) => row.product_type ?? row.productType;
+    const menuFor = (row) => orderMenu(row, { navigate, onReadiness: setDiagnosis });
+    const rowProps = (row) => {
+        const items = menuFor(row);
+        return {
+            tabIndex: 0,
+            title: '双击打开电子流转卡；右键或 Shift+F10 打开操作菜单',
+            onContextMenu: (event) => menu.open(event, items),
+            onKeyDown: (event) => { if (event.target === event.currentTarget) menu.keyboard(items)(event); },
+            onDoubleClick: (event) => {
+                if (!event.target.closest?.('button, a, input, select, textarea, label')) navigate(`/orders/${row.id}`);
+            },
+        };
+    };
+    const filtered = Boolean(search || line || status);
+
+    useWorkbenchCommands([
+        { id: 'orders:refresh', group: '生产工单', title: '刷新工单列表', icon: RefreshCw, shortcut: 'r', run: () => setRetry((v) => v + 1) },
+        { id: 'orders:view-table', group: '生产工单', title: '以表格显示', icon: List, hint: view === 'table' ? '当前' : undefined, run: () => setView('table') },
+        { id: 'orders:view-cards', group: '生产工单', title: '以卡片显示', icon: LayoutGrid, hint: view === 'cards' ? '当前' : undefined, run: () => setView('cards') },
+    ]);
+
+    function clearFilters() {
+        setDraft('');
+        setSearch('');
+        setLine('');
+        setStatus('');
+        setPage(1);
+    }
+
     return (
         <>
-            <Card>
-                <form className="flex flex-wrap items-end gap-3" role="search" onSubmit={(event) => {
+            <section className="mes-card">
+                <form className="ws-toolbar" role="search" onSubmit={(event) => {
                     event.preventDefault();
                     setPage(1);
                     setSearch(draft.trim());
@@ -267,7 +330,7 @@ function OrdersList({ auth }) {
                         setDraft(event.target.value);
                         if (!event.target.value) { setSearch(''); setPage(1); }
                     }} type="search" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} placeholder="工单号、产品名称或完整 SN / PSN" />
-                    <Button type="submit"><Search size={17} />搜索</Button>
+                    <Button type="submit"><Search size={14} aria-hidden="true" />搜索</Button>
                     <Select label="产线" value={line} onChange={(event) => { setLine(event.target.value); setPage(1); }}>
                         <option value="">全部产线</option>
                         {Object.entries(lines).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -277,14 +340,16 @@ function OrdersList({ auth }) {
                         {Object.entries(statuses).map(([key, [label]]) => <option key={key} value={key}>{label}</option>)}
                     </Select>
                     <div className="mes-button-row sm:ml-auto" role="group" aria-label="显示方式">
-                        <Button variant={view === 'table' ? 'primary' : 'secondary'} aria-pressed={view === 'table'} onClick={() => setView('table')}><List size={17} />表格</Button>
-                        <Button variant={view === 'cards' ? 'primary' : 'secondary'} aria-pressed={view === 'cards'} onClick={() => setView('cards')}><LayoutGrid size={17} />卡片</Button>
+                        <Button variant="ghost" title="刷新工单列表（R）" aria-label="刷新工单列表" onClick={() => setRetry((v) => v + 1)}><RefreshCw size={14} aria-hidden="true" /></Button>
+                        <Button variant={view === 'table' ? 'primary' : 'secondary'} aria-pressed={view === 'table'} onClick={() => setView('table')}><List size={14} aria-hidden="true" />表格</Button>
+                        <Button variant={view === 'cards' ? 'primary' : 'secondary'} aria-pressed={view === 'cards'} onClick={() => setView('cards')}><LayoutGrid size={14} aria-hidden="true" />卡片</Button>
                     </div>
                 </form>
-            </Card>
+            </section>
             {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRetry(retry + 1)}>重试</Button>}>{error}</InlineAlert>}
             {!result && !error && <p className="mes-loading" role="status">正在读取工单…</p>}
-            {result?.rows.length === 0 && <EmptyState title="未找到工单" description="可以清除筛选，或检查工单号和序列号。" />}
+            {result?.rows.length === 0 && <section className="mes-card"><EmptyState title="未找到工单" description="可以清除筛选，或检查工单号和序列号。"
+                actions={filtered ? <Button variant="secondary" onClick={clearFilters}>清除筛选</Button> : undefined} /></section>}
             {result?.rows.length > 0 && (
                 <AnimatePresence initial={false} mode="wait">
                     <motion.div key={view} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }}>
@@ -294,8 +359,8 @@ function OrdersList({ auth }) {
                                     <table aria-label="生产工单">
                                         <thead><tr>{['工单号', '产品', '产线', '完工进度', '状态', ''].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
                                         <tbody>{result.rows.map((row) => (
-                                            <tr key={row.id}>
-                                                <td className="mes-numeric font-semibold">{row.order_no}</td>
+                                            <tr key={row.id} {...rowProps(row)}>
+                                                <td className="mes-mono font-semibold">{row.order_no}</td>
                                                 <td>{product(row)?.name ?? product(row)?.code ?? '—'}</td>
                                                 <td>{row.line?.name ?? '—'}</td>
                                                 <td><OrderProgress order={row} /></td>
@@ -307,18 +372,21 @@ function OrdersList({ auth }) {
                                 </div>
                             </div>
                         ) : (
-                            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-4">
+                            <StaggerList className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-4">
                                 {result.rows.map((row) => (
-                                    <Card key={row.id} title={row.order_no} className="mes-numeric">
-                                        <div className="grid gap-3">
-                                            <p>{product(row)?.name ?? product(row)?.code} · {row.line?.name ?? '未分配产线'}</p>
-                                            <OrderState order={row} />
-                                            <OrderProgress order={row} />
-                                            <OrderActions order={row} onReadiness={setDiagnosis} />
-                                        </div>
-                                    </Card>
+                                    <StaggerItem key={row.id}>
+                                        <Card title={<span className="mes-mono">{row.order_no}</span>} className="mes-numeric h-full"
+                                            onContextMenu={(event) => menu.open(event, menuFor(row))}>
+                                            <div className="grid gap-3">
+                                                <p>{product(row)?.name ?? product(row)?.code} · {row.line?.name ?? '未分配产线'}</p>
+                                                <OrderState order={row} />
+                                                <OrderProgress order={row} />
+                                                <OrderActions order={row} onReadiness={setDiagnosis} />
+                                            </div>
+                                        </Card>
+                                    </StaggerItem>
                                 ))}
-                            </div>
+                            </StaggerList>
                         )}
                     </motion.div>
                 </AnimatePresence>
@@ -326,6 +394,7 @@ function OrdersList({ auth }) {
             <AnimatedDrawer open={Boolean(diagnosis)} size="xl" title={`齐套诊断 · ${diagnosis?.order_no ?? ''}`} onClose={() => setDiagnosis(null)}>
                 {diagnosis && <OrderReadiness orderId={diagnosis.id} />}
             </AnimatedDrawer>
+            <ContextMenu {...menu.props} />
             {result && (result.lastPage > 1 || page > 1) && (
                 <nav className="mes-button-row mes-numeric justify-end" aria-label="工单分页">
                     <Button variant="secondary" disabled={page === 1} onClick={() => setPage(page - 1)}>上一页</Button>

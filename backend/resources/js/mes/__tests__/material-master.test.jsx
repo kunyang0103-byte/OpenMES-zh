@@ -195,7 +195,7 @@ describe('物料主数据页面', () => {
         expect(catalogQueries().at(-1).params).toEqual({ page: '1' });
     });
 
-    it('单行切换先预览，无影响仅需原因，有影响还须勾选确认', async () => {
+    it('单行切换先预览，无影响可直接提交（原因选填），有影响还须勾选确认', async () => {
         reply = (body) => {
             materials = [{ ...materials[0], ...body }, ...materials.slice(1)];
             return Response.json({ data: materials[0] });
@@ -206,7 +206,9 @@ describe('物料主数据页面', () => {
         expect(dialog().textContent).toContain('当前无在库或在制影响');
         const first = dialog().querySelector('form');
         expect(first.elements.confirm_impact).toBeUndefined();
-        expect(first.checkValidity()).toBe(false);
+        // The change reason became optional in 2798d37; only impact confirmation gates the form.
+        expect(first.elements.tracking_reason.required).toBe(false);
+        expect(first.checkValidity()).toBe(true);
         expect(writes).toHaveLength(0);
         await submit(first, { tracking_reason: '逐件管理' });
         expect(catalog().querySelector('tbody tr').textContent).toContain('序列号 (SN)');
@@ -253,7 +255,7 @@ describe('物料主数据页面', () => {
         const form = dialog().querySelector('form');
         expect(form.textContent).toContain('本次将变更 1 种物料');
         expect(form.textContent).toContain('在库批次 3');
-        expect(form.elements.reason.required).toBe(true);
+        expect(form.elements.reason.required).toBe(false);
         expect(form.elements.confirm_impact.required).toBe(true);
         await act(async () => form.elements.confirm_impact.click());
         await submit(form, { reason: '批量调整' });

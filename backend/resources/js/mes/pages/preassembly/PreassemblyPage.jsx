@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { AnimatePresence, motion } from 'motion/react';
-import { Plus, Printer } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+    ArrowLeftRight, Layers, Link2, PackageOpen, Plus, Printer, RefreshCw, ScanLine, ShieldCheck, Tag, Undo2, Unlink, Wrench,
+} from 'lucide-react';
 import { useAuth } from '../../lib/auth.jsx';
 import { formatDateTime } from '../../lib/format.js';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
-import { AnimatedDrawer, AnimatedProgressBar, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedProgressBar, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -18,9 +22,9 @@ import { useToast } from '../../components/ui/ToastProvider.jsx';
 
 const base = `${MES_API}/preassembly`;
 const tabs = [
-    { value: 'batches', label: '预装批次' },
-    { value: 'parts', label: '预装单件 PA-U-*' },
-    { value: 'allocations', label: '工单预留分配' },
+    { value: 'batches', label: '预装批次', icon: Layers },
+    { value: 'parts', label: '预装单件 PA-U-*', icon: Tag },
+    { value: 'allocations', label: '工单预留分配', icon: Link2 },
 ];
 const states = { open: ['接收中', 'teal'], inspection: ['待质量放行', 'warning'], released: ['已放行', 'ok'], rejected: ['检验拒收', 'danger'] };
 const actions = {
@@ -43,7 +47,7 @@ function PartActions({ part, batch, open, allowed }) {
         <div className="mes-button-row">
             {allowed.detach && part.bound_at && !part.detached_at && <Button variant="secondary" onClick={() => open({ kind: 'detach', batch, part })}>{actions.detach}</Button>}
             <a className="mes-button mes-button--secondary" href={part.label_url ?? `${base}/labels/${encodeURIComponent(part.code)}`} target="_blank" rel="noreferrer">
-                <Printer size={16} />打印预装 SVG 标签
+                <Printer size={14} aria-hidden="true" />打印预装 SVG 标签
             </a>
         </div>
     );
@@ -318,74 +322,160 @@ export default function PreassemblyPage() {
         }
     }
 
+    const navigate = useNavigate();
+    const menu = useContextMenu();
+    const reload = () => setRefresh((value) => value + 1);
+
+    function selectTab(value) {
+        setTab(value);
+        setExpanded(null);
+        setPage(1);
+    }
+
+    useWorkbenchCommands([
+        allowed.create && { id: 'preassembly:create', group: '预装作业', title: actions.create, icon: Plus, shortcut: 'n',
+            run: () => setAction({ kind: 'create' }) },
+        { id: 'preassembly:refresh', group: '预装作业', title: '刷新预装台账', icon: RefreshCw, shortcut: 'r', run: reload },
+    ]);
+
+    function batchMenu(batch) {
+        return [
+            { label: batch.code },
+            allowed.receive && batch.status === 'open' && { t: actions.receive, Icon: ScanLine, onClick: () => setAction({ kind: 'receive', batch }) },
+            allowed.inspect && batch.status === 'inspection' && { t: actions.inspect, Icon: ShieldCheck, onClick: () => setAction({ kind: 'inspect', batch }) },
+            allowed.allocate && batch.status === 'released' && Number(batch.available) > 0
+                && { t: actions.allocate, Icon: Link2, onClick: () => setAction({ kind: 'allocate', batch }) },
+            { t: expanded === batch.id ? '收起预装单件' : '预装单件与标签', Icon: PackageOpen, r: '双击',
+                onClick: () => setExpanded(expanded === batch.id ? null : batch.id) },
+            '-',
+            { t: '打开支线工单', Icon: Wrench, onClick: () => navigate(`/orders/${batch.work_order_id}`) },
+        ].filter(Boolean);
+    }
+
+    function reservationMenu(reservation, batch) {
+        if (!allowed.allocate || !(reservation.remaining_qty > 0)) return [];
+        return [
+            { label: `主工单 ${reservation.target_order_no ?? '未标明'} · 工序 ${reservation.step_no}` },
+            { t: '调配至另一需求', Icon: ArrowLeftRight, onClick: () => setAction({ kind: 'allocate', batch, reservation }) },
+            { t: actions.release, Icon: Undo2, onClick: () => setAction({ kind: 'release', batch, reservation }) },
+        ];
+    }
+
+    function partMenu(part, batch) {
+        return [
+            { label: part.code },
+            allowed.detach && part.bound_at && !part.detached_at && { t: actions.detach, Icon: Unlink, danger: true, onClick: () => setAction({ kind: 'detach', batch, part }) },
+            { t: '打印预装 SVG 标签', Icon: Printer, onClick: () => window.open(part.label_url ?? `${base}/labels/${encodeURIComponent(part.code)}`, '_blank', 'noreferrer') },
+        ].filter(Boolean);
+    }
+
+    const contextProps = (items) => ({
+        tabIndex: 0,
+        title: '右键或 Shift+F10 打开操作菜单',
+        onContextMenu: (event) => menu.open(event, items),
+        onKeyDown: (event) => { if (event.target === event.currentTarget) menu.keyboard(items)(event); },
+    });
+    const total = tab === 'batches' ? result?.rows.length : tab === 'parts' ? parts.length : reservations.length;
+    const filtered = Boolean(searchText || status);
+
     return (
-        <PageTransition className="mes-stack">
-            <header className="mes-page-heading mes-page-heading--row">
-                <h1>预装作业</h1>
-                {allowed.create && <Button onClick={() => setAction({ kind: 'create' })}><Plus size={18} />新建通用预装批次</Button>}
-            </header>
-            <Card className="grid grid-cols-1 gap-4">
-                <AnimatedTabs id="preassembly" label="预装台账" tabs={tabs} value={tab} onChange={(value) => {
-                    setTab(value);
-                    setExpanded(null);
-                    setPage(1);
-                }} />
-                <div className="flex flex-wrap gap-3">
+        <Workbench
+            icon={Wrench}
+            tone="amber"
+            title="预装作业"
+            subtitle="离线预装批次、PA-U 单件台账与主工单预留分配"
+            views={tabs}
+            view={tab}
+            viewsId="preassembly"
+            viewsLabel="预装台账"
+            onViewChange={selectTab}
+            live={busy ? { state: 'busy', label: '正在提交…' } : undefined}
+            actions={allowed.create && (
+                <Button title="新建通用预装批次（N）" onClick={() => setAction({ kind: 'create' })}><Plus size={15} aria-hidden="true" />新建通用预装批次</Button>
+            )}
+            bodyClassName="mes-numeric"
+        >
+            <section className="mes-card">
+                <div className="ws-toolbar">
                     <Input label={tab === 'batches' ? '搜索批次号' : tab === 'parts' ? '搜索 PA-U / SN / PSN' : '搜索批次、主工单号或需求项'} type="search" value={search} maxLength={tab === 'parts' ? UNIT_IDENTIFIER_MAX_LENGTH : 120}
                         onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
                     <Select label="批次状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
                         <option value="">全部状态</option>
                         {Object.entries(states).map(([key, [label]]) => <option key={key} value={key}>{label}</option>)}
                     </Select>
+                    <div className="mes-button-row sm:ml-auto">
+                        {result && <span className="mes-muted text-xs">本页 {total} 条</span>}
+                        <Button variant="ghost" title="刷新预装台账（R）" aria-label="刷新预装台账" onClick={reload}><RefreshCw size={14} aria-hidden="true" /></Button>
+                    </div>
                 </div>
-            </Card>
+            </section>
             {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRefresh(refresh + 1)}>重试</Button>}>{error}</InlineAlert>}
             {!result && !error && <p role="status" className="mes-loading">正在读取预装台账…</p>}
-            <AnimatePresence initial={false} mode="wait">
-                <motion.div key={tab} id={`preassembly-panel-${tab}`} role="tabpanel" aria-labelledby={`preassembly-tab-${tab}`}
-                    className="mes-stack mes-numeric" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
-                    {tab === 'batches' && result?.rows.map((batch) => {
+            {result && total > 0 && (
+                <StaggerList className="mes-stack">
+                    {tab === 'batches' && result.rows.map((batch) => {
                         const [label, tone] = states[batch.status] ?? [batch.status, 'neutral'];
                         return (
-                            <Card key={batch.id} title={batch.code} actions={<Badge tone={tone}>{label}</Badge>}>
-                                <div className="grid gap-3">
-                                    <p>{batch.item} · 版本 {batch.revision} · 库位 {batch.location_code || '未设置'}</p>
-                                    <p>已接收 {batch.received} / {batch.quantity} 件 · 可分配 {batch.available} 件</p>
-                                    <AnimatedProgressBar value={Number(batch.received)} max={Number(batch.quantity)} label="入台账进度" />
-                                    {batch.inspection_note && <p>检验记录 · {batch.inspection_note}</p>}
-                                    <BatchActions batch={batch} open={setAction} allowed={allowed} />
-                                    <div className="mes-button-row">
-                                        <Link className="mes-button mes-button--ghost" to={`/orders/${batch.work_order_id}`}>支线工单</Link>
-                                        <Button variant="ghost" aria-expanded={expanded === batch.id} onClick={() => setExpanded(expanded === batch.id ? null : batch.id)}>预装单件与标签</Button>
-                                    </div>
-                                    {expanded === batch.id && !batch.parts && !error && <p role="status">正在读取本批次单件…</p>}
-                                    {expanded === batch.id && batch.parts && (batch.parts.length ? batch.parts.map((part) => (
-                                        <div key={part.id} className="grid gap-2 border-t border-slate-200 py-2">
-                                            <strong>{part.code}</strong><PartActions part={part} batch={batch} open={setAction} allowed={allowed} />
+                            <StaggerItem key={batch.id}>
+                                <Card title={<span className="mes-mono">{batch.code}</span>} actions={<Badge tone={tone}>{label}</Badge>}
+                                    {...contextProps(batchMenu(batch))}
+                                    onDoubleClick={(event) => {
+                                        if (!event.target.closest?.('button, a, input, select, textarea, label')) setExpanded(expanded === batch.id ? null : batch.id);
+                                    }}>
+                                    <div className="grid gap-3">
+                                        <p>{batch.item} · 版本 {batch.revision} · 库位 {batch.location_code || '未设置'}</p>
+                                        <p>已接收 {batch.received} / {batch.quantity} 件 · 可分配 {batch.available} 件</p>
+                                        <AnimatedProgressBar value={Number(batch.received)} max={Number(batch.quantity)} label="入台账进度" />
+                                        {batch.inspection_note && <p>检验记录 · {batch.inspection_note}</p>}
+                                        <BatchActions batch={batch} open={setAction} allowed={allowed} />
+                                        <div className="mes-button-row">
+                                            <Link className="mes-button mes-button--ghost" to={`/orders/${batch.work_order_id}`}><Wrench size={14} aria-hidden="true" />支线工单</Link>
+                                            <Button variant="ghost" aria-expanded={expanded === batch.id} onClick={() => setExpanded(expanded === batch.id ? null : batch.id)}><PackageOpen size={14} aria-hidden="true" />预装单件与标签</Button>
                                         </div>
-                                    )) : <p className="mes-muted">本批次暂无接收单件。</p>)}
-                                </div>
-                            </Card>
+                                        {expanded === batch.id && !batch.parts && !error && <p role="status">正在读取本批次单件…</p>}
+                                        {expanded === batch.id && batch.parts && (batch.parts.length ? batch.parts.map((part) => (
+                                            <div key={part.id} className="grid gap-2 border-t border-[var(--rd-line)] py-2">
+                                                <strong className="mes-mono">{part.code}</strong><PartActions part={part} batch={batch} open={setAction} allowed={allowed} />
+                                            </div>
+                                        )) : <p className="mes-muted">本批次暂无接收单件。</p>)}
+                                    </div>
+                                </Card>
+                            </StaggerItem>
                         );
                     })}
                     {tab === 'parts' && parts.map(({ part, batch }) => (
-                        <Card key={part.id} title={part.code} actions={<Badge tone={part.detached_at ? 'warning' : part.bound_at ? 'teal' : 'neutral'}>{part.detached_at ? '已拆除' : part.bound_at ? '已绑定' : '未绑定'}</Badge>}>
-                            <p className="mb-3">{batch.code} · 来源 {part.serial_no ?? part.psn ?? '—'} · 接收 {formatDateTime(part.recorded_at)}</p>
-                            <PartActions part={part} batch={batch} open={setAction} allowed={allowed} />
-                        </Card>
+                        <StaggerItem key={part.id}>
+                            <Card title={<span className="mes-mono">{part.code}</span>} {...contextProps(partMenu(part, batch))}
+                                actions={<Badge tone={part.detached_at ? 'warning' : part.bound_at ? 'teal' : 'neutral'}>{part.detached_at ? '已拆除' : part.bound_at ? '已绑定' : '未绑定'}</Badge>}>
+                                <p className="mb-3"><span className="mes-mono">{batch.code}</span> · 来源 <span className="mes-mono">{part.serial_no ?? part.psn ?? '—'}</span> · 接收 {formatDateTime(part.recorded_at)}</p>
+                                <PartActions part={part} batch={batch} open={setAction} allowed={allowed} />
+                            </Card>
+                        </StaggerItem>
                     ))}
-                    {tab === 'allocations' && reservations.map(({ row: reservation, batch }) => (
-                        <Card key={reservation.id} title={`主工单 ${reservation.target_order_no ?? '未标明'} · 工序 ${reservation.step_no}`}>
-                            <p className="mb-3">{batch.code} · {reservation.feeder_key} · 剩余预留 {reservation.remaining_qty} 件</p>
-                            {allowed.allocate && reservation.remaining_qty > 0 && <div className="mes-button-row">
-                                <Button variant="secondary" onClick={() => setAction({ kind: 'allocate', batch, reservation })}>调配至另一需求</Button>
-                                <Button variant="secondary" onClick={() => setAction({ kind: 'release', batch, reservation })}>{actions.release}</Button>
-                            </div>}
-                        </Card>
-                    ))}
-                    {result && !(tab === 'batches' ? result.rows.length : tab === 'parts' ? parts.length : reservations.length) && <EmptyState title="暂无匹配记录" />}
-                </motion.div>
-            </AnimatePresence>
+                    {tab === 'allocations' && reservations.map(({ row: reservation, batch }) => {
+                        const items = reservationMenu(reservation, batch);
+                        return (
+                            <StaggerItem key={reservation.id}>
+                                <Card title={`主工单 ${reservation.target_order_no ?? '未标明'} · 工序 ${reservation.step_no}`} {...(items.length ? contextProps(items) : {})}>
+                                    <p className="mb-3"><span className="mes-mono">{batch.code}</span> · {reservation.feeder_key} · 剩余预留 {reservation.remaining_qty} 件</p>
+                                    {allowed.allocate && reservation.remaining_qty > 0 && <div className="mes-button-row">
+                                        <Button variant="secondary" onClick={() => setAction({ kind: 'allocate', batch, reservation })}><ArrowLeftRight size={14} aria-hidden="true" />调配至另一需求</Button>
+                                        <Button variant="secondary" onClick={() => setAction({ kind: 'release', batch, reservation })}><Undo2 size={14} aria-hidden="true" />{actions.release}</Button>
+                                    </div>}
+                                </Card>
+                            </StaggerItem>
+                        );
+                    })}
+                </StaggerList>
+            )}
+            {result && !total && (
+                <section className="mes-card">
+                    <EmptyState title="暂无匹配记录"
+                        description={filtered ? '调整搜索或状态筛选后再试。' : tab === 'batches' ? (allowed.create ? '新建一个通用预装批次开始预装。' : '暂无预装批次。') : '先在预装批次中完工接收或分配预留。'}
+                        actions={filtered ? <Button variant="secondary" onClick={() => { setSearch(''); setStatus(''); setPage(1); }}>清除筛选</Button>
+                            : tab === 'batches' && allowed.create ? <Button onClick={() => setAction({ kind: 'create' })}><Plus size={14} aria-hidden="true" />新建批次</Button> : undefined} />
+                </section>
+            )}
             {result && (result.lastPage > 1 || page > 1) && (
                 <nav className="mes-button-row mes-numeric justify-end" aria-label="预装分页">
                     <Button variant="secondary" disabled={page === 1} onClick={() => setPage(page - 1)}>上一页</Button>
@@ -393,9 +483,10 @@ export default function PreassemblyPage() {
                     <Button variant="secondary" disabled={page >= result.lastPage} onClick={() => setPage(page + 1)}>下一页</Button>
                 </nav>
             )}
+            <ContextMenu {...menu.props} />
             <AnimatedDrawer open={Boolean(action && allowed[action.kind])} title={actions[action?.kind]} onClose={() => { if (!busy) setAction(null); }}>
                 {action && allowed[action.kind] && <BatchForm action={action} setBusy={setBusy} onDone={finish} />}
             </AnimatedDrawer>
-        </PageTransition>
+        </Workbench>
     );
 }

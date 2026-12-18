@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Camera, ScanBarcode } from 'lucide-react';
+import { Camera, ScanBarcode, TabletSmartphone } from 'lucide-react';
 import { AnimatedModal, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import { prepareTabletPhoto } from '../../components/inspection/photoUpload.js';
 import Badge from '../../components/ui/Badge.jsx';
@@ -712,7 +712,7 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
                 <Link className="mes-button mes-button--secondary" to="/quality">← 返回质量工作台</Link>
                 <h1>平板质量工作台</h1>
                 <span className="mes-button-row">{user?.name ?? user?.username}<Badge tone="teal">{roleLabel(role)}</Badge></span>
-            </> : <Link className="mes-button mes-button--secondary" to="/ipqc">进入平板全屏巡检</Link>}
+            </> : <Link className="mes-button mes-button--secondary" to="/ipqc"><TabletSmartphone size={14} aria-hidden="true" />进入平板全屏巡检</Link>}
         </header>
         <fieldset className="ipqc-tabs" disabled={busy}>
             <AnimatedTabs tabs={tabs} value={tab} onChange={switchTab} label="平板质量工作台" id={tabId} />

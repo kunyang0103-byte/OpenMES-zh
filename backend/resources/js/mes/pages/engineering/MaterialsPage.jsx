@@ -1,13 +1,18 @@
 import React, { useEffect, useId, useState } from 'react';
+import {
+    History, Package, Pencil, Plus, Power, RefreshCw, Ruler, ScanBarcode, Shapes, Trash2,
+} from 'lucide-react';
 import { trackingLabels, trackingOptions } from './tracking.js';
 import { useDebouncedSearch } from './useDebouncedSearch.js';
 import { api } from '../../lib/api.js';
 import { intakeModeOptions } from '../../lib/intakeMode.js';
 import { usePolledResource } from '../../lib/realtime.js';
-import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import BatchBar from '../../components/workbench/BatchBar.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Button from '../../components/ui/Button.jsx';
-import Card from '../../components/ui/Card.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -25,9 +30,9 @@ import {
 
 const endpoint = `${ENGINEERING_API}/materials`;
 const tabs = [
-    { value: 'catalog', label: '物料目录' },
-    { value: 'types', label: '物料分类' },
-    { value: 'aliases', label: '计量单位别名' },
+    { value: 'catalog', label: '物料目录', icon: Package },
+    { value: 'types', label: '物料分类', icon: Shapes },
+    { value: 'aliases', label: '计量单位别名', icon: Ruler },
 ];
 const initialFilters = { q: '', tracking_type: '', default_intake_mode: '', material_type_id: '', is_active: '' };
 
@@ -207,9 +212,25 @@ function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
         write(() => api(`${endpoint}/${record.id}`, { method: 'DELETE' }), () => `已删除物料 ${record.code}。`);
     }
 
+    useWorkbenchCommands([
+        canWrite && { id: 'material:create', group: '物料目录', title: '新建物料', icon: Plus, shortcut: 'n',
+            disabled: mutation.busy || types.loading, run: () => open('create') },
+        { id: 'material:refresh', group: '物料目录', title: '刷新物料目录', icon: RefreshCw, run: () => { select([]); list.refresh(); } },
+    ]);
+
+    const rowMenu = canWrite ? (row) => [
+        { label: `${row.code} · ${row.name}` },
+        { t: '编辑物料', Icon: Pencil, r: '双击', disabled: busy || types.loading, onClick: () => open('edit', row) },
+        { t: row.tracking_type === 'serial' ? '改为批次追溯' : '设为 SN 件', Icon: ScanBarcode, disabled: busy, onClick: () => quickTracking(row) },
+        { t: '追溯方式变更记录', Icon: History, onClick: () => open('history', row) },
+        '-',
+        { t: row.is_active ? '停用' : '启用', Icon: Power, disabled: busy, onClick: () => toggle(row) },
+        { t: '删除物料', Icon: Trash2, danger: true, disabled: busy, onClick: () => open('delete', row) },
+    ] : (row) => [{ t: '追溯方式变更记录', Icon: History, onClick: () => open('history', row) }];
+
     const columns = [
         { key: 'code', label: '物料编码与名称', sortable: false, render: (row) => (
-            <div className="min-w-36 break-words"><strong>{row.code}</strong><div className="mes-muted">{row.name}</div></div>
+            <div className="min-w-36 break-words"><strong className="mes-mono">{row.code}</strong><div className="mes-muted">{row.name}</div></div>
         ) },
         { key: 'material_type_id', label: '物料分类', sortable: false, render: (row) => (
             row.material_type_id == null ? '未分类' : typeNames.get(row.material_type_id) ?? `分类 #${row.material_type_id}`
@@ -269,20 +290,28 @@ function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
             <div className="mes-button-row justify-between">
                 <span className="mes-muted text-sm" role="status">{list.loading ? '正在加载物料…' : `共 ${meta?.total ?? rows.length} 种物料`}</span>
                 <div className="mes-button-row">
-                    <Button variant="secondary" disabled={busy} onClick={() => { select([]); list.refresh(); }}>刷新目录</Button>
-                    {canWrite && <Button disabled={mutation.busy || types.loading} onClick={() => open('create')}>新建物料</Button>}
+                    <Button variant="secondary" disabled={busy} onClick={() => { select([]); list.refresh(); }}>
+                        <RefreshCw size={14} aria-hidden="true" />刷新目录
+                    </Button>
+                    {canWrite && (
+                        <Button disabled={mutation.busy || types.loading} onClick={() => open('create')} title="新建物料（N）">
+                            <Plus size={15} aria-hidden="true" />新建物料
+                        </Button>
+                    )}
                 </div>
             </div>
-            {canWrite && selected.length > 0 && (
-                <div role="group" aria-label="批量修改追溯方式" className="mes-button-row rounded-lg bg-teal-50 p-3">
-                    <strong>已选 {selected.length} 种物料</strong>
+            {canWrite && (
+                <BatchBar count={selected.length} label="种物料" ariaLabel="批量修改追溯方式" onClear={busy ? undefined : () => select([])}>
                     <Button disabled={busy} onClick={() => batchTracking('serial')}>批量设为 SN 件</Button>
-                    <Button variant="secondary" disabled={busy} onClick={() => batchTracking('batch')}>批量改为批次</Button>
-                    <Button variant="secondary" disabled={busy} onClick={() => batchTracking('none')}>批量设为无需追溯</Button>
+                    <Button variant="ghost" disabled={busy} onClick={() => batchTracking('batch')}>批量改为批次</Button>
+                    <Button variant="ghost" disabled={busy} onClick={() => batchTracking('none')}>批量设为无需追溯</Button>
                     <Button variant="ghost" disabled={busy} onClick={() => select([])}>取消选择</Button>
-                </div>
+                </BatchBar>
             )}
-            <DataTable label="物料目录" rows={rows} columns={columns} loading={list.loading && !list.data} searchable={false} />
+            <DataTable label="物料目录" rows={rows} columns={columns} loading={list.loading && !list.data} searchable={false}
+                rowMenu={rowMenu} onRowOpen={canWrite ? (row) => open('edit', row) : undefined}
+                isRowSelected={canWrite ? (row) => selected.includes(row.id) : undefined}
+                emptyTitle="没有符合条件的物料" emptyDescription={canWrite ? '调整筛选条件，或新建一种物料。' : '调整筛选条件后再试。'} />
             <Pagination meta={meta} onChange={(next) => { if (!mutation.busy) browse(next); }} />
             {canWrite && dialog?.mode === 'delete' && (
                 <ConfirmDialog open title="删除物料" confirmLabel="确认删除" destructive busy={mutation.busy} onCancel={close} onConfirm={remove}>
@@ -327,26 +356,39 @@ export default function MaterialsPage() {
         setTab(next);
     }
 
+    if (!permissions.materialRead) {
+        return (
+            <Workbench icon={Package} title="物料主数据" subtitle="物料编码、分类、追溯方式与计量单位">
+                <AccessDenied title="物料主数据" />
+            </Workbench>
+        );
+    }
+
     return (
-        <PageTransition className="mes-stack mes-numeric">
-            <header className="mes-page-heading"><h1>物料主数据</h1></header>
-            {permissions.materialRead ? (
-                <Card className="mes-stack">
-                    <AnimatedTabs id={id} tabs={tabs} label="物料主数据" value={tab} onChange={selectTab} />
-                    <div role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
-                        {tab === 'catalog' && (
-                            <MaterialCatalog
-                                canWrite={permissions.materialWrite}
-                                mutation={mutation}
-                                knownUnits={knownUnits.units}
-                                onUnitUsed={knownUnits.remember}
-                            />
-                        )}
-                        {tab === 'types' && <MaterialTypesPanel canWrite={permissions.materialWrite} />}
-                        {tab === 'aliases' && <UnitAliasesPanel canWrite={permissions.materialWrite} onChanged={knownUnits.reload} />}
-                    </div>
-                </Card>
-            ) : <AccessDenied title="物料主数据" />}
-        </PageTransition>
+        <Workbench
+            icon={Package}
+            title="物料主数据"
+            subtitle={permissions.materialWrite ? '物料编码、分类、追溯方式与计量单位' : '只读 · 物料编码、分类、追溯方式与计量单位'}
+            views={tabs}
+            viewsId={id}
+            viewsLabel="物料主数据"
+            view={tab}
+            onViewChange={selectTab}
+            live={mutation.busy ? { state: 'busy', label: '正在保存…' } : { state: 'ok', label: '已同步' }}
+            bodyClassName="mes-numeric"
+        >
+            <section className="mes-card">
+                {tab === 'catalog' && (
+                    <MaterialCatalog
+                        canWrite={permissions.materialWrite}
+                        mutation={mutation}
+                        knownUnits={knownUnits.units}
+                        onUnitUsed={knownUnits.remember}
+                    />
+                )}
+                {tab === 'types' && <MaterialTypesPanel canWrite={permissions.materialWrite} />}
+                {tab === 'aliases' && <UnitAliasesPanel canWrite={permissions.materialWrite} onChanged={knownUnits.reload} />}
+            </section>
+        </Workbench>
     );
 }

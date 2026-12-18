@@ -1,5 +1,6 @@
 import React, { useId, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Pencil, Plus, Power, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -211,8 +212,22 @@ function ShiftSettings() {
         }
     }
 
+    const create = () => { clearFeedback(); setEditor({ lineId: line === 'global' ? '' : line }); };
+    const edit = (row) => { clearFeedback(); setEditor({ shift: row }); };
+    useWorkbenchCommands([
+        canManage && { id: 'settings:shifts:create', group: '班次设置', title: '新建班次', icon: Plus, shortcut: 'n', disabled: busy, run: create },
+        { id: 'settings:shifts:refresh', group: '班次设置', title: '刷新班次时段', icon: RefreshCw, shortcut: 'r', run: list.refresh },
+    ]);
+    const rowMenu = canManage ? (row) => row.editable ? [
+        { label: `${row.code} · ${row.name}` },
+        { t: '编辑', Icon: Pencil, r: '双击', disabled: busy, onClick: () => edit(row) },
+        { t: row.is_active ? '停用' : '启用', Icon: Power, disabled: busy, onClick: () => changeState(row) },
+        '-',
+        { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => { clearFeedback(); setPendingDelete(row); } },
+    ] : [{ label: `${row.code} · ${row.name}（只读）` }] : undefined;
+
     const columns = [
-        { key: 'code', label: '编码' },
+        { key: 'code', label: '编码', render: (row) => <span className="mes-mono">{row.code}</span> },
         { key: 'name', label: '名称' },
         { key: 'line', label: '适用产线', value: (row) => row.line?.name ?? (row.line_id ? '产线不可用' : '全厂通用') },
         { key: 'start_time', label: '时段', render: (row) => <span className="whitespace-nowrap tabular-nums">
@@ -226,7 +241,7 @@ function ShiftSettings() {
     ];
     if (canManage) columns.push({
         key: 'actions', label: '操作', sortable: false, render: (row) => row.editable ? <div className="flex gap-1">
-            <Button variant="secondary" disabled={busy} onClick={() => { clearFeedback(); setEditor({ shift: row }); }}>编辑</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => edit(row)}>编辑</Button>
             <Button variant="secondary" disabled={busy} onClick={() => changeState(row)}>{row.is_active ? '停用' : '启用'}</Button>
             <Button variant="ghost" disabled={busy} onClick={() => { clearFeedback(); setPendingDelete(row); }}>删除</Button>
         </div> : <Badge>只读</Badge>,
@@ -235,16 +250,14 @@ function ShiftSettings() {
     return <div className="mes-stack">
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
         {failure && !pendingDelete && <InlineAlert tone="danger">{failure}</InlineAlert>}
-        <Card title="班次时段" actions={canManage && <Button disabled={busy} onClick={() => {
-            clearFeedback();
-            setEditor({ lineId: line === 'global' ? '' : line });
-        }}><Plus size={16} />新建班次</Button>}>
+        <Card title="班次时段" actions={canManage && <Button disabled={busy} title="新建班次（N）" onClick={create}>
+            <Plus size={15} aria-hidden="true" />新建班次</Button>}>
             <div className="mes-stack">
                 <div className="flex flex-wrap items-end gap-2">
                     <form className="flex items-end gap-2" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(1); }}>
                         <Input type="search" aria-label="搜索班次" placeholder="搜索班次名称或编码" value={search} maxLength={120}
                             onChange={(event) => setSearch(event.target.value)} />
-                        <Button type="submit" variant="secondary">搜索</Button>
+                        <Button type="submit" variant="secondary"><Search size={14} aria-hidden="true" />搜索</Button>
                     </form>
                     <Select label="产线筛选" value={line} onChange={(event) => { setLine(event.target.value); setPage(1); }}
                         options={[{ value: '', label: '全部产线' }, { value: 'global', label: '全厂通用' }, ...lines.map(lineChoice)]} />
@@ -257,7 +270,10 @@ function ShiftSettings() {
                 {list.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={list.refresh}>重试</Button>}>
                     {message(list.error.message, '班次加载失败，请重试。')}
                 </InlineAlert>}
-                <DataTable label="班次时段" columns={columns} rows={rows} loading={list.loading} searchable={false} />
+                <DataTable label="班次时段" columns={columns} rows={rows} loading={list.loading} searchable={false}
+                    rowMenu={rowMenu} onRowOpen={canManage ? (row) => { if (row.editable && !busy) edit(row); } : undefined}
+                    emptyDescription={query || line || status ? '调整筛选条件，或点击「查看全部」。'
+                        : canManage ? '新建班次，定义产线的作业时段和生效星期。' : '请联系管理员配置班次。'} />
                 <Pagination meta={meta} onChange={setPage} />
             </div>
         </Card>

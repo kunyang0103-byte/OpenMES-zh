@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import {
+    ClipboardPen, ExternalLink, FileWarning, Hammer, RefreshCw, ScanSearch, ShieldCheck, Unlock, Wrench,
+} from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -157,6 +161,45 @@ function HoldActions({ row, start, refresh, can }) {
     return <span className="mes-muted">按原处置流程解除</span>;
 }
 
+// Right-click menu for an active hold: mirrors HoldActions (same handlers and permissions).
+function holdMenu(row, { start, refresh, can, navigate }) {
+    const items = [{ label: `冻结 #${row.id}${row.serial ? ` · ${row.serial}` : ''}` }];
+    switch (row.guidance_stage ?? row.stage) {
+        case 'open_rework':
+            items.push({ t: '发起返工', Icon: Wrench, onClick: () => start(openRework(row)) });
+            if (row.allow_concession) items.push({ t: '让步放行', Icon: ShieldCheck, onClick: () => start(clearHold(row, true)) });
+            break;
+        case 'claim_rework':
+            if (can('execution.operate')) items.push({ t: '认领返工', Icon: Hammer, onClick: () => start(claimRework(row)) });
+            break;
+        case 'repair_rework':
+            if (can('execution.operate')) items.push({ t: '登记修复', Icon: ClipboardPen, onClick: () => start(repairRework(row)) });
+            break;
+        case 'awaiting_reinspection':
+            if (can('view work orders')) items.push({ t: '去工位流转卡', Icon: ExternalLink, onClick: () => navigate(travelerPath(row)) });
+            items.push({ t: '刷新状态', Icon: RefreshCw, onClick: refresh });
+            break;
+        case 'ready_to_clear':
+            items.push({ t: '签字解冻', Icon: Unlock, onClick: () => start(clearHold(row)) });
+            if (row.can_open_rework) items.push({ t: '发起返工', Icon: Wrench, onClick: () => start(openRework(row)) });
+            break;
+        case 'authorize_retest':
+            if (row.kind === 'test' && row.failed_report?.id && row.failed_report.step && !row.failed_report.reviewed_at) {
+                items.push({ t: '授权复测', Icon: FileWarning, onClick: () => start(authorizeRetest(row, [row.failed_report])) });
+            }
+            items.push({ t: '发起返工', Icon: Wrench, onClick: () => start(openRework(row)) });
+            break;
+        case undefined:
+            if (['ipqc', 'process_inspection'].includes(row.kind)) items.push({ t: '解冻', Icon: Unlock, onClick: () => start(clearHold(row)) });
+            break;
+        default:
+    }
+    if (row.serial && can('view work orders') && (row.guidance_stage ?? row.stage) !== 'awaiting_reinspection') {
+        items.push('-', { t: '查看流转卡', Icon: ExternalLink, onClick: () => navigate(travelerPath(row)) });
+    }
+    return items.length > 1 ? items : [];
+}
+
 const scrapAction = {
     title: '登记整机报废', path: `${QUALITY_API}/scrap`, fields: [
         { name: 'approval_reference', label: '企业报废批准编号', maxLength: 150 },
@@ -255,6 +298,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
     const [lookup, setLookup] = useState('');
     const [unitRevision, setUnitRevision] = useState(0);
     const canViewOrders = can('view work orders');
+    const navigate = useNavigate();
     const trace = useQualityQuery(canViewOrders && lookup ? `${MES_API}/trace/search?type=serial&q=${encodeURIComponent(lookup)}` : null, unitRevision);
     const unit = trace.data?.unit;
     const traveler = useQualityQuery(unit ? `${MES_API}/orders/${unit.order_id}/traveler?unit_id=${unit.id}` : null, unitRevision);
@@ -271,6 +315,10 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
         order_id: unit?.order_id, unit_id: unit?.id,
     };
     const scrapped = unit?.status === 'scrapped';
+    useWorkbenchCommands([
+        { id: 'holds:refresh', group: '冻结与返工', title: '刷新活动冻结', icon: RefreshCw, disabled: holds.loading, run: () => refresh() },
+        { id: 'holds:lot', group: '冻结与返工', title: '批次停用与影响范围追查', icon: ScanSearch, shortcut: 'l', run: () => setLotOpen(true) },
+    ]);
     const packed = unit?.status === 'packed' || Boolean(trace.data?.packing?.packed_at);
     const unavailable = scrapped || packed || unit?.status === 'shipped';
 
@@ -302,8 +350,8 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
         { key: 'id', label: '冻结号', numeric: true },
         { key: 'serial', label: '整机 / 工单', render: (row) => row.serial
             ? <div className="grid gap-1 mes-numeric">
-                {canViewOrders ? <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>{row.serial}</Link> : row.serial}
-                {row.order_no && <span className="mes-muted">{row.order_no}</span>}
+                {canViewOrders ? <Link className="text-mes-teal-hover underline mes-mono" to={travelerPath(row)}>{row.serial}</Link> : <span className="mes-mono">{row.serial}</span>}
+                {row.order_no && <span className="mes-muted mes-mono">{row.order_no}</span>}
             </div>
             : row.card_id ? `单台 · 卡 #${row.card_id}` : `批次 #${row.batch_id}` },
         { key: 'kind', label: '类型与工序', render: (row) => <>
@@ -340,11 +388,14 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
                     setParams(next);
                 }} options={[{ value: '', label: '全部' }, { value: 'severe', label: '严重及致命' },
                     ...Object.entries(severityLabels).map(([value, label]) => ({ value, label }))]} />
-                <Button variant="secondary" disabled={holds.loading} onClick={refresh}>刷新</Button>
-                <Button onClick={() => setLotOpen(true)}>批次停用与影响范围追查</Button>
+                <Button variant="secondary" disabled={holds.loading} onClick={refresh}><RefreshCw size={14} aria-hidden="true" />刷新</Button>
+                <Button onClick={() => setLotOpen(true)} title="批次停用与影响范围追查（L）"><ScanSearch size={15} aria-hidden="true" />批次停用与影响范围追查</Button>
             </div>}>
                 {holds.error && <InlineAlert tone="danger">{qualityError(holds.error)}</InlineAlert>}
-                <DataTable label="活动冻结" columns={columns} rows={holds.data ?? []} loading={holds.loading} searchable={false} />
+                <DataTable label="活动冻结" columns={columns} rows={holds.data ?? []} loading={holds.loading} searchable={false}
+                    rowMenu={(row) => holdMenu(row, { start: setAction, refresh, can, navigate })}
+                    emptyTitle={severity ? '当前严重度下没有活动冻结' : '暂无活动冻结'}
+                    emptyDescription={severity ? '切换缺陷严重度为「全部」可查看其他冻结。' : '检验 NG、巡检或终检打回产生的冻结会出现在这里。'} />
                 <QualityPager meta={holds.meta} onPage={setPage} />
             </Card>
             <PendingRecoveries rows={holds.meta?.pending_recoveries ?? []} bins={holds.meta?.recovery_bins ?? []}

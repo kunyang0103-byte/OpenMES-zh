@@ -107,7 +107,7 @@ async function change(name, value) {
 describe('工装与维保', () => {
     it('三个页签均按关键词搜索，切换页签重置搜索框', async () => {
         const { fetcher } = await mount();
-        expect(container.querySelector('header.mes-page-heading--row h1').textContent).toBe('工装与维保');
+        expect(container.querySelector('.mes-page-heading h1').textContent).toBe('工装与维保');
         for (const [tab, path] of [['工装与计量仪器', '/tools'], ['校准与维保计划', '/schedules'], ['维保工单', '/events']]) {
             await click(tab);
             expect(container.querySelector('[name="q"]').value).toBe('');

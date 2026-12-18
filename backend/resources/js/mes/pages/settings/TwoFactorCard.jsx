@@ -106,7 +106,7 @@ function PersonalTwoFactor() {
         }
     }
 
-    return <Card title="双因素认证（2FA）" className="max-w-xl">
+    return <Card title="双因素认证（2FA）">
         <div className="grid gap-3">
             <ResourceError resource={resource} />
             {!status && resource.loading && <p className="mes-muted">正在读取认证状态…</p>}

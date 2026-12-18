@@ -7,6 +7,7 @@ import AccessDenied, { accessDeniedTitle } from './components/ui/AccessDenied.js
 import Button from './components/ui/Button.jsx';
 import InlineAlert from './components/ui/InlineAlert.jsx';
 import { ToastProvider } from './components/ui/ToastProvider.jsx';
+import { WorkbenchProvider } from './components/workbench/WorkbenchContext.jsx';
 import MesShell from './layouts/MesShell.jsx';
 
 const LoginPage = lazy(() => import('./pages/LoginPage.jsx'));
@@ -127,23 +128,25 @@ export function MesRoutes() {
     return (
         <AuthProvider enabled={!standaloneGrant}>
             <ToastProvider>
-                <RouteTitle standaloneGrant={standaloneGrant} />
-                <Routes>
-                    <Route path="/login" element={<RouteContent><LoginPage /></RouteContent>} />
-                    <Route path="/terminal" element={<TerminalEntry />} />
-                    <Route path="/ipqc" element={<RequireSession><RouteContent><RequirePermission page={pages.ipqc}><IpqcTabletPage /></RequirePermission></RouteContent></RequireSession>} />
-                    <Route path="/wallboard" element={<RequireSession><RouteContent><RequirePermission page={pages.wallboard}><WallboardPage /></RequirePermission></RouteContent></RequireSession>} />
-                    <Route path="/mobile-upload" caseSensitive element={<RouteContent><MobileUploadPage /></RouteContent>} />
-                    <Route element={<Workspace />}>
-                        <Route index element={<RouteContent><HomeEntry /></RouteContent>} />
-                        {domainRoutes.map(([page, Page]) => (
-                            <Route key={page.path} path={page.pattern ?? page.path} element={(
-                                <RouteContent><RequirePermission page={page}><Page /></RequirePermission></RouteContent>
-                            )} />
-                        ))}
-                        <Route path="*" element={<RouteContent><NotFoundPage /></RouteContent>} />
-                    </Route>
-                </Routes>
+                <WorkbenchProvider>
+                    <RouteTitle standaloneGrant={standaloneGrant} />
+                    <Routes>
+                        <Route path="/login" element={<RouteContent><LoginPage /></RouteContent>} />
+                        <Route path="/terminal" element={<TerminalEntry />} />
+                        <Route path="/ipqc" element={<RequireSession><RouteContent><RequirePermission page={pages.ipqc}><IpqcTabletPage /></RequirePermission></RouteContent></RequireSession>} />
+                        <Route path="/wallboard" element={<RequireSession><RouteContent><RequirePermission page={pages.wallboard}><WallboardPage /></RequirePermission></RouteContent></RequireSession>} />
+                        <Route path="/mobile-upload" caseSensitive element={<RouteContent><MobileUploadPage /></RouteContent>} />
+                        <Route element={<Workspace />}>
+                            <Route index element={<RouteContent><HomeEntry /></RouteContent>} />
+                            {domainRoutes.map(([page, Page]) => (
+                                <Route key={page.path} path={page.pattern ?? page.path} element={(
+                                    <RouteContent><RequirePermission page={page}><Page /></RequirePermission></RouteContent>
+                                )} />
+                            ))}
+                            <Route path="*" element={<RouteContent><NotFoundPage /></RouteContent>} />
+                        </Route>
+                    </Routes>
+                </WorkbenchProvider>
             </ToastProvider>
         </AuthProvider>
     );

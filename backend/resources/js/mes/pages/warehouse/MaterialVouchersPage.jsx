@@ -1,11 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Link, useSearchParams } from 'react-router-dom';
-import { Plus, Printer, ScanLine } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import {
+    ArrowDown, ArrowUp, ClipboardList, ExternalLink, FileText, PackageMinus, Plus, Printer, RefreshCw, ScanLine, Search, X,
+} from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
-import { AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
+import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -1082,7 +1087,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         <div className="mes-form">
             <header className="mes-page-heading mes-page-heading--row">
                 <div>
-                    <h2 style={{ fontSize: '1.35rem', fontWeight: 720 }}>发料单 <span className="mes-numeric break-all">{voucher.voucher_no}</span></h2>
+                    <h2 style={{ fontSize: '1.125rem', fontWeight: 700 }}>发料单 <span className="mes-mono break-all">{voucher.voucher_no}</span></h2>
                     <div className="mes-button-row" style={{ marginTop: '.5rem' }}>
                         <Badge tone="teal">{types[voucher.voucher_type] ?? '其他发料单'}</Badge>
                         <Badge tone={voucher.priority === 'urgent' ? 'danger' : 'neutral'}>{voucher.priority === 'urgent' ? '紧急' : '普通'}</Badge>
@@ -1090,12 +1095,12 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                     </div>
                 </div>
                 <div className="mes-button-row mes-voucher-screen">
-                    <Button variant="secondary" onClick={() => window.print()}><Printer size={16} aria-hidden="true" />打印发料单</Button>
+                    <Button variant="secondary" title="打印发料单（P）" onClick={() => window.print()}><Printer size={15} aria-hidden="true" />打印发料单</Button>
                     {!cancelled && canExportPrep && <>
-                        <Button variant="secondary" onClick={() => setShowPrep('summary')}>导出 ERP 备料清单</Button>
-                        <Button variant="secondary" onClick={() => setShowPrep('by_workstation')}>按工位打印备料单</Button>
+                        <Button variant="secondary" onClick={() => setShowPrep('summary')}><FileText size={15} aria-hidden="true" />导出 ERP 备料清单</Button>
+                        <Button variant="secondary" onClick={() => setShowPrep('by_workstation')}><ClipboardList size={15} aria-hidden="true" />按工位打印备料单</Button>
                     </>}
-                    {canBatchIssue && <Button onClick={() => setBatchOpen(true)}>按 N 台套批量发料</Button>}
+                    {canBatchIssue && <Button onClick={() => setBatchOpen(true)}><ScanLine size={15} aria-hidden="true" />按 N 台套批量发料</Button>}
                     {receive && <>
                         <Button variant="secondary" disabled={cancelled} title={cancelled ? '已取消的发料单不能登记凭证' : undefined} onClick={() => action('erp')}>登记 ERP 凭证号</Button>
                         <Button variant="secondary" disabled={closed || !anyIssued} title={closed ? '单据已关闭或取消' : !anyIssued ? '请先完成发料' : undefined} onClick={() => action('close')}>关闭</Button>
@@ -1167,15 +1172,22 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
 }
 
 const queueStyles = `
-.mes-voucher-status { min-width: 0; }
-.mes-voucher-status .mes-tabs > button { padding-inline: .55rem; }
-.mes-voucher-layout { display: grid; grid-template-columns: minmax(14rem, 22%) minmax(0, 1fr); gap: .75rem; align-items: start; min-width: 0; }
-.mes-voucher-search { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.mes-voucher-layout { min-width: 0; }
+.mes-voucher-layout > .ws-rail { width: 100%; }
+.mes-voucher-rail-tools { display: grid; gap: .5rem; padding: 0 .75rem .625rem; border-bottom: 1px solid var(--rd-line); }
+.mes-voucher-status { display: flex; flex-wrap: wrap; gap: .3rem; min-width: 0; }
+.mes-voucher-status .ws-chip { min-height: 24px; padding: 0 .55rem; font-size: 12px; }
+.mes-voucher-search { display: flex; align-items: center; gap: .375rem; min-width: 0; }
 .mes-voucher-search .mes-field { flex: 1; min-width: 0; }
-.mes-voucher-queue { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; align-content: start; gap: .5rem; max-height: 55vh; overflow-y: auto; padding-right: .15rem; }
-.mes-voucher-queue .mes-button { width: 100%; min-width: 0; height: auto; padding: .65rem; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: start; gap: .3rem; text-align: left; overflow-wrap: anywhere; }
+.mes-voucher-queue { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; align-content: start; gap: .375rem; padding-top: .25rem; }
+.mes-voucher-queue .mes-button { width: 100%; min-width: 0; height: auto; min-height: 0; padding: .55rem .65rem; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: start; gap: .25rem; text-align: left; overflow-wrap: anywhere; font-weight: 500; }
+.mes-voucher-queue .mes-button--secondary { background: #fff; border-color: var(--rd-line); box-shadow: none; }
+.mes-voucher-queue .mes-button--secondary:hover:not(:disabled) { border-color: var(--rd-line-3); background: var(--rd-surface-3); }
+.mes-voucher-queue .mes-button--primary { background: var(--rd-brand-50); border-color: var(--rd-brand); color: var(--rd-brand-700); box-shadow: 0 0 0 3px var(--rd-brand-ring); }
+.mes-voucher-queue .mes-button > span { color: var(--rd-ink-3); font-size: 12px; }
+.mes-voucher-pager { display: flex; align-items: center; justify-content: space-between; gap: .375rem; padding: .5rem .75rem; border-top: 1px solid var(--rd-line); font-size: 12px; }
 .mes-voucher-document { min-width: 0; overflow-wrap: anywhere; }
-.mes-voucher-detail { min-height: 35rem; min-width: 0; }
+.mes-voucher-detail { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 1rem; min-height: 35rem; min-width: 0; padding: 1rem 1.25rem 2.5rem; }
 .mes-voucher-document .mes-form, .mes-voucher-document .mes-page-heading > *, .mes-voucher-queue .mes-button > * { min-width: 0; max-width: 100%; }
 .mes-voucher-queue .mes-button, .mes-voucher-document .break-all { white-space: normal; word-break: break-all; }
 .mes-voucher-document table[aria-label="发料单明细"] { width: 100%; table-layout: fixed; min-width: 39rem; }
@@ -1199,9 +1211,11 @@ const queueStyles = `
 .mes-prep-list .mes-prep-wrap { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
 @media (max-width: 1250px) {
     .mes-voucher-layout { grid-template-columns: minmax(0, 1fr); }
-    .mes-voucher-queue { max-height: 17rem; }
+    .mes-voucher-layout > .ws-rail { position: static; max-height: 24rem; border-right: 0; border-bottom: 1px solid var(--rd-line); }
 }
 @media print {
+    .mes-vouchers > .ws-topbar, .mes-vouchers > .ws-banners { display: none !important; }
+    .mes-vouchers .mes-voucher-detail { padding: 0; }
     .mes-vouchers .mes-voucher-screen, .mes-print-voucher th:last-child, .mes-print-voucher td:last-child { display: none !important; }
     .mes-vouchers .mes-voucher-layout { display: block; }
     .mes-voucher-detail { min-height: 0; }
@@ -1263,10 +1277,14 @@ export default function MaterialVouchersPage() {
     }, [detail.data]);
     const counts = list.data?.data?.counts;
     const queueTabs = statuses.map(([value, label]) => ({
-        value, label: <>{label} <span className="mes-numeric">{
-            counts ? value === 'all' ? statuses.slice(2).filter(([key]) => key !== 'cancelled').reduce((total, [key]) => total + Number(counts[key] ?? 0), 0) : counts[value] ?? 0 : '—'
-        }</span></>,
+        value, label, count: counts ? value === 'all'
+            ? statuses.slice(2).filter(([key]) => key !== 'cancelled').reduce((total, [key]) => total + Number(counts[key] ?? 0), 0)
+            : counts[value] ?? 0 : '—',
     }));
+    const navigate = useNavigate();
+    const menu = useContextMenu();
+    const selectedIndex = rows.findIndex((row) => String(row.id) === String(selectedId));
+    const lastPage = list.data?.meta?.last_page;
 
     function select(id) {
         setParams((previous) => {
@@ -1276,29 +1294,71 @@ export default function MaterialVouchersPage() {
         }, { replace: true });
     }
 
-    return <PageTransition className="mes-stack mes-vouchers">
+    function step(offset) {
+        const next = rows[selectedIndex < 0 ? 0 : selectedIndex + offset];
+        if (next) select(next.id);
+    }
+
+    function changeFilter(value) {
+        setFilter(value);
+        setPage(1);
+    }
+
+    useWorkbenchCommands([
+        canRequest && { id: 'voucher:create', group: '领退料单', title: '生产发起领料单', icon: Plus, shortcut: 'n', run: () => setCreate(true) },
+        { id: 'voucher:refresh', group: '领退料单', title: '刷新发料队列', icon: RefreshCw, shortcut: 'r', run: () => { list.refresh(); if (selectedId) detail.refresh(); } },
+        { id: 'voucher:next', group: '领退料单', title: '下一张发料单', icon: ArrowDown, shortcut: 'j', disabled: selectedIndex >= rows.length - 1, run: () => step(1) },
+        { id: 'voucher:prev', group: '领退料单', title: '上一张发料单', icon: ArrowUp, shortcut: 'k', disabled: selectedIndex <= 0, run: () => step(-1) },
+        shown && { id: 'voucher:print', group: '领退料单', title: '打印发料单', icon: Printer, shortcut: 'p', run: () => window.print() },
+        ...statuses.map(([value, label]) => ({
+            id: `voucher:filter:${value}`, group: '领退料单 · 队列状态', title: `只看「${label}」`, icon: ClipboardList,
+            hint: value === filter ? '当前筛选' : undefined, run: () => changeFilter(value),
+        })),
+    ]);
+
+    function queueMenu(row) {
+        return [
+            { label: row.voucher_no },
+            { t: '打开发料单', Icon: FileText, disabled: String(selectedId) === String(row.id), onClick: () => select(row.id) },
+            row.work_order_id && { t: `查看工单 ${row.work_order?.order_no ?? `#${row.work_order_id}`}`, Icon: ExternalLink, onClick: () => navigate(orderLink(row.work_order_id)) },
+        ].filter(Boolean);
+    }
+
+    const total = list.data?.meta?.total ?? rows.length;
+
+    return <Workbench
+        className="mes-vouchers"
+        icon={PackageMinus}
+        tone="sky"
+        title="领退料单"
+        subtitle={workOrderId ? `工单 #${workOrderId} 的发料单 · 共 ${total} 张` : `仓库发料、产线签收、退料与超领 · 共 ${total} 张`}
+        layout="flush"
+        live={list.error ? { state: 'error', label: '队列读取失败' }
+            : list.loading || detail.loading ? { state: 'busy', label: '正在同步…' } : { state: 'ok', label: '每 20 秒同步' }}
+        actions={canRequest && <Button onClick={() => setCreate(true)} title="生产发起领料单（N）"><Plus size={15} aria-hidden="true" />生产发起领料单</Button>}
+        banners={created && <div className="mes-voucher-screen"><InlineAlert tone="ok" title={`已创建领料单 ${created}`} /></div>}
+    >
         <style>{queueStyles}</style>
-        <header className="mes-page-heading mes-page-heading--row mes-voucher-screen">
-            <h1>领退料单</h1>
-            {canRequest && <Button onClick={() => setCreate(true)}><Plus size={18} aria-hidden="true" />生产发起领料单</Button>}
-        </header>
-        <div className="mes-voucher-screen mes-voucher-status">
-            <AnimatedTabs id="voucher-queue-status" tabs={queueTabs} value={filter} label="发料单队列状态" onChange={(value) => { setFilter(value); setPage(1); }} />
-        </div>
-        {created && <div className="mes-voucher-screen"><InlineAlert tone="ok" title={`已创建领料单 ${created}`} /></div>}
-        <div className="mes-voucher-layout">
-            <Card title="发料队列" className="mes-voucher-screen" role="tabpanel" id={`voucher-queue-status-panel-${filter}`}
-                aria-labelledby={`voucher-queue-status-tab-${filter}`}>
-                <div className="mes-form">
-                    <form className="mes-voucher-search" onSubmit={(event) => {
+        <div className="ws-split mes-voucher-layout">
+            <aside className="ws-rail mes-voucher-screen" aria-label="发料队列">
+                <div className="ws-rail-h">
+                    <h2>发料队列</h2>
+                    <p className="mes-numeric">{list.loading && !list.data ? '正在读取…' : `本页 ${rows.length} 张 · 共 ${total} 张`}</p>
+                </div>
+                <div className="mes-voucher-rail-tools">
+                    <form className="mes-voucher-search" role="search" aria-label="查询发料单" onSubmit={(event) => {
                         event.preventDefault();
                         if (query === input.trim() && page === 1) list.refresh();
                         setQuery(input.trim());
                         setPage(1);
                     }}>
                         <Input aria-label="搜索发料单" placeholder="单号、工单、物料或 ERP 项目/任务号" value={input} maxLength={120} onChange={(event) => setInput(event.target.value)} />
-                        <Button type="submit" variant="secondary">查询</Button>
+                        <Button type="submit" variant="secondary" title="查询"><Search size={14} aria-hidden="true" />查询</Button>
                     </form>
+                    <div className="mes-voucher-status" role="group" aria-label="发料单队列状态">
+                        {queueTabs.map((item) => <button key={item.value} type="button" className="ws-chip" aria-pressed={filter === item.value}
+                            onClick={() => changeFilter(item.value)}>{item.label} <span className="mes-count mes-numeric">{item.count}</span></button>)}
+                    </div>
                     {workOrderId && <div className="mes-button-row">
                         <Badge tone="info">工单 #{workOrderId}</Badge>
                         <Button variant="ghost" onClick={() => {
@@ -1308,36 +1368,43 @@ export default function MaterialVouchersPage() {
                                 return next;
                             }, { replace: true });
                             setPage(1);
-                        }}>清除工单筛选</Button>
+                        }}><X size={14} aria-hidden="true" />清除工单筛选</Button>
                     </div>}
+                </div>
+                <div className="ws-rail-list">
                     {list.error && <InlineAlert tone="danger" title="队列读取失败" actions={<Button variant="secondary" onClick={list.refresh}>重试</Button>}>
                         {errorText(list.error)}
                     </InlineAlert>}
                     <div className="mes-voucher-queue" aria-busy={list.loading && !list.data}>
                         {rows.map((row) => <Button variant={String(selectedId) === String(row.id) ? 'primary' : 'secondary'} key={row.id} onClick={() => select(row.id)}
-                            aria-current={String(selectedId) === String(row.id) ? 'true' : undefined}>
-                            <strong className="mes-numeric break-all">{row.voucher_no}</strong>
+                            aria-current={String(selectedId) === String(row.id) ? 'true' : undefined}
+                            title="右键或 Shift+F10 打开操作菜单"
+                            onContextMenu={(event) => menu.open(event, queueMenu(row))} onKeyDown={menu.keyboard(queueMenu(row))}>
+                            <strong className="mes-mono break-all">{row.voucher_no}</strong>
                             <span>{row.work_order?.order_no ?? '—'} · {types[row.voucher_type]}</span>
                             <span className="mes-button-row"><Status value={row.status} />{row.priority === 'urgent' && <Badge tone="danger">紧急</Badge>}</span>
                         </Button>)}
                         {list.loading && !list.data && <p role="status">正在读取队列…</p>}
-                        {!list.loading && !rows.length && <EmptyState title="当前队列无单据" />}
+                        {!list.loading && !rows.length && <EmptyState title="当前队列无单据"
+                            description={query || filter !== 'all' || workOrderId ? '切换队列状态或清空查询条件后再试。' : canRequest ? '可生产发起领料单，或等待工单下达自动生成。' : '工单下达后会自动生成发料单。'} />}
                     </div>
-                    {(list.data?.meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric">
-                        <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
-                        <span>{page} / {list.data?.meta?.last_page ?? '—'}</span>
-                        <Button variant="secondary" disabled={page >= (list.data?.meta?.last_page ?? page)} onClick={() => setPage(page + 1)}>下一页</Button>
-                    </div>}
                 </div>
-            </Card>
+                {(lastPage > 1 || page > 1) && <div className="mes-voucher-pager mes-numeric">
+                    <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                    <span>{page} / {lastPage ?? '—'}</span>
+                    <Button variant="secondary" disabled={page >= (lastPage ?? page)} onClick={() => setPage(page + 1)}>下一页</Button>
+                </div>}
+            </aside>
             <div className="mes-voucher-detail">
                 {(detail.error || lookup.error) && <InlineAlert tone="danger" title="无法读取发料单">{errorText(detail.error ?? lookup.error)}</InlineAlert>}
                 {shown ? <VoucherDetail key={shown.id} voucher={shown} onUpdated={setLocalDetail} refresh={async () => {
                     await Promise.all([detail.refresh(), list.refresh()]);
                 }} /> : <Card><EmptyState title={detail.loading || lookup.loading || (list.loading && !selectedId) ? '正在读取发料单…'
-                    : activeLink ? '未找到指定发料单' : '选择一张发料单'} /></Card>}
+                    : activeLink ? '未找到指定发料单' : '选择一张发料单'}
+                    description={activeLink && !detail.loading && !lookup.loading ? '单号可能已变更，或不在当前账号可见范围内；可在左侧队列中查找。' : undefined} /></Card>}
             </div>
         </div>
+        <ContextMenu {...menu.props} />
         <AnimatedModal open={create && canRequest} size="lg" title="生产发起领料单" onClose={() => setCreate(false)}>
             {create && canRequest && <ProductionRequest onCreated={(data) => {
                 setCreate(false);
@@ -1349,5 +1416,5 @@ export default function MaterialVouchersPage() {
                 list.refresh();
             }} />}
         </AnimatedModal>
-    </PageTransition>;
+    </Workbench>;
 }

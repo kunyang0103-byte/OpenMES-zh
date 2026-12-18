@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { History, Pencil, Plus, Power, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -86,8 +88,9 @@ export function IntegrationToolbar({ list, label, secretLabel, showError }) {
         </InlineAlert>}
         <form className="flex flex-wrap items-end gap-2" onSubmit={list.search}>
             <Input name="q" type="search" label={label} maxLength={120} />
-            <Button type="submit" disabled={list.busy}>搜索</Button>
-            <Button variant="secondary" disabled={list.busy || list.resource.loading} onClick={list.resource.refresh}>刷新</Button>
+            <Button type="submit" disabled={list.busy}><Search size={14} aria-hidden="true" />搜索</Button>
+            <Button variant="secondary" title="刷新（R）" disabled={list.busy || list.resource.loading} onClick={list.resource.refresh}>
+                <RefreshCw size={14} aria-hidden="true" />刷新</Button>
         </form>
         <ResourceError resource={list.resource} />
         {list.feedbackScope === 'list' && list.notice && <InlineAlert tone="ok">{list.notice}</InlineAlert>}
@@ -176,9 +179,11 @@ function Deliveries({ selected, events }) {
     ];
 
     return <div className="grid gap-3">
-        <Button variant="secondary" disabled={resource.loading} onClick={resource.refresh}>刷新投递日志</Button>
+        <Button variant="secondary" className="w-fit" disabled={resource.loading} onClick={resource.refresh}>
+            <RefreshCw size={14} aria-hidden="true" />刷新投递日志</Button>
         <ResourceError resource={resource} />
-        <DataTable label="投递日志" rows={resource.data?.data?.items ?? []} columns={columns} loading={resource.loading} searchable={false} />
+        <DataTable label="投递日志" rows={resource.data?.data?.items ?? []} columns={columns} loading={resource.loading} searchable={false}
+            emptyTitle="暂无投递记录" emptyDescription="触发订阅事件或使用「测试推送」后，投递结果会显示在这里。" />
         <Pagination meta={resource.data?.meta} onChange={setPage} />
     </div>;
 }
@@ -201,29 +206,48 @@ function Webhooks() {
             () => setDraft(null), false, 'allowlist');
     }
 
+    const edit = (row) => { list.clear(); setEditing(row); };
+    const toggle = (row) => list.submit(() => api(`${MES_API}/settings/webhooks/${row.id}/toggle`, { method: 'POST' }));
+    const test = (row) => list.submit(() => api(`${MES_API}/settings/webhooks/${row.id}/test`, { method: 'POST' }));
+    const createDisabled = !data || busy || Boolean(list.secret);
+    useWorkbenchCommands([
+        { id: 'settings:webhooks:create', group: 'Webhook 回调', title: '新建 Webhook', icon: Plus, shortcut: 'n', disabled: createDisabled, run: () => edit({}) },
+        { id: 'settings:webhooks:refresh', group: 'Webhook 回调', title: '刷新 Webhook 列表', icon: RefreshCw, shortcut: 'r',
+            disabled: busy || resource.loading, run: resource.refresh },
+    ]);
+    const rowMenu = (row) => [
+        { label: row.name },
+        { t: '编辑', Icon: Pencil, r: '双击', disabled: busy, onClick: () => edit(row) },
+        { t: row.is_active ? '停用' : '启用', Icon: Power, disabled: busy, onClick: () => toggle(row) },
+        { t: '测试推送', Icon: Send, disabled: busy || !row.is_active, onClick: () => test(row) },
+        { t: '投递日志', Icon: History, disabled: busy, onClick: () => setSelected(row) },
+        '-',
+        { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => { list.clear(); setDeleting(row); } },
+    ];
+
     const columns = [
         { key: 'name', label: '名称' },
-        { key: 'url', label: '回调地址', render: (row) => <span className="block max-w-xs break-all">{row.url}</span> },
+        { key: 'url', label: '回调地址', render: (row) => <span className="mes-mono block max-w-xs break-all">{row.url}</span> },
         { key: 'events', label: '订阅事件', numeric: true, value: (row) => row.events.length, render: (row) => <Badge tone="teal">{row.events.length} 项</Badge> },
         { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
         { key: 'last_triggered_at', label: '最近触发', render: (row) => displayTime(row.last_triggered_at) },
         { key: 'deliveries_count', label: '投递次数', numeric: true },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
-            <Button variant="secondary" disabled={busy} onClick={() => { list.clear(); setEditing(row); }}>编辑</Button>
-            <Button variant="secondary" disabled={busy} onClick={() => list.submit(() =>
-                api(`${MES_API}/settings/webhooks/${row.id}/toggle`, { method: 'POST' }))}>{row.is_active ? '停用' : '启用'}</Button>
-            <Button variant="secondary" disabled={busy || !row.is_active} onClick={() => list.submit(() =>
-                api(`${MES_API}/settings/webhooks/${row.id}/test`, { method: 'POST' }))}>测试推送</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => edit(row)}>编辑</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => toggle(row)}>{row.is_active ? '停用' : '启用'}</Button>
+            <Button variant="secondary" disabled={busy || !row.is_active} onClick={() => test(row)}>测试推送</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setSelected(row)}>投递日志</Button>
             <Button variant="ghost" disabled={busy} onClick={() => { list.clear(); setDeleting(row); }}>删除</Button>
         </div> },
     ];
 
     return <div className="mes-stack">
-        <Card className="grid gap-3" title="Webhook 通知" actions={<Button disabled={!data || busy || Boolean(list.secret)}
-            onClick={() => { list.clear(); setEditing({}); }}>新建 Webhook</Button>}>
+        <Card className="grid gap-3" title="Webhook 通知" actions={<Button disabled={createDisabled} title="新建 Webhook（N）"
+            onClick={() => edit({})}><Plus size={15} aria-hidden="true" />新建 Webhook</Button>}>
             <IntegrationToolbar list={list} label="搜索 Webhook 名称或 URL" secretLabel="签名密钥" showError={!editing && !deleting} />
-            <DataTable label="Webhook 列表" rows={data?.items ?? []} columns={columns} loading={resource.loading} searchable={false} />
+            <DataTable label="Webhook 列表" rows={data?.items ?? []} columns={columns} loading={resource.loading} searchable={false}
+                rowMenu={rowMenu} onRowOpen={(row) => { if (!busy) edit(row); }}
+                emptyTitle="暂无 Webhook" emptyDescription="新建 Webhook，把生产事件实时推送到外部系统。" />
             <Pagination meta={resource.data?.meta} onChange={list.setPage} />
         </Card>
         {data?.can_edit_allowlist === true && <Card className="grid gap-3" title="内网白名单">
