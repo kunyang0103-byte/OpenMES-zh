@@ -103,8 +103,8 @@ export function TrackingReview({ review, batch = false }) {
                     </InlineAlert>
                 ) : <InlineAlert>当前无在库或在制影响</InlineAlert>}
             </>}
-            {!unchanged && <Input label="变更原因" name={batch ? 'reason' : 'tracking_reason'}
-                required maxLength={500} pattern=".*\S.*" title="请填写变更原因" placeholder="请说明调整追溯方式的原因" />}
+            {!unchanged && <Input label="变更原因（选填）" name={batch ? 'reason' : 'tracking_reason'}
+                maxLength={500} placeholder="选填，可说明调整追溯方式的原因" />}
             {!review.disabled && data?.has_impact && (
                 <label className="flex items-start gap-2 text-sm">
                     <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-teal-700" name="confirm_impact" required />
@@ -135,7 +135,9 @@ export function TrackingHistory({ material }) {
                             <time dateTime={change.performed_at}>{new Date(change.performed_at).toLocaleString('zh-CN')}</time>
                         </div>
                         <p>{change.performer_name ?? '系统或已注销用户'} · {change.source_label}</p>
-                        <p className="whitespace-pre-wrap break-words">{change.reason}</p>
+                        {change.reason
+                            ? <p className="whitespace-pre-wrap break-words">{change.reason}</p>
+                            : <p className="mes-muted">未填写原因</p>}
                         <p className="mes-muted">{impactSummary(change.impact)}</p>
                     </li>
                 ))}
@@ -161,7 +163,7 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
         if (!canWrite || review.disabled) return;
         const fields = Object.fromEntries(new FormData(event.currentTarget));
         if (review.enabled) {
-            fields.tracking_reason = fields.tracking_reason.trim();
+            fields.tracking_reason = String(fields.tracking_reason ?? '').trim();
             fields.confirm_impact = Boolean(fields.confirm_impact);
         }
         fields.is_active = fields.is_active === '1';

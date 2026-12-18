@@ -30,7 +30,7 @@ export function materialFields(materialTypes, { isEdit = false } = {}) {
         { name: 'unit_of_measure', label: __('Unit of Measure'), placeholder: __('pcs'), help: __('e.g. pcs, kg, l, m. Optional.') },
         { name: 'tracking_type', label: __('Tracking'), type: 'select', options: TRACKING, help: __('Batch = grouped lots, Serial = individual items, None = untracked.') },
         ...(isEdit ? [
-            { name: 'tracking_reason', label: '追溯方式变更原因', maxLength: 500, help: '修改追溯方式时必填，最多 500 个字符。' },
+            { name: 'tracking_reason', label: '追溯方式变更原因（选填）', maxLength: 500, help: '选填，最多 500 个字符。' },
             { name: 'confirm_impact', type: 'checkbox', label: '已知晓在库和在制影响并确认修改追溯方式', help: '有影响时须勾选。仅对后续收货与新下达工单生效。' },
         ] : []),
         { name: 'default_scrap_percentage', label: __('Default Scrap %'), type: 'number', help: __('Pre-fills the scrap % on BOM lines using this material; can be overridden.') },

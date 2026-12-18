@@ -72,7 +72,7 @@ function TrackingDialog({ record, tracking, materialIds, mutation, onClose, onSa
         event.preventDefault();
         if (review.disabled || mutation.busy) return;
         const fields = new FormData(event.currentTarget);
-        const reason = fields.get(batch ? 'reason' : 'tracking_reason').trim();
+        const reason = String(fields.get(batch ? 'reason' : 'tracking_reason') ?? '').trim();
         const body = { tracking_type: tracking, confirm_impact: fields.has('confirm_impact') };
         if (batch) {
             onSave(() => api(`${endpoint}/batch-tracking`, {

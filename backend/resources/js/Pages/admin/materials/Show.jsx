@@ -354,7 +354,9 @@ export default function MaterialShow({ material, lots = [], recentMovements = []
                                         <time dateTime={change.performed_at}>{new Date(change.performed_at).toLocaleString('zh-CN')}</time>
                                     </div>
                                     <p>{change.performer_name ?? '系统或已注销用户'} · {change.source_label}</p>
-                                    <p className="whitespace-pre-wrap break-words">{change.reason}</p>
+                                    {change.reason
+                                        ? <p className="whitespace-pre-wrap break-words">{change.reason}</p>
+                                        : <p className="text-om-muted">未填写原因</p>}
                                     <p className="text-om-muted">{trackingImpactSummary(change.impact)}</p>
                                 </li>
                             ))}

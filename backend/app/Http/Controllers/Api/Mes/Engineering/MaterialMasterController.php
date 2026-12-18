@@ -68,7 +68,7 @@ class MaterialMasterController extends Controller
             $materials = $this->selection($request, lock: true);
             $tracking = $request->validated('tracking_type');
             $this->trackingChanges->changeBatch(
-                $materials, $tracking, $request->validated('reason'), $request->user(), $request->boolean('confirm_impact'),
+                $materials, $tracking, (string) $request->validated('reason'), $request->user(), $request->boolean('confirm_impact'),
             );
 
             return Api::ok([

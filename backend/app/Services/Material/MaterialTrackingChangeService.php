@@ -212,7 +212,7 @@ class MaterialTrackingChangeService
     }
 
     /** Check all locked rows before the first save and reuse that exact snapshot in each ledger entry. */
-    public function changeBatch(Collection $locked, string $toType, string $reason, User $actor, bool $confirmed): void
+    public function changeBatch(Collection $locked, string $toType, ?string $reason, User $actor, bool $confirmed): void
     {
         $impact = $this->batchImpact($locked, $toType);
         $this->requireConfirmation($impact, $confirmed, 'confirm_impact');
@@ -239,7 +239,7 @@ class MaterialTrackingChangeService
     public function change(
         Material $locked,
         string $toType,
-        string $reason,
+        ?string $reason,
         string $source,
         ?User $actor,
         bool $requireConfirmIfImpacted = false,
@@ -250,10 +250,7 @@ class MaterialTrackingChangeService
         if ($locked->tracking_type === $toType) {
             return null;
         }
-        $reason = trim($reason);
-        if ($reason === '') {
-            throw ValidationException::withMessages([$reasonErrorKey => '修改追溯方式须填写原因。']);
-        }
+        $reason = trim((string) $reason);
         if (DB::transactionLevel() === 0) {
             throw new LogicException('请在事务中锁定物料后修改追溯方式。');
         }
