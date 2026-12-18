@@ -255,7 +255,7 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
     const patch = (changes) => onChange((current) => ({
         ...current, ...(typeof changes === 'function' ? changes(current) : changes),
     }));
-    const patchClean = (key, value) => patch((current) => omitEmpty(current, key, value));
+    const patchClean = (key, value) => onChange((current) => omitEmpty(current, key, value));
     const field = (key) => ({ value: step[key] ?? '', onChange: (event) => patch({ [key]: event.target.value }) });
     const actions = data.actions ?? [];
     const addAction = () => {

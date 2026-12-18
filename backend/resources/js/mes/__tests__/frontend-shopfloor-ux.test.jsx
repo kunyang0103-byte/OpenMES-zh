@@ -162,6 +162,14 @@ describe('车间/仓储/工程页去困惑 UX 提示与防混淆', () => {
         expect(sopDetails.textContent).toContain(
             '此处仅作工位 SOP 文本指导展示，不触发仓库发料与线边仓扣账；需走领料及完工倒冲的一般件请在左侧「BOM 分配」或产品主数据「管理 BOM」中配置。',
         );
+        await click('添加辅料', sopDetails);
+        expect(field('辅料名称', sopDetails)).toBeTruthy();
+        await click('删除', sopDetails);
+        expect(field('辅料名称', sopDetails)).toBeNull();
+        await change(field('生产阶段'), 'offline');
+        expect(field('生产阶段').value).toBe('offline');
+        await change(field('生产阶段'), 'online');
+        expect(field('生产阶段').value).toBe('online');
     });
 
     it('#6 工位抽屉默认折叠历史授权记录并保留展开编辑保存能力', async () => {

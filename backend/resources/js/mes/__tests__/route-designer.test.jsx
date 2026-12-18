@@ -259,6 +259,47 @@ it('switches cleanly between the three v2 workspace views: 工艺流程, 物料�
     expect(container.querySelector('[aria-label="工艺流程视图"]')).toBeTruthy();
 });
 
+it('空工序可切换工位绑定方式，按模式筛选候选项且不影响下一道工序', async () => {
+    const current = { ...design, line_id: 1, steps: [
+        { ...design.steps[0], station_id: null, capability_id: null },
+        { id: 'step_b', name: '复核', number: 2 },
+    ] };
+    const save = vi.fn((body) => receipt(body, body.token === initialToken ? newerToken : latestToken));
+    await mountEditor(save, () => ({
+        ...draftView, design: current, draft: { ...draftView.draft, design: current },
+        stations: [{ id: 7, line_id: 1, name: '一号工位' }, { id: 8, line_id: 2, name: '其他产线工位' }],
+        capabilities: [{ id: 2, name: '装配能力' }],
+    }));
+    const options = () => [...container.querySelectorAll('.rd2-combo-list [role="option"] b')].map((el) => el.textContent);
+    const search = () => container.querySelector('.rd2-combo-search input');
+    await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+    await act(async () => button('基础与工位').click());
+    await act(async () => button('指定具体工位').click());
+    expect(button('指定具体工位').classList.contains('on')).toBe(true);
+    await act(async () => button('未选择具体工位 — 点击搜索选择').click());
+    expect(search().placeholder).toBe('搜索具体工位名称 / 编码…');
+    expect(options()).toEqual(['一号工位']);
+    await act(async () => container.querySelector('.rd2-combo-list [role="option"]').click());
+    await act(async () => button('保存草稿').click());
+    expect(save.mock.calls[0][0].design.steps[0]).toMatchObject({ station_id: 7, capability_id: null });
+
+    await act(async () => button('按工位设备能力映射').click());
+    expect(button('按工位设备能力映射').classList.contains('on')).toBe(true);
+    await act(async () => button('保存草稿').click());
+    expect(save.mock.calls[1][0].design.steps[0]).toMatchObject({ station_id: null, capability_id: null });
+    await act(async () => button('未选择设备能力 — 点击搜索选择').click());
+    expect(search().placeholder).toBe('搜索工位设备能力名称 / 编码…');
+    expect(options()).toEqual(['装配能力']);
+    await act(async () => container.querySelector('.rd2-combo-list [role="option"]').click());
+    await act(async () => button('指定具体工位').click());
+    expect(button('指定具体工位').classList.contains('on')).toBe(true);
+    await act(async () => container.querySelector('[aria-label="工序 复核"]').click());
+    expect(button('按工位设备能力映射').classList.contains('on')).toBe(true);
+    await act(async () => button('选择工位 / 能力').click());
+    expect(search().placeholder).toBe('搜索工位或设备能力名称 / 编码…');
+    expect(options()).toEqual(['装配能力', '一号工位']);
+});
+
 describe('路线草稿和工序模板保存校验', () => {
     const step = { id: 'step_b', number: 20, name: '过程检验', responsible: '质检员', station_id: 5 };
     const inspection = { id: 'inspect', action_version_id: 4 };
@@ -276,6 +317,45 @@ describe('路线草稿和工序模板保存校验', () => {
             actions: [{ id: 4, kind: 'inspection_sheet', name: '过程检验表', version: 1 }],
         };
     }
+
+    it.each([
+        ['辅料清单', 'consumables', { name: '擦拭布' }],
+        ['工装工具', 'tools', { name: '卡尺', quantity: 1 }],
+    ])('删除「%s」最后一项后显示空状态，保存草稿时移除对应字段', async (title, key, item) => {
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => view([numeric], { [key]: [item] }));
+        await act(async () => container.querySelector('[aria-label="工序 过程检验"]').click());
+        await act(async () => button('SOP 与工装').click());
+        const card = [...container.querySelectorAll('.rd2-card h3')].find((h) => h.textContent === title).closest('.rd2-card');
+        expect(card.querySelector('tbody input').value).toBe(item.name);
+        await act(async () => card.querySelector('tbody button').click());
+        expect(card.querySelector('tbody')).toBeNull();
+        expect(card.textContent).toContain('暂无，点击右上角「添加」');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.steps[1]).not.toHaveProperty(key);
+    });
+
+    it('清空劳保用品、安全说明与异常流转并切回在线工序后，草稿只保留未清除的配置', async () => {
+        const save = vi.fn((body) => receipt(body, newerToken));
+        const changes = {
+            ppe: ['护目镜'], safety_notes: '作业时佩戴护目镜', stage: 'offline', failure_routing: { mode: 'direct_recheck' },
+        };
+        await mountEditor(save, () => view([numeric], changes));
+        await act(async () => container.querySelector('[aria-label="工序 过程检验"]').click());
+        await act(async () => button('SOP 与工装').click());
+        expect(button('护目镜').classList.contains('on')).toBe(true);
+        await act(async () => button('护目镜').click());
+        expect(button('护目镜').classList.contains('on')).toBe(false);
+        await enter(field('安全注意事项'), '');
+        await act(async () => button('基础与工位').click());
+        await selectControl(field('NG 触发后处置路由'), '');
+        const body = container.querySelector('.rd2-dr-body');
+        expect(button('线下预装', body).classList.contains('on')).toBe(true);
+        await act(async () => button('在线工序', body).click());
+        expect(button('在线工序', body).classList.contains('on')).toBe(true);
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.steps[1]).toEqual(view([numeric]).design.steps[1]);
+    });
 
     it('保存草稿和工序模板时完整保留半成品工具、辅料及枚举项，终检清单只随草稿提交', async () => {
         const item = { id: 'finish', label: '表面', type: 'enum', required: true };

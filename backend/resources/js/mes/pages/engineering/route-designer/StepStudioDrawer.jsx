@@ -245,6 +245,7 @@ export default function StepStudioDrawer({
     const [inspModalActId, setInspModalActId] = useState(null);
     const [coopPop, setCoopPop] = useState(null); // { actId, anchorRect }
     const [combo, setCombo] = useState(null);
+    const [preferredBindingMode, setPreferredBindingMode] = useState('capability');
     const [menu, setMenu] = useState(null);
     const [codeError, setCodeError] = useState('');
     const [customPpe, setCustomPpe] = useState('');
@@ -289,6 +290,7 @@ export default function StepStudioDrawer({
     useEffect(() => {
         setCodeError('');
         setCombo(null);
+        setPreferredBindingMode(propStep?.station_id && !propStep?.capability_id ? 'station' : 'capability');
         setMenu(null);
         setCoopPop(null);
         setInspModalActId(null);
@@ -337,7 +339,7 @@ export default function StepStudioDrawer({
     const lineStations = (data?.stations ?? []).filter((st) => !design?.line_id || Number(st.line_id) === Number(design.line_id));
     const currentStation = (data?.stations ?? []).find((st) => Number(st.id) === Number(step.station_id));
     const currentCap = (data?.capabilities ?? []).find((c) => Number(c.id) === Number(step.capability_id));
-    const bindingMode = step.capability_id ? 'capability' : step.station_id ? 'station' : 'capability';
+    const bindingMode = step.capability_id ? 'capability' : step.station_id ? 'station' : preferredBindingMode;
     const bindingDisplay = currentCap ? `能力 · ${currentCap.name}` : currentStation ? `工位 · ${currentStation.name}` : '';
     const linesById = new Map((data?.lines ?? []).map((l) => [Number(l.id), l.name]));
 
@@ -345,7 +347,7 @@ export default function StepStudioDrawer({
         ...curr,
         ...(typeof changes === 'function' ? changes(curr) : changes),
     }));
-    const patchClean = (key, val) => patch((curr) => omitEmpty(curr, key, val));
+    const patchClean = (key, val) => onChangeStep?.((curr) => omitEmpty(curr, key, val));
 
     const updateAction = (actId, changes) => patch((curr) => ({
         actions: (curr.actions ?? []).map((a) => (a.id === actId ? { ...a, ...(typeof changes === 'function' ? changes(a) : changes) } : a)),
@@ -459,12 +461,15 @@ export default function StepStudioDrawer({
         setCombo({
             anchorRect: rectFromElement(anchorEl),
             width: Math.max(340, anchorEl.offsetWidth || 340),
-            placeholder: '搜索工位或设备能力名称 / 编码…',
+            placeholder: onlyMode === 'station' ? '搜索具体工位名称 / 编码…'
+                : onlyMode === 'capability' ? '搜索工位设备能力名称 / 编码…'
+                    : '搜索工位或设备能力名称 / 编码…',
             value: curVal,
             items,
             onPick: (v) => {
                 const [kind, rawId] = String(v).split(':');
                 const num = Number(rawId);
+                setPreferredBindingMode(kind === 'cap' ? 'capability' : 'station');
                 if (kind === 'cap') patch({ capability_id: num, station_id: null });
                 else patch({ station_id: num, capability_id: null });
                 onToast?.('已更新作业工位配置');
@@ -1464,18 +1469,18 @@ export default function StepStudioDrawer({
                                         <div className="rd2-row" style={{ gap: 10, flexWrap: 'wrap' }}>
                                             <div className="rd2-seg">
                                                 <button type="button" disabled={readOnly} className={bindingMode === 'capability' ? 'on' : ''}
-                                                    onClick={() => patch({ station_id: null })}>按工位设备能力映射</button>
+                                                    onClick={() => { setPreferredBindingMode('capability'); patch({ station_id: null }); }}>按工位设备能力映射</button>
                                                 <button type="button" disabled={readOnly} className={bindingMode === 'station' ? 'on' : ''}
-                                                    onClick={() => patch({ capability_id: null })}>指定具体工位</button>
+                                                    onClick={() => { setPreferredBindingMode('station'); patch({ capability_id: null }); }}>指定具体工位</button>
                                             </div>
                                             <button
                                                 type="button"
                                                 className={`rd2-combo-trigger rd2-grow ${bindingDisplay ? '' : 'empty'}`}
                                                 disabled={readOnly}
-                                                onClick={(e) => openStationOrCapPicker(e.currentTarget)}
+                                                onClick={(e) => openStationOrCapPicker(e.currentTarget, bindingMode)}
                                             >
                                                 <MapPin size={14} />
-                                                <span>{bindingDisplay || '未选择工位或能力 — 点击搜索选择'}</span>
+                                                <span>{bindingDisplay || (bindingMode === 'station' ? '未选择具体工位 — 点击搜索选择' : '未选择设备能力 — 点击搜索选择')}</span>
                                                 <span className="chev"><ChevronDown size={14} /></span>
                                             </button>
                                         </div>
