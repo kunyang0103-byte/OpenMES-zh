@@ -142,6 +142,25 @@
     .mes-select { position: relative; min-width: 0; }
     .mes-select select { appearance: none; padding-right: 2.25rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
     .mes-select > svg { position: absolute; right: .75rem; top: 50%; transform: translateY(-50%); pointer-events: none; }
+    .mes-combobox { position: relative; min-width: 0; }
+    .mes-combobox__control { position: relative; min-width: 0; }
+    .mes-combobox__control .mes-input { padding-right: 2.5rem; }
+    .mes-combobox__toggle { position: absolute; top: 1px; right: 1px; bottom: 1px; display: grid; place-items: center; width: 2.35rem; border: 0; border-radius: 0 7px 7px 0; background: transparent; color: var(--mes-muted); transition: color var(--mes-transition); }
+    .mes-combobox__toggle:hover:not(:disabled) { color: var(--color-mes-ink); }
+    .mes-combobox__toggle > svg { transition: transform var(--mes-transition); }
+    .mes-combobox__toggle[aria-expanded="true"] > svg { transform: rotate(180deg); }
+    .mes-combobox__menu { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 55; max-height: 17.5rem; overflow-y: auto; overscroll-behavior: contain; padding: .25rem; border: 1px solid var(--color-mes-border); border-radius: 10px; background: #fff; box-shadow: 0 10px 28px #0f274024; }
+    .mes-combobox__menu--fixed { position: fixed; right: auto; }
+    .mes-combobox__option { display: flex; align-items: center; justify-content: space-between; gap: .65rem; width: 100%; min-height: 2.35rem; padding: .425rem .65rem; border: 0; border-radius: 7px; background: transparent; color: var(--color-mes-ink); font-size: .875rem; text-align: left; transition: background var(--mes-transition), color var(--mes-transition); }
+    .mes-combobox__option:hover, .mes-combobox__option--active { background: #edf7f6; color: #115e59; }
+    .mes-combobox__option--selected { font-weight: 650; }
+    .mes-combobox__option--custom { color: var(--color-mes-teal-hover); font-weight: 600; }
+    .mes-combobox__option--divider { margin-top: .25rem; border-top: 1px solid var(--color-mes-border); border-radius: 0 0 7px 7px; }
+    .mes-combobox__option-main { display: flex; align-items: baseline; gap: .5rem; min-width: 0; }
+    .mes-combobox__option-code { font-variant-numeric: tabular-nums; }
+    .mes-combobox__option-hint { color: var(--mes-muted); font-size: .78rem; font-weight: 400; }
+    .mes-combobox__check { color: var(--color-mes-teal-hover); flex-shrink: 0; }
+    .mes-combobox__empty { padding: .6rem .75rem; color: var(--mes-muted); font-size: .8125rem; }
 
     .mes-table { min-width: 0; overflow: hidden; border: 1px solid var(--color-mes-border); border-radius: var(--mes-radius); background: #fff; }
     .mes-table__filters { padding: .75rem; max-width: 24rem; }
