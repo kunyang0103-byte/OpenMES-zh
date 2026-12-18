@@ -27,6 +27,15 @@ const omitEmpty = (obj, key, val) => {
     return { ...obj, [key]: val };
 };
 
+const hasStaffingConfig = (s) => Boolean(
+    s && (
+        (s.min_operators ?? 1) > 1
+        || (s.required_certifications?.length ?? 0) > 0
+        || (s.cross_role_stations?.length ?? 0) > 0
+        || Boolean(s.role_headcount)
+    ),
+);
+
 function stdSummary(it) {
     if (it.type === 'numeric') {
         if (it.nominal != null && it.tolerance != null && String(it.nominal) !== '' && String(it.tolerance) !== '') {
@@ -246,6 +255,7 @@ export default function StepStudioDrawer({
     const [coopPop, setCoopPop] = useState(null); // { actId, anchorRect }
     const [combo, setCombo] = useState(null);
     const [preferredBindingMode, setPreferredBindingMode] = useState('capability');
+    const [staffingOpen, setStaffingOpen] = useState(() => hasStaffingConfig(propStep));
     const [menu, setMenu] = useState(null);
     const [codeError, setCodeError] = useState('');
     const [customPpe, setCustomPpe] = useState('');
@@ -296,6 +306,7 @@ export default function StepStudioDrawer({
         setInspModalActId(null);
         if (propStep) {
             setSelActId((prev) => (propStep.actions?.some((a) => a.id === prev) ? prev : propStep.actions?.[0]?.id ?? null));
+            setStaffingOpen(hasStaffingConfig(propStep));
         }
     }, [propStep?.id]);
 
@@ -1651,27 +1662,44 @@ export default function StepStudioDrawer({
                             <StepConditionCard step={step} design={design} readOnly={readOnly} onCondition={onCondition} />
 
                             {/* Safety staffing & certifications */}
-                            <details className="rd2-card" open={(step.min_operators ?? 1) > 1 || certList.length > 0 || crossList.length > 0 || Boolean(step.role_headcount)}>
-                                <summary className="rd2-card-h" style={{ cursor: 'pointer', listStyle: 'none' }}>
+                            <div className="rd2-card">
+                                <button
+                                    type="button"
+                                    className="rd2-card-h"
+                                    aria-expanded={staffingOpen}
+                                    onClick={() => setStaffingOpen((v) => !v)}
+                                >
                                     <div className="rd2-grow"><h3>安全定岗与持证门禁</h3><p>双人监护、岗位定编与特种作业持证要求</p></div>
-                                    <ChevronDown size={15} className="rd2-faint" />
-                                </summary>
+                                    <ChevronDown size={15} className="rd2-faint rd2-card-chev" />
+                                </button>
+                                {staffingOpen && (
                                 <div className="rd2-card-b rd2-stack">
                                     <div className="rd2-grid-2">
                                         <div className="rd2-field">
-                                            <label>最少上岗人数（双人监护设为 2）</label>
-                                            <input className="rd2-input rd2-input-sm" type="number" min={1} max={10} disabled={readOnly}
+                                            <label htmlFor="rd2-f-min-op">最少上岗人数（双人监护设为 2）</label>
+                                            <input id="rd2-f-min-op" className="rd2-input rd2-input-sm" type="number" min={1} max={10} disabled={readOnly}
                                                 value={step.min_operators ?? 1}
                                                 onChange={(e) => {
-                                                    const n = Number(e.target.value);
-                                                    if (Number.isInteger(n) && n >= 1 && n <= 10) patchClean('min_operators', n === 1 ? null : n);
+                                                    const raw = e.target.value;
+                                                    if (raw === '') {
+                                                        patchClean('min_operators', null);
+                                                        return;
+                                                    }
+                                                    const n = Number(raw);
+                                                    if (Number.isInteger(n) && n <= 10) {
+                                                        patchClean('min_operators', n <= 1 ? null : n);
+                                                    }
                                                 }} />
                                         </div>
                                         <div className="rd2-field">
-                                            <label>岗位定编人数（可选）</label>
-                                            <input className="rd2-input rd2-input-sm" type="number" min={1} max={50} disabled={readOnly}
+                                            <label htmlFor="rd2-f-headcount">岗位定编人数（可选）</label>
+                                            <input id="rd2-f-headcount" className="rd2-input rd2-input-sm" type="number" min={1} max={50} disabled={readOnly}
                                                 value={step.role_headcount ?? ''}
-                                                onChange={(e) => patchClean('role_headcount', e.target.value === '' ? null : Number(e.target.value))} />
+                                                onChange={(e) => {
+                                                    const raw = e.target.value;
+                                                    const num = raw === '' ? null : Number(raw);
+                                                    patchClean('role_headcount', !Number.isFinite(num) || num <= 0 ? null : Math.trunc(num));
+                                                }} />
                                         </div>
                                     </div>
                                     <div className="rd2-field">
@@ -1724,7 +1752,8 @@ export default function StepStudioDrawer({
                                         </div>
                                     </div>
                                 </div>
-                            </details>
+                                )}
+                            </div>
                         </div>
                     )}
 

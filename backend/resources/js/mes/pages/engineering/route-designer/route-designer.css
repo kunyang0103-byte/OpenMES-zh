@@ -545,6 +545,13 @@
 /* Cards & forms in drawer / basics */
 .rd2-card { background: #fff; border: 1px solid var(--rd-line); border-radius: var(--rd-r-lg); box-shadow: var(--rd-sh-1); }
 .rd2-card-h { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--rd-line); }
+button.rd2-card-h {
+    width: 100%; background: transparent; border: 0; border-bottom: 1px solid transparent;
+    border-radius: var(--rd-r-lg); text-align: left; cursor: pointer; font: inherit; color: inherit;
+}
+button.rd2-card-h[aria-expanded="true"] { border-bottom-color: var(--rd-line); border-radius: var(--rd-r-lg) var(--rd-r-lg) 0 0; }
+button.rd2-card-h .rd2-card-chev { transition: transform .15s ease; flex: none; }
+button.rd2-card-h[aria-expanded="true"] .rd2-card-chev { transform: rotate(180deg); }
 .rd2-card-h h3 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: -.01em; color: var(--rd-ink); }
 .rd2-card-h p { margin: 1px 0 0; font-size: 12px; color: var(--rd-ink-3); }
 .rd2-card-b { padding: 16px; }

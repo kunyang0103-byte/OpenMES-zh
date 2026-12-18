@@ -297,6 +297,17 @@ class PhaseOneExcelBlueprintsTest extends TestCase
         $this->assertNotSame($initial, $applied['token']);
         $this->assertSame($line->id, $applied['design']['line_id']);
         $this->assertSame($materialIds, array_column($applied['design']['bom'], 'id'));
+        foreach ($applied['design']['steps'] as $step) {
+            $this->assertFalse(
+                ($step['station_id'] ?? null) !== null && ($step['capability_id'] ?? null) !== null,
+                "Blueprint step {$step['id']} should not set both station_id and capability_id."
+            );
+        }
+        $appliedSteps = array_column($applied['design']['steps'], null, 'id');
+        $this->assertNull($appliedSteps['hipot']['station_id']);
+        $this->assertSame($testCapability->id, $appliedSteps['hipot']['capability_id']);
+        $this->assertSame($station->id, $appliedSteps['prepare']['station_id']);
+        $this->assertNull($appliedSteps['prepare']['capability_id']);
         $this->assertDatabaseCount('execution_route_versions', 1);
         $this->assertCompiled($revision, $count, $testCapability->id);
 

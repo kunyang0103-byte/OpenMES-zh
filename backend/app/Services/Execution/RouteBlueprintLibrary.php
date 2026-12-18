@@ -299,7 +299,7 @@ class RouteBlueprintLibrary
             foreach ([$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()] as $id) {
                 $capability = $capabilities->get($id);
                 if ($capability && preg_match($pattern, $capability->code.' '.$capability->name)) {
-                    return ['station_id' => $station->id, 'capability_id' => $capability->id];
+                    return ['station_id' => null, 'capability_id' => $capability->id];
                 }
             }
         }
