@@ -146,3 +146,38 @@
 .ipqc:not(.ipqc-standalone) .ipqc-item { padding: .75rem; }
 .ipqc:not(.ipqc-standalone) .ipqc-sheet h3 { color: var(--rd-brand-700); }
 .ipqc:not(.ipqc-standalone) .ipqc-reference { background: var(--rd-surface-3); color: var(--rd-ink-2); }
+
+/* ---------- Tablet (standalone) design pass: ink header band, glowing tabs, scanner hero ---------- */
+body:has(.ipqc-standalone) { background:
+    radial-gradient(60rem 28rem at 100% -10rem, rgba(20, 184, 166, .09), transparent 70%),
+    radial-gradient(40rem 24rem at -10% 0, rgba(99, 102, 241, .06), transparent 70%), #eef1f5; }
+.ipqc-standalone > header.ipqc-between {
+    position: relative;
+    padding: .75rem .875rem .75rem .75rem;
+    border-radius: 20px;
+    color: #fff;
+    background: radial-gradient(28rem 9rem at 50% -2rem, rgba(45, 212, 191, .22), transparent 70%), linear-gradient(135deg, #0f1a2d, #12233a);
+    box-shadow: 0 24px 48px -30px rgba(10, 17, 32, .8);
+    animation: ipqc-rise .5s cubic-bezier(.2, .8, .2, 1) both;
+}
+.ipqc-standalone > header h1 { color: #fff; letter-spacing: -.025em; }
+.ipqc-standalone > header .mes-button--secondary { background: rgba(255, 255, 255, .06); border-color: rgba(255, 255, 255, .14); color: #e2e8f0; box-shadow: none; border-radius: 14px; }
+.ipqc-standalone > header .mes-button--secondary:hover { background: rgba(255, 255, 255, .12); color: #fff; }
+.ipqc-standalone > header .mes-button-row { padding: .4rem .5rem .4rem 1rem; border-radius: 999px; background: rgba(255, 255, 255, .06); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .1); color: #fff; font-weight: 700; }
+.ipqc-standalone .ipqc-tabs .mes-tabs { background: rgba(255, 255, 255, .75); box-shadow: inset 0 0 0 1px rgba(16, 24, 40, .06), 0 8px 24px -16px rgba(16, 24, 40, .3); backdrop-filter: blur(8px); }
+.ipqc-standalone .ipqc-tabs .mes-tab-indicator { background: linear-gradient(135deg, #14b8a6, #0f766e); box-shadow: 0 8px 20px -8px rgba(13, 148, 136, .7); }
+.ipqc-standalone .ipqc-tabs .mes-tabs > button { color: #475569; }
+.ipqc-standalone .mes-card { border-radius: 20px; border-color: rgba(16, 24, 40, .06); box-shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 18px 40px -28px rgba(16, 24, 40, .35); }
+.ipqc-standalone > section > * { animation: ipqc-rise .5s .06s cubic-bezier(.2, .8, .2, 1) both; }
+.ipqc-standalone .ipqc-scan .mes-input { min-height: 3.5rem; border-width: 2px; border-radius: 14px; background: #f8fafc; font-family: var(--rd-mono); letter-spacing: .03em; }
+.ipqc-standalone .ipqc-scan .mes-input:focus { border-color: #14b8a6; background: #fff; box-shadow: 0 0 0 5px rgba(20, 184, 166, .14); outline: none; }
+.ipqc-standalone .ipqc-scan .mes-input::placeholder { font-family: var(--font-sans); letter-spacing: 0; }
+.ipqc-standalone .ipqc-scan .mes-button, .ipqc-standalone :is(.ipqc-controls, .ipqc-filters) .mes-button { border-radius: 14px; }
+.ipqc-standalone .ipqc-filters button[aria-pressed="true"] { box-shadow: 0 8px 18px -10px rgba(13, 148, 136, .8); }
+.ipqc-standalone .ipqc-ticket { border-radius: 16px; transition: transform .25s cubic-bezier(.34, 1.56, .64, 1), box-shadow .25s, border-color .2s; }
+.ipqc-standalone .ipqc-ticket:hover { transform: translateY(-2px); box-shadow: 0 14px 28px -18px rgba(16, 24, 40, .4); }
+.ipqc-standalone .ipqc-ticket[aria-pressed="true"] { box-shadow: 0 0 0 2px #14b8a6, 0 14px 28px -18px rgba(13, 148, 136, .6); }
+.ipqc-standalone .ipqc-item { border-radius: 16px; }
+@keyframes ipqc-rise { from { opacity: 0; transform: translateY(12px); } }
+@media (prefers-reduced-motion: reduce) { .ipqc-standalone *, .ipqc-standalone { animation: none !important; } }
+.ipqc-standalone .ipqc-tabs .mes-tabs > button[aria-selected="true"] { color: #fff; }

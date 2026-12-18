@@ -97,6 +97,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
             const identifiers = row.bound_identifiers ?? scans[key] ?? [];
             const serial = row.tracking_type === 'serial';
             return <motion.li key={key} initial={false}
+                data-state={row.invalid ? 'invalid' : released ? 'released' : complete ? 'done' : 'todo'}
                 animate={{ backgroundColor: released ? '#fffbeb' : complete ? '#ecfdf5' : '#f8fafc' }} transition={quick}>
                 <span><strong>{row.code}</strong>{row.name ? ` · ${row.name}` : ''} {row.revision && <span className="mes-muted">版本 {row.revision}</span>}
                     {serial && <Badge tone="teal">核心件 · 扫SN</Badge>}

@@ -67,6 +67,30 @@ const boardStyle = `
     .mes-tv__progress { height:.5rem; background:var(--tv-track); border-radius:.3rem; overflow:hidden; }
     .mes-tv__progress div { height:100%; background:var(--tv-accent); transform-origin:left; }
     .mes-tv__rank { gap:.65rem; border-top:1px solid var(--tv-border); padding-top:.75rem; }
+    /* Design pass: deep control-room canvas, glass panels, state-coloured line cards. */
+    .mes-tv[data-theme=dark] { --tv-bg:#070d18; --tv-panel:rgba(17,29,47,.72); --tv-border:rgba(148,197,230,.14); --tv-track:rgba(148,197,230,.12); --tv-accent:#5eead4;
+        background:radial-gradient(60rem 30rem at 100% -10rem,rgba(20,184,166,.16),transparent 70%),radial-gradient(50rem 30rem at -10% 110%,rgba(99,102,241,.14),transparent 70%),#070d18; }
+    .mes-tv__title { letter-spacing:-.03em; }
+    .mes-tv[data-theme=dark] .mes-tv__title { background:linear-gradient(90deg,#fff,#a5f3fc 60%,#5eead4); -webkit-background-clip:text; background-clip:text; color:transparent; }
+    .mes-tv__brand { border-radius:.25em; }
+    .mes-tv__controls, .mes-tv__tile, .mes-tv__line { backdrop-filter:blur(12px); border-radius:1rem; }
+    .mes-tv__tile { position:relative; overflow:hidden; border-top:1px solid var(--tv-border); box-shadow:inset 0 1px 0 rgba(255,255,255,.04); }
+    .mes-tv__tile::before { content:""; position:absolute; inset:0 0 auto; height:2px; background:linear-gradient(90deg,transparent,var(--tv-accent),transparent); }
+    .mes-tv__tile::after { content:""; position:absolute; right:-2rem; top:-2rem; width:6rem; height:6rem; border-radius:50%; background:radial-gradient(circle,color-mix(in srgb,var(--tv-accent) 22%,transparent),transparent 70%); }
+    .mes-tv__tile strong { font-weight:800; letter-spacing:-.03em; text-shadow:0 0 24px color-mix(in srgb,var(--tv-accent) 40%,transparent); }
+    .mes-tv__line { position:relative; overflow:hidden; --tv-state:#8296a7; box-shadow:0 30px 60px -40px rgba(0,0,0,.6); }
+    .mes-tv__line[data-state=running] { --tv-state:#22c985; }
+    .mes-tv__line[data-state=stopped] { --tv-state:#f15964; }
+    .mes-tv__line[data-state=attention] { --tv-state:#e6a637; }
+    .mes-tv__line::before { content:""; position:absolute; inset:0 0 auto; height:3px; background:var(--tv-state); box-shadow:0 0 18px var(--tv-state); }
+    .mes-tv__line::after { content:""; position:absolute; inset:0; background:radial-gradient(30rem 10rem at 100% 0,color-mix(in srgb,var(--tv-state) 14%,transparent),transparent 70%); pointer-events:none; }
+    .mes-tv__state { padding:.3rem .75rem; border-radius:999px; background:color-mix(in srgb,var(--tv-state,#8296a7) 16%,transparent); }
+    .mes-tv__line[data-state=stopped] .mes-tv__state { animation:mes-tv-alarm 1.8s ease-in-out infinite; }
+    @keyframes mes-tv-alarm { 50% { background:color-mix(in srgb,#f15964 34%,transparent); } }
+    .mes-tv__chip { font-family:var(--rd-mono); font-size:.9em; border-radius:.5rem; }
+    .mes-tv__progress { height:.6rem; border-radius:1rem; }
+    .mes-tv__progress div { border-radius:inherit; background:linear-gradient(90deg,#14b8a6,var(--tv-accent)); box-shadow:0 0 14px color-mix(in srgb,var(--tv-accent) 60%,transparent); }
+    @media (prefers-reduced-motion:reduce) { .mes-tv__line[data-state=stopped] .mes-tv__state { animation:none; } }
     .mes-tv__rank h3 { font-weight:720; }
     .mes-tv__step { gap:.25rem; }
     .mes-tv__step .mes-tv__progress { height:.28rem; }
@@ -109,7 +133,7 @@ function LineCard({ row }) {
     const target = Number(row.planned_output ?? 0);
     const stepUnits = (step) => Number(step.waiting_units ?? 0) + Number(step.open_units ?? 0);
     const max = Math.max(1, ...bottlenecks.map(stepUnits));
-    return <article className="mes-tv__line">
+    return <article className="mes-tv__line" data-state={status}>
         <header className="mes-tv__line-head">
             <div><p className="mes-tv__meta">{line.code}{shift?.name && ` · ${shift.name}`}</p><h2>{line.name}</h2></div>
             <span className="mes-tv__state" data-state={status}><i aria-hidden="true" />{statusLabels[status] ?? '状态未知'}</span>

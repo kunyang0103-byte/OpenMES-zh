@@ -45,12 +45,26 @@ function ScanFeedbackBanner(props) {
 
 function ScanGuide({ worker, job, completed }) {
     const active = !worker ? 1 : job?.next?.kind === 'finish' || (!job && completed) ? 3 : 2;
+    const steps = [['①', '刷工牌上岗'], ['②', '扫整机 / 物料条码作业'], ['③', '完工回扫 / 刷工牌下岗']];
     return <div className="st-guide">
         <ol aria-label="工位作业步骤">
-            {['① 刷工牌上岗', '② 扫整机 / 物料条码作业', '③ 完工回扫 / 刷工牌下岗'].map((label, index) =>
-                <li key={label} aria-current={active === index + 1 ? 'step' : undefined}>{label}</li>)}
+            {steps.map(([mark, label], index) => <li key={label} aria-current={active === index + 1 ? 'step' : undefined}
+                data-done={active > index + 1 ? 'true' : undefined}>
+                <span className="st-guide__mark" data-step={index + 1}>{mark}</span>{' '}<span className="st-guide__label">{label}</span>
+            </li>)}
         </ol>
         <p>再次刷同一工牌即离岗下线</p>
+    </div>;
+}
+
+/** Decorative scanner: a barcode with a sweeping laser line (aria-hidden; motion stops under reduced motion). */
+function ScanArt({ badge = false }) {
+    return <div className={`st-art${badge ? ' st-art--badge' : ''}`} aria-hidden="true">
+        <div className="st-art__frame">
+            {badge ? <><span className="st-art__avatar" /><span className="st-art__line" /><span className="st-art__line st-art__line--short" /></>
+                : Array.from({ length: 15 }, (_, index) => <i key={index} style={{ '--w': [2, 1, 3, 1, 2, 4, 1, 2, 1, 3, 2, 1, 4, 1, 2][index] }} />)}
+            <span className="st-art__laser" />
+        </div>
     </div>;
 }
 
@@ -430,10 +444,13 @@ function StationCockpit({ model }) {
                 <div><div className="st-kicker">{station.line_name}</div><h1>{station.name} <span>{station.code}</span>
                     {session.terminal?.label && <Badge className="st-terminal-label">{session.terminal.label}</Badge>}</h1></div>
             </div>
+            <div className="st-operator" data-on={worker ? 'true' : undefined}>
+                <span className="st-operator__avatar" aria-hidden="true">{worker?.name ? worker.name.slice(0, 1) : <UserRound size={18} />}</span>
+                <span className="st-operator__who"><span>{worker?.name ?? '未上岗'}</span>
+                    <small>{worker ? '在岗作业中' : '请刷员工牌'}</small></span>
+                {worker && <Badge tone={expiry < 60 ? 'warning' : 'teal'}>{countdownText(expiry)}</Badge>}
+            </div>
             <div className="st-top-actions">
-                <div className="st-operator"><UserRound size={18} /><span>{worker?.name ?? '未上岗'}</span>
-                    {worker && <Badge tone={expiry < 60 ? 'warning' : 'teal'}>{countdownText(expiry)}</Badge>}
-                </div>
                 <Button variant="ghost" aria-pressed={muted} onClick={() => {
                     setScanMuted(!muted);
                     setMuted(!muted);
@@ -486,7 +503,7 @@ function StationCockpit({ model }) {
                 />
             ) : <>
                 <ScanGuide worker={worker} job={job} completed={feedback?.outcome === 'completed'} />
-                <section className="st-scan" aria-label="工位扫码">
+                <section className="st-scan" aria-label="工位扫码" data-ready={scannerReady ? 'true' : undefined}>
                     <div className="st-scan-label">
                         <span className="st-scanner-icon"><ScanBarcode size={26} /></span>
                         <div><label htmlFor="st-scan">{scannerLabel}</label>
@@ -543,13 +560,13 @@ function StationCockpit({ model }) {
                             openBadPart, openReprint, openSnEscape, openShortage, allowShortage, setInspectionGate: setInspectionBlocked,
                             crewCheckin, crewCheckout }} />
                         : <Card className="st-empty st-empty--scan">
-                            <ScanBarcode size={48} aria-hidden="true" />
+                            <ScanArt />
                             <h2>请扫描设备 SN 码</h2>
                             <p className={desk?.waiting ? 'text-amber-700 font-semibold' : 'mes-muted'}>
                                 {desk?.waiting || `当前工位：${station.name}（${station.code}）· 扫码后自动校验设备是否已到达本工序并进入作业流程`}
                             </p>
                         </Card>}
-                </div> : <Card className="st-empty"><UserRound size={38} /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
+                </div> : <Card className="st-empty st-empty--badge"><ScanArt badge /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
             </>}
         </div>
         <AnimatedModal title={choices?.type === 'badge' ? '确认扫码用途' : '选择本次工序'} open={Boolean(choices)} onClose={() => setChoices(null)}>

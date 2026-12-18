@@ -657,6 +657,7 @@
     .mes-sidebar .mes-brand__sub { font-size: 10.5px; letter-spacing: .08em; }
     .mes-sidebar .mes-brand__sub { color: var(--sb-ink-3); }
     .mes-sidebar .mes-navigation { scrollbar-color: rgba(255, 255, 255, .12) transparent; padding: .625rem .625rem .5rem; }
+    .mes-sidebar .mes-navigation { -webkit-mask-image: linear-gradient(transparent, #000 14px, #000 calc(100% - 14px), transparent); mask-image: linear-gradient(transparent, #000 14px, #000 calc(100% - 14px), transparent); }
     .mes-sidebar .mes-nav-link { min-height: 36px; color: var(--sb-ink-2); border-radius: 10px; transition: color .18s, background .18s, transform .18s var(--rd-ease); }
     .mes-sidebar .mes-nav-link > svg { color: var(--sb-ink-3); transition: color .18s, transform .3s cubic-bezier(.34, 1.56, .64, 1); }
     .mes-sidebar .mes-nav-link:hover { background: rgba(255, 255, 255, .05); color: var(--sb-ink); }
