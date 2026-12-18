@@ -15,6 +15,8 @@ import Select from '../../components/ui/Select.jsx';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import ExcelImportModal from './ExcelImportModal.jsx';
+import { EngineeringError, SaveActions, useEngineeringMutation } from './MaterialsDrawer.jsx';
+import { TrackingReview, useTrackingReview } from './MaterialMasterTabs.jsx';
 import RouteSimulateModal from './RouteSimulateModal.jsx';
 import StandardActionsDrawer from './StandardActionsDrawer.jsx';
 import { useDebouncedSearch } from './useDebouncedSearch.js';
@@ -24,7 +26,7 @@ import {
 } from './routeGraphHelper.js';
 import './route-designer/route-designer.css';
 import {
-    ACTION_CATALOG, computeRouteIssues, createActionEntry, defaultSupplyMode,
+    ACTION_CATALOG, CAPTURE_MODE_LABELS, computeRouteIssues, createActionEntry, defaultSupplyMode,
     latestActionVersionForKind, orderPinnedActions, resolveActionKind, resolvedBomRows,
 } from './route-designer/routeCatalog.js';
 import {
@@ -41,6 +43,58 @@ import {
 const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
 const routeEndpoint = MES_API + routesPath;
+
+function RouteTrackingUpgradeModal({ target, onClose, onUpgraded }) {
+    const mutation = useEngineeringMutation();
+    const review = useTrackingReview({
+        materialId: target?.materialId,
+        tracking: target?.toType,
+        error: mutation.error,
+    });
+    const fromLabel = CAPTURE_MODE_LABELS[target.fromType] ?? '不采集';
+    const toLabel = CAPTURE_MODE_LABELS[target.toType] ?? target.toType;
+
+    function submit(event) {
+        event.preventDefault();
+        if (review.disabled || mutation.busy) return;
+        const fields = new FormData(event.currentTarget);
+        const reason = String(fields.get('tracking_reason') ?? '').trim();
+        mutation.run(async () => {
+            const { data: material } = await api(`${engineeringApi}/materials/${target.materialId}`, {
+                method: 'PATCH',
+                body: {
+                    tracking_type: target.toType,
+                    tracking_reason: reason,
+                    confirm_impact: fields.has('confirm_impact'),
+                },
+            });
+            onUpgraded(target, material);
+        });
+    }
+
+    return (
+        <AnimatedModal open busy={mutation.busy} title="提升物料追溯方式" onClose={onClose}>
+            <form className="mes-form" onSubmit={submit}>
+                <EngineeringError error={mutation.error} title="提升物料追溯方式失败" />
+                <fieldset className="mes-form" disabled={mutation.busy}>
+                    <p>{target.code ? `${target.code} · ` : ''}{target.name}</p>
+                    <strong>{fromLabel} → {toLabel}</strong>
+                    <p className="mes-muted text-sm">
+                        按「{toLabel}」采集需同步升级物料主数据；仅对后续收货与新下达工单生效，不会改变已下达工单和历史产品记录。
+                    </p>
+                    <TrackingReview key={`${target.materialId}:${target.toType}`} review={review} />
+                </fieldset>
+                <SaveActions
+                    busy={mutation.busy}
+                    onCancel={onClose}
+                    label="确认升级并应用"
+                    disabled={review.disabled}
+                    disabledTitle="请先完成追溯方式变更影响检查"
+                />
+            </form>
+        </AnimatedModal>
+    );
+}
 const routeErrorMessages = {
     STALE_DRAFT: '草稿已经变更，请刷新后重新操作。',
     STALE_FINGERPRINT: '待审核路线已变更，请刷新状态后重新核对。',
@@ -228,6 +282,7 @@ function RouteEditor({ revisionId }) {
     const [blueprintError, setBlueprintError] = useState('');
     const [blueprints, setBlueprints] = useState([]);
     const [blueprintId, setBlueprintId] = useState('');
+    const [upgradeTarget, setUpgradeTarget] = useState(null);
     const [toasts, setToasts] = useState([]);
 
     const lastSave = useRef(null);
@@ -354,7 +409,7 @@ function RouteEditor({ revisionId }) {
     }, [load]);
 
     const overlayOpen = Boolean(
-        confirmation || blueprintOpen || showActions || showDocs || simulate || excelOpen
+        confirmation || blueprintOpen || Boolean(upgradeTarget) || showActions || showDocs || simulate || excelOpen
         || publishOpen || deleteStepId || paletteOpen || shortcutsOpen || drawerOverlayOpen,
     );
     const canRefresh = draft && !dirty && !busy && !refreshing && !saving && !overlayOpen;
@@ -953,6 +1008,10 @@ function RouteEditor({ revisionId }) {
     /* ---------- BOM Mutations (unified for both Step Drawer and BOM Workspace) ---------- */
     const handleUpdateBom = useCallback((actionType, payload) => {
         if (readOnly || !design) return;
+        if (actionType === 'requestUpgrade') {
+            setUpgradeTarget(payload);
+            return;
+        }
         const rows = resolvedBomRows(design, data);
         const templateById = new Map((data?.template_bom ?? []).map((item) => [Number(item.material_id), item]));
 
@@ -1048,6 +1107,39 @@ function RouteEditor({ revisionId }) {
             }));
         }
     }, [readOnly, design, data, update]);
+
+    const handleMaterialUpgraded = useCallback((target, updatedMaterial) => {
+        const nextTracking = updatedMaterial?.tracking_type ?? target.toType;
+        const patchRow = (item) => (Number(item.id) === Number(target.materialId)
+            ? { ...item, tracking_type: nextTracking }
+            : item);
+        setData((view) => (view ? {
+            ...view,
+            materials: view.materials?.map(patchRow),
+            erp_rows: view.erp_rows?.map(patchRow),
+            template_bom: view.template_bom?.map((row) => (Number(row.material_id) === Number(target.materialId)
+                ? { ...row, tracking_type: nextTracking, effective_supply_mode: row.supply_mode ?? defaultSupplyMode(nextTracking) }
+                : row)),
+        } : view));
+        if (design && data) {
+            const rows = resolvedBomRows(design, data);
+            update((curr) => ({
+                ...curr,
+                bom: rows.map((row) => {
+                    if (row.uid !== target.uid) return row.entry;
+                    const next = { ...row.entry, capture_mode: target.toType };
+                    if (row.entry.supply_mode === defaultSupplyMode(row.effectiveCaptureMode)
+                        && row.entry.supply_mode !== 'supplier_provided') {
+                        next.supply_mode = defaultSupplyMode(target.toType);
+                    }
+                    return next;
+                }),
+            }));
+        }
+        setUpgradeTarget(null);
+        const label = CAPTURE_MODE_LABELS[nextTracking] ?? nextTracking;
+        pushToast(`已将物料 ${updatedMaterial?.code ?? target.code ?? target.materialId} 升级为${label}并应用到当前工艺行`, 'ok');
+    }, [design, data, update, pushToast]);
 
     function handleAutoClassifyBom() {
         if (readOnly || !design) return;
@@ -1721,6 +1813,13 @@ function RouteEditor({ revisionId }) {
                         </div>
                     )}
                 </AnimatedModal>
+                {upgradeTarget && (
+                    <RouteTrackingUpgradeModal
+                        target={upgradeTarget}
+                        onClose={() => setUpgradeTarget(null)}
+                        onUpgraded={handleMaterialUpgraded}
+                    />
+                )}
                 <ConfirmDialog
                     open={Boolean(confirmation)}
                     title={confirmation?.title}

@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
     Box, Check, ChevronDown, Copy, Download, GripVertical, Inbox, Info, Layers,
     MoreHorizontal, Plus, ScanLine, Search, Sparkles, Trash2, Users, Workflow, X,
@@ -23,6 +22,15 @@ export function CaptureModeSelect({ row, readOnly, onUpdateBom }) {
     const rank = TRACKING_RANK[materialTrackingType] ?? 0;
     const label = CAPTURE_MODE_LABELS[materialTrackingType] ?? '不采集';
     const invalid = !row.published && TRACKING_RANK[captureMode] > rank;
+    const canUpgrade = !readOnly && Boolean(row.materialId);
+    const requestUpgrade = (toType) => onUpdateBom?.('requestUpgrade', {
+        uid: row.uid,
+        materialId: row.materialId,
+        code: row.code,
+        name: row.name,
+        fromType: materialTrackingType,
+        toType,
+    });
     return (
         <div className="rd2-stack" style={{ gap: 4, width: 210, alignItems: 'flex-start' }}>
             <select
@@ -31,22 +39,38 @@ export function CaptureModeSelect({ row, readOnly, onUpdateBom }) {
                 aria-invalid={invalid}
                 disabled={readOnly}
                 value={captureMode ?? ''}
-                onChange={(event) => onUpdateBom?.('patch', { uid: row.uid, changes: { capture_mode: event.target.value || undefined } })}
+                onChange={(event) => {
+                    const nextMode = event.target.value;
+                    if (nextMode && (TRACKING_RANK[nextMode] ?? 0) > rank && canUpgrade) {
+                        requestUpgrade(nextMode);
+                        return;
+                    }
+                    onUpdateBom?.('patch', { uid: row.uid, changes: { capture_mode: nextMode || undefined } });
+                }}
             >
                 <option value="">跟随物料（当前：{label}）</option>
-                <option value="serial" disabled={TRACKING_RANK.serial > rank}>序列号 (SN)</option>
-                <option value="batch" disabled={TRACKING_RANK.batch > rank}>批次</option>
+                <option value="serial" disabled={TRACKING_RANK.serial > rank && !canUpgrade}>
+                    {TRACKING_RANK.serial > rank ? '序列号 (SN) · 升主数据' : '序列号 (SN)'}
+                </option>
+                <option value="batch" disabled={TRACKING_RANK.batch > rank && !canUpgrade}>
+                    {TRACKING_RANK.batch > rank ? '批次 · 升主数据' : '批次'}
+                </option>
                 <option value="none">不采集</option>
             </select>
             <span className={`rd2-badge ${TRACKING_META[materialTrackingType]?.cls ?? 'rd2-b-none'}`}>
                 物料：{rank === 0 ? '免追溯' : label}
             </span>
             {invalid && (
-                <small style={{ color: 'var(--rd-amber-700)' }}>已超过物料主数据等级，发布前请调整或升级物料主数据</small>
-            )}
-            {!readOnly && materialTrackingType !== 'serial' && (
-                <Link to="/engineering/materials" target="_blank" rel="noopener noreferrer"
-                    style={{ color: 'var(--rd-brand-700)', fontSize: 11.5 }}>需更高等级采集？先去物料主数据修改</Link>
+                <div className="rd2-stack" style={{ gap: 4, alignItems: 'flex-start' }}>
+                    <small style={{ color: 'var(--rd-amber-700)' }}>已超过物料主数据等级，发布前请调整或升级物料主数据</small>
+                    {canUpgrade && (
+                        <button
+                            type="button"
+                            className="rd2-btn rd2-btn-soft rd2-btn-xs"
+                            onClick={() => requestUpgrade(captureMode)}
+                        >就地升级物料主数据</button>
+                    )}
+                </div>
             )}
         </div>
     );

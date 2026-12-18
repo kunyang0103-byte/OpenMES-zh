@@ -68,6 +68,7 @@ async function mountEditor(fetchDraft, readDraft = () => draftView, mutate, perm
         if ([url + '/publish', url + '/approve', url + '/apply-blueprint'].includes(path) && options.method === 'POST') return mutate(path, options.body ? JSON.parse(options.body) : undefined);
         if (path === operationTemplatesUrl && options.method === 'POST') return mutate(path, JSON.parse(options.body));
         if (path.startsWith(operationTemplatesUrl + '/') && options.method === 'DELETE') return mutate(path);
+        if (path.startsWith('/api/mes/v1/engineering/materials/') && mutate) return mutate(path, options.body ? JSON.parse(options.body) : undefined, options.method ?? 'GET');
         throw new Error('Unexpected request ' + path);
     });
     vi.stubGlobal('fetch', fetcher);
@@ -514,13 +515,14 @@ describe('BOM 供料与绑定方式', () => {
         expect(pump.value).toBe('');
         expect(pump.selectedOptions[0].textContent).toBe('跟随物料（当前：序列号）');
         expect(pump.querySelector('[value="serial"]').disabled).toBe(false);
-        expect(capture('密封圈').querySelector('[value="serial"]').disabled).toBe(true);
+        expect(capture('密封圈').querySelector('[value="serial"]').disabled).toBe(false);
+        expect(capture('密封圈').querySelector('[value="serial"]').textContent).toBe('序列号 (SN) · 升主数据');
         expect(capture('密封圈').querySelector('[value="batch"]').disabled).toBe(false);
-        expect(capture('胶带').querySelector('[value="serial"]').disabled).toBe(true);
-        expect(capture('胶带').querySelector('[value="batch"]').disabled).toBe(true);
+        expect(capture('胶带').querySelector('[value="serial"]').disabled).toBe(false);
+        expect(capture('胶带').querySelector('[value="batch"]').disabled).toBe(false);
+        expect(capture('胶带').querySelector('[value="batch"]').textContent).toBe('批次 · 升主数据');
         expect(capture('胶带').querySelector('[value="none"]').disabled).toBe(false);
         expect(container.textContent).toContain('物料：免追溯');
-        expect(container.querySelector('a[href="/engineering/materials"]').textContent).toBe('需更高等级采集？先去物料主数据修改');
         expect(container.textContent).not.toContain('设为 SN');
         await selectControl(pump, 'batch');
         expect(supply('循环泵').value).toBe('factory_consumable');
@@ -594,14 +596,66 @@ describe('BOM 供料与绑定方式', () => {
         const select = capture('密封圈');
         const warning = '已超过物料主数据等级，发布前请调整或升级物料主数据';
         expect(select.value).toBe('serial');
-        expect(select.selectedOptions[0].disabled).toBe(true);
+        expect(select.selectedOptions[0].disabled).toBe(false);
         expect(container.textContent).toContain(warning);
+        expect(button('就地升级物料主数据')).toBeTruthy();
         await selectControl(select, '');
         expect(container.textContent).not.toContain(warning);
         expect(supply('密封圈').value).toBe('factory_consumable');
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom[0]).not.toHaveProperty('capture_mode');
         expectNoMaterialPatch();
+    });
+
+    it('工艺中直接选择更高等级采集时原地弹窗预览影响，取消不改主数据，确认后升级并同步供料方式', async () => {
+        const bom = [{ id: 12, step_id: 'step_a', qty: '1', supply_mode: 'factory_consumable' }];
+        const current = { ...design, source: 'trial', bom };
+        const save = vi.fn((body) => receipt(body, newerToken));
+        const patchCalls = [];
+        await mountEditor(
+            save,
+            () => ({ ...draftView, design: current, draft: { ...draftView.draft, design: current }, materials }),
+            (path, body, method) => {
+                if (path.endsWith('/materials/12/tracking-impact?to=serial')) {
+                    return ok({
+                        material_id: 12, from_type: 'batch', to_type: 'serial', changed: true, has_impact: true,
+                        counts: { active_lots_count: 1, active_lots_qty: 5 },
+                        items: [{ key: 'active_lots_count', label: '在库批次', count: 1, level: 'warning' }],
+                    });
+                }
+                if (path.endsWith('/materials/12') && method === 'PATCH') {
+                    patchCalls.push(body);
+                    return ok({ ...materials[1], tracking_type: 'serial' });
+                }
+                throw new Error(`Unexpected ${method} ${path}`);
+            },
+        );
+        await act(async () => button('物料分配').click());
+
+        await selectControl(capture('密封圈'), 'serial');
+        await act(async () => Promise.resolve());
+        expect(document.body.textContent).toContain('提升物料追溯方式');
+        expect(document.body.textContent).toContain('在库批次');
+        expect(patchCalls).toHaveLength(0);
+
+        await act(async () => button('取消', document.body).click());
+        expect(patchCalls).toHaveLength(0);
+        expect(capture('密封圈').value).toBe('');
+
+        await selectControl(capture('密封圈'), 'serial');
+        await act(async () => Promise.resolve());
+        const modal = document.querySelector('dialog[open]');
+        const checkbox = modal.querySelector('input[name="confirm_impact"]');
+        await act(async () => checkbox.click());
+        await act(async () => modal.querySelector('button[type="submit"]').click());
+        await act(async () => Promise.resolve());
+
+        expect(patchCalls).toEqual([{ tracking_type: 'serial', tracking_reason: '', confirm_impact: true }]);
+        expect(capture('密封圈').value).toBe('serial');
+        expect(capture('密封圈').closest('td').textContent).toContain('物料：序列号');
+        expect(supply('密封圈').value).toBe('factory_bind');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom[0]).toMatchObject({ id: 12, capture_mode: 'serial', supply_mode: 'factory_bind' });
     });
 
     it.each(['trial', 'erp'])('%s 已发布路线按冻结行和工序展示采集要求，不受最新 ERP 清单影响', async (source) => {
