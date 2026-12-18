@@ -11,6 +11,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
+import UnitCombobox from '../../components/ui/UnitCombobox.jsx';
 import { ENGINEERING_API, SaveActions, useEngineeringMutation } from './MaterialsDrawer.jsx';
 
 function MasterError({ error, onRetry }) {
@@ -147,7 +148,7 @@ export function TrackingHistory({ material }) {
     );
 }
 
-export function MaterialEditForm({ material, materialTypes = [], onSaved, onCancel, canWrite = true, mutation: sharedMutation }) {
+export function MaterialEditForm({ material, materialTypes = [], knownUnits, onSaved, onCancel, canWrite = true, mutation: sharedMutation }) {
     const ownMutation = useEngineeringMutation();
     const mutation = sharedMutation ?? ownMutation;
     const original = material.tracking_type ?? 'none';
@@ -193,7 +194,7 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                     <textarea className="mes-input" name="description" defaultValue={material.description ?? ''} rows={3} />
                 </label>
                 <div className="grid gap-3 sm:grid-cols-2">
-                    <Input label="计量单位" name="unit_of_measure" defaultValue={material.unit_of_measure ?? 'pcs'} maxLength={20} />
+                    <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue={material.unit_of_measure ?? 'pcs'} units={knownUnits} maxLength={20} />
                     <Select label="物料分类" name="material_type_id" defaultValue={material.material_type_id ?? ''}>
                         <option value="">未分类</option>
                         {missingType && <option value={material.material_type_id}>保留当前分类</option>}
@@ -223,11 +224,11 @@ export function MaterialTypesPanel({ canWrite = true }) {
     return <DirectoryPanel canWrite={canWrite} label="物料分类" />;
 }
 
-export function UnitAliasesPanel({ canWrite = true }) {
-    return <DirectoryPanel canWrite={canWrite} isAlias label="单位别名" />;
+export function UnitAliasesPanel({ canWrite = true, onChanged }) {
+    return <DirectoryPanel canWrite={canWrite} isAlias label="单位别名" onChanged={onChanged} />;
 }
 
-function DirectoryPanel({ canWrite, isAlias = false, label }) {
+function DirectoryPanel({ canWrite, isAlias = false, label, onChanged }) {
     const endpoint = isAlias ? `${ENGINEERING_API}/unit-aliases` : `${ENGINEERING_API}/material-types`;
     const unitsId = useId();
     const [page, setPage] = useState(1);
@@ -271,6 +272,7 @@ function DirectoryPanel({ canWrite, isAlias = false, label }) {
             else await api(endpoint, { method: 'POST', body });
             setDialog(null);
             setNotice(deleting ? `已删除${label}。` : `已保存${label}。`);
+            onChanged?.();
             if (deleting && page > 1 && rows.length === 1) setPage(page - 1);
             else list.refresh();
         });

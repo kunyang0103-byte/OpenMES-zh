@@ -14,6 +14,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
+import { useKnownUnits } from '../../components/ui/UnitCombobox.jsx';
 import {
     ActiveBadge, ENGINEERING_API, EngineeringError, IntakeModeBadge, SaveActions, TrackingBadge,
     useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
@@ -101,7 +102,7 @@ function TrackingDialog({ record, tracking, materialIds, mutation, onClose, onSa
     );
 }
 
-function MaterialCatalog({ canWrite, mutation }) {
+function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
     const [filters, setFilters] = useState(initialFilters);
     const [page, setPage] = useState(1);
     const search = useDebouncedSearch(setPage);
@@ -182,7 +183,10 @@ function MaterialCatalog({ canWrite, mutation }) {
         if (body.material_type_id) body.material_type_id = Number(body.material_type_id);
         else delete body.material_type_id;
         if (body.default_scrap_percentage === '') delete body.default_scrap_percentage;
-        write(() => api(endpoint, { method: 'POST', body }), (saved) => `已创建 ${saved.code} · ${saved.name}。`);
+        write(() => api(endpoint, { method: 'POST', body }), (saved) => {
+            onUnitUsed?.(saved?.unit_of_measure);
+            return `已创建 ${saved.code} · ${saved.name}。`;
+        });
     }
 
     function quickTracking(row) {
@@ -298,8 +302,11 @@ function MaterialCatalog({ canWrite, mutation }) {
                 <AnimatedModal open busy={mutation.busy} size="lg" title={record ? '编辑物料' : '新建物料'} onClose={close}>
                     <div onSubmitCapture={record ? undefined : create}>
                         <MaterialEditForm material={record ?? { is_active: true }} materialTypes={materialTypes}
-                            mutation={mutation} canWrite={canWrite} onCancel={close}
-                            onSaved={(saved) => refresh(`已更新 ${saved.code} · ${saved.name}。`)} />
+                            knownUnits={knownUnits} mutation={mutation} canWrite={canWrite} onCancel={close}
+                            onSaved={(saved) => {
+                                onUnitUsed?.(saved?.unit_of_measure);
+                                refresh(`已更新 ${saved.code} · ${saved.name}。`);
+                            }} />
                     </div>
                 </AnimatedModal>
             )}
@@ -310,6 +317,7 @@ function MaterialCatalog({ canWrite, mutation }) {
 export default function MaterialsPage() {
     const permissions = useEngineeringPermissions();
     const mutation = useEngineeringMutation();
+    const knownUnits = useKnownUnits({ enabled: permissions.materialRead });
     const id = useId();
     const [tab, setTab] = useState('catalog');
 
@@ -326,9 +334,16 @@ export default function MaterialsPage() {
                 <Card className="mes-stack">
                     <AnimatedTabs id={id} tabs={tabs} label="物料主数据" value={tab} onChange={selectTab} />
                     <div role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
-                        {tab === 'catalog' && <MaterialCatalog canWrite={permissions.materialWrite} mutation={mutation} />}
+                        {tab === 'catalog' && (
+                            <MaterialCatalog
+                                canWrite={permissions.materialWrite}
+                                mutation={mutation}
+                                knownUnits={knownUnits.units}
+                                onUnitUsed={knownUnits.remember}
+                            />
+                        )}
                         {tab === 'types' && <MaterialTypesPanel canWrite={permissions.materialWrite} />}
-                        {tab === 'aliases' && <UnitAliasesPanel canWrite={permissions.materialWrite} />}
+                        {tab === 'aliases' && <UnitAliasesPanel canWrite={permissions.materialWrite} onChanged={knownUnits.reload} />}
                     </div>
                 </Card>
             ) : <AccessDenied title="物料主数据" />}

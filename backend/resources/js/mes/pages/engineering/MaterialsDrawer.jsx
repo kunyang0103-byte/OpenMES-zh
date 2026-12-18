@@ -11,6 +11,7 @@ import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import UnitCombobox, { useKnownUnits } from '../../components/ui/UnitCombobox.jsx';
 import { MaterialEditForm, MaterialTypesPanel, TrackingHistory, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
 
 export const ENGINEERING_API = `${MES_API}/engineering`;
@@ -177,6 +178,7 @@ const tabs = [
 function MaterialTabs({ canWrite, onClose, mutation }) {
     const id = useId();
     const [tab, setTab] = useState('catalog');
+    const knownUnits = useKnownUnits({ enabled: true });
 
     function selectTab(value) {
         if (mutation.busy || value === tab) return;
@@ -188,15 +190,23 @@ function MaterialTabs({ canWrite, onClose, mutation }) {
         <div className="mes-stack">
             <AnimatedTabs id={id} tabs={tabs} label="物料主数据" value={tab} onChange={selectTab} />
             <div role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
-                {tab === 'catalog' && <MaterialCatalog canWrite={canWrite} onClose={onClose} mutation={mutation} />}
+                {tab === 'catalog' && (
+                    <MaterialCatalog
+                        canWrite={canWrite}
+                        onClose={onClose}
+                        mutation={mutation}
+                        knownUnits={knownUnits.units}
+                        onUnitUsed={knownUnits.remember}
+                    />
+                )}
                 {tab === 'types' && <MaterialTypesPanel canWrite={canWrite} />}
-                {tab === 'aliases' && <UnitAliasesPanel canWrite={canWrite} />}
+                {tab === 'aliases' && <UnitAliasesPanel canWrite={canWrite} onChanged={knownUnits.reload} />}
             </div>
         </div>
     );
 }
 
-function MaterialCatalog({ canWrite, onClose, mutation }) {
+function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }) {
     const materials = useEngineeringData('/materials', { list: true });
     const types = useEngineeringData('/material-types', { list: true });
     const [notice, setNotice] = useState('');
@@ -224,6 +234,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
         setNotice('');
         mutation.run(async () => {
             const { data } = await api(`${ENGINEERING_API}/materials`, { method: 'POST', body: fields });
+            onUnitUsed?.(data?.unit_of_measure);
             form.reset();
             refresh(`已创建 ${data.code} · ${data.name}，可在模板 BOM 中选择。`);
         });
@@ -266,7 +277,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                             <option value="">未分类</option>
                             {materialTypes.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
                         </Select>
-                        <Input label="计量单位" name="unit_of_measure" defaultValue="pcs" maxLength={20} />
+                        <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue="pcs" units={knownUnits} maxLength={20} />
                         <Select label="追溯方式" name="tracking_type" options={trackingOptions} defaultValue="none" />
                         <Select label="默认来料质检" name="default_intake_mode" options={intakeModeOptions} defaultValue="" />
                         <Input label="说明" name="description" />
@@ -305,8 +316,9 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                                     </div>}
                                     {historyId === material.id && <TrackingHistory material={material} />}
                                     {canWrite && editing?.id === material.id && (
-                                        <MaterialEditForm material={editing} materialTypes={materialTypes} mutation={mutation}
+                                        <MaterialEditForm material={editing} materialTypes={materialTypes} knownUnits={knownUnits} mutation={mutation}
                                             onCancel={() => openAction(setEditing, null)} onSaved={(saved) => {
+                                                onUnitUsed?.(saved?.unit_of_measure);
                                                 setEditing(null);
                                                 refresh(`已更新 ${saved.code} · ${saved.name}`);
                                             }} />

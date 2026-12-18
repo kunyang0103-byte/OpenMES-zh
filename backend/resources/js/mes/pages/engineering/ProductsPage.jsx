@@ -14,6 +14,7 @@ import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import UnitCombobox, { useKnownUnits } from '../../components/ui/UnitCombobox.jsx';
 import BomManagerDrawer from './BomManagerDrawer.jsx';
 import {
     ActiveBadge, CodeNameFields, ENGINEERING_API, EngineeringError, SaveActions,
@@ -39,7 +40,7 @@ const editorTitles = {
     template: ['新建工艺模板', '编辑工艺模板'],
 };
 
-function ProductEditor({ editor, templates, mutation, onClose, onSave }) {
+function ProductEditor({ editor, templates, knownUnits, mutation, onClose, onSave }) {
     const { kind, row } = editor;
     const activeTemplates = templates.filter((template) => template.is_active);
 
@@ -58,7 +59,7 @@ function ProductEditor({ editor, templates, mutation, onClose, onSave }) {
             <fieldset className="mes-form" disabled={mutation.busy}>
                 {kind === 'product' && <>
                     <CodeNameFields record={row} />
-                    <Input label="计量单位" name="unit_of_measure" defaultValue={row?.unit_of_measure ?? 'pcs'} maxLength={20} />
+                    <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue={row?.unit_of_measure ?? 'pcs'} units={knownUnits} maxLength={20} />
                     <Input label="产品说明" name="description" defaultValue={row?.description} />
                 </>}
                 {kind === 'revision' && <>
@@ -93,7 +94,7 @@ function ProductEditor({ editor, templates, mutation, onClose, onSave }) {
     );
 }
 
-function QuickStartModal({ open, products, onClose, onCreated }) {
+function QuickStartModal({ open, products, knownUnits, onClose, onCreated }) {
     const { can } = useAuth();
     const engineer = can('execution.engineer');
     const { read, routeRead } = useEngineeringPermissions();
@@ -194,7 +195,7 @@ function QuickStartModal({ open, products, onClose, onCreated }) {
                     {!reuse && <Input label="产品名称" name="name" maxLength={255} placeholder="如 3.0MW 液冷 CDU" required />}
                     <div className="grid grid-cols-2 gap-3">
                         <Input label="版本编码" name="revision_code" defaultValue="A0" maxLength={50} pattern="[A-Za-z0-9.\-]+" required />
-                        {!reuse && <Input label="计量单位" name="unit_of_measure" defaultValue="pcs" maxLength={20} />}
+                        {!reuse && <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue="pcs" units={knownUnits} maxLength={20} />}
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <Input label="工艺模板名称（可选）" name="template_name" maxLength={255} placeholder="默认同产品名称" />
@@ -233,6 +234,7 @@ export function ProductsPage() {
     const [bomOpen, setBomOpen] = useState(false);
     const [quickStartOpen, setQuickStartOpen] = useState(false);
     const [quickStartNotice, setQuickStartNotice] = useState('');
+    const knownUnits = useKnownUnits({ enabled: permissions.materialRead && (editor?.kind === 'product' || quickStartOpen) });
 
     const term = query.trim().toLowerCase();
     const visibleProducts = (products.data ?? []).filter((product) => (
@@ -285,7 +287,10 @@ export function ProductsPage() {
             }
             if (kind === 'revision' || kind === 'association') revisions.reload();
             if (kind === 'template') templates.reload();
-            if (kind === 'product') products.reload();
+            if (kind === 'product') {
+                knownUnits.remember(data?.unit_of_measure);
+                products.reload();
+            }
         });
     }
 
@@ -465,7 +470,7 @@ export function ProductsPage() {
                     defaultRevision={docsTarget.defaultRevision} canManage={canManageDocuments} />}
             </AnimatedDrawer>
             <AnimatedDrawer busy={mutation.busy} open={Boolean(editor)} title={editor?.title} onClose={closeEditor}>
-                {editor && <ProductEditor editor={editor} templates={templateRows} mutation={mutation} onClose={closeEditor} onSave={save} />}
+                {editor && <ProductEditor editor={editor} templates={templateRows} knownUnits={knownUnits.units} mutation={mutation} onClose={closeEditor} onSave={save} />}
             </AnimatedDrawer>
             <ConfirmDialog open={Boolean(confirmation)} title={confirmation?.title} confirmLabel={confirmation?.label}
                 busy={mutation.busy} destructive={confirmation?.label !== '发布'}
@@ -479,8 +484,9 @@ export function ProductsPage() {
             </ConfirmDialog>
             {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={templateRows.find(({ id }) => id === bomTemplate.id) ?? bomTemplate} products={products.data ?? []}
                 onClose={() => setBomOpen(false)} />}
-            <QuickStartModal open={quickStartOpen} products={products.data ?? []} onClose={() => setQuickStartOpen(false)}
+            <QuickStartModal open={quickStartOpen} products={products.data ?? []} knownUnits={knownUnits.units} onClose={() => setQuickStartOpen(false)}
                 onCreated={({ product, revision }) => {
+                    knownUnits.remember(product?.unit_of_measure);
                     setQuickStartNotice(`已创建 ${product.code} · ${revision.revision_code} 和工艺路线草稿。`);
                     setSelectedId(product.id);
                     products.reload();

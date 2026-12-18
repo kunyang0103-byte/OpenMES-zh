@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Plus, Trash2, X } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
@@ -246,6 +246,9 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
     const assignedBinding = step.capability_id ? 'capability' : step.station_id ? 'station' : null;
     const [emptyBinding, setEmptyBinding] = useState(assignedBinding ?? 'capability');
     const binding = assignedBinding ?? emptyBinding;
+    useEffect(() => {
+        setEmptyBinding(step.capability_id ? 'capability' : step.station_id ? 'station' : 'capability');
+    }, [step.id]);
     const [actionId, setActionId] = useState('');
     const [codeError, setCodeError] = useState('');
     const graph = design.graph;
@@ -316,8 +319,9 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
                 <p className="mes-muted">产线仅固定单个工位执行时选「指定具体工位」；多个同能力工位并行分流时选「按工位设备能力映射」。</p>
                 {binding === 'capability'
                     ? <ReferenceSelect label="工位设备能力（匹配产线工位）" rows={data.capabilities} value={step.capability_id}
-                        onChange={(capability_id) => patch({ capability_id, station_id: null })} />
-                    : <ReferenceSelect label="指定工位" rows={stations} value={step.station_id} onChange={(station_id) => patch({ station_id, capability_id: null })} />}
+                        onChange={(capability_id) => { setEmptyBinding('capability'); patch({ capability_id, station_id: null }); }} />
+                    : <ReferenceSelect label="指定工位" rows={stations} value={step.station_id}
+                        onChange={(station_id) => { setEmptyBinding('station'); patch({ station_id, capability_id: null }); }} />}
                 <div className="rd-grid">
                     <Select label="生产阶段" value={step.stage ?? 'online'}
                         options={choices({ online: '在线组装', offline: '离线预装' })}
@@ -390,7 +394,10 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
                             value={step.min_operators ?? 1} onChange={(count) => patchClean('min_operators', count === 1 ? null : count)} />
                         <Input label="岗位定编人数（可选）" type="number" min="1" max="50"
                             value={step.role_headcount ?? ''}
-                            onChange={(e) => patchClean('role_headcount', numberOrNull(e.target.value))} />
+                            onChange={(e) => {
+                                const count = numberOrNull(e.target.value);
+                                patchClean('role_headcount', !Number.isFinite(count) || count <= 0 ? null : Math.trunc(count));
+                            }} />
                     </div>
                     <StringListEditor label="上岗必持资质证书" items={step.required_certifications ?? []}
                         onChange={(list) => patchClean('required_certifications', list)}
