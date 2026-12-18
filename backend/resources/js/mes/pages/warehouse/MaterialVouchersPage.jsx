@@ -97,12 +97,15 @@ function StepDestination({ line, voucherLine }) {
     const stations = stationText(line.workstations, voucherLine?.id);
     const location = stations || line.step_location;
     const stage = stepStages[line.step_stage];
-    return <div title={line.step_no != null ? `工序编号 ${line.step_no}` : undefined}>
+    const deliveryStepNo = line.delivery_step_no ?? line.issue_step_no ?? line.step_no;
+    const splitBind = line.issue_step_no != null && line.step_no != null && Number(line.issue_step_no) !== Number(line.step_no);
+    return <div title={deliveryStepNo != null ? `工序编号 ${deliveryStepNo}` : undefined}>
         {line.step_name || location ? <>
             <strong>{line.step_name || location}</strong>{stage && <> <Badge tone={line.step_stage === 'offline' ? 'teal' : 'neutral'}>{stage}</Badge></>}
-        </> : <span>工序 {line.step_no ?? '—'}</span>}
+        </> : <span>工序 {deliveryStepNo ?? '—'}</span>}
         {line.step_name && location ? <div className="mes-muted">{stations ? `工位：${stations}` : location}</div>
             : !location && line.step_responsible && <div className="mes-muted">岗位：{line.step_responsible}</div>}
+        {splitBind && <div className="mes-muted">供工序 {line.step_no}{line.install_step_name ? ` ${line.install_step_name}` : ''} 安装/绑码</div>}
     </div>;
 }
 
@@ -221,8 +224,18 @@ function ProductionRequest({ onCreated }) {
                 <div className="mes-table"><div className="mes-table__scroll" style={{ maxHeight: '36vh' }}>
                     <table aria-label="锁定 BOM">
                         <thead><tr><th scope="col">发料工序 / 工位</th><th scope="col">物料 / 版本</th><th scope="col">单台用量 / 计划用量 / 已发数量</th><th scope="col">请领数量</th></tr></thead>
-                        <tbody>{bom.map((item, index) => <tr key={`${item.id}-${item.step}-${item.revision ?? ''}`}>
-                            <td><StepDestination line={destinations.get(String(item.step)) ?? { step_no: item.step }} voucherLine={voucherLine} /></td>
+                        <tbody>{bom.map((item, index) => {
+                            const deliveryStepNo = item.issue_step ?? item.step;
+                            const dest = destinations.get(String(deliveryStepNo)) ?? { step_no: deliveryStepNo };
+                            const installStep = destinations.get(String(item.step));
+                            return <tr key={`${item.id}-${item.step}-${item.revision ?? ''}`}>
+                            <td><StepDestination line={{
+                                ...dest,
+                                step_no: item.step,
+                                issue_step_no: item.issue_step ?? null,
+                                delivery_step_no: deliveryStepNo,
+                                install_step_name: installStep?.step_name ?? null,
+                            }} voucherLine={voucherLine} /></td>
                             <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}{' '}
                                 {item.supply_mode === 'factory_consumable'
                                     ? <Badge tone="neutral">一般件 · 免绑码</Badge>
@@ -231,7 +244,8 @@ function ProductionRequest({ onCreated }) {
                             <td className="mes-table__number">{quantities(item)}</td>
                             <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min="0.0001" max="999999999999.9999"
                                 step="0.0001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
-                        </tr>)}</tbody>
+                        </tr>;
+                        })}</tbody>
                     </table>
                 </div></div>
                 <Select label="领料优先级" value={priority} onChange={(event) => setPriority(event.target.value)}>
@@ -789,7 +803,16 @@ function WorkstationPrepList({ data }) {
     const { groups, summary, voucher, work_order: order } = data;
     const columns = [
         { key: 'material_code', label: '物料编码' },
-        { key: 'material_name', label: '物料名称', render: (row) => <div className="mes-prep-wrap">{row.material_name ?? '—'}</div> },
+        {
+            key: 'material_name',
+            label: '物料名称',
+            render: (row) => <div className="mes-prep-wrap">
+                {row.material_name ?? '—'}
+                {row.issue_step_no != null && Number(row.issue_step_no) !== Number(row.step_no) && (
+                    <div className="mes-muted">供工序 {row.step_no}{row.install_step_name ? ` ${row.install_step_name}` : ''} 绑码</div>
+                )}
+            </div>,
+        },
         { key: 'material_revision', label: '版本' },
         { key: 'requires_line_sign', label: '签收方式', render: (line) => <LineSignBadge line={line} /> },
         { key: 'per_unit_qty', label: '单台用量', numeric: true },
@@ -831,7 +854,16 @@ function PrepList({ data }) {
         { key: 'erp_project_no', label: 'ERP 项目号', render: () => order.erp_project_no || '—' },
         { key: 'erp_job_no', label: 'ERP 任务号', render: (row) => row.erp_job_no || order.erp_job_nos?.join('、') || '整单汇总' },
         { key: 'material_code', label: '物料编码' },
-        { key: 'material_name', label: '物料名称', render: (row) => <div className="mes-prep-wrap">{row.material_name ?? '—'}</div> },
+        {
+            key: 'material_name',
+            label: '物料名称',
+            render: (row) => <div className="mes-prep-wrap">
+                {row.material_name ?? '—'}
+                {row.issue_step_no != null && Number(row.issue_step_no) !== Number(row.step_no) && (
+                    <div className="mes-muted">供工序 {row.step_no}{row.install_step_name ? ` ${row.install_step_name}` : ''} 绑码</div>
+                )}
+            </div>,
+        },
         { key: 'material_revision', label: '版本' },
         { key: 'supply_mode', label: '供料属性', render: (row) => supplyLabels[row.supply_mode] ?? '—' },
         { key: 'uom', label: '单位' },

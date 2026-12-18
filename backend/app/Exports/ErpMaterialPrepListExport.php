@@ -57,8 +57,13 @@ class ErpMaterialPrepListExport implements FromArray, ShouldAutoSize, WithHeadin
                 $lot['lot_number'], $lot['warehouse_code'], $lot['bin_code'],
             ], fn ($value) => $value !== null)).' × '.$lot['quantity_available'], $item['suggested_lots']);
             if (($this->list['mode'] ?? 'summary') === 'by_workstation') {
+                $label = (string) ($item['workstation_label'] ?? '');
+                if (($item['issue_step_no'] ?? null) !== null && (int) $item['issue_step_no'] !== (int) ($item['step_no'] ?? 0)) {
+                    $installTarget = trim('工序 '.$item['step_no'].' '.($item['install_step_name'] ?? ''));
+                    $label .= "（供{$installTarget}安装）";
+                }
                 $rows[] = array_map(fn ($value) => MaterialPrepListService::sanitizeSpreadsheetCell((string) $value), [
-                    $item['workstation_label'], $order['erp_project_no'], $jobs, $order['order_no'], $this->list['voucher']['voucher_no'],
+                    $label, $order['erp_project_no'], $jobs, $order['order_no'], $this->list['voucher']['voucher_no'],
                     $item['material_code'], $item['material_name'], $item['material_revision'], $supplyMode,
                     $item['requires_line_sign'] ? '需产线签收' : '发料自动签收', $item['uom'], $item['per_unit_qty'] ?? '',
                     $item['qty_requested'], $item['qty_issued'], $item['qty_pending_issue'], $item['warehouse_available_qty'], implode('、', $lots),

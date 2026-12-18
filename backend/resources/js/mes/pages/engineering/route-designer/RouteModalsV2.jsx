@@ -763,7 +763,9 @@ export function DeleteStepModal({ open, step, design, data, onConfirm, onClose }
     const stepMap = new Map(steps.map((s) => [s.id, s]));
     const ins = edges.filter((e) => e.to === step.id).map((e) => stepMap.get(e.from)).filter(Boolean);
     const outs = edges.filter((e) => e.from === step.id).map((e) => stepMap.get(e.to)).filter(Boolean);
-    const mats = resolvedBomRows(design, data).filter((b) => b.stepId === step.id).length;
+    const allBom = resolvedBomRows(design, data);
+    const mats = allBom.filter((b) => b.stepId === step.id).length;
+    const preIssued = allBom.filter((b) => b.issueStepId === step.id && b.stepId && b.stepId !== step.id).length;
     const ngFrom = steps.filter((s) => s.failure_routing?.target_step_id === step.id);
 
     const row = (Icon, content) => (
@@ -791,6 +793,7 @@ export function DeleteStepModal({ open, step, design, data, onConfirm, onClose }
                         ? <>将断开 {ins.length + outs.length} 条连线（本工序是{ins.length ? '终点' : '起点'}）</>
                         : '本工序未接入流程')}
                 {row(Package, mats ? <><b>{mats} 项物料</b>将转为「未分配」，可在 BOM 分配中重新指派</> : '本工序没有物料')}
+                {preIssued > 0 && row(Package, <><b>{preIssued} 项下游物料</b>的提前领料工序将重置为跟随安装工序</>)}
                 {row(ClipboardCheck, `${step.actions?.length ?? 0} 个作业动作将一并删除`)}
                 {ngFrom.length > 0 && row(RotateCcw, `工序 ${ngFrom.map((x) => x.number ?? x.id).join('、')} 的 NG 返修流向将被清除`)}
             </div>

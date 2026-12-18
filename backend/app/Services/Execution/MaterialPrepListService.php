@@ -103,7 +103,8 @@ class MaterialPrepListService
         $card = $voucher->serial_unit_id === null ? null : DB::table('execution_cards')
             ->where('serial_unit_id', $voucher->serial_unit_id)->where('work_order_id', $voucher->work_order_id)->first();
         $stationIdsByStep = [];
-        foreach ($lines->pluck('step_no')->whereNotNull()->unique() as $stepNo) {
+        $stepNumbers = $lines->flatMap(fn ($line) => [$line->step_no, $line->issue_step_no])->whereNotNull()->unique();
+        foreach ($stepNumbers as $stepNo) {
             $step = $steps->get((int) $stepNo);
             if ($step === null) {
                 continue;
@@ -167,7 +168,7 @@ class MaterialPrepListService
     private function byWorkstation(Voucher $voucher, User $actor, WorkOrder $order): array
     {
         $lines = $voucher->lines()->where('tenant_id', $actor->tenant_id)->get()
-            ->sortBy(fn ($line) => [$line->step_no ?? PHP_INT_MAX, $line->line_no]);
+            ->sortBy(fn ($line) => [($line->issue_step_no ?? $line->step_no) ?? PHP_INT_MAX, $line->step_no ?? PHP_INT_MAX, $line->line_no]);
         $plan = $this->frozenPlan($voucher, $voucher->execution_release_id ?? $order->execution_release_id);
         $perUnit = app(MaterialVoucherService::class)->perUnitDecimilliunits($plan, $lines);
         $locations = $this->stepLocations($voucher, $lines, $actor, $plan);
@@ -176,10 +177,13 @@ class MaterialPrepListService
         $groups = [];
         foreach ($lines as $line) {
             $stepNo = $line->step_no === null ? null : (int) $line->step_no;
-            $key = $stepNo ?? 'unassigned';
+            $issueStepNo = $line->issue_step_no === null ? null : (int) $line->issue_step_no;
+            $deliveryStepNo = $issueStepNo ?? $stepNo;
+            $key = $deliveryStepNo ?? 'unassigned';
             $location = $locations[$key] ?? [];
+            $installLocation = $stepNo === null ? [] : ($locations[$stepNo] ?? []);
             $groups[$key] ??= [
-                'step_no' => $stepNo, 'step_name' => $location['step_name'] ?? null, 'step_stage' => $location['step_stage'] ?? null,
+                'step_no' => $deliveryStepNo, 'step_name' => $location['step_name'] ?? null, 'step_stage' => $location['step_stage'] ?? null,
                 'workstation_label' => $location['step_location'] ?? $location['step_name'] ?? '未指定工序/工位',
                 'workstations' => $location['workstations'] ?? [], 'items' => [],
             ];
@@ -187,7 +191,9 @@ class MaterialPrepListService
             $groups[$key]['items'][] = $this->withStock([
                 ...$line->only(self::GROUP_FIELDS), 'line_id' => $line->id, 'line_no' => $line->line_no,
                 'requires_line_sign' => $line->requires_line_sign !== false,
-                'step_no' => $stepNo, 'step_nos' => $stepNo === null ? [] : [$stepNo],
+                'step_no' => $stepNo, 'issue_step_no' => $issueStepNo, 'delivery_step_no' => $deliveryStepNo,
+                'install_step_name' => $installLocation['step_name'] ?? null,
+                'step_nos' => $deliveryStepNo === null ? [] : [$deliveryStepNo],
                 'step_name' => $groups[$key]['step_name'], 'workstation_label' => $groups[$key]['workstation_label'],
                 'per_unit_qty' => $qty === null ? null : (string) BigDecimal::of($qty)->withPointMovedLeft(4),
                 'qty_requested' => BigDecimal::of($line->qty_requested), 'qty_issued' => $this->netIssued($line, $writtenOff),
@@ -207,10 +213,14 @@ class MaterialPrepListService
         foreach ($lines as $line) {
             $fields = $line->only(self::GROUP_FIELDS);
             $key = Execution::json($fields);
-            $groups[$key] ??= [...$fields, 'step_nos' => []];
+            $groups[$key] ??= [...$fields, 'step_nos' => [], 'issue_step_nos' => []];
             $groups[$key]['requires_line_sign'] = ($groups[$key]['requires_line_sign'] ?? false) || $line->requires_line_sign !== false;
             if ($line->step_no !== null) {
                 $groups[$key]['step_nos'][(int) $line->step_no] = (int) $line->step_no;
+            }
+            $deliveryStepNo = $line->issue_step_no ?? $line->step_no;
+            if ($deliveryStepNo !== null) {
+                $groups[$key]['issue_step_nos'][(int) $deliveryStepNo] = (int) $deliveryStepNo;
             }
             $groups[$key]['qty_issued'] = $this->netIssued($line, $writtenOff)->plus($groups[$key]['qty_issued'] ?? 0);
             foreach (['qty_requested', 'qty_received'] as $field) {
@@ -221,6 +231,7 @@ class MaterialPrepListService
         $items = [];
         foreach ($groups as $group) {
             sort($group['step_nos'], SORT_NUMERIC);
+            sort($group['issue_step_nos'], SORT_NUMERIC);
             $items[] = $this->withStock($group, $stock);
         }
 

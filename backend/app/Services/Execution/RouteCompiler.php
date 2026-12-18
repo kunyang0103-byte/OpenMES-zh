@@ -76,10 +76,20 @@ class RouteCompiler
         $semiFinished = ($design['end_mode'] ?? null) === 'semi_finished';
         Execution::require((! $hasPack && ($design['source'] === 'trial' || $semiFinished)) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
 
-        [$sourceRef, $materials] = $this->materials($revision, $design, $actor, $seenSteps);
+        $stepsById = array_column($steps, null, 'id');
+        [$sourceRef, $materials] = $this->materials($revision, $design, $actor, $seenSteps, $stepsById, $graph);
         $directMaterials = null;
         if (collect($steps)->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']))) {
             [$steps, $directMaterials] = app(PreassemblyRequirements::class)->split($materials, $steps, $revision);
+            foreach ($materials as $materialRow) {
+                if (! isset($materialRow['issue_step'])) {
+                    continue;
+                }
+                $stillDirect = collect($directMaterials)->contains(fn (array $direct) => (int) $direct['id'] === (int) $materialRow['id']
+                    && ($direct['revision'] ?? null) === ($materialRow['revision'] ?? null)
+                    && (int) $direct['step'] === (int) $materialRow['step']);
+                Execution::require($stillDirect, '物料 '.$materialRow['code'].' 已由预装支线全量覆盖，不能单独设置主线提前领料工序。');
+            }
         }
         foreach ($steps as &$step) {
             $step['bom_lines'] = array_values(array_filter($materials, fn ($m) => $m['step'] === $step['number']));
@@ -316,7 +326,7 @@ class RouteCompiler
         return [$record->source_ref, array_map(fn ($row) => ['key' => 'm'.$row['id'].'_s'.$row['step'], ...$row], $rows)];
     }
 
-    private function materials(ProductRevision $revision, array $design, User $actor, array $steps): array
+    private function materials(ProductRevision $revision, array $design, User $actor, array $steps, array $stepsById = [], ?RouteGraph $graph = null): array
     {
         [$erpRef, $erpRows] = self::erpRows($revision);
         $assignments = $design['bom'] ?? [];
@@ -357,8 +367,10 @@ class RouteCompiler
             $requiresLineSign = array_key_exists('requires_line_sign', $assignment) && $assignment['requires_line_sign'] !== null
                 ? (bool) $assignment['requires_line_sign'] : true;
             $supplierQty = $assignment['supplier_qty'] ?? null;
-            $step = $steps[$assignment['step_id'] ?? ''] ?? null;
+            $installStepId = (string) ($assignment['step_id'] ?? '');
+            $step = $steps[$installStepId] ?? null;
             Execution::require($step !== null, '每条 BOM 物料都需要选择安装工序。');
+            $issueStepId = filled($assignment['issue_step_id'] ?? null) ? (string) $assignment['issue_step_id'] : null;
             if ($erp) {
                 $key = $assignment['key'] ?? '';
                 $row = $source->pull($key);
@@ -367,7 +379,7 @@ class RouteCompiler
                 if (blank($mode)) {
                     $mode = $row['supply_mode'] ?? null;
                 }
-                unset($row['key'], $row['requires_line_sign']);
+                unset($row['key'], $row['requires_line_sign'], $row['issue_step']);
             } else {
                 $material = $source->get($assignment['id'] ?? 0);
                 Execution::require($material && (filled($assignment['qty'] ?? null) || ($mode === BomItem::SUPPLY_SUPPLIER_PROVIDED && $supplierQty > 0)), '请填写试制物料和每台数量。');
@@ -413,6 +425,31 @@ class RouteCompiler
             }
             if ($supplierQty !== null && (float) $supplierQty > 0) {
                 $row['supplier_qty'] = (float) $supplierQty;
+            }
+            if ($issueStepId !== null) {
+                $issueStep = $steps[$issueStepId] ?? null;
+                if ($issueStep === null) {
+                    throw ValidationException::withMessages(["bom.{$bomIndex}.issue_step_id" => '提前领料工序不存在，请重新选择。']);
+                }
+                if ($issueStepId !== $installStepId) {
+                    if ($mode === BomItem::SUPPLY_SUPPLIER_PROVIDED) {
+                        throw ValidationException::withMessages(["bom.{$bomIndex}.issue_step_id" => '供应商随件不走工厂领料，不能设置提前领料工序。']);
+                    }
+                    if (! empty($stepsById[$issueStepId]['traveler']['pack_to_stock'])) {
+                        throw ValidationException::withMessages(["bom.{$bomIndex}.issue_step_id" => '包装入库工序不能作为提前领料工序。']);
+                    }
+                    if ($graph !== null) {
+                        if (! $graph->mustPrecede($issueStepId, $installStepId)) {
+                            throw ValidationException::withMessages(["bom.{$bomIndex}.issue_step_id" => '提前领料工序须是安装工序的必经前置工序。']);
+                        }
+                        if (! RouteGraph::covers($graph->conditionOf($issueStepId), $graph->conditionOf($installStepId))) {
+                            throw ValidationException::withMessages(["bom.{$bomIndex}.issue_step_id" => '提前领料工序的选配条件须覆盖安装工序，避免被选配跳过。']);
+                        }
+                    } elseif ($issueStep >= $step) {
+                        throw ValidationException::withMessages(["bom.{$bomIndex}.issue_step_id" => '提前领料工序须排在安装工序之前。']);
+                    }
+                    $row['issue_step'] = $issueStep;
+                }
             }
             $key = $row['id'].':'.$step;
             Execution::require(! isset($seen[$key]), '同一物料在同一道工序只能分配一次。');

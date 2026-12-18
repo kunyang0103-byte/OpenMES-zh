@@ -106,13 +106,21 @@ class TemplateBomSyncService
         $rows = array_map(function (array $row) use ($draft, $steps) {
             $key = $row[$draft ? 'step_id' : 'step'] ?? null;
             $step = $key === null ? null : $steps->get($key);
+            $issueKey = $row[$draft ? 'issue_step_id' : 'issue_step'] ?? null;
+            $issueStep = $issueKey === null ? null : $steps->get($issueKey);
+            $issueNumber = $draft ? ($issueStep['number'] ?? $row['issue_step'] ?? null) : $issueKey;
+            $stepNumber = $draft ? ($step['number'] ?? $row['step'] ?? null) : $key;
             // Published plans already encode binding by omission. Only draft rows follow live tracking.
             $mode = $row['supply_mode'] ?? null;
 
             return [
                 ...$row,
-                'step' => $draft ? ($step['number'] ?? $row['step'] ?? null) : $key,
+                'step' => $stepNumber,
                 'step_name' => $step['name'] ?? $row['step_name'] ?? null,
+                ...($issueNumber !== null && $issueNumber !== $stepNumber ? [
+                    'issue_step' => $issueNumber,
+                    'issue_step_name' => $issueStep['name'] ?? null,
+                ] : []),
                 'supply_mode' => filled($mode) ? $mode : ($draft ? null : BomItem::SUPPLY_FACTORY_BIND),
             ];
         }, $snapshot['bom'] ?? []);

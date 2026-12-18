@@ -136,8 +136,11 @@ class MaterialVoucherService
                     '该物料有多种追溯采集方式，请指定坏件所属工序。');
             }
             $matched = $matches->first();
+            $issueSteps = $cardless ? $matches->map(fn ($row) => $row['issue_step'] ?? null)->unique()->values() : collect();
+            $issueStep = $cardless && $issueSteps->count() === 1 ? $issueSteps->first() : null;
             $voucher = $this->create($order, [$this->lineData($material, [
                 'id' => $material->id, 'code' => $case->material_code, 'revision' => $case->material_revision, 'step' => $case->step_no,
+                ...($issueStep !== null && (int) $issueStep !== (int) $case->step_no ? ['issue_step' => (int) $issueStep] : []),
                 'supply_mode' => $matched['supply_mode'] ?? 'factory_bind',
                 'tracking_type' => $matched['tracking_type'] ?? $material->tracking_type,
                 'capture_mode' => $matched['capture_mode'] ?? $matched['tracking_type'] ?? $material->tracking_type,
@@ -548,12 +551,18 @@ class MaterialVoucherService
         $mode = $row['supply_mode'] ?? 'factory_bind';
         $tracking = Execution::lineTrackingType($row, $material?->tracking_type);
 
+        $stepNo = $row['step'];
+        $issueStepNo = isset($row['issue_step']) && (int) $row['issue_step'] !== (int) $stepNo
+            ? (int) $row['issue_step']
+            : null;
+
         return [
             'material_id' => $row['id'],
             'material_code' => $row['code'] ?? $material?->code,
             'material_name' => $row['name'] ?? $material?->name ?? $row['code'],
             'material_revision' => $row['revision'],
-            'step_no' => $row['step'],
+            'step_no' => $stepNo,
+            'issue_step_no' => $issueStepNo,
             'uom' => $row['uom'] ?? $material?->unit_of_measure,
             'qty_requested' => $quantity,
             'supply_mode' => $mode,

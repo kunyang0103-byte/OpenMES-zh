@@ -8,6 +8,7 @@ class RouteGraph
         public readonly array $design,
         public readonly array $steps,
         private readonly array $ancestors,
+        private readonly array $mandatoryAncestors,
     ) {}
 
     public static function compile(array $graph, array $steps): self
@@ -27,6 +28,7 @@ class RouteGraph
 
         $ordered = [];
         $ancestors = [];
+        $mandatoryAncestors = [];
         $edges = [];
         while (count($ordered) < count($byId)) {
             $before = count($ordered);
@@ -42,6 +44,23 @@ class RouteGraph
                     $ancestors[$id] += $ancestors[$from];
                     $edges[] = ['from' => $from, 'to' => $id];
                 }
+                if ($predecessors === []) {
+                    $mandatoryAncestors[$id] = [];
+                } elseif (($step['join_mode'] ?? 'all') === 'any') {
+                    $common = null;
+                    foreach ($predecessors as $from) {
+                        $branch = $mandatoryAncestors[$from] + [$from => true];
+                        $common = $common === null ? $branch : array_intersect_key($common, $branch);
+                    }
+                    $mandatoryAncestors[$id] = $common ?? [];
+                } else {
+                    $union = [];
+                    foreach ($predecessors as $from) {
+                        $union[$from] = true;
+                        $union += $mandatoryAncestors[$from];
+                    }
+                    $mandatoryAncestors[$id] = $union;
+                }
             }
             $remaining = array_keys(array_diff_key($byId, $ordered));
             Execution::require(count($ordered) > $before, '工艺图包含循环连线，请核对工序 '.implode('、', $remaining).'。');
@@ -53,7 +72,7 @@ class RouteGraph
             'version' => 1, 'edges' => $edges,
             'positions' => array_intersect_key($graph['positions'] ?? [], $byId),
             'options' => $options, 'conditions' => $conditions,
-        ], array_values($ordered), $ancestors);
+        ], array_values($ordered), $ancestors, $mandatoryAncestors);
     }
 
     private static function configuration(array $graph, array $steps): array
@@ -195,6 +214,22 @@ class RouteGraph
         }
 
         return ! $any;
+    }
+
+    public function mustPrecede(string $earlierStepId, string $stepId): bool
+    {
+        return isset($this->mandatoryAncestors[$stepId][$earlierStepId]);
+    }
+
+    public function conditionOf(string $stepId): ?array
+    {
+        foreach ($this->design['conditions'] ?? [] as $condition) {
+            if (($condition['step_id'] ?? null) === $stepId) {
+                return $condition;
+            }
+        }
+
+        return null;
     }
 
     public static function covers(?array $required, ?array $owner): bool

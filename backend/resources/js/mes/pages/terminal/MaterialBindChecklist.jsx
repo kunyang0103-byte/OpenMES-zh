@@ -100,6 +100,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                 animate={{ backgroundColor: released ? '#fffbeb' : complete ? '#ecfdf5' : '#f8fafc' }} transition={quick}>
                 <span><strong>{row.code}</strong>{row.name ? ` · ${row.name}` : ''} {row.revision && <span className="mes-muted">版本 {row.revision}</span>}
                     {serial && <Badge tone="teal">核心件 · 扫SN</Badge>}
+                    {row.issue_step_no != null && <Badge tone="info">工序 {row.issue_step_no} 提前领料</Badge>}
                     {identifiers.length > 0 && <small>{serial ? '已绑 SN' : '已绑'} · {identifiers.join('、')}</small>}
                 </span>
                 <span className="mes-numeric">{row.installed} / {row.required}</span>

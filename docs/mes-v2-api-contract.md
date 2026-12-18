@@ -266,7 +266,7 @@ TestPolicy = {mode:"device"|"manual",min_reports?:Id,
 Graph = {version:1,edges:{from:KeyId,to:KeyId}[],positions?:Record<KeyId,{x:number,y:number}>,
          options?:{id:KeyId,label?:string|null,values?:{id:KeyId,label?:string|null}[],selected?:KeyId|null}[],
          conditions?:{step_id:KeyId,option:KeyId,equals:KeyId}[]}
-RouteBom = {step_id:KeyId|null,capture_mode?:TrackingType|null,supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:boolean} &
+RouteBom = {step_id:KeyId|null,issue_step_id?:KeyId|null,capture_mode?:TrackingType|null,supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:boolean} &
            ({key:KeyId,qty?:Qty} for ERP | {id:Id,revision?:S(80)|null,qty:Qty} for trial)
 FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",source_ref:string,
                steps:FrozenStep[],bom:FrozenBom[],direct_bom:FrozenBom[],fqc:string[],graph:Graph|null}
@@ -275,7 +275,7 @@ FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|nu
               checks:string[],test:boolean,test_report:TestPolicy|null,quality_disposition:DispositionRule|null,
               actions:{id:KeyId,action_version_id:Id,kind:ActionKind,name:string,parameters:ActionParameters,
                        depends_on:KeyId[],parallel_preassembly:PreassemblyTask[],dual_sign:RouteTask[]}[]}
-FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,capture_mode?:TrackingType|null,
+FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,issue_step?:Id,capture_mode?:TrackingType|null,
              supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:false}
 ReleaseBom = FrozenBom & {tracking_type:TrackingType,capture_mode:TrackingType}
 ```
@@ -454,7 +454,8 @@ Voucher = {id:Id,voucher_no:string,work_order_id:Id,release_id:Id|null,warehouse
 IssueClassification = {supply_mode:SupplyMode,is_consumable:boolean,tracking_type:TrackingType|null,
                        capture_mode:TrackingType|null,material_tracking_type:TrackingType|null}
 VoucherLine = IssueClassification & {id:Id,line_no:Id,material_id:Id,material_code:string,material_name:string,
-               material_revision:string|null,step_no:Id|null,uom:string,
+               material_revision:string|null,step_no:Id|null,issue_step_no:Id|null,delivery_step_no:Id|null,
+               install_step_name:string|null,uom:string,
                qty_requested:Qty,qty_issued:Qty,qty_received:Qty,qty_discrepancy:Qty,qty_written_off:Qty,
                qty_returned:Qty,per_unit_qty:Qty|null,requires_line_sign:boolean,over_issued_qty:Qty,
                available_lots:IssueLot[],execution_transfers:Transfer[]}
@@ -567,10 +568,11 @@ PrepList = {voucher:{id:Id,voucher_no:string,status:VoucherStatus,priority:strin
             items:PrepItem[],groups?:PrepGroup[]}
 PrepGroup = {step_no:Id|null,step_name:string|null,step_stage:"offline"|"online"|null,
              workstation_label:string,workstations:CodeRef[],items:WorkstationPrepItem[]}
-WorkstationPrepItem = PrepItem & {line_id:Id,line_no:Id,step_no:Id|null,step_name:string|null,
+WorkstationPrepItem = PrepItem & {line_id:Id,line_no:Id,step_no:Id|null,issue_step_no:Id|null,
+                                  delivery_step_no:Id|null,install_step_name:string|null,step_name:string|null,
                                   workstation_label:string,requires_line_sign:boolean,per_unit_qty:Qty|null}
 PrepItem = {material_id:Id,material_code:string,material_name:string,material_revision:string|null,uom:string|null,
-            supply_mode:string,is_consumable:boolean,step_nos:Id[],qty_requested:Qty,qty_issued:Qty,qty_received:Qty,
+            supply_mode:string,is_consumable:boolean,step_nos:Id[],issue_step_nos?:Id[],qty_requested:Qty,qty_issued:Qty,qty_received:Qty,
             qty_pending_issue:Qty,warehouse_available_qty:Qty,erp_job_no?:string,per_job_qty?:Qty,
             suggested_lots:{lot_number:string,warehouse_code:string,bin_code:string|null,quantity_available:Qty}[]}
 ```

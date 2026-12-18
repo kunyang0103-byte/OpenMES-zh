@@ -127,7 +127,8 @@ class ErpMaterialDispatchService
             ->where('material_id', $material->id)
             ->when(array_key_exists('material_revision', $row), fn ($q) => $q->where('material_revision', $row['material_revision']))
             ->orderBy('voucher_id')
-            ->orderByRaw('case when step_no is null then 1 else 0 end')
+            ->orderByRaw('case when coalesce(issue_step_no, step_no) is null then 1 else 0 end')
+            ->orderByRaw('coalesce(issue_step_no, step_no)')
             ->orderBy('step_no')->orderBy('line_no')->orderBy('id')->lockForUpdate()->get()
             ->sortBy(fn ($line) => $vouchers->get($line->voucher_id)->voucher_type === Voucher::AUTO_ON_RELEASE ? 0 : 1);
         Execution::require($lines->isNotEmpty(), '物料或版本不在工单锁定 BOM 的有效发料单中。');

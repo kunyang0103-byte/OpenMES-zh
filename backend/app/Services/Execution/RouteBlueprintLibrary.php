@@ -322,7 +322,9 @@ class RouteBlueprintLibrary
                 $assignment = $prior[$row['key']] ?? [];
                 $step = $assignment['step_id'] ?? $samples[$row['code']]['step_id'] ?? null;
                 $mode = $assignment['supply_mode'] ?? $presets->get($row['id']);
+                $issueStep = $assignment['issue_step_id'] ?? null;
                 $rows[] = ['key' => $row['key'], 'step_id' => in_array($step, $steps, true) ? $step : null,
+                    ...($issueStep !== null && in_array($issueStep, $steps, true) && $issueStep !== $step ? ['issue_step_id' => $issueStep] : []),
                     ...($mode === null ? [] : ['supply_mode' => $mode]),
                     ...array_intersect_key($assignment, array_flip(['supplier_qty', 'qty', 'requires_line_sign', 'capture_mode']))];
                 // Match the compiler's automatic mode without turning it into a saved override.

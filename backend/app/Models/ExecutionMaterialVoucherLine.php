@@ -13,7 +13,7 @@ class ExecutionMaterialVoucherLine extends Model
 
     protected $fillable = [
         'tenant_id', 'voucher_id', 'line_no', 'material_id', 'material_code', 'material_name',
-        'material_revision', 'step_no', 'uom', 'supply_mode', 'tracking_type', 'capture_mode',
+        'material_revision', 'step_no', 'issue_step_no', 'uom', 'supply_mode', 'tracking_type', 'capture_mode',
         'is_consumable', 'requires_line_sign', 'qty_requested', 'qty_issued', 'qty_received',
         'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'linked_transfer_ids',
         'linked_stock_document_ids', 'replacement_binding_id', 'notes',

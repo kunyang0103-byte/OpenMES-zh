@@ -311,6 +311,7 @@ class StepMaterials
             $items[] = [
                 'step_no' => $line['step_no'], 'release_id' => $line['release_id'],
                 'step_name' => $line['step_name'], 'step_stage' => $line['step_stage'],
+                'issue_step_no' => $line['issue_step_no'] ?? null, 'issue_step_name' => $line['issue_step_name'] ?? null,
                 'material_id' => $line['id'], 'material_code' => $line['code'], 'material_name' => $line['name'],
                 'material_revision' => $line['revision'], 'tracking_type' => $line['tracking_type'],
                 'capture_mode' => $line['capture_mode'] ?? $line['tracking_type'],
@@ -363,9 +364,11 @@ class StepMaterials
             $bom = collect(Execution::directBom($frozen));
             foreach ($bom->where('supply_mode', 'factory_consumable')->where('qty', '>', 0) as $item) {
                 $number = $item['step'];
+                $issueStepNo = isset($item['issue_step']) && (int) $item['issue_step'] !== (int) $number ? (int) $item['issue_step'] : null;
                 $pool = $this->pool($item['id'], $item['revision'], $releaseId, $number);
                 $consumables[$pool] ??= ['release_id' => $releaseId, 'step_no' => $number,
                     'step_name' => $metadata[$number]['name'] ?? null, 'step_stage' => $metadata[$number]['stage'] ?? null,
+                    'issue_step_no' => $issueStepNo, 'issue_step_name' => $issueStepNo === null ? null : ($metadata[$issueStepNo]['name'] ?? null),
                     'material_id' => $item['id'], 'material_code' => $item['code'], 'material_revision' => $item['revision'],
                     'supply_mode' => 'factory_consumable', 'required_qty' => 0];
                 $consumables[$pool]['required_qty'] = round($consumables[$pool]['required_qty'] + round($item['qty'] * $count, 4), 4);
@@ -552,6 +555,7 @@ class StepMaterials
         $cycle = $card ? Execution::stepCycle($card, $number) : null;
         $occurrences = array_count_values(array_column($bom, 'id'));
         $stepBom = collect($bom)->where('step', $number);
+        $stepsByNumber = collect($plan['steps'] ?? [])->keyBy('number');
         $ids = $stepBom->pluck('id')->unique();
         $materialMeta = $stepBom->isEmpty() ? collect() : ($inventory['materialMeta'] ?? collect())->getOrPut(
             $ids->implode(','), fn () => Material::withTrashed()->whereIn('id', $ids)->get(['id', 'name', 'tracking_type'])->keyBy('id')
@@ -579,9 +583,12 @@ class StepMaterials
             $capture = Execution::captureMode($item, $material?->tracking_type);
             $key = Execution::json([$cycle, $number, $item['id'], $item['revision']]);
             $shortage = $card ? ($inventory['shortages'][$card->id][$key] ?? null) : null;
+            $issueStepNo = isset($item['issue_step']) && (int) $item['issue_step'] !== $number ? (int) $item['issue_step'] : null;
             $row = ['id' => $item['id'], 'code' => $item['code'], 'name' => $material?->name,
                 'tracking_type' => $capture, 'capture_mode' => $capture, 'material_tracking_type' => $materialTracking,
                 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 4),
+                'issue_step_no' => $issueStepNo,
+                'issue_step_name' => $issueStepNo === null ? null : ($stepsByNumber->get($issueStepNo)['name'] ?? null),
                 'pending_shortages' => $card ? ($inventory['pending_shortages'][$card->id][$key] ?? []) : [],
                 'authorized_short_qty' => $shortage['authorized_short_qty'] ?? 0.0, 'open_shortages' => $shortage['open_shortages'] ?? [],
                 'installed' => round($quantity, 4), 'invalid' => $matches->count() - $valid->count()];

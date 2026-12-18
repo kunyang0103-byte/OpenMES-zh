@@ -1573,6 +1573,7 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                                 <li key={`${row.id}-${row.revision}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 p-2">
                                     <strong>{row.code}{row.revision && ` · 版本 ${row.revision}`}</strong>
                                     {row.tracking_type && <Badge tone="teal">{{ serial: '核心件 · 扫SN', batch: '批次追溯', none: '免追溯' }[row.tracking_type] ?? '追溯方式待核对'}</Badge>}
+                                    {row.issue_step_no != null && <Badge tone="info">工序 {row.issue_step_no} 提前领料</Badge>}
                                     {Number(row.authorized_short_qty) > 0 && <Badge tone="warning">已授权欠料 {row.authorized_short_qty}</Badge>}
                                     <span>{row.installed} / {row.required}{row.invalid > 0 && <Badge tone="danger" className="ml-2">{row.invalid} 条无效绑定</Badge>}</span>
                                 </li>

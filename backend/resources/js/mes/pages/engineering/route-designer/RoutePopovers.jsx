@@ -94,6 +94,7 @@ export function SearchableCombo({
     width = 360,
     dir = 'down',
     placeholder = '搜索…',
+    emptyText = '',
     value,
     items = [],
     onPick,
@@ -161,7 +162,7 @@ export function SearchableCombo({
                 {filtered.length === 0 ? (
                     <div className="rd2-empty-state" style={{ padding: '26px 10px' }}>
                         <Search size={18} className="rd2-faint" style={{ margin: '0 auto 6px' }} />
-                        <div>没有匹配「{q}」的结果</div>
+                        <div>{q.trim() ? `没有匹配「${q}」的结果` : (emptyText || '没有可选项')}</div>
                     </div>
                 ) : filtered.map((it, idx) => {
                     const showGroup = it.g && it.g !== lastGroup;

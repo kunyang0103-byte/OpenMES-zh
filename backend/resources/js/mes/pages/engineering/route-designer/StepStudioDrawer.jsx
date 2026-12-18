@@ -12,7 +12,7 @@ import {
     ACTION_CATALOG, ACTION_GROUPS, ACTION_SCENES, CERT_PRESETS, PPE_PRESETS, STEP_CLASSES,
     SUPPLY_MODE_SHORT, TRACKING_META, canAddAction, canRouteFailure, createActionEntry,
     latestActionVersionForKind, orderPinnedActions, resolveActionKind,
-    resolveActionMeta, resolvedBomRows, validNgTargets, versionsForKind,
+    resolveActionMeta, resolvedBomRows, validIssueSteps, validNgTargets, versionsForKind,
 } from './routeCatalog.js';
 import { connectionProblem, upstreamSteps } from '../routeGraphHelper.js';
 import RouteSopMediaSection from '../RouteSopMediaSection.jsx';
@@ -343,8 +343,12 @@ export default function StepStudioDrawer({
     }
 
     const stepIndex = sortedSteps.findIndex((item) => item.id === step.id);
+    const stepById = new Map(steps.map((s) => [s.id, s]));
     const stepBom = bomRows.filter((b) => b.stepId === step.id);
     const bindBom = stepBom.filter((b) => b.mode === 'factory_bind');
+    const preIssuedHere = bomRows.filter((b) => b.issueStepId === step.id && b.stepId && b.stepId !== step.id);
+    const allowedIssueSteps = validIssueSteps(design, step.id, catalogMap);
+    const allowedIssueIds = new Set(allowedIssueSteps.map((s) => s.id));
     const stepIss = issues.filter((it) => it.go?.step === step.id);
     const stepActions = step.actions ?? [];
     const lineStations = (data?.stations ?? []).filter((st) => !design?.line_id || Number(st.line_id) === Number(design.line_id));
@@ -484,6 +488,85 @@ export default function StepStudioDrawer({
                 if (kind === 'cap') patch({ capability_id: num, station_id: null });
                 else patch({ station_id: num, capability_id: null });
                 onToast?.('已更新作业工位配置');
+            },
+        });
+    }
+
+    function openPreIssuedCombo(anchorEl) {
+        if (readOnly) return;
+        const candidates = bomRows.filter((b) => {
+            if (!b.stepId || b.stepId === step.id || b.mode === 'supplier_provided') return false;
+            const originId = b.issueStepId ?? b.stepId;
+            return allowedIssueIds.has(originId);
+        });
+        const items = candidates.map((b) => {
+            const originId = b.issueStepId ?? b.stepId;
+            const origin = stepById.get(originId);
+            const originLabel = origin ? `工序 ${origin.number ?? '—'} · ${origin.name || origin.id}` : originId;
+            const modeHint = b.mode === 'factory_consumable' ? '原仅发料 → 改为本工序绑码' : '原已领料 → 延后至本工序绑码';
+            return {
+                v: b.uid,
+                g: originLabel,
+                main: b.name,
+                sub: `${b.code || '—'} · ×${b.qty || '1'} · ${modeHint}`,
+                badge: <TrackBadge track={b.effectiveCaptureMode} />,
+                q: `${b.code} ${b.name} ${origin?.number ?? ''} ${origin?.name ?? ''}`,
+                av: <MatAvatar track={b.trackingType} />,
+            };
+        });
+        setCombo({
+            anchorRect: rectFromElement(anchorEl),
+            width: 400,
+            placeholder: '搜索前序工序已领物料（保留前序领料，在本工序绑码）…',
+            items,
+            emptyText: '前序工序暂未配置可绑定的领料物料，请先在前序工序添加物料',
+            onPick: (uid) => {
+                const target = candidates.find((b) => b.uid === uid);
+                if (!target) return;
+                const origin = stepById.get(target.issueStepId ?? target.stepId);
+                onUpdateBom?.('adoptPreIssued', { uid, bindStepId: step.id });
+                onToast?.(
+                    `已选用「${target.name}」在本工序绑码（仍在工序 ${origin?.number ?? target.stepId} 领料出库）`,
+                    'ok',
+                    true,
+                );
+            },
+        });
+    }
+
+    function openIssueStepPicker(anchorEl, row) {
+        if (readOnly || !row?.stepId || row.mode === 'supplier_provided') return;
+        const candidates = validIssueSteps(design, row.stepId, catalogMap);
+        const items = [
+            {
+                v: '__same__',
+                g: '默认',
+                main: '在本工序领料（不提前领料）',
+                sub: '发料单与绑码都在当前安装工序',
+                q: '默认 本工序 取消 清除 不提前',
+            },
+            ...candidates.map((s) => ({
+                v: s.id,
+                g: '可选前置领料工序',
+                main: `工序 ${s.number ?? '—'} · ${s.name || s.id}`,
+                sub: s.responsible ? `发料到 ${s.responsible}，到本工序再绑码` : '前序工序领料出库，到本工序再绑码',
+                q: `${s.number ?? ''} ${s.name ?? ''} ${s.id}`,
+            })),
+        ];
+        setCombo({
+            anchorRect: rectFromElement(anchorEl),
+            width: 360,
+            placeholder: '选择提前领料工序…',
+            items,
+            onPick: (val) => {
+                const nextIssueId = val === '__same__' ? null : val;
+                onUpdateBom?.('setIssueStep', { uids: [row.uid], issueStepId: nextIssueId });
+                if (nextIssueId) {
+                    const src = stepById.get(nextIssueId);
+                    onToast?.(`「${row.name}」已设为在工序 ${src?.number ?? nextIssueId} 提前领料`, 'ok', true);
+                } else {
+                    onToast?.(`「${row.name}」已恢复为在安装工序领料`, 'ok', true);
+                }
             },
         });
     }
@@ -883,20 +966,58 @@ export default function StepStudioDrawer({
                                                     {kind === 'material_bind' && (
                                                         bindBom.length > 0 ? (
                                                             <div className="rd2-mat-chips">
-                                                                {bindBom.map((b) => (
-                                                                    <span key={b.uid} className="rd2-mat-chip">
-                                                                        <TrackBadge track={b.effectiveCaptureMode} />
-                                                                        <span>{b.name}</span>
-                                                                        <span className="rd2-mono rd2-faint">×{b.qty || '1'}</span>
-                                                                    </span>
-                                                                ))}
+                                                                {bindBom.map((b) => {
+                                                                    const issueStep = b.issueStepId ? stepById.get(b.issueStepId) : null;
+                                                                    return (
+                                                                        <span key={b.uid} className="rd2-mat-chip">
+                                                                            <TrackBadge track={b.effectiveCaptureMode} />
+                                                                            <span>{b.name}</span>
+                                                                            <span className="rd2-mono rd2-faint">×{b.qty || '1'}</span>
+                                                                            {issueStep && (
+                                                                                readOnly ? (
+                                                                                    <span className="rd2-badge rd2-b-amber" style={{ marginLeft: 2 }}>
+                                                                                        工序{issueStep.number ?? '—'}领料
+                                                                                    </span>
+                                                                                ) : (
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        className="rd2-badge rd2-b-amber"
+                                                                                        style={{ marginLeft: 2, border: 0, cursor: 'pointer' }}
+                                                                                        title={`提前领料：工序 ${issueStep.number ?? '—'} ${issueStep.name || issueStep.id}（点击修改或取消）`}
+                                                                                        onClick={(e) => openIssueStepPicker(e.currentTarget, b)}
+                                                                                    >
+                                                                                        工序{issueStep.number ?? '—'}领料
+                                                                                    </button>
+                                                                                )
+                                                                            )}
+                                                                        </span>
+                                                                    );
+                                                                })}
+                                                                {!readOnly && allowedIssueSteps.length > 0 && (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="rd2-btn rd2-btn-soft rd2-btn-xs"
+                                                                        onClick={(e) => openPreIssuedCombo(e.currentTarget)}
+                                                                    >
+                                                                        <Plus size={12} />选用前序已领物料
+                                                                    </button>
+                                                                )}
                                                                 <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-xs" onClick={() => onTabChange?.('mats')}>
                                                                     管理物料<ArrowRight size={12} />
                                                                 </button>
                                                             </div>
                                                         ) : (
-                                                            <div className="rd2-row" style={{ fontSize: 12, color: 'var(--rd-amber-700)' }}>
+                                                            <div className="rd2-row" style={{ fontSize: 12, color: 'var(--rd-amber-700)', flexWrap: 'wrap', gap: 6 }}>
                                                                 <Info size={14} />本工序还没有「逐台扫码绑定」的物料
+                                                                {!readOnly && allowedIssueSteps.length > 0 && (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="rd2-btn rd2-btn-primary rd2-btn-xs"
+                                                                        onClick={(e) => openPreIssuedCombo(e.currentTarget)}
+                                                                    >
+                                                                        <Plus size={12} />选用前序已领物料
+                                                                    </button>
+                                                                )}
                                                                 <button type="button" className="rd2-btn rd2-btn-soft rd2-btn-xs" onClick={() => onTabChange?.('mats')}>去添加</button>
                                                             </div>
                                                         )
@@ -1252,6 +1373,30 @@ export default function StepStudioDrawer({
                                                             <div style={{ minWidth: 0 }}>
                                                                 <b style={{ fontWeight: 600 }}>{b.name}</b>
                                                                 <div className="rd2-mono rd2-faint">{b.code || '—'}{b.revision ? ` · ${b.revision}` : ''}</div>
+                                                                {b.mode !== 'supplier_provided' && (b.issueStepId || (!readOnly && allowedIssueSteps.length > 0)) && (
+                                                                    <div style={{ marginTop: 4 }}>
+                                                                        {b.issueStepId ? (
+                                                                            <button
+                                                                                type="button"
+                                                                                disabled={readOnly}
+                                                                                className="rd2-badge rd2-b-amber"
+                                                                                style={{ border: 0, cursor: readOnly ? 'default' : 'pointer' }}
+                                                                                onClick={(e) => openIssueStepPicker(e.currentTarget, b)}
+                                                                            >
+                                                                                提前领料：{stepById.get(b.issueStepId)?.number ?? '—'} {stepById.get(b.issueStepId)?.name || b.issueStepId}
+                                                                            </button>
+                                                                        ) : (
+                                                                            <button
+                                                                                type="button"
+                                                                                className="rd2-btn rd2-btn-ghost rd2-btn-xs"
+                                                                                style={{ padding: '0 4px', height: 20, fontSize: 11, color: 'var(--rd-muted)' }}
+                                                                                onClick={(e) => openIssueStepPicker(e.currentTarget, b)}
+                                                                            >
+                                                                                设提前领料
+                                                                            </button>
+                                                                        )}
+                                                                    </div>
+                                                                )}
                                                             </div>
                                                         </div>
                                                     </td>
@@ -1323,6 +1468,43 @@ export default function StepStudioDrawer({
                                     <div className="ic"><Package size={20} /></div>
                                     <b style={{ color: 'var(--rd-ink)' }}>本工序还没有物料</b>
                                     <div style={{ marginTop: 4 }}>用上方搜索框添加，或在「物料分配」总表中批量指派</div>
+                                </div>
+                            )}
+                            {preIssuedHere.length > 0 && (
+                                <div className="rd2-card" style={{ padding: 12 }}>
+                                    <div className="rd2-row" style={{ gap: 8, marginBottom: 8 }}>
+                                        <span className="rd2-badge rd2-b-amber">本工序提前领料 · {preIssuedHere.length} 项</span>
+                                        <span className="rd2-faint" style={{ fontSize: 12 }}>发料到本工位，延后到后续工序再绑码（本工序无需绑码动作）</span>
+                                    </div>
+                                    <div className="rd2-stack" style={{ gap: 6 }}>
+                                        {preIssuedHere.map((b) => {
+                                            const installStep = stepById.get(b.stepId);
+                                            return (
+                                                <div key={b.uid} className="rd2-row" style={{ gap: 8, fontSize: 12, padding: '6px 8px', borderRadius: 8, background: 'var(--rd-surface-2)' }}>
+                                                    <TrackBadge track={b.effectiveCaptureMode} />
+                                                    <b style={{ fontWeight: 600 }}>{b.name}</b>
+                                                    <span className="rd2-mono rd2-faint">{b.code || '—'} ×{b.qty || '1'}</span>
+                                                    <span className="rd2-grow" />
+                                                    <span className="rd2-badge">
+                                                        → 工序 {installStep?.number ?? '—'} {installStep?.name || b.stepId} 绑码
+                                                    </span>
+                                                    {!readOnly && (
+                                                        <button
+                                                            type="button"
+                                                            className="rd2-btn rd2-btn-ghost rd2-btn-xs"
+                                                            title="取消提前领料，改回在安装工序领料"
+                                                            onClick={() => {
+                                                                onUpdateBom?.('setIssueStep', { uids: [b.uid], issueStepId: null });
+                                                                onToast?.(`「${b.name}」已改回在工序 ${installStep?.number ?? b.stepId} 领料`, 'ok', true);
+                                                            }}
+                                                        >
+                                                            取消提前领料
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
                                 </div>
                             )}
                             <div className="rd2-callout info" style={{ margin: 0 }}>
@@ -1942,6 +2124,7 @@ export default function StepStudioDrawer({
                     anchorRect={combo.anchorRect}
                     width={combo.width}
                     placeholder={combo.placeholder}
+                    emptyText={combo.emptyText}
                     value={combo.value}
                     items={combo.items}
                     onPick={combo.onPick}

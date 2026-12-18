@@ -47,7 +47,8 @@ class WorkOrderReadinessPreviewService
     private function estimate(array $plan, ?int $tenant, int $revision, int $quantity): array
     {
         $bom = collect(Execution::directBom($plan))->filter(fn ($line) => Execution::requiresMaterialBinding($line)
-            || (($line['supply_mode'] ?? null) === 'factory_consumable' && $line['qty'] > 0))->sortBy('step');
+            || (($line['supply_mode'] ?? null) === 'factory_consumable' && $line['qty'] > 0))
+            ->sortBy(fn ($line) => [Execution::issueStep($line), (int) $line['step']]);
         $names = Material::withTrashed()->where('tenant_id', $tenant)->whereIn('id', $bom->pluck('id'))->pluck('name', 'id');
         $approvals = $this->substitutes->permanentForPlan($tenant, $revision, $plan);
         $stock = $this->prep->availableStock($tenant, $bom->pluck('id')->merge($approvals->pluck('actual_material_id'))->unique()->all());
@@ -108,9 +109,11 @@ class WorkOrderReadinessPreviewService
             if ($short->isPositive()) {
                 Execution::requiresMaterialBinding($line) ? $binding++ : $consumables++;
             }
+            $issueStepNo = isset($line['issue_step']) && (int) $line['issue_step'] !== (int) $number ? (int) $line['issue_step'] : null;
             $groups[$number]['items'][] = [
                 'material_id' => $line['id'], 'material_code' => $line['code'], 'material_name' => $names->get($line['id']),
                 'material_revision' => $line['revision'], 'supply_mode' => $line['supply_mode'] ?? 'factory_bind',
+                'issue_step_no' => $issueStepNo, 'issue_step_name' => $issueStepNo === null ? null : ($steps[$issueStepNo]['name'] ?? null),
                 'required_qty' => $required->toFloat(), 'order_required_qty' => $demand[$key]->toFloat(),
                 'warehouse_available_qty' => $balance->plus($alternative)->toFloat(), 'substitute_qty' => $alternative->toFloat(),
                 'shortage_qty' => $short->toFloat(), 'status' => $short->isPositive() ? 'warehouse_shortage' : 'ready',

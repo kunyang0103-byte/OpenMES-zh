@@ -72,6 +72,11 @@ class Execution
         return $plan['direct_bom'] ?? $plan['bom'] ?? [];
     }
 
+    public static function issueStep(array $item): int
+    {
+        return (int) ($item['issue_step'] ?? $item['step']);
+    }
+
     public static function trackingRank(?string $type): int
     {
         return match ($type) {

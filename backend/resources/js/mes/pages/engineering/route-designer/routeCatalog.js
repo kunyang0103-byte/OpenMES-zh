@@ -3,7 +3,7 @@ import {
     PackageCheck, Pencil, Play, ScanLine, ShieldCheck, Tag, Wrench,
 } from 'lucide-react';
 import { newOperationId } from '../../../lib/api.js';
-import { upstreamSteps } from '../routeGraphHelper.js';
+import { conditionCovers, mandatoryUpstreamSteps, upstreamSteps } from '../routeGraphHelper.js';
 
 export const actionLabels = {
     inspection_sheet: '过程检验表',
@@ -241,6 +241,10 @@ export function resolvedBomRows(design, data) {
         const effectiveCaptureMode = captureMode ?? materialTrackingType;
         // 冻结行省略供料方式表示逐台绑定，即使主数据后来发生了变化。
         const mode = entry.supply_mode ?? row.supply_mode ?? (frozen ? 'factory_bind' : defaultSupplyMode(effectiveCaptureMode));
+        const resolvedStepId = entry.step_id ?? stepIds?.get(Number(row.step)) ?? null;
+        const rawIssueStepId = entry.issue_step_id
+            ?? (row.issue_step != null ? stepIds?.get(Number(row.issue_step)) ?? null : null);
+        const issueStepId = rawIssueStepId && rawIssueStepId !== resolvedStepId ? rawIssueStepId : null;
         return {
             uid: frozen ? `frozen:${row.id}:${row.step}` : erp ? `erp:${row.key}` : `trial:${index}`,
             index,
@@ -261,7 +265,8 @@ export function resolvedBomRows(design, data) {
             preset,
             mode,
             sign: entry.requires_line_sign !== false,
-            stepId: entry.step_id ?? stepIds?.get(Number(row.step)) ?? null,
+            stepId: resolvedStepId,
+            issueStepId,
             entry,
             raw: row,
             inactive: Boolean(!erp && row.id && !mat && tpl),
@@ -287,6 +292,21 @@ export function validNgTargets(design, stepId, catalogMap) {
         && !(row.actions ?? []).some((action) => resolveActionKind(action, catalogMap) === 'order_preparation')
         && (!labelStep || upstreamSteps(edges, row.id).has(labelStep.id)),
     );
+}
+
+export function validIssueSteps(design, installStepId, catalogMap) {
+    if (!design || !installStepId) return [];
+    const steps = design.steps ?? [];
+    const edges = design.graph?.edges ?? [];
+    const mandatory = mandatoryUpstreamSteps(steps, edges, installStepId);
+    const condByStep = new Map((design.graph?.conditions ?? []).map((c) => [c.step_id, c]));
+    const ownerCond = condByStep.get(installStepId) ?? null;
+    return steps
+        .filter((s) => s.id !== installStepId
+            && mandatory.has(s.id)
+            && !(s.actions ?? []).some((a) => resolveActionKind(a, catalogMap) === 'pack_to_stock')
+            && conditionCovers(condByStep.get(s.id) ?? null, ownerCond))
+        .sort((a, b) => (Number(a.number) || 9999) - (Number(b.number) || 9999));
 }
 
 export function computeRouteIssues(design, data, serverErrors = [], readOnly = false) {
@@ -393,6 +413,8 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
                     });
             }
         }
+        const stepMap = new Map(steps.map((s) => [s.id, s]));
+        const condByStep = new Map((design.graph?.conditions ?? []).map((c) => [c.step_id, c]));
         for (const b of bomRows) {
             if (b.captureMode && TRACKING_RANK[b.captureMode] > TRACKING_RANK[b.materialTrackingType]) {
                 out.push({
@@ -401,6 +423,46 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
                     d: '请降低采集要求，或先到物料主数据修改追溯方式',
                     go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
                 });
+            }
+            if (b.issueStepId) {
+                const target = stepMap.get(b.issueStepId);
+                const mandatory = b.stepId ? mandatoryUpstreamSteps(steps, edges, b.stepId) : new Set();
+                if (!target) {
+                    out.push({
+                        lv: 'err',
+                        t: `${b.code || b.name} 的提前领料工序不存在`,
+                        d: '请重新选择提前领料工序或恢复为跟随安装工序',
+                        go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
+                    });
+                } else if (b.mode === 'supplier_provided') {
+                    out.push({
+                        lv: 'err',
+                        t: `${b.code || b.name} 为供应商随件，不能设置提前领料工序`,
+                        d: '请清除提前领料工序或改为工厂供料',
+                        go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
+                    });
+                } else if ((target.actions ?? []).some((a) => resolveActionKind(a, catalogMap) === 'pack_to_stock')) {
+                    out.push({
+                        lv: 'err',
+                        t: `${b.code || b.name} 不能在包装入库工序提前领料`,
+                        d: '请将提前领料工序改为前序作业工序',
+                        go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
+                    });
+                } else if (!b.stepId || !mandatory.has(b.issueStepId)) {
+                    out.push({
+                        lv: 'err',
+                        t: `${b.code || b.name} 的提前领料工序不是必经前置工序`,
+                        d: '请调整连线，或重新选择安装工序的必经前置工序',
+                        go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
+                    });
+                } else if (!conditionCovers(condByStep.get(b.issueStepId) ?? null, condByStep.get(b.stepId) ?? null)) {
+                    out.push({
+                        lv: 'err',
+                        t: `${b.code || b.name} 的提前领料工序可能被选配跳过`,
+                        d: '提前领料工序的选配条件须覆盖安装工序',
+                        go: b.stepId ? { step: b.stepId, tab: 'mats' } : { bom: 'all' },
+                    });
+                }
             }
         }
         const unassigned = bomRows.filter((b) => !b.stepId).length;

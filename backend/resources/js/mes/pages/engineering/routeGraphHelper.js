@@ -28,9 +28,17 @@ export function normalizeDesign(design = {}) {
             edges.set(edgeKey(edge), { from: edge.from, to: edge.to });
         }
     }
+    const bom = (design.bom ?? []).map((row) => {
+        const next = { ...row };
+        if (next.step_id && !ids.has(next.step_id)) next.step_id = null;
+        if (next.issue_step_id && (!ids.has(next.issue_step_id) || next.issue_step_id === next.step_id || !next.step_id)) {
+            delete next.issue_step_id;
+        }
+        return next;
+    });
     return {
         ...design,
-        source: design.source ?? 'trial', steps, bom: design.bom ?? [], fqc: design.fqc ?? [],
+        source: design.source ?? 'trial', steps, bom, fqc: design.fqc ?? [],
         graph: {
             version: 1,
             edges: [...edges.values()],
@@ -60,7 +68,11 @@ export function renameStepReferences(design, oldId, newId) {
             }
             return next;
         }),
-        bom: design.bom.map((row) => ({ ...row, step_id: rename(row.step_id) })),
+        bom: design.bom.map((row) => ({
+            ...row,
+            step_id: rename(row.step_id),
+            ...(row.issue_step_id ? { issue_step_id: rename(row.issue_step_id) } : {}),
+        })),
         graph: {
             ...design.graph,
             edges: design.graph.edges.map(({ from, to }) => ({ from: rename(from), to: rename(to) })),
@@ -90,6 +102,71 @@ export function upstreamSteps(edges, stepId) {
     };
     visit(stepId);
     return parents;
+}
+
+export function mandatoryUpstreamSteps(steps = [], edges = [], stepId) {
+    if (!stepId) return new Set();
+    const byId = new Map(steps.map((s) => [s.id, s]));
+    if (!byId.has(stepId)) return new Set();
+    if (!edges?.length) {
+        const target = byId.get(stepId);
+        const targetNo = Number(target?.number);
+        if (!Number.isFinite(targetNo)) return new Set();
+        return new Set(steps.filter((s) => s.id !== stepId && Number(s.number) < targetNo).map((s) => s.id));
+    }
+    const incoming = new Map(steps.map((s) => [s.id, []]));
+    for (const edge of edges) {
+        if (byId.has(edge.from) && byId.has(edge.to) && edge.from !== edge.to) {
+            incoming.get(edge.to).push(edge.from);
+        }
+    }
+    const mandatory = new Map();
+    const ordered = new Set();
+    while (ordered.size < steps.length) {
+        let progressed = false;
+        for (const step of steps) {
+            if (ordered.has(step.id)) continue;
+            const preds = incoming.get(step.id) ?? [];
+            if (preds.some((p) => !ordered.has(p))) continue;
+            ordered.add(step.id);
+            progressed = true;
+            if (!preds.length) {
+                mandatory.set(step.id, new Set());
+            } else if ((step.join_mode ?? 'all') === 'any') {
+                let common = null;
+                for (const p of preds) {
+                    const branch = new Set(mandatory.get(p));
+                    branch.add(p);
+                    common = common === null ? branch : new Set([...common].filter((id) => branch.has(id)));
+                }
+                mandatory.set(step.id, common ?? new Set());
+            } else {
+                const union = new Set();
+                for (const p of preds) {
+                    union.add(p);
+                    mandatory.get(p)?.forEach((id) => union.add(id));
+                }
+                mandatory.set(step.id, union);
+            }
+        }
+        if (!progressed) break;
+    }
+    return mandatory.get(stepId) ?? new Set();
+}
+
+export function conditionSignature(condition) {
+    if (!condition) return null;
+    const rules = (Array.isArray(condition.rules) ? condition.rules : [condition])
+        .map((r) => `${r.option}:${r.operator ?? 'eq'}:${r.equals}`)
+        .sort();
+    const match = rules.length === 1 ? 'all' : (condition.match ?? 'all');
+    return `${match}|${rules.join(',')}`;
+}
+
+export function conditionCovers(required, owner) {
+    if (!required) return true;
+    if (!owner) return false;
+    return conditionSignature(required) === conditionSignature(owner);
 }
 
 export function reusableStep(step) {
@@ -138,6 +215,15 @@ export function sanitizeDesignForSave(design) {
         next.bom = design.bom.map((row) => {
             const entry = { ...row };
             if (entry.capture_mode == null || entry.capture_mode === '') delete entry.capture_mode;
+            if (
+                entry.issue_step_id == null
+                || entry.issue_step_id === ''
+                || !entry.step_id
+                || entry.issue_step_id === entry.step_id
+                || entry.supply_mode === 'supplier_provided'
+            ) {
+                delete entry.issue_step_id;
+            }
             // 模板用量保留四位小数，路线发布最多接受三位。只移除多余的尾零。
             if (design.source === 'trial' && typeof entry.qty === 'string') {
                 entry.qty = entry.qty.replace(/^(\d+\.\d{3})0+$/, '$1');

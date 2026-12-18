@@ -27,7 +27,7 @@ import {
 import './route-designer/route-designer.css';
 import {
     ACTION_CATALOG, CAPTURE_MODE_LABELS, computeRouteIssues, createActionEntry, defaultSupplyMode,
-    latestActionVersionForKind, orderPinnedActions, resolveActionKind, resolvedBomRows,
+    latestActionVersionForKind, orderPinnedActions, resolveActionKind, resolvedBomRows, validIssueSteps,
 } from './route-designer/routeCatalog.js';
 import {
     ContextMenu, OverlayRootContext, PopoverBox, rectFromElement,
@@ -961,7 +961,19 @@ function RouteEditor({ revisionId }) {
                     })),
                 })),
                 graph: { ...curr.graph, edges: bridged },
-                bom: curr.bom.map((row) => (row.step_id === sid ? { ...row, step_id: null } : row)),
+                bom: curr.bom.map((row) => {
+                    if (row.step_id === sid) {
+                        const next = { ...row, step_id: null };
+                        delete next.issue_step_id;
+                        return next;
+                    }
+                    if (row.issue_step_id === sid) {
+                        const next = { ...row };
+                        delete next.issue_step_id;
+                        return next;
+                    }
+                    return row;
+                }),
             });
         });
         setDeleteStepId(null);
@@ -1022,7 +1034,50 @@ function RouteEditor({ revisionId }) {
 
         if (actionType === 'assign') {
             const uidSet = new Set(payload.uids);
-            mapAllEntries((row) => (uidSet.has(row.uid) ? { ...row.entry, step_id: payload.stepId } : row.entry));
+            const nextStepId = payload.stepId ?? null;
+            const catalogMap = new Map((data?.actions ?? []).map((a) => [a.id, a]));
+            const allowedIssueIds = nextStepId ? new Set(validIssueSteps(design, nextStepId, catalogMap).map((s) => s.id)) : new Set();
+            mapAllEntries((row) => {
+                if (!uidSet.has(row.uid)) return row.entry;
+                const next = { ...row.entry, step_id: nextStepId };
+                if (!nextStepId || !next.issue_step_id || next.issue_step_id === nextStepId || !allowedIssueIds.has(next.issue_step_id)) {
+                    delete next.issue_step_id;
+                }
+                return next;
+            });
+            return;
+        }
+        if (actionType === 'adoptPreIssued') {
+            const targetUid = payload.uid;
+            const bindStepId = payload.bindStepId;
+            mapAllEntries((row) => {
+                if (row.uid !== targetUid) return row.entry;
+                const issueStepId = row.issueStepId ?? row.stepId;
+                if (!issueStepId || issueStepId === bindStepId) return row.entry;
+                const next = {
+                    ...row.entry,
+                    step_id: bindStepId,
+                    issue_step_id: issueStepId,
+                    supply_mode: 'factory_bind',
+                };
+                delete next.supplier_qty;
+                return next;
+            });
+            return;
+        }
+        if (actionType === 'setIssueStep') {
+            const uidSet = new Set(payload.uids);
+            const issueStepId = payload.issueStepId ?? null;
+            mapAllEntries((row) => {
+                if (!uidSet.has(row.uid) || row.mode === 'supplier_provided') return row.entry;
+                const next = { ...row.entry };
+                if (!issueStepId || !row.stepId || issueStepId === row.stepId) {
+                    delete next.issue_step_id;
+                } else {
+                    next.issue_step_id = issueStepId;
+                }
+                return next;
+            });
             return;
         }
         if (actionType === 'patch') {
@@ -1036,6 +1091,9 @@ function RouteEditor({ revisionId }) {
                         next.supply_mode = defaultSupplyMode(next.capture_mode ?? row.materialTrackingType);
                     }
                 }
+                if (next.supply_mode === 'supplier_provided' || !next.issue_step_id || next.issue_step_id === next.step_id) {
+                    delete next.issue_step_id;
+                }
                 return next;
             });
             return;
@@ -1045,9 +1103,12 @@ function RouteEditor({ revisionId }) {
             const mode = payload.mode;
             mapAllEntries((row) => {
                 if (!uidSet.has(row.uid)) return row.entry;
-                return mode === 'supplier_provided'
-                    ? { ...row.entry, supply_mode: mode, requires_line_sign: undefined, ...(row.source === 'trial' ? { qty: row.qty || '0', supplier_qty: row.supplierQty || '1' } : {}) }
-                    : { ...row.entry, supply_mode: mode, supplier_qty: undefined };
+                if (mode === 'supplier_provided') {
+                    const next = { ...row.entry, supply_mode: mode, requires_line_sign: undefined, ...(row.source === 'trial' ? { qty: row.qty || '0', supplier_qty: row.supplierQty || '1' } : {}) };
+                    delete next.issue_step_id;
+                    return next;
+                }
+                return { ...row.entry, supply_mode: mode, supplier_qty: undefined };
             });
             return;
         }

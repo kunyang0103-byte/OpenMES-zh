@@ -315,7 +315,8 @@ class ReleaseService
             return ['material_id' => $m->id, 'material_code' => $m->code, 'material_name' => $m->name, 'unit_of_measure' => $m->unit_of_measure,
                 'tracking_type' => $capture, 'capture_mode' => $capture, 'material_tracking_type' => $materialTracking,
                 'component_kind' => 'material', 'material_revision' => $row['revision'],
-                'quantity_per_unit' => $row['qty'], 'scrap_percentage' => 0, 'consumed_at' => 'during', 'step_number' => $row['step']];
+                'quantity_per_unit' => $row['qty'], 'scrap_percentage' => 0, 'consumed_at' => 'during', 'step_number' => $row['step'],
+                ...(isset($row['issue_step']) ? ['issue_step_number' => (int) $row['issue_step']] : [])];
         }, $materials);
     }
 

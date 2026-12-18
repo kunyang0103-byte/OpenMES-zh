@@ -512,22 +512,30 @@ class MaterialVoucherController extends Controller
         return [
             ...$header, 'lines_count' => $lines->count(), 'bad_part_case' => $badPart,
             'approval_names' => $approvals->pluck('label', 'id'),
-            'lines' => $lines->map(fn ($line) => [
-                ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'uom',
-                    'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
-                    'supply_mode', 'is_consumable', 'requires_line_sign'),
-                ...$this->lineTracking($line, $trackingTypes->get($line->material_id)),
-                ...($line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation)),
-                'per_unit_qty' => $perUnit->get($line->id),
-                'qty_written_off' => $writtenOff->get($line->id, '0.0000'),
-                'over_issued_qty' => (string) BigDecimal::max(0, BigDecimal::of($line->qty_issued ?? '0')
-                    ->minus($writtenOff->get($line->id, '0.0000'))
-                    ->minus($line->qty_returned ?? '0')
-                    ->minus($line->qty_requested ?? '0'))
-                    ->toScale(4, RoundingMode::HalfUp),
-                'available_lots' => $lots->get($line->id, []),
-                'execution_transfers' => $byLine->get($line->id, collect()),
-            ]),
+            'lines' => $lines->map(function ($line) use ($trackingTypes, $locations, $unknownLocation, $perUnit, $writtenOff, $lots, $byLine) {
+                $deliveryStepNo = $line->issue_step_no ?? $line->step_no;
+                $deliveryLocation = $deliveryStepNo === null ? $unknownLocation : ($locations[(int) $deliveryStepNo] ?? $unknownLocation);
+                $installLocation = $line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation);
+
+                return [
+                    ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'issue_step_no', 'uom',
+                        'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
+                        'supply_mode', 'is_consumable', 'requires_line_sign'),
+                    'delivery_step_no' => $deliveryStepNo === null ? null : (int) $deliveryStepNo,
+                    'install_step_name' => $installLocation['step_name'],
+                    ...$this->lineTracking($line, $trackingTypes->get($line->material_id)),
+                    ...$deliveryLocation,
+                    'per_unit_qty' => $perUnit->get($line->id),
+                    'qty_written_off' => $writtenOff->get($line->id, '0.0000'),
+                    'over_issued_qty' => (string) BigDecimal::max(0, BigDecimal::of($line->qty_issued ?? '0')
+                        ->minus($writtenOff->get($line->id, '0.0000'))
+                        ->minus($line->qty_returned ?? '0')
+                        ->minus($line->qty_requested ?? '0'))
+                        ->toScale(4, RoundingMode::HalfUp),
+                    'available_lots' => $lots->get($line->id, []),
+                    'execution_transfers' => $byLine->get($line->id, collect()),
+                ];
+            }),
             'execution_transfers' => $transfers, 'stock_documents' => $documents,
         ];
     }

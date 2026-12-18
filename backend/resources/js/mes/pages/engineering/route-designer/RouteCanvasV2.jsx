@@ -825,6 +825,7 @@ export default function RouteCanvasV2({
                             return acc + (params.items?.length ?? 0);
                         }, 0);
                         const matCount = bomRows.filter((b) => b.stepId === s.id).length;
+                        const preIssueCount = bomRows.filter((b) => b.issueStepId === s.id && b.stepId && b.stepId !== s.id).length;
                         const mediaCount = (s.sop_media_ids ?? []).length;
                         const inCnt = edges.filter((e) => e.to === s.id).length;
                         const outCnt = edges.filter((e) => e.from === s.id).length;
@@ -924,7 +925,8 @@ export default function RouteCanvasV2({
                                     })}
                                 </div>
                                 <div className="rd2-n-foot">
-                                    <span title="本工序物料"><Package size={12} />{matCount}</span>
+                                    <span title="本工序安装物料"><Package size={12} />{matCount}</span>
+                                    {preIssueCount > 0 && <span className="rd2-badge rd2-b-amber" title="本工序提前领料（供后续工序绑码）">提前领{preIssueCount}</span>}
                                     {inspCount > 0 && <span title="检验项"><ClipboardCheck size={12} />{inspCount}</span>}
                                     <span title="SOP 图片"><Image size={12} />{mediaCount}</span>
                                     {s.stage === 'offline'

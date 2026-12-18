@@ -4,7 +4,7 @@ import {
     MoreHorizontal, Plus, ScanLine, Search, Sparkles, Trash2, Users, Workflow, X,
 } from 'lucide-react';
 import { ContextMenu, HighlightText, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
-import { CAPTURE_MODE_LABELS, SUPPLY_MODE_SHORT, TRACKING_META, TRACKING_RANK, resolvedBomRows } from './routeCatalog.js';
+import { CAPTURE_MODE_LABELS, SUPPLY_MODE_SHORT, TRACKING_META, TRACKING_RANK, resolvedBomRows, validIssueSteps } from './routeCatalog.js';
 
 function MatAvatar({ track }) {
     const m = TRACKING_META[track] ?? TRACKING_META.none;
@@ -256,6 +256,44 @@ export default function BomWorkspaceV2({
         });
     }
 
+    function openIssueStepPicker(anchorEl, row) {
+        if (readOnly || !row?.stepId || row.mode === 'supplier_provided') return;
+        const catalogMap = new Map((data?.actions ?? []).map((a) => [a.id, a]));
+        const candidates = validIssueSteps(design, row.stepId, catalogMap);
+        const items = [
+            {
+                v: '__same__',
+                g: '默认',
+                main: '同安装工序领料（不提前领料）',
+                sub: '发料单与绑码在同一工序',
+                q: '默认 同安装工序 取消 清除',
+            },
+            ...candidates.map((s) => ({
+                v: s.id,
+                g: '可选前置领料工序',
+                main: `工序 ${s.number ?? '—'} · ${s.name || s.id}`,
+                sub: s.responsible ? `发料到 ${s.responsible}，安装工序再绑码` : '前序工序领料出库',
+                q: `${s.number ?? ''} ${s.name ?? ''} ${s.id}`,
+            })),
+        ];
+        setCombo({
+            anchorRect: rectFromElement(anchorEl),
+            width: 340,
+            placeholder: '选择提前领料工序…',
+            items,
+            onPick: (val) => {
+                const nextIssueId = val === '__same__' ? null : val;
+                onUpdateBom?.('setIssueStep', { uids: [row.uid], issueStepId: nextIssueId });
+                if (nextIssueId) {
+                    const src = stepById.get(nextIssueId);
+                    onToast?.(`「${row.name}」已设为在工序 ${src?.number ?? nextIssueId} 提前领料`, 'ok', true);
+                } else {
+                    onToast?.(`「${row.name}」已恢复为同安装工序领料`, 'ok', true);
+                }
+            },
+        });
+    }
+
     function openRowMenu(anchorEl, row) {
         setMenu({
             anchorRect: rectFromElement(anchorEl, true),
@@ -264,6 +302,12 @@ export default function BomWorkspaceV2({
                     t: '复制此行', Icon: Copy,
                     onClick: () => { onUpdateBom?.('duplicate', { uid: row.uid }); onToast?.('已复制物料行'); },
                 }] : []),
+                {
+                    t: row.issueStepId ? '修改提前领料工序…' : '设置提前领料工序…',
+                    Icon: Workflow,
+                    disabled: !row.stepId || row.mode === 'supplier_provided',
+                    onClick: () => openIssueStepPicker(anchorEl, row),
+                },
                 { t: '设为未分配', Icon: Inbox, disabled: !row.stepId, onClick: () => assignRows([row.uid], null) },
                 ...(row.source === 'trial' ? ['-', {
                     t: '删除', Icon: Trash2, danger: true,
@@ -637,6 +681,19 @@ export default function BomWorkspaceV2({
                                                     )}
                                                     <span className="chev"><ChevronDown size={12} /></span>
                                                 </button>
+                                                {b.issueStepId && b.issueStepId !== b.stepId && (
+                                                    <div style={{ marginTop: 4 }}>
+                                                        <button
+                                                            type="button"
+                                                            disabled={readOnly}
+                                                            className="rd2-badge rd2-b-amber"
+                                                            style={{ border: 0, cursor: readOnly ? 'default' : 'pointer' }}
+                                                            onClick={(e) => openIssueStepPicker(e.currentTarget, b)}
+                                                        >
+                                                            ↳ 提前领料：{stepById.get(b.issueStepId)?.number ?? '—'} {stepById.get(b.issueStepId)?.name || b.issueStepId}
+                                                        </button>
+                                                    </div>
+                                                )}
                                             </td>
                                             <td>
                                                 {!readOnly && (

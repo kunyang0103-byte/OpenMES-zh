@@ -599,7 +599,9 @@ export default function MaterialSignDesk({
                                 {item.is_consumable || item.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
                                     : item.tracking_type === 'serial' && <Badge tone="teal">核心件 · 需绑 SN</Badge>}
                                 <small className="mes-numeric">
-                                    版本 {item.material_revision ?? '无版本'} · 工序 {item.step_no ?? '—'} · 批次 {item.lot_number}
+                                    版本 {item.material_revision ?? '无版本'} · 工序 {item.delivery_step_no ?? item.step_no ?? '—'}
+                                    {item.issue_step_no != null && item.step_no != null && Number(item.issue_step_no) !== Number(item.step_no)
+                                        ? `（供工序 ${item.step_no} 绑码）` : ''} · 批次 {item.lot_number}
                                 </small>
                                 <small className="mes-numeric">
                                     发料单 {item.voucher_no} · 工单 {item.order_no} · 仓发 {formatQty(item.quantity)} {item.uom}
