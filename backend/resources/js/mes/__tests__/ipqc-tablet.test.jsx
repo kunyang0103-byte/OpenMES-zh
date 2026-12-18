@@ -540,7 +540,9 @@ describe('平板过程巡检', () => {
         })));
         await mount(<MesShell />);
         expect(find('.mes-shell--collapsed')).toBeTruthy();
-        expect(find('.mes-topbar__controls a[href="/ipqc"]')).toBeTruthy();
+        // The shop-floor screens live in the top bar's 「现场终端」 menu.
+        await click(find('.mes-topbar__controls .mes-terminals__trigger'));
+        expect(find('.mes-topbar__controls [role="menu"] a[href="/ipqc"]')).toBeTruthy();
         await click(find('button[aria-label="展开侧栏"]'));
         expect(find('.mes-shell--collapsed')).toBeNull();
     });

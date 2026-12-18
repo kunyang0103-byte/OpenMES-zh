@@ -20,7 +20,7 @@ const rise = { duration: 0.2, ease: [0.2, 0.8, 0.2, 1] };
  *  - live: { state: 'ok' | 'busy' | 'error', label } — the studio's save/sync indicator
  *  - actions: tool bar buttons (right side)
  *  - banners: InlineAlerts shown under the tool bar
- *  - stackViews: put the view switcher on a second row (default: when there are 5+ views)
+ *  - stackViews: put the view switcher on a second row as underline tabs (default: true)
  *  - layout: 'default' | 'narrow' | 'flush'
  *  - back: { to, label } — a back arrow before the mark (detail pages)
  */
@@ -48,8 +48,9 @@ export default function Workbench({
     const id = viewsId ?? generatedId;
     const reduced = useReducedMotion();
     const hasViews = Array.isArray(views) && views.length > 0;
-    // Many views (or a busy tool bar) move the switcher onto its own row under the title.
-    const stacked = hasViews && (stackViews ?? views.length >= 5);
+    // Views sit as underline tabs on their own row under the title (editorial header);
+    // a page may opt back into the inline segmented switcher with stackViews={false}.
+    const stacked = hasViews && (stackViews ?? true);
     const [panelRef, animatePanel] = useAnimate();
     const shownView = useRef(view);
 
@@ -163,9 +164,33 @@ export function WorkbenchSection({ title, description, actions, className = '', 
     );
 }
 
-export function WorkbenchStat({ label, value, hint, tone, to, onClick, className: extra = '' }) {
+/**
+ * Figures roll in digit by digit (CSS only — the text content is the final value from the
+ * first render, so screen readers and tests never see an intermediate number).
+ */
+export function RollingValue({ value }) {
+    if (typeof value !== 'string' && typeof value !== 'number') return value;
+    const text = String(value);
+    return (
+        <span className="ws-roll" key={text}>
+            {Array.from(text).map((char, index) => (
+                // eslint-disable-next-line react/no-array-index-key
+                <span key={index} style={{ '--i': index }}>{char}</span>
+            ))}
+        </span>
+    );
+}
+
+export function WorkbenchStat({ label, value, hint, tone, icon: Icon, to, onClick, className: extra = '' }) {
     const className = `ws-stat${tone ? ` ws-stat--${tone}` : ''}${extra ? ` ${extra}` : ''}`;
-    const content = <><span>{label}</span><strong>{value}</strong>{hint && <small>{hint}</small>}</>;
+    const content = (
+        <>
+            <span>{label}</span>
+            <strong><RollingValue value={value} /></strong>
+            {hint && <small>{hint}</small>}
+            {Icon && <i className="ws-stat__icon" aria-hidden="true"><Icon size={16} /></i>}
+        </>
+    );
     if (to) return <Link className={className} to={to}>{content}</Link>;
     if (onClick) return <button type="button" className={className} onClick={onClick} style={{ textAlign: 'left' }}>{content}</button>;
     return <div className={className}>{content}</div>;

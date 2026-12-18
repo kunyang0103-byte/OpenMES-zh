@@ -84,10 +84,10 @@ describe('MES navigation', () => {
         expect(container.querySelector('nav a[href="/mes/lineside"]')).toBeNull();
     });
 
-    it('uses the AxisOne Skip lockup and collapsed sidebar mark', async () => {
+    it('uses the dark AxisOne Skip lockup on the ink sidebar and the collapsed sidebar mark', async () => {
         await mount('/mes/engineering/products', ['execution.engineer']);
         const logo = await find('.mes-sidebar .mes-brand__full img[alt="AxisOne Skip"]');
-        expect(logo.getAttribute('src')).toBe('/logo_open_mes.png');
+        expect(logo.getAttribute('src')).toBe('/logo_open_mes_dark.png');
         expect(container.querySelector('.mes-shell--collapsed')).toBeNull();
 
         const collapse = await find('button[aria-label="收起侧栏"]');
