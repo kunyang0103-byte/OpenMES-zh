@@ -160,7 +160,7 @@ describe('工业设备联网', () => {
 
     it('展示心跳时长和证书状态，主动清除并限制端口', async () => {
         await mount({ overrides: { '/connections': [{ ...mqtt, has_ca_cert: true, heartbeat_seconds: 7320 }, { ...opc, has_client_cert: true }] } });
-        expect(host.querySelector('header.mes-page-heading').textContent).toContain('工业设备联网');
+        expect(host.querySelector('.mes-page-heading').textContent).toContain('工业设备联网');
         expect(host.textContent).toContain('2 小时前');
         await click('编辑');
         expect(field('broker_port').min).toBe('1');

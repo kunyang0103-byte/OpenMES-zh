@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { RotateCcw, Search } from 'lucide-react';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -43,7 +44,7 @@ export function MovementPanel({ warehouseId, revision }) {
     const [page, setPage] = useState(1);
     const request = useRead('movements', new URLSearchParams({ lineside_warehouse_id: warehouseId, ...filters, page }).toString(), revision);
     return <Card title="异动记录" className="mes-form">
-        <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => {
+        <form className="ws-toolbar" role="search" aria-label="查询异动流水" onSubmit={(event) => {
             event.preventDefault();
             setFilters(filtersFrom(event.currentTarget));
             setPage(1);
@@ -51,16 +52,18 @@ export function MovementPanel({ warehouseId, revision }) {
         }}>
             <Select name="movement_type" label="异动类型" options={[{ value: '', label: '全部类型' }, ...options(movementTypes)]} />
             <Input name="project_ref" label="项目号" type="search" maxLength={100} />
-            <Button type="submit">查询流水</Button>
+            <Button type="submit"><Search size={15} aria-hidden="true" />查询流水</Button>
             <Button variant="secondary" onClick={(event) => {
                 event.currentTarget.form.reset();
                 setFilters({});
                 setPage(1);
                 request.reload();
-            }}>重置</Button>
+            }}><RotateCcw size={15} aria-hidden="true" />重置</Button>
         </form>
         <ReadStatus request={request} />
-        {request.data && <DataTable rows={request.data} columns={columns} searchable={false} label="异动记录" />}
+        {request.data && <DataTable rows={request.data} columns={columns} searchable={false} label="异动记录"
+            emptyTitle={Object.keys(filters).length ? '没有符合条件的异动流水' : '暂无异动流水'}
+            emptyDescription={Object.keys(filters).length ? '调整异动类型或项目号后再试。' : '产线签收、工位扣账、退料和手工记账都会在这里留下流水。'} />}
         <Pagination meta={request.meta} onChange={setPage} />
     </Card>;
 }

@@ -648,6 +648,7 @@ describe('工程主数据', () => {
         expect(modal.textContent).toContain('WS-09');
         await act(async () => textButton('删除', modal).click());
         expect(remove).toHaveBeenCalledOnce();
+        await click('工位能力字典');
         const search = await bySelector('input[aria-label="搜索工位能力字典"]');
         await act(async () => {
             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, '系统预置');

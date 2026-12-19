@@ -1,4 +1,6 @@
 import React from 'react';
+import { ClipboardCheck, Filter, RotateCcw, ShieldCheck, ShieldOff, SquareCheck, Wand2 } from 'lucide-react';
+import BatchBar from '../../components/workbench/BatchBar.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -22,7 +24,7 @@ const preassemblyColumns = [
     { key: 'recorded_at', label: '登记时间', render: (row) => formatDateTime(row.recorded_at) },
 ];
 
-export function BalancePanel({ summary, filters, apply, selected, setSelected, canCreate, canManage, refresh }) {
+export function BalancePanel({ summary, filters, apply, selected, setSelected, canCreate, canManage, refresh, onStocktake }) {
     const { busy, write, error } = useWrite();
     const rows = summary?.balances ?? [];
     const all = rows.length > 0 && rows.every((row) => selected.has(row.id));
@@ -62,31 +64,66 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
         { key: 'last_project_ref', label: '最近项目' },
         { key: 'last_movement_at', label: '最近异动', render: (row) => formatDateTime(row.last_movement_at) },
     ];
+
+    function toggle(row) {
+        const next = new Set(selected);
+        if (next.has(row.id)) next.delete(row.id);
+        else next.add(row.id);
+        setSelected(next);
+    }
+
+    function setHighValue(row, override) {
+        write('highValue', { is_high_value_override: override }, '高值标记已更新。', refresh, row.id);
+    }
+
+    // Mirrors the row checkbox and the high-value Select (same permissions and writes).
+    const rowMenu = canCreate || canManage ? (row) => {
+        const items = [{ label: `${row.material_code}${row.material_revision ? ` · ${row.material_revision}` : ''}` }];
+        if (canCreate) items.push({ t: selected.has(row.id) ? '取消选择' : '选择该物料', Icon: SquareCheck, r: '双击', onClick: () => toggle(row) });
+        if (canManage) {
+            const current = row.is_high_value_override ?? null;
+            if (canCreate) items.push('-');
+            items.push(
+                { t: '指定高值', Icon: ShieldCheck, disabled: busy || current === true, onClick: () => setHighValue(row, true) },
+                { t: '指定普通', Icon: ShieldOff, disabled: busy || current === false, onClick: () => setHighValue(row, false) },
+                { t: '按阈值自动', Icon: Wand2, disabled: busy || current === null, onClick: () => setHighValue(row, null) },
+            );
+        }
+        return items;
+    } : undefined;
     return <>
-        <Card title="账面库存" className="min-w-0 mes-form">
-            <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); apply(filtersFrom(event.currentTarget)); }}>
+        <Card title="账面库存" className="min-w-0 mes-form" actions={summary && <span className="mes-muted mes-numeric text-xs" role="status">
+            {rows.length} 项{selected.size > 0 ? ` · 已勾选 ${selected.size}` : ''}
+        </span>}>
+            <form className="ws-toolbar" role="search" aria-label="筛选账面库存" onSubmit={(event) => { event.preventDefault(); apply(filtersFrom(event.currentTarget)); }}>
                 <Input name="q" label="物料编码或名称" defaultValue={filters.q} type="search" maxLength={128} />
                 <Select label="物料类别" name="category" defaultValue={filters.category ?? ''} options={[{ value: '', label: '全部类别' }, ...options(categories)]} />
                 <Input name="project_ref" label="项目号" placeholder="精确匹配" defaultValue={filters.project_ref} maxLength={100} />
                 <Select label="高值筛选" name="high_value" defaultValue={filters.high_value ?? ''}>
                     <option value="">全部物料</option><option value="1">仅高值</option><option value="0">仅普通</option>
                 </Select>
-                <Button type="submit">筛选</Button>
+                <Button type="submit"><Filter size={15} aria-hidden="true" />筛选</Button>
                 <Button variant="secondary" onClick={(event) => {
                     for (const field of event.currentTarget.form.elements) if (field.name) field.value = '';
                     apply({});
-                }}>重置</Button>
+                }}><RotateCcw size={15} aria-hidden="true" />重置</Button>
             </form>
             <p className="mes-muted text-sm">项目号匹配曾发生该项目流水的物料，余额为当前线边仓共用总量。统计、导出与打印使用已应用的筛选条件。</p>
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             {summary && (rows.length ? <DataTable columns={columns}
-                rows={rows} searchable={false} label="账面库存" /> : <InlineAlert>暂无匹配的线边仓账面库存。线边仓仅在「仓库发料并完成产线/工位物料签收」后入账，随后在工位扫码绑料或一般件完工过站时自动倒冲扣减；请确认是否已完成签收，或调整筛选条件。</InlineAlert>)}
+                rows={rows} searchable={false} label="账面库存" rowMenu={rowMenu}
+                onRowOpen={canCreate ? toggle : undefined} isRowSelected={canCreate ? (row) => selected.has(row.id) : undefined} /> : <InlineAlert>暂无匹配的线边仓账面库存。线边仓仅在「仓库发料并完成产线/工位物料签收」后入账，随后在工位扫码绑料或一般件完工过站时自动倒冲扣减；请确认是否已完成签收，或调整筛选条件。</InlineAlert>)}
         </Card>
         {summary && <Card title="在库预装半成品明细" className="min-w-0 mes-form">
             <p className="mes-muted">预装件独立列示，不计入账面库存。</p>
             <DataTable rows={summary.preassemblies} columns={preassemblyColumns} searchable={false}
-                label="在库预装半成品明细" rowKey={(row) => JSON.stringify([row.batch_code, row.part_code, row.psn])} />
+                label="在库预装半成品明细" rowKey={(row) => JSON.stringify([row.batch_code, row.part_code, row.psn])}
+                emptyTitle="暂无在库预装半成品" emptyDescription="离线预装完成并入线边仓的半成品会在这里单独列示。" />
         </Card>}
+        {canCreate && <BatchBar count={rows.filter((row) => selected.has(row.id)).length} label="项物料" ariaLabel="已选物料操作"
+            onClear={() => setSelected(new Set())}>
+            <Button variant="primary" disabled={!onStocktake} onClick={onStocktake}><ClipboardCheck size={15} aria-hidden="true" />盘点已选物料</Button>
+        </BatchBar>}
     </>;
 }
 

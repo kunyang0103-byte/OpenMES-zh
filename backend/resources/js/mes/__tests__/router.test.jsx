@@ -42,7 +42,42 @@ async function find(selector) {
     throw new Error(`Element ${selector} was not rendered.`);
 }
 
+async function keyHandled(target, key, options = {}) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options });
+    await act(async () => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+}
+
 describe('MES navigation', () => {
+    it('keeps IME, editing and modal keystrokes out of desktop shortcuts', async () => {
+        await mount('/mes/engineering/materials', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
+            ? { user: { id: 1 }, permissions: ['execution.engineer', 'execution.supervise'] }
+            : [] }) });
+        const search = await find('main input[type="search"]');
+        const main = container.querySelector('main');
+        const alt2 = { altKey: true, code: 'Digit2' };
+        expect(await keyHandled(search, '2', alt2)).toBe(false);
+        expect(await keyHandled(main, '2', { ...alt2, isComposing: true })).toBe(false);
+        expect(await keyHandled(main, '/', { repeat: true })).toBe(false);
+        expect(await keyHandled(main, 'N', { shiftKey: true })).toBe(false);
+        expect(await keyHandled(main, 'k', { ctrlKey: true, keyCode: 229 })).toBe(false);
+        expect(await keyHandled(main, '/')).toBe(true);
+        const palette = await find('.ws-palette [role="combobox"]');
+        expect(container.querySelector('.mes-sidebar').textContent).toContain('生产总览');
+        expect(container.querySelector('.ws-palette-list').textContent).toContain('生产总览');
+        expect(await keyHandled(palette, 'Enter', { isComposing: true })).toBe(false);
+        expect(await keyHandled(palette, 'Escape', { keyCode: 229 })).toBe(false);
+        expect(await keyHandled(main, '2', alt2)).toBe(false);
+        expect(await keyHandled(main, '?')).toBe(false);
+        expect(await keyHandled(main, 'Escape', { isComposing: true })).toBe(false);
+        expect(await keyHandled(main, 'Escape')).toBe(true);
+        expect(await keyHandled(main, '/', { shiftKey: true })).toBe(true);
+        const shortcuts = await find('dialog[open] .ws-shortcuts');
+        expect(await keyHandled(shortcuts, 'k', { metaKey: true })).toBe(false);
+        expect(await keyHandled(shortcuts, '2', alt2)).toBe(false);
+        expect(container.querySelector('main [role="tab"][aria-selected="true"]').textContent).toBe('物料目录');
+    });
+
     it.each(['execution.engineer', 'execution.quality', 'tab:materials'])('在工艺与主数据下直接打开物料主数据（%s）', async (grant) => {
         await mount('/mes/engineering/materials', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
             ? { user: { id: 1, account_type: 'user' }, permissions: [grant] }
@@ -84,7 +119,7 @@ describe('MES navigation', () => {
         expect(container.querySelector('nav a[href="/mes/lineside"]')).toBeNull();
     });
 
-    it('uses the AxisOne Skip lockup and collapsed sidebar mark', async () => {
+    it('uses the dark AxisOne Skip lockup on the ink sidebar and the collapsed sidebar mark', async () => {
         await mount('/mes/engineering/products', ['execution.engineer']);
         const logo = await find('.mes-sidebar .mes-brand__full img[alt="AxisOne Skip"]');
         expect(logo.getAttribute('src')).toBe('/logo_open_mes_dark.png');
@@ -213,22 +248,22 @@ describe('MES navigation', () => {
         await mount('/mes', [], { fetcher: async (path) => path.endsWith('/me') ? Response.json({ data: {
             user: { id: 2, name: '主管', tenant_name: '装配厂' }, tenant_id: 1, organization: '旧名称', roles: [role], permissions: [],
         } }) : home(path) });
-        await find('.mes-home-kpis .mes-skeleton');
+        await find('.ws-stat-grid .mes-skeleton');
         expect(container.querySelector('.mes-org').textContent).toBe('装配厂');
         expect(container.querySelector('main .mes-empty')).toBeNull();
         expect(document.title).toContain('生产总览');
         await act(async () => resolveOverview(Response.json({ data })));
         expect((await find('main a[href="/mes/orders/18"]')).textContent).toBe('WO-18');
         expect(container.querySelector('main li .mes-badge--danger').textContent).toBe('已冻结');
-        expect(container.querySelectorAll('.mes-home-kpis .mes-kpi')).toHaveLength(8);
+        expect(container.querySelectorAll('.ws-stat-grid .ws-stat')).toHaveLength(8);
         expect(container.querySelector('nav[aria-label="端到端业务流程"] a[href="/mes/orders"]')).toBeTruthy();
         for (const tab of ['holds', 'bad-parts', 'iqc']) {
             const target = `a[href="/mes/quality?tab=${tab}"]`;
-            expect(container.querySelector(`.mes-home-kpis ${target}`)).toBeTruthy();
+            expect(container.querySelector(`.ws-stat-grid ${target}`)).toBeTruthy();
             expect(container.querySelector(`main ul ${target}`).textContent).toContain('查看');
         }
         expect(container.querySelector('main a[href="/mes/warehouse/issues"]')).toBeNull();
-        const refresh = container.querySelector('main .mes-page-heading button');
+        const refresh = container.querySelector('main .ws-tb-right button');
         await act(async () => refresh.click());
         expect(home).toHaveBeenCalledTimes(2);
         expect(home).toHaveBeenCalledWith('/api/mes/v1/home');
@@ -304,7 +339,7 @@ describe('MES navigation', () => {
 
     it('exposes the approval queue without loading order details for an approval-only account', async () => {
         await mount('/mes/orders', ['approve work order changes'], { role: 'Operator' });
-        expect((await find('main .mes-page-heading button')).textContent).toBe('变更审批队列');
+        expect((await find('main .ws-tb-right button')).textContent).toBe('变更审批队列');
         expect(container.querySelector('main form[role="search"]')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });
@@ -350,7 +385,7 @@ describe('MES navigation', () => {
         expect(window.location.pathname + window.location.search).toBe(path);
     });
 
-    it('opens the badge terminal for a paired browser outside the workspace', async () => {
+    it('opens the paired badge terminal without intercepting scanner keys as workspace shortcuts', async () => {
         await mount('/mes/terminal', [], { fetcher: async (path) => {
             if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
             expect(path).toBe('/station-terminal/session');
@@ -361,6 +396,10 @@ describe('MES navigation', () => {
         expect(mark.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(window.location.pathname).toBe('/mes/terminal');
+        const main = container.querySelector('main');
+        expect(await keyHandled(main, '/')).toBe(false);
+        expect(await keyHandled(main, '?')).toBe(false);
+        expect(await keyHandled(main, 'k', { ctrlKey: true })).toBe(false);
     });
 
     it.each([true, false])('uses the fresh document token for the first bound terminal badge scan (valid=%s)', async (valid) => {
@@ -505,7 +544,7 @@ describe('MES mobile upload grant', () => {
             return Response.json({ data: { item_label: '接线照片', remaining_uploads: 5 } });
         } });
         const fileInput = await find('input[type="file"]');
-        expect(fileInput.getAttribute('capture')).toBeNull();
+        expect(fileInput.getAttribute('capture')).toBe('environment');
         expect(fileInput.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);

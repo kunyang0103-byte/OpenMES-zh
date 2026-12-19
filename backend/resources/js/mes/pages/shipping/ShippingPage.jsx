@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Check, ScanLine, Truck } from 'lucide-react';
-import { AnimatedProgressBar, PageTransition, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
+import {
+    Ban, Check, ClipboardList, FolderOpen, PackagePlus, PencilLine, RefreshCw, ScanLine, Send, Trash2, Truck,
+} from 'lucide-react';
+import { AnimatedProgressBar, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -151,14 +156,41 @@ export default function ShippingPage() {
 
     const pending = working || creating;
 
+    function refreshAll() {
+        refreshList();
+        if (selection !== null) {
+            setActiveError('');
+            setDetailVersion((value) => value + 1);
+        }
+    }
+
+    useWorkbenchCommands([
+        { id: 'shipping:refresh', group: '装车与发运', title: '刷新装车单', icon: RefreshCw, shortcut: 'r', disabled: pending, run: refreshAll },
+    ]);
+
+    const subtitle = active
+        ? `当前装车单 ${active.shipment_no} · ${shipmentLabel(active)}`
+        : '受控销售发运清单 · 扫码装车 · 发运过账';
+    const live = pending ? { state: 'busy', label: creating ? '正在建单…' : '正在提交…' }
+        : activeError ? { state: 'error', label: '读取失败' } : { state: 'ok', label: '已同步' };
+
     return (
-        <PageTransition className="mes-stack mes-numeric">
-            <header className="mes-page-heading"><h1>装车与发运</h1></header>
-            <div role="group" aria-label="发运步骤" className="mes-button-row xl:hidden">
-                <Button variant={mobilePanel === 'manifest' ? 'primary' : 'secondary'} aria-pressed={mobilePanel === 'manifest'}
-                    onClick={() => setMobilePanel('manifest')}>发运清单</Button>
-                <Button variant={mobilePanel === 'loading' ? 'primary' : 'secondary'} aria-pressed={mobilePanel === 'loading'}
-                    onClick={() => setMobilePanel('loading')}>扫码装车</Button>
+        <Workbench
+            icon={Truck}
+            tone="sky"
+            title="装车与发运"
+            subtitle={subtitle}
+            live={live}
+            actions={<Button variant="secondary" disabled={pending} onClick={refreshAll} title="刷新装车单（R）">
+                <RefreshCw size={14} aria-hidden="true" />刷新
+            </Button>}
+            bodyClassName="mes-numeric"
+        >
+            <div role="group" aria-label="发运步骤" className="flex flex-wrap gap-2 xl:hidden">
+                <button type="button" className="ws-chip" aria-pressed={mobilePanel === 'manifest'}
+                    onClick={() => setMobilePanel('manifest')}><ClipboardList size={14} aria-hidden="true" />发运清单</button>
+                <button type="button" className="ws-chip" aria-pressed={mobilePanel === 'loading'}
+                    onClick={() => setMobilePanel('loading')}><ScanLine size={14} aria-hidden="true" />扫码装车</button>
             </div>
             <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
                 <div className={`${mobilePanel === 'manifest' ? 'grid' : 'hidden'} min-w-0 content-start gap-4 xl:grid`}>
@@ -176,13 +208,14 @@ export default function ShippingPage() {
                             refresh={() => { setActiveError(''); setDetailVersion((value) => value + 1); }} />
                             : <Card title="扫码装车与发运确认">
                                 {activeError ? <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => openShipment(selection)}>重试</Button>}>{activeError}</InlineAlert>
-                                    : selection === null ? <EmptyState icon={Truck} title="请选择或创建装车单" />
+                                    : selection === null ? <EmptyState icon={Truck} title="请选择或创建装车单"
+                                        description="在左侧扫描托盘、箱码或成品 SN 建立发运清单，或从装车单列表中选择一张继续装车。" />
                                         : <p role="status">正在读取装车清单…</p>}
                             </Card>}
                     </motion.div>
                 </div>
             </div>
-        </PageTransition>
+        </Workbench>
     );
 }
 
@@ -222,6 +255,13 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
     function note(status, message) {
         setFeedback((previous) => ({ status, message, feedbackId: (previous?.feedbackId ?? 0) + 1 }));
     }
+
+    useWorkbenchCommands([
+        { id: 'shipping:manifest-scan', group: '装车与发运', title: '扫描加入发运清单', icon: PackagePlus, shortcut: 'n',
+            disabled: busy || scanning, run: () => input.current?.focus() },
+        { id: 'shipping:create', group: '装车与发运', title: '创建装车单', icon: Truck, hint: createHint || undefined,
+            disabled: Boolean(createHint), run: create },
+    ]);
 
     async function scan(event) {
         event.preventDefault();
@@ -283,12 +323,12 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
     }
 
     return (
-        <Card title="新建受控销售发运清单" className="grid gap-3">
+        <Card title="新建受控销售发运清单" className="grid gap-3" actions={<span className="mes-muted text-xs">按 N 聚焦扫描</span>}>
             <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] items-end" onSubmit={scan}>
                 <Input label="清单扫描" ref={input} scanner value={barcode} onChange={(event) => setBarcode(event.target.value)}
                     placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || scanning} required />
-                <Button type="submit" className="min-h-[58px]" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
-                    <ScanLine size={18} aria-hidden="true" /> 加入清单
+                <Button type="submit" className="min-h-[52px]" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
+                    <ScanLine size={15} aria-hidden="true" /> 加入清单
                 </Button>
             </form>
             {feedback && <ScanFeedbackBanner {...feedback} />}
@@ -300,12 +340,12 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
                     {loaded.map((container) => (
                         <li key={container.identifier} className="grid gap-2 rounded-lg border border-mes-border p-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                <strong>{containerLabels[container.unit_type] ?? '容器'} {container.identifier} · {container.rows.length} 台</strong>
+                                <strong>{containerLabels[container.unit_type] ?? '容器'} <span className="mes-mono">{container.identifier}</span> · {container.rows.length} 台</strong>
                                 <Button variant="ghost" disabled={busy || scanning} onClick={() => {
                                     setLoaded(loaded.filter((item) => item.identifier !== container.identifier));
                                     setFeedback(null);
                                     setCreateError('');
-                                }}>移除容器</Button>
+                                }}><Trash2 size={14} aria-hidden="true" />移除容器</Button>
                             </div>
                             {container.scannedCode !== container.identifier && (
                                 <p className="text-sm mes-muted">条码 {container.scannedCode} 已归入{container.unit_type === 'pallet' ? '整托' : '整箱'} {container.identifier}，装车时请回扫容器标签。</p>
@@ -331,7 +371,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
             </>}
             {createError && <InlineAlert tone="danger">{createError}</InlineAlert>}
             {createHint && <p id="shipment-create-hint" role="status" className={overCapacity ? 'text-red-700' : 'mes-muted text-sm'}>{createHint}</p>}
-            <Button disabled={Boolean(createHint)} aria-describedby={createHint ? 'shipment-create-hint' : undefined} onClick={create}>创建装车单</Button>
+            <Button disabled={Boolean(createHint)} aria-describedby={createHint ? 'shipment-create-hint' : undefined} onClick={create}><Truck size={15} aria-hidden="true" />创建装车单</Button>
         </Card>
     );
 }
@@ -381,36 +421,53 @@ function ShipmentList({ revision, selected, busy, onSelect, onRefresh }) {
         return () => controller.abort();
     }, [key, query]);
 
+    const menu = useContextMenu();
+    const filtered = Boolean(status || mode || term);
+
     return (
-        <Card title="装车单列表" actions={<Button variant="secondary" disabled={busy || !current} onClick={onRefresh}>刷新</Button>} className="grid gap-2">
+        <Card title="装车单列表" actions={<Button variant="secondary" disabled={busy || !current} onClick={onRefresh}>
+            <RefreshCw size={14} aria-hidden="true" />刷新
+        </Button>} className="grid gap-2">
             <Input type="search" label="搜索发运单 / 车牌 / 司机 / ERP 出库单" value={search} maxLength={120}
                 onChange={(event) => setSearch(event.target.value)} />
-            <Select label="筛选运输方式" value={mode} onChange={(event) => { setMode(event.target.value); setPage(1); }}
-                options={[{ value: '', label: '全部运输方式' }, ...transportModeOptions.slice(1)]} />
-            <Select label="装车单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}
-                options={[{ value: '', label: '全部' }, ...Object.entries(statusLabels).map(([value, label]) => ({ value, label }))]} />
+            <div className="grid gap-2 sm:grid-cols-2">
+                <Select label="筛选运输方式" value={mode} onChange={(event) => { setMode(event.target.value); setPage(1); }}
+                    options={[{ value: '', label: '全部运输方式' }, ...transportModeOptions.slice(1)]} />
+                <Select label="装车单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}
+                    options={[{ value: '', label: '全部' }, ...Object.entries(statusLabels).map(([value, label]) => ({ value, label }))]} />
+            </div>
             {current?.error && <InlineAlert tone="danger">{errorText(current.error)}</InlineAlert>}
             {!current && <p className="text-sm mes-muted" role="status">正在读取装车单…</p>}
-            {current?.data?.length === 0 && <EmptyState title="暂无装车单" />}
+            {current?.data?.length === 0 && <EmptyState title="暂无装车单"
+                description={filtered ? '调整搜索词、运输方式或状态筛选后再试。' : '在上方扫描托盘、箱码或成品 SN 并创建装车单。'}
+                actions={filtered ? <Button variant="secondary" onClick={() => { setSearch(''); setTerm(''); setMode(''); setStatus(''); setPage(1); }}>清空筛选</Button> : undefined} />}
             <ul className="grid gap-2">
-                {data?.data?.map((row) => (
-                    <li key={row.id}>
+                {data?.data?.map((row) => {
+                    const items = [
+                        { label: row.shipment_no },
+                        { t: '打开装车单', Icon: FolderOpen, disabled: busy || selected === row.id, onClick: () => onSelect(row.id) },
+                        { t: '刷新列表', Icon: RefreshCw, disabled: busy, onClick: onRefresh },
+                    ];
+                    return <li key={row.id}>
                         <button type="button" disabled={busy} aria-current={selected === row.id ? 'true' : undefined}
-                            className={`flex w-full min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-left hover:border-mes-teal ${selected === row.id ? 'border-mes-teal bg-teal-50' : 'border-mes-border'}`}
+                            className={`flex w-full min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-left transition-colors hover:border-mes-teal ${selected === row.id ? 'border-mes-teal bg-teal-50' : 'border-mes-border bg-white'}`}
+                            title="右键或 Shift+F10 打开操作菜单"
+                            onContextMenu={(event) => menu.open(event, items)} onKeyDown={menu.keyboard(items)}
                             onClick={() => onSelect(row.id)}>
                             <span className="min-w-0 break-all">
-                                <strong className="block">{row.shipment_no}</strong>
+                                <strong className="block mes-mono">{row.shipment_no}</strong>
                                 <span className="text-sm mes-muted">{row.sales_order ?? row.erp_reference ?? '—'}</span>
                                 <LogisticsSummary row={row} />
                             </span>
                             <ShipmentBadge shipment={row} />
                         </button>
-                    </li>
-                ))}
+                    </li>;
+                })}
             </ul>
+            <ContextMenu {...menu.props} />
             {data?.meta?.last_page > 1 && <div className="mes-button-row">
                 <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
-                <span className="text-sm mes-muted">{page} / {data.meta.last_page} 页</span>
+                <span className="text-sm mes-muted mes-numeric">{page} / {data.meta.last_page} 页</span>
                 <Button variant="secondary" disabled={page >= data.meta.last_page} onClick={() => setPage(page + 1)}>下一页</Button>
             </div>}
         </Card>
@@ -451,7 +508,7 @@ function ShipmentLogistics({ shipment, busy, saveLogistics }) {
     }
 
     return <Card title="物流与车辆追踪" className="grid gap-3" actions={editable && (
-        <Button variant="secondary" aria-expanded={editingLogistics} disabled={busy} onClick={toggleEdit}>编辑物流信息</Button>
+        <Button variant="secondary" aria-expanded={editingLogistics} disabled={busy} onClick={toggleEdit}><PencilLine size={14} aria-hidden="true" />编辑物流信息</Button>
     )}>
         {editingLogistics ? <form className="grid gap-3" onSubmit={save}>
             <LogisticsFields logistics={draft} setLogistics={setDraft} busy={busy} />
@@ -490,6 +547,15 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
         setFeedback((previous) => ({ status, message, feedbackId: id ?? `local-${(previous?.sequence ?? 0) + 1}`, sequence: (previous?.sequence ?? 0) + 1 }));
     }
 
+    useWorkbenchCommands([
+        editable && { id: 'shipping:load-scan', group: '装车与发运', title: '聚焦装车回扫', icon: ScanLine, shortcut: 's',
+            disabled: busy, run: () => scanner.current?.focus() },
+        editable && { id: 'shipping:confirm', group: '装车与发运', title: '确认装车并发运过账', icon: Send,
+            hint: ready ? undefined : '容器未全部回扫', disabled: busy || !ready, run: () => write('confirm') },
+        editable && shipment.can_cancel && { id: 'shipping:cancel', group: '装车与发运', title: '取消装车', icon: Ban,
+            disabled: busy, run: () => { setError(''); setCancel(true); } },
+    ]);
+
     async function write(action, body = {}) {
         setError('');
         try {
@@ -517,10 +583,10 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
             <Card title="扫码装车与发运确认" actions={<ShipmentBadge shipment={shipment} />} className="grid gap-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
-                        <h3 className="text-lg font-semibold break-all">{shipment.shipment_no}</h3>
+                        <h3 className="text-lg font-semibold break-all mes-mono">{shipment.shipment_no}</h3>
                         <p className="text-sm mes-muted">ERP 销售单 {shipment.sales_order ?? shipment.erp_reference ?? '—'}</p>
                     </div>
-                    <Button variant="ghost" disabled={busy} onClick={refresh}>刷新装车记录</Button>
+                    <Button variant="ghost" disabled={busy} onClick={refresh}><RefreshCw size={14} aria-hidden="true" />刷新装车记录</Button>
                 </div>
                 <p className="text-sm font-medium">已扫 {totals.loaded} / 总 {totals.expected} 容器</p>
                 <AnimatedProgressBar value={totals.loaded} max={totals.expected} label="已扫码装车容器" />
@@ -534,7 +600,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 }}>
                     <Input label="物理容器回扫" ref={scanner} scanner value={code} onChange={(event) => setCode(event.target.value)}
                         placeholder="扫描托盘或箱标签，回车确认" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy} required />
-                    <Button type="submit" className="min-h-[58px]" disabled={busy || !code.trim()}><ScanLine size={18} aria-hidden="true" /> 回扫码</Button>
+                    <Button type="submit" className="min-h-[52px]" disabled={busy || !code.trim()} title="回扫码（按 S 聚焦扫描框）"><ScanLine size={15} aria-hidden="true" /> 回扫码</Button>
                 </form>}
                 {feedback && <ScanFeedbackBanner {...feedback} />}
                 {error && !cancel && <InlineAlert tone="danger">{error}</InlineAlert>}
@@ -552,7 +618,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                         {items.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-mes-border p-2">
                             <div className="flex min-w-0 items-center gap-2">
                                 <Badge className="shrink-0" tone={item.loaded_at ? 'ok' : 'neutral'}>{item.loaded_at ? <><Check size={14} aria-hidden="true" />已扫</> : '待扫'}</Badge>
-                                <span className="break-all">{containerLabels[item.unit_type] ?? '容器'} {item.identifier} · {item.unit_count ?? 0} 台</span>
+                                <span className="break-all">{containerLabels[item.unit_type] ?? '容器'} <span className="mes-mono">{item.identifier}</span> · {item.unit_count ?? 0} 台</span>
                             </div>
                             {editable && item.loaded_at && <Button variant="secondary" disabled={busy} aria-label={`卸下 ${item.identifier}`}
                                 onClick={() => write(`items/${item.id}/unload`)}>卸下</Button>}
@@ -560,8 +626,8 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                     </ul>
                 </section>
                 {editable && <div className="mes-button-row">
-                    {shipment.can_cancel && <Button variant="secondary" disabled={busy} onClick={() => { setError(''); setCancel(true); }}>取消装车</Button>}
-                    <Button disabled={busy || !ready} onClick={() => write('confirm')}>确认装车并发运过账</Button>
+                    {shipment.can_cancel && <Button variant="secondary" disabled={busy} onClick={() => { setError(''); setCancel(true); }}><Ban size={14} aria-hidden="true" />取消装车</Button>}
+                    <Button disabled={busy || !ready} onClick={() => write('confirm')}><Send size={15} aria-hidden="true" />确认装车并发运过账</Button>
                 </div>}
                 <ConfirmDialog open={cancel} title="取消当前装车单" onCancel={() => setCancel(false)}
                     onConfirm={() => write('cancel')} confirmLabel="取消装车" busy={busy} destructive>
@@ -572,11 +638,11 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
             <ShipmentLogistics key={shipment.id} {...{ shipment, busy, saveLogistics }} />
             <Card title="回扫记录">
                 <DataTable label="回扫记录" rows={shipment.recent_scans ?? []} searchable={false} columns={[
-                    { key: 'scanned_at', label: '时间', value: (scan) => formatDateTime(scan.scanned_at) }, { key: 'scanned_code', label: '条码' },
+                    { key: 'scanned_at', label: '时间', value: (scan) => formatDateTime(scan.scanned_at) }, { key: 'scanned_code', label: '条码', render: (scan) => <span className="mes-mono">{scan.scanned_code}</span>, value: (scan) => scan.scanned_code },
                     { key: 'result', label: '结果', render: (scan) => <Badge tone={['loaded', 'removed'].includes(scan.result) ? 'ok' : 'danger'}>{resultName(scan)}</Badge> },
                     { key: 'message', label: '说明', value: (scan) => translateErrorMessage(scan.message) },
                     { key: 'user_id', label: '操作人', value: (scan) => scan.user?.name ?? scan.user_name ?? (scan.user_id ? `#${scan.user_id}` : '—') },
-                ]} />
+                ]} emptyTitle="暂无回扫记录" emptyDescription={editable ? '在上方扫描托盘或箱标签开始装车。' : '此装车单没有回扫记录。'} />
             </Card>
         </div>
     );

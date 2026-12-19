@@ -1,6 +1,10 @@
 import React, { useId, useState } from 'react';
-import { Plus, Wrench } from 'lucide-react';
-import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import {
+    AlertTriangle, CalendarClock, CheckCircle2, CircleSlash, ClipboardList, Pencil, Play, Plus, Power, RefreshCw, Ruler, Trash2, Wrench,
+} from 'lucide-react';
+import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -16,9 +20,9 @@ import { usePolledResource } from '../../lib/realtime.js';
 import { mesRealtime } from '../../lib/realtimeChannels.js';
 
 const tabs = [
-    { value: 'tools', label: '工装与计量仪器' },
-    { value: 'schedules', label: '校准与维保计划' },
-    { value: 'events', label: '维保工单' },
+    { value: 'tools', label: '工装与计量仪器', icon: Ruler },
+    { value: 'schedules', label: '校准与维保计划', icon: CalendarClock },
+    { value: 'events', label: '维保工单', icon: ClipboardList },
 ];
 const names = { tools: '工装或仪器', schedules: '维保计划', events: '维保工单' };
 const toolStates = { available: '可用', in_use: '使用中', maintenance: '维保中', retired: '已退役' };
@@ -272,20 +276,27 @@ function Maintenance({ realtime }) {
         }
     }
 
-    function actions(row) {
+    function toggleSchedule(row) {
         const togglePath = `${MES_API}/maintenance/schedules/${row.id}/toggle-active`;
+        run(() => api(togglePath, { method: 'POST' }), row.is_active ? '计划已停用。' : '计划已启用。');
+    }
+
+    function startEvent(row) {
         const startPath = `${MES_API}/maintenance/events/${row.id}/start`;
+        run(() => api(startPath, { method: 'POST' }), '工单已开始执行。');
+    }
+
+    function generate() {
+        run(() => api(`${MES_API}/maintenance/schedules/generate`, { method: 'POST' }));
+    }
+
+    function actions(row) {
         const pending = row.status === 'pending';
         const running = row.status === 'in_progress';
         return <div className="mes-button-row">
-            {tab === 'schedules' && <Button variant="secondary" disabled={busy} onClick={() => run(
-                () => api(togglePath, { method: 'POST' }),
-                row.is_active ? '计划已停用。' : '计划已启用。',
-            )}>{row.is_active ? '停用' : '启用'}</Button>}
+            {tab === 'schedules' && <Button variant="secondary" disabled={busy} onClick={() => toggleSchedule(row)}>{row.is_active ? '停用' : '启用'}</Button>}
             {tab === 'events' && <>
-                {pending && <Button disabled={busy} onClick={() => run(
-                    () => api(startPath, { method: 'POST' }), '工单已开始执行。',
-                )}>开始执行</Button>}
+                {pending && <Button disabled={busy} onClick={() => startEvent(row)}>开始执行</Button>}
                 {running && <Button disabled={busy} onClick={() => open('complete', row)}>完工登记</Button>}
                 {(pending || running) && <Button variant="secondary" disabled={busy} onClick={() => open('cancel', row)}>取消工单</Button>}
             </>}
@@ -294,45 +305,99 @@ function Maintenance({ realtime }) {
         </div>;
     }
 
+    function rowMenu(row) {
+        const pending = row.status === 'pending';
+        const running = row.status === 'in_progress';
+        return [
+            { label: row.code ? `${row.code} · ${row.name}` : (row.name ?? row.title) },
+            tab === 'schedules' && { t: row.is_active ? '停用计划' : '启用计划', Icon: Power, disabled: busy, onClick: () => toggleSchedule(row) },
+            tab === 'events' && pending && { t: '开始执行', Icon: Play, disabled: busy, onClick: () => startEvent(row) },
+            tab === 'events' && running && { t: '完工登记', Icon: CheckCircle2, disabled: busy, onClick: () => open('complete', row) },
+            (tab !== 'events' || pending) && { t: '编辑', Icon: Pencil, r: '双击', disabled: busy, onClick: () => open('edit', row) },
+            tab === 'events' && (pending || running) && '-',
+            tab === 'events' && (pending || running) && { t: '取消工单', Icon: CircleSlash, danger: true, disabled: busy, onClick: () => open('cancel', row) },
+            !running && '-',
+            !running && { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => open('delete', row) },
+        ].filter(Boolean);
+    }
+
+    useWorkbenchCommands([
+        config.can_manage && { id: 'maintenance:create', group: '工装与维保', title: `新建${names[tab]}`, icon: Plus, shortcut: 'n',
+            disabled: busy, run: () => open('edit') },
+        config.can_manage && tab === 'schedules' && { id: 'maintenance:generate', group: '工装与维保', title: '立即生成到期工单', icon: CalendarClock,
+            shortcut: 'g', disabled: busy, run: generate },
+        counts && { id: 'maintenance:overdue', group: '工装与维保', title: `查看已超期工装（${counts.overdue_count} 台）`, icon: AlertTriangle,
+            disabled: busy, run: () => select('tools', 'overdue') },
+        counts && { id: 'maintenance:due-soon', group: '工装与维保', title: `查看 7 天内到期工装（${counts.due_soon_count} 台）`, icon: CalendarClock,
+            disabled: busy, run: () => select('tools', 'due_soon') },
+        { id: 'maintenance:refresh', group: '工装与维保', title: '刷新维保数据', icon: RefreshCw, shortcut: 'r', disabled: busy, run: refresh },
+    ]);
+
     const tableColumns = config.can_manage ? [...columns[tab], { key: 'actions', label: '操作', sortable: false, render: actions }] : columns[tab];
     const cancel = dialog?.action === 'cancel';
     const cancelPath = cancel ? `${MES_API}/maintenance/events/${dialog.row.id}/cancel` : null;
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading mes-page-heading--row">
-            <h1 className="flex items-center gap-2"><Wrench size={24} />工装与维保</h1>
-            <Button variant="secondary" onClick={refresh} disabled={busy}>刷新</Button>
-        </header>
-        {failure && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={refresh}>重试</Button>}>{failureText(failure)}</InlineAlert>}
-        {counts && <InlineAlert title="计量与校准到期提醒" tone={counts.overdue_count || counts.due_soon_count ? 'warning' : 'ok'}>
-            <div className="mes-button-row">
-                <Button variant="secondary" aria-pressed={filtered && filter === 'overdue'} onClick={() => select('tools', 'overdue')}>已超期 {counts.overdue_count} 台</Button>
-                <Button variant="secondary" aria-pressed={filtered && filter === 'due_soon'} onClick={() => select('tools', 'due_soon')}>7 天内到期 {counts.due_soon_count} 台</Button>
-                {filtered && <Button variant="ghost" onClick={() => select('tools')}>查看全部工装</Button>}
-            </div>
-        </InlineAlert>}
-        <div className="overflow-x-auto"><div className="min-w-max">
-            <AnimatedTabs id={id} tabs={tabs} value={tab} label="维保模块" onChange={select} />
-        </div></div>
-        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        {error && !dialog && <InlineAlert tone="danger">{error}</InlineAlert>}
-        <Card role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}
-            title={filtered ? `${title} · ${calibration[filter]}` : title}
+    const loading = filtered ? alerts.loading : list.loading;
+    const total = filtered ? rows.length : list.data?.meta?.total ?? rows.length;
+    const searching = Boolean(query.trim()) || (tab === 'events' && Boolean(filter));
+    const live = busy ? { state: 'busy', label: '正在保存…' }
+        : failure ? { state: 'error', label: '读取失败' }
+            : loading ? { state: 'busy', label: '正在同步…' } : { state: 'ok', label: '已同步' };
+    const views = tabs.map((item) => item.value === 'tools' && counts?.overdue_count
+        ? { ...item, title: `${counts.overdue_count} 台工装校准已超期` } : item);
+
+    return <Workbench
+        icon={Wrench}
+        tone="amber"
+        title="工装与维保"
+        subtitle={config.can_manage === false ? '只读 · 工装台账、校准计划与维保工单' : '工装台账、校准计划与维保工单'}
+        views={views}
+        view={tab}
+        onViewChange={(value) => select(value)}
+        viewsId={id}
+        viewsLabel="维保模块"
+        live={live}
+        actions={<Button variant="secondary" onClick={refresh} disabled={busy} title="刷新（R）"><RefreshCw size={14} aria-hidden="true" />刷新</Button>}
+        banners={(failure || counts || notice || (error && !dialog)) ? <>
+            {failure && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={refresh}>重试</Button>}>{failureText(failure)}</InlineAlert>}
+            {counts && <InlineAlert title="计量与校准到期提醒" tone={counts.overdue_count || counts.due_soon_count ? 'warning' : 'ok'}>
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <button type="button" className="ws-chip" aria-pressed={filtered && filter === 'overdue'} onClick={() => select('tools', 'overdue')}>已超期 {counts.overdue_count} 台</button>
+                    <button type="button" className="ws-chip" aria-pressed={filtered && filter === 'due_soon'} onClick={() => select('tools', 'due_soon')}>7 天内到期 {counts.due_soon_count} 台</button>
+                    {filtered && <Button variant="ghost" onClick={() => select('tools')}>查看全部工装</Button>}
+                </div>
+            </InlineAlert>}
+            {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+            {error && !dialog && <InlineAlert tone="danger">{error}</InlineAlert>}
+        </> : null}
+    >
+        <Card title={filtered ? `${title} · ${calibration[filter]}` : title}
             actions={config.can_manage && <div className="mes-button-row">
-                {tab === 'schedules' && <Button variant="secondary" disabled={busy} onClick={() => run(
-                    () => api(`${MES_API}/maintenance/schedules/generate`, { method: 'POST' }),
-                )}>立即生成到期工单</Button>}
-                <Button disabled={busy} onClick={() => open('edit')}><Plus size={16} />新建{names[tab]}</Button>
+                {tab === 'schedules' && <Button variant="secondary" disabled={busy} onClick={generate} title="立即生成到期工单（G）">
+                    <CalendarClock size={14} aria-hidden="true" />立即生成到期工单
+                </Button>}
+                <Button disabled={busy} onClick={() => open('edit')} title={`新建${names[tab]}（N）`}><Plus size={15} aria-hidden="true" />新建{names[tab]}</Button>
             </div>}>
             <div className="mes-stack">
-                <div className="grid items-end gap-3 sm:grid-cols-2">
-                    <Input label={'搜索' + title} type="search" name="q" maxLength={120} value={query} disabled={busy}
-                        placeholder={{ tools: '输入编码或名称', schedules: '输入计划名称', events: '输入工单标题' }[tab]}
-                        onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
-                    {tab === 'events' && <Select label="工单状态" disabled={busy} value={filter} onChange={(event) => select(tab, event.target.value)}
-                        options={[{ value: '', label: '全部状态' }, ...choices(eventStates)]} />}
+                <div className="ws-toolbar" role="search" aria-label={'筛选' + title}>
+                    <div className="min-w-56 flex-1 sm:max-w-md">
+                        <Input label={'搜索' + title} type="search" name="q" maxLength={120} value={query} disabled={busy}
+                            placeholder={{ tools: '输入编码或名称', schedules: '输入计划名称', events: '输入工单标题' }[tab]}
+                            onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+                    </div>
+                    {tab === 'events' && <div className="min-w-44">
+                        <Select label="工单状态" disabled={busy} value={filter} onChange={(event) => select(tab, event.target.value)}
+                            options={[{ value: '', label: '全部状态' }, ...choices(eventStates)]} />
+                    </div>}
+                    <span className="mes-muted ml-auto self-center text-sm" role="status">{loading && !rows.length ? '正在加载…' : `共 ${total} 条${names[tab]}`}</span>
                 </div>
                 <DataTable key={tab} label={title} columns={tableColumns} rows={rows} searchable={false}
-                    loading={!rows.length && (filtered ? alerts.loading : list.loading)} />
+                    loading={!rows.length && loading}
+                    rowMenu={config.can_manage ? rowMenu : undefined}
+                    onRowOpen={config.can_manage ? (row) => { if (!busy && (tab !== 'events' || row.status === 'pending')) open('edit', row); } : undefined}
+                    emptyTitle={filtered ? `没有${calibration[filter]}的工装` : searching ? `没有符合条件的${names[tab]}` : `暂无${names[tab]}`}
+                    emptyDescription={filtered ? '可点击「查看全部工装」回到完整台账。'
+                        : searching ? '调整搜索关键词或状态筛选后再试。'
+                            : config.can_manage ? `点击「新建${names[tab]}」开始登记。` : '当前没有可查看的记录。'} />
                 {!filtered && <Pagination meta={list.data?.meta} onChange={setPage} />}
             </div>
         </Card>
@@ -347,5 +412,5 @@ function Maintenance({ realtime }) {
             </ConfirmDialog>
             : <Editor tab={tab} row={dialog.row} options={config} complete={dialog.action === 'complete'}
                 busy={busy} error={error} onClose={() => open(null)} run={run} />)}
-    </PageTransition>;
+    </Workbench>;
 }

@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Plus, ShieldAlert } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+    Boxes, ClipboardCheck, Cpu, ExternalLink, MapPin, Pencil, Plus, Printer, RefreshCw, Search, ShieldAlert, Warehouse,
+} from 'lucide-react';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
-import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -16,8 +20,8 @@ import LotSerialSupplementModal from './LotSerialSupplementModal.jsx';
 
 const warehouseApi = `${MES_API}/warehouse`;
 const inventoryTabs = [
-    { value: 'materials', label: '原料批次库存' }, { value: 'finished', label: '成品整机库存' },
-    { value: 'bins', label: '库位管理' }, { value: 'erp', label: 'ERP 同步与凭证对账' },
+    { value: 'materials', label: '原料批次库存', icon: Boxes }, { value: 'finished', label: '成品整机库存', icon: Cpu },
+    { value: 'bins', label: '库位管理', icon: MapPin }, { value: 'erp', label: 'ERP 同步与凭证对账', icon: RefreshCw },
 ];
 const materialStates = {
     released: '可用', received: '待核', quarantine: '隔离冻结', quarantined: '隔离冻结', held: '质量冻结',
@@ -66,21 +70,38 @@ function useInventoryList(path, filters = {}) {
 }
 
 function FilterForm({ resource, label, placeholder, children }) {
-    return <form className="mes-button-row" style={{ alignItems: 'end' }} onSubmit={resource.search}>
+    return <form className="ws-toolbar" role="search" aria-label={label} onSubmit={resource.search}>
         <Input label={label} value={resource.input} placeholder={placeholder} type="search" maxLength={120} onChange={(event) => resource.setInput(event.target.value)} />
         {children}
-        <Button variant="secondary" type="submit">查询</Button>
+        <Button variant="secondary" type="submit"><Search size={15} aria-hidden="true" />查询</Button>
     </form>;
 }
 
-function TableResult({ resource, rows, columns, label }) {
+/** Section header of one inventory view: title, live record count and refresh (R) wired into ⌘K. */
+function ViewHeader({ resource, title, description, actions }) {
+    const total = resource.data?.meta?.total;
+    useWorkbenchCommands([
+        { id: 'inventory:refresh', group: '库存查询', title: `刷新${title}`, icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+    ]);
+    return <div className="ws-section-h">
+        <div className="ws-grow">
+            <h2>{title}</h2>
+            <p className="mes-numeric">{resource.loading && !resource.data ? '正在读取…' : total != null ? `共 ${total} 条 · ${description}` : description}</p>
+        </div>
+        <Button variant="ghost" title={`刷新${title}（R）`} onClick={resource.refresh}><RefreshCw size={15} aria-hidden="true" />刷新</Button>
+        {actions}
+    </div>;
+}
+
+function TableResult({ resource, rows, columns, label, rowMenu, onRowOpen, emptyTitle, emptyDescription }) {
     const meta = resource.data?.meta;
     const page = resource.page;
     return <>
         {resource.error && <InlineAlert tone="danger" title={`无法读取${label}`} actions={<Button variant="secondary" onClick={resource.refresh}>重试</Button>}>
             {errorText(resource.error)}
         </InlineAlert>}
-        <DataTable label={label} rows={rows ?? []} columns={columns} loading={resource.loading && !resource.data} searchable={false} />
+        <DataTable label={label} rows={rows ?? []} columns={columns} loading={resource.loading && !resource.data} searchable={false}
+            rowMenu={rowMenu} onRowOpen={onRowOpen} emptyTitle={emptyTitle} emptyDescription={emptyDescription} />
         {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric">
             <Button variant="secondary" disabled={page <= 1} onClick={() => resource.setPage(page - 1)}>上一页</Button>
             <span>{page} / {meta?.last_page ?? '—'} 页{meta && ` · 共 ${meta.total} 条`}</span>
@@ -113,7 +134,9 @@ function MaterialInventory({ canSupplement }) {
             </div> : '—' },
     ];
 
-    return <div className="mes-form">
+    const serialLot = (row) => row.material?.tracking_type === 'serial';
+    return <section className="mes-card mes-form">
+        <ViewHeader resource={resource} title="原料批次库存" description="批次可用量、在库量、有效期与零件 SN 登记" />
         <FilterForm resource={resource} label="搜索原料批次" placeholder="批号、供应商批号或物料">
             <Select label="批次状态" value={status} onChange={(event) => { setStatus(event.target.value); resource.setPage(1); }}>
                 <option value="">库存批次</option><option value="released">可用</option><option value="received">待核</option>
@@ -121,9 +144,16 @@ function MaterialInventory({ canSupplement }) {
                 <option value="consumed">已用完</option><option value="expired">已过期</option><option value="rejected">已拒收</option>
             </Select>
         </FilterForm>
-        <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="原料批次库存" />
+        <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="原料批次库存"
+            rowMenu={canSupplement ? (row) => serialLot(row) ? [
+                { label: `${row.lot_number} · ${row.material?.code ?? ''}` },
+                { t: '补录 / 打印 SN', Icon: Printer, r: '双击', onClick: () => setLotId(row.id) },
+            ] : [] : undefined}
+            onRowOpen={canSupplement ? (row) => { if (serialLot(row)) setLotId(row.id); } : undefined}
+            emptyTitle={resource.input || status ? '没有符合条件的原料批次' : '暂无库存批次'}
+            emptyDescription={resource.input || status ? '调整搜索词或批次状态后再试。' : '来料收货并上架后，批次会出现在这里。'} />
         <LotSerialSupplementModal open={canSupplement && Boolean(lotId)} lotId={lotId} onClose={() => setLotId(null)} onSaved={resource.refresh} />
-    </div>;
+    </section>;
 }
 
 function FinishedGoods() {
@@ -136,10 +166,19 @@ function FinishedGoods() {
         { key: 'fqc_at', label: 'FQC 时间', render: (row) => <span className="mes-numeric">{dateTime(row.fqc_at)}</span> },
         { key: 'document_no', label: '入库单号', render: (row) => <span className="mes-numeric">{row.document_no ?? '—'}</span> },
     ];
-    return <div className="mes-form">
+    const navigate = useNavigate();
+    return <section className="mes-card mes-form">
+        <ViewHeader resource={resource} title="成品整机库存" description="FQC 合格入库的整机 SN 与包装状态" />
         <FilterForm resource={resource} label="搜索成品" placeholder="整机 SN、工单号或库位" />
-        <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="成品整机库存" />
-    </div>;
+        <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="成品整机库存"
+            rowMenu={(row) => row.work_order_id ? [
+                { label: row.serial },
+                { t: `查看工单 ${row.order_no ?? ''}`.trim(), Icon: ExternalLink, r: '双击', onClick: () => navigate(`/orders/${row.work_order_id}`) },
+            ] : []}
+            onRowOpen={(row) => { if (row.work_order_id) navigate(`/orders/${row.work_order_id}`); }}
+            emptyTitle={resource.input ? '没有匹配的成品' : '暂无成品库存'}
+            emptyDescription={resource.input ? '换个整机 SN、工单号或库位再试。' : 'FQC 合格并入库的整机会显示在这里。'} />
+    </section>;
 }
 
 function BinForm({ bin, warehouses, onSaved }) {
@@ -203,8 +242,14 @@ function WarehouseBins({ canManage }) {
         ...(canManage ? [{ key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => setDrawer({ bin: row })}>编辑库位</Button> }] : []),
     ];
 
-    return <div className="mes-form">
-        <div className="mes-page-heading--row items-end" style={{ alignItems: 'end' }}>
+    useWorkbenchCommands([
+        canManage && { id: 'inventory:bin:create', group: '库存查询', title: '新建库位', icon: Plus, shortcut: 'n', run: () => setDrawer({ bin: null }) },
+    ]);
+
+    return <section className="mes-card mes-form">
+        <ViewHeader resource={resource} title="库位管理" description="仓库库位、隔离区与启用状态"
+            actions={canManage && <Button title="新建库位（N）" onClick={() => setDrawer({ bin: null })}><Plus size={15} aria-hidden="true" />新建库位</Button>} />
+        <div>
             <FilterForm resource={resource} label="搜索库位" placeholder="编码或名称">
                 <Select label="筛选仓库" value={warehouseId} onChange={(event) => { setWarehouseId(event.target.value); resource.setPage(1); }}>
                     <option value="">全部仓库</option>
@@ -214,16 +259,22 @@ function WarehouseBins({ canManage }) {
                     <option value="true">已启用</option><option value="false">已停用</option>
                 </Select>
             </FilterForm>
-            {canManage && <Button onClick={() => setDrawer({ bin: null })}><Plus size={17} aria-hidden="true" />新建库位</Button>}
         </div>
         {notice && <InlineAlert tone="ok" title={notice} />}
-        <TableResult resource={resource} rows={rows} columns={columns} label="库位" />
+        <TableResult resource={resource} rows={rows} columns={columns} label="库位"
+            rowMenu={canManage ? (row) => [
+                { label: `${row.code} · ${row.name}` },
+                { t: '编辑库位', Icon: Pencil, r: '双击', onClick: () => setDrawer({ bin: row }) },
+            ] : undefined}
+            onRowOpen={canManage ? (row) => setDrawer({ bin: row }) : undefined}
+            emptyTitle={resource.input || warehouseId ? '没有符合条件的库位' : status === 'true' ? '暂无启用的库位' : '暂无停用的库位'}
+            emptyDescription={canManage ? '调整筛选条件，或新建一个库位。' : '调整筛选条件后再试。'} />
         <AnimatedDrawer open={Boolean(drawer)} title={drawer?.bin ? '编辑库位' : '新建库位'} onClose={() => setDrawer(null)}>
             {drawer && <BinForm bin={drawer.bin} warehouses={warehouses} onSaved={(message) => {
                 setDrawer(null); setNotice(message); resource.refresh();
             }} />}
         </AnimatedDrawer>
-    </div>;
+    </section>;
 }
 
 // Keep connection details out of the UI even if an upstream error escapes server-side masking.
@@ -454,15 +505,33 @@ function ErpReconciliation({ canManage = false }) {
             <Button variant="secondary" onClick={() => setSelected(row)}>{hasManualEvidence(row) ? '编辑对账备注' : '人工对账'}</Button> },
     ];
 
-    return <div className="mes-form">
+    const navigate = useNavigate();
+    function reconcileMenu(row) {
+        const items = [{ label: row.document_no }];
+        if (!hasErpReceipt(row)) {
+            items.push({ t: hasManualEvidence(row) ? '编辑对账备注' : '人工对账', Icon: ClipboardCheck, r: '双击', onClick: () => setSelected(row) });
+        }
+        if (row.work_order || row.voucher) items.push('-');
+        if (row.work_order) items.push({ t: `查看工单 ${row.work_order.order_no}`, Icon: ExternalLink, onClick: () => navigate(`/orders/${row.work_order.id}`) });
+        if (row.voucher) items.push({ t: `查看发料单 ${row.voucher.voucher_no}`, Icon: ExternalLink, onClick: () => navigate(`/warehouse/issues?voucher=${encodeURIComponent(row.voucher.id)}`) });
+        return items.length > 1 ? items : [];
+    }
+
+    return <div className="mes-stack">
         {data?.erp_sync && <ErpSnapshotStatus sync={data.erp_sync} canManage={canManage} onSynced={resource.refresh} />}
+        <section className="mes-card mes-form">
+        <ViewHeader resource={resource} title="库存单据对账" description="已过账库存单据的 ERP 回执与人工对账依据" />
         <FilterForm resource={resource} label="搜索库存凭证" placeholder="库存单号或 ERP 凭证号">
             <label style={{ alignSelf: 'center' }}><input type="checkbox" checked={unsynced} onChange={(event) => {
                 setUnsynced(event.target.checked); resource.setPage(1);
             }} /> 仅看未回执</label>
         </FilterForm>
         {saved && <InlineAlert tone="ok" title={`已登记 ${saved.document_no} 的人工对账依据`} />}
-        <TableResult resource={resource} rows={data?.stock_documents} columns={columns} label="库存单据对账" />
+        <TableResult resource={resource} rows={data?.stock_documents} columns={columns} label="库存单据对账"
+            rowMenu={reconcileMenu} onRowOpen={(row) => { if (!hasErpReceipt(row)) setSelected(row); }}
+            emptyTitle={unsynced ? '没有待回执的库存单据' : '暂无已过账库存单据'}
+            emptyDescription={unsynced ? '所有库存单据均已收到 ERP 回执或登记人工对账。' : '仓库过账后的库存单据会在这里等待 ERP 回执。'} />
+        </section>
         <AnimatedModal open={Boolean(selected)} title="人工对账" onClose={() => setSelected(null)}>
             {selected && <ReconcileForm document={selected} onSaved={(result) => {
                 setSelected(null); setSaved(result); resource.refresh();
@@ -479,14 +548,21 @@ export default function InventoryErpPage() {
     const [tab, setTab] = useState('materials');
     const tabs = inventoryTabs.filter((item) => item.value !== 'erp' || canManage || can('receiving.receive'));
 
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading"><h1>库存查询</h1></header>
-        <AnimatedTabs id="inventory" tabs={tabs} value={tab} onChange={setTab} label="库存与 ERP" />
-        <div role="tabpanel" id={`inventory-panel-${tab}`} aria-labelledby={`inventory-tab-${tab}`}>
-            {tab === 'materials' && <MaterialInventory canSupplement={canManage || can('receiving.receive')} />}
-            {tab === 'finished' && <FinishedGoods />}
-            {tab === 'bins' && <WarehouseBins canManage={canManage} />}
-            {tab === 'erp' && <ErpReconciliation canManage={canManage} />}
-        </div>
-    </PageTransition>;
+    return <Workbench
+        icon={Warehouse}
+        tone="sky"
+        title="库存查询"
+        subtitle={tabs.some((item) => item.value === 'erp') ? '原料批次、成品整机、库位与 ERP 凭证对账' : '原料批次、成品整机与库位'}
+        views={tabs}
+        view={tab}
+        onViewChange={setTab}
+        viewsId="inventory"
+        viewsLabel="库存与 ERP"
+        bodyClassName="mes-numeric"
+    >
+        {tab === 'materials' && <MaterialInventory canSupplement={canManage || can('receiving.receive')} />}
+        {tab === 'finished' && <FinishedGoods />}
+        {tab === 'bins' && <WarehouseBins canManage={canManage} />}
+        {tab === 'erp' && <ErpReconciliation canManage={canManage} />}
+    </Workbench>;
 }

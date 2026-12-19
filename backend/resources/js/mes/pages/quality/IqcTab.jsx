@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { ClipboardList, FolderOpen, Plus, RefreshCw } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -33,28 +35,57 @@ export default function IqcTab({ onChange = () => {}, can = unrestricted }) {
         onChange();
     }
 
+    const canPlans = can('execution.quality');
+    const statusTone = { pass: 'ok', fail: 'danger', conditional_pass: 'warning', pending: 'info' };
+
+    useWorkbenchCommands([
+        canPlans && { id: 'iqc:plans', group: 'IQC 来料检验', title: '来料检验方案', icon: ClipboardList, shortcut: 'p',
+            run: () => setPlansOpen(true) },
+        { id: 'iqc:refresh', group: 'IQC 来料检验', title: '刷新来料检验列表', icon: RefreshCw, disabled: list.loading, run: refresh },
+    ]);
+
     return (
-        <Card title="来料检验" actions={can('execution.quality') && <Button variant="secondary" onClick={() => setPlansOpen(true)}>来料检验方案</Button>}>
-            <div className="mes-button-row mb-3">
-                <Select label="检验状态" value={status} options={[{ value: '', label: '全部' }, ...options(statuses)]}
-                    onChange={(event) => { setStatus(event.target.value); setPage(1); }} />
-            </div>
-            {list.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={refresh}>重试</Button>}>{qualityError(list.error)}</InlineAlert>}
-            <DataTable label="来料检验" rows={list.data ?? []} loading={list.loading} columns={[
-                { key: 'lot_number', label: '来料批次' },
-                { key: 'material', label: '物料', value: (row) => [row.material?.code, row.material?.name].filter(Boolean).join(' · ') },
-                { key: 'quantity_received', label: '来料数量', numeric: true },
-                { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'fail' ? 'danger' : 'neutral'}>{statuses[row.status] ?? row.status}</Badge> },
-                { key: 'action', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => setSelected(row.id)}>打开检验</Button> },
-            ]} />
-            <QualityPager meta={list.meta} onPage={setPage} />
+        <>
+            <Card title="来料检验" actions={<div className="mes-button-row">
+                <Button variant="ghost" disabled={list.loading} onClick={refresh}><RefreshCw size={14} aria-hidden="true" />刷新</Button>
+                {canPlans && <Button variant="secondary" title="来料检验方案（P）" onClick={() => setPlansOpen(true)}>
+                    <ClipboardList size={14} aria-hidden="true" />来料检验方案
+                </Button>}
+            </div>}>
+                <div className="ws-toolbar mb-3">
+                    <Select label="检验状态" value={status} options={[{ value: '', label: '全部' }, ...options(statuses)]}
+                        onChange={(event) => { setStatus(event.target.value); setPage(1); }} />
+                    <span className="mes-muted text-sm mes-numeric" role="status">
+                        {list.loading ? '正在读取来料检验…' : `本页 ${list.data?.length ?? 0} 条${list.meta?.total != null ? ` · 共 ${list.meta.total} 条` : ''}`}
+                    </span>
+                </div>
+                {list.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={refresh}>重试</Button>}>{qualityError(list.error)}</InlineAlert>}
+                <DataTable label="来料检验" rows={list.data ?? []} loading={list.loading} columns={[
+                    { key: 'lot_number', label: '来料批次', render: (row) => <span className="mes-mono">{row.lot_number}</span>, value: (row) => row.lot_number },
+                    { key: 'material', label: '物料', value: (row) => [row.material?.code, row.material?.name].filter(Boolean).join(' · ') },
+                    { key: 'quantity_received', label: '来料数量', numeric: true },
+                    { key: 'status', label: '状态', render: (row) => <Badge tone={statusTone[row.status] ?? 'neutral'}>{statuses[row.status] ?? row.status}</Badge> },
+                    { key: 'action', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => setSelected(row.id)}>打开检验</Button> },
+                ]}
+                rowMenu={(row) => [
+                    { label: `${row.lot_number ?? '来料批次'} · ${row.material?.code ?? ''}` },
+                    { t: '打开检验', Icon: FolderOpen, r: '双击', onClick: () => setSelected(row.id) },
+                    ...(canPlans ? ['-', { t: '来料检验方案', Icon: ClipboardList, onClick: () => setPlansOpen(true) }] : []),
+                ]}
+                onRowOpen={(row) => setSelected(row.id)}
+                isRowSelected={(row) => row.id === selected}
+                emptyTitle={status === 'pending' ? '暂无待检验来料' : '没有符合条件的来料检验'}
+                emptyDescription={status ? '切换检验状态为「全部」可查看历史检验记录。' : '收货登记需检验的来料后会自动生成检验任务。'}
+                emptyActions={status ? <Button variant="secondary" onClick={() => { setStatus(''); setPage(1); }}>查看全部</Button> : undefined} />
+                <QualityPager meta={list.meta} onPage={setPage} />
+            </Card>
             <AnimatedDrawer open={selected !== null} size="lg" title="来料检验记录" onClose={() => setSelected(null)}>
                 {selected !== null && <InspectionDrawer key={selected} id={selected} onChange={refresh} can={can} />}
             </AnimatedDrawer>
             <AnimatedDrawer open={plansOpen} size="lg" title="来料检验方案" onClose={() => setPlansOpen(false)}>
                 {plansOpen && <InspectionPlans />}
             </AnimatedDrawer>
-        </Card>
+        </>
     );
 }
 
@@ -97,7 +128,7 @@ function InspectionDrawer({ id, onChange, can }) {
     return (
         <div className="grid gap-4">
             <div className="grid gap-1">
-                <h3 className="font-semibold mes-numeric">{row.lot_number} · {row.material?.code} {row.material?.name}</h3>
+                <h3 className="font-semibold mes-numeric"><span className="mes-mono">{row.lot_number}</span> · <span className="mes-mono">{row.material?.code}</span> {row.material?.name}</h3>
                 <p className="text-sm mes-muted">来料 {row.quantity_received} · {row.plan?.name ?? '检验方案'} {row.plan_version && `v${row.plan_version}`}</p>
                 <div className="mes-button-row">
                     <Badge tone={row.status === 'fail' ? 'danger' : row.status === 'pass' ? 'ok' : 'neutral'}>{statuses[row.status] ?? row.status}</Badge>
@@ -349,7 +380,7 @@ function InspectionPlans() {
 
     return (
         <div className="grid gap-3">
-            <Button onClick={() => setPlan({ criteria: [] })}>新建方案</Button>
+            <Button onClick={() => setPlan({ criteria: [] })}><Plus size={15} aria-hidden="true" />新建方案</Button>
             {plans.loading && <p role="status">正在读取方案…</p>}
             {plans.error && <InlineAlert tone="danger">{qualityError(plans.error)}</InlineAlert>}
             {plan && <PlanEditor key={plan.id ?? 'new'} path={path} plan={plan}

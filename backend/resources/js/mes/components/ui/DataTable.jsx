@@ -3,6 +3,7 @@ import { ArrowDown, ArrowDownUp, ArrowUp } from 'lucide-react';
 import Button from './Button.jsx';
 import EmptyState from './EmptyState.jsx';
 import Input from './Input.jsx';
+import ContextMenu, { useContextMenu } from '../workbench/ContextMenu.jsx';
 
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 const defaultRowKey = (row) => row.id;
@@ -34,11 +35,19 @@ function compare(a, b, numeric) {
  *   render?: (row: object) => React.ReactNode, sortable?: boolean,
  *   searchable?: boolean, numeric?: boolean, nowrap?: boolean}} Column
  * @param {{columns: Column[], rows?: object[], loading?: boolean, searchable?: boolean,
- *   label?: string, rowKey?: (row: object) => string | number}} props
+ *   label?: string, rowKey?: (row: object) => string | number,
+ *   rowMenu?: (row: object) => Array<object|string>, onRowOpen?: (row: object) => void,
+ *   isRowSelected?: (row: object) => boolean, emptyTitle?: string, emptyDescription?: string,
+ *   emptyActions?: React.ReactNode}} props
+ *
+ * rowMenu adds the workbench right-click / Shift+F10 menu to every row;
+ * onRowOpen runs on double-click (the studio's "open in drawer" gesture).
  */
 export default function DataTable({
     columns, rows = [], loading = false, searchable = true, label = '记录列表', rowKey = defaultRowKey,
+    rowMenu, onRowOpen, isRowSelected, emptyTitle = '暂无记录', emptyDescription, emptyActions,
 }) {
+    const menu = useContextMenu();
     const [query, setQuery] = useState('');
     const [sort, setSort] = useState(null);
     const term = searchable ? query.trim().toLowerCase() : '';
@@ -100,23 +109,41 @@ export default function DataTable({
                                 {columns.map(({ key }) => <td key={key}><span className="mes-skeleton" /></td>)}
                             </tr>
                         ))}
-                        {!loading && visibleRows.map((row) => (
-                            <tr key={rowKey(row)}>
+                        {!loading && visibleRows.map((row) => {
+                            const items = rowMenu?.(row);
+                            const selected = isRowSelected?.(row);
+                            return (
+                            <tr
+                                key={rowKey(row)}
+                                aria-selected={isRowSelected ? Boolean(selected) : undefined}
+                                tabIndex={items?.length ? 0 : undefined}
+                                title={items?.length ? '右键或 Shift+F10 打开操作菜单' : undefined}
+                                onContextMenu={items?.length ? (event) => menu.open(event, items) : undefined}
+                                onKeyDown={items?.length ? (event) => {
+                                    if (event.target === event.currentTarget) menu.keyboard(items)(event);
+                                } : undefined}
+                                onDoubleClick={onRowOpen ? (event) => {
+                                    if (!event.target.closest?.('button, a, input, select, textarea, label')) onRowOpen(row);
+                                } : undefined}
+                            >
                                 {columns.map((column) => (
                                     <td key={column.key} className={[column.numeric && 'mes-table__number', column.nowrap && 'whitespace-nowrap'].filter(Boolean).join(' ')}>
                                         {column.render ? column.render(row) : columnValue(column, row) ?? '—'}
                                     </td>
                                 ))}
                             </tr>
-                        ))}
+                            );
+                        })}
                         {!loading && !visibleRows.length && (
-                            <tr><td colSpan={columns.length}><EmptyState title={term ? '未找到匹配记录' : '暂无记录'}
-                                actions={term && <Button variant="secondary" onClick={() => setQuery('')}>清空搜索</Button>} /></td></tr>
+                            <tr><td colSpan={columns.length}><EmptyState title={term ? '未找到匹配记录' : emptyTitle}
+                                description={term ? '换个关键词，或清空搜索查看全部记录。' : emptyDescription}
+                                actions={term ? <Button variant="secondary" onClick={() => setQuery('')}>清空搜索</Button> : emptyActions} /></td></tr>
                         )}
                     </tbody>
                 </table>
             </div>
             {loading && <span className="sr-only" role="status">正在加载记录</span>}
+            <ContextMenu {...menu.props} />
         </div>
     );
 }

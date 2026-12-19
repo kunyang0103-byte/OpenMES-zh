@@ -1,7 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { Activity, ArrowRight, CircleAlert, ClipboardList, GitBranch, PackageOpen, RefreshCw, ShieldCheck, TriangleAlert, Wrench } from 'lucide-react';
-import { Link } from 'react-router-dom';
-import { AnimatedNumber, AnimatedProgressBar, PageTransition, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import {
+    Activity, ArrowRight, CheckCircle2, CircleAlert, ClipboardList, GitBranch, LayoutDashboard, PackageOpen, RefreshCw, ShieldCheck,
+    TriangleAlert, Wrench,
+} from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { AnimatedNumber, AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
+import Workbench, { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -115,13 +120,14 @@ function UrgentNotices({ data, auth, refresh }) {
 
 export default function HomeOverviewPage() {
     const auth = useAuth();
+    const navigate = useNavigate();
     const { user, role, org } = auth;
     const overview = usePolledResource(async ({ signal }) => (
         (await api(`${MES_API}/home`, { signal, cache: 'no-store' })).data
     ), { deps: [user?.id, user?.tenant_id], enabled: Boolean(user?.id), intervalMs: 30_000 });
     const data = overview.data;
     const loading = overview.loading && !data;
-    const organization = (typeof org === 'string' ? org : org?.name ?? org?.code) ?? (user?.tenant_id ? `组织 #${user.tenant_id}` : '—');
+    const organization = (typeof org === 'string' ? org : org?.name ?? org?.code) || (user?.tenant_id ? `组织 #${user.tenant_id}` : '默认组织');
     const stages = workflow.filter((page) => canAccessPage(page, auth));
     const orders = data?.recent_active_work_orders ?? [];
     const metrics = indicators.map((item) => ({
@@ -129,62 +135,96 @@ export default function HomeOverviewPage() {
     }));
     const pending = metrics.filter(({ key, notice }) => notice && Number(data?.[key]) > 0);
 
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading mes-page-heading--row">
-            <div><h1>生产总览</h1><p>{user?.name ?? user?.username ?? '同事'}，欢迎回来</p></div>
-            <div className="flex flex-wrap items-center gap-3 tabular-nums"><Badge tone="teal">{roleLabel(role)}</Badge>
-                <span className="break-all font-semibold">{organization}</span><time className="mes-muted">{new Date().toLocaleDateString('zh-CN')}</time>
-                <Button variant="secondary" disabled={overview.loading} onClick={overview.refresh}>
-                    <RefreshCw size={16} aria-hidden="true" />刷新总览
-                </Button>
-            </div>
-        </header>
-        {overview.error && <InlineAlert tone="danger" title="生产总览读取失败" actions={<Button variant="secondary" onClick={overview.refresh}>重试</Button>}>{overview.error.message}</InlineAlert>}
+    const issueTone = { danger: 'err', warning: 'warn', ok: 'ok' };
+    const refreshing = overview.loading && Boolean(data);
+    const live = overview.error ? { state: 'error', label: '读取失败' }
+        : overview.loading ? { state: 'busy', label: '正在刷新…' } : { state: 'ok', label: '每 30 秒自动刷新' };
+
+    useWorkbenchCommands([
+        { id: 'home:refresh', group: '生产总览', title: '刷新总览', icon: RefreshCw, shortcut: 'r', disabled: overview.loading, run: overview.refresh },
+        ...pending.filter(({ to }) => to).map(({ key, notice, to, icon }) => ({
+            id: `home:pending:${key}`, group: '生产总览 · 待办通知', title: `查看${notice}`, hint: String(data?.[key] ?? ''),
+            icon, run: () => navigate(to),
+        })),
+    ]);
+
+    return <Workbench
+        icon={LayoutDashboard}
+        title="生产总览"
+        subtitle={<>
+            <span>{user?.name ?? user?.username ?? '同事'}，欢迎回来</span>
+            <span aria-hidden="true">·</span>
+            <span className="break-all font-semibold">{organization}</span>
+            <span aria-hidden="true">·</span>
+            <time className="tabular-nums">{new Date().toLocaleDateString('zh-CN')}</time>
+        </>}
+        live={live}
+        actions={<>
+            <Badge tone="teal">{roleLabel(role)}</Badge>
+            <Button variant="secondary" disabled={overview.loading} onClick={overview.refresh} title="刷新总览（R）">
+                <RefreshCw size={15} aria-hidden="true" className={refreshing ? 'animate-spin' : undefined} />刷新总览
+            </Button>
+        </>}
+        banners={overview.error ? <InlineAlert tone="danger" title="生产总览读取失败" actions={<Button variant="secondary" onClick={overview.refresh}>重试</Button>}>{overview.error.message}</InlineAlert> : null}
+        bodyClassName="tabular-nums"
+    >
         {loading && <span className="sr-only" role="status">正在读取生产总览</span>}
         <UrgentNotices key={`${user?.tenant_id ?? 'g'}:${user?.id ?? 'anon'}`} data={data} auth={auth} refresh={overview.refresh} />
-        <StaggerList className="mes-kpi-grid mes-home-kpis">
-            {metrics.map(({ key, label, icon: Icon, tone, to }) => <StaggerItem key={key}>
-                <Card {...(to ? { as: Link, to } : {})} className={`mes-kpi mes-kpi--${tone}`}>
-                    <div className="flex w-full items-center justify-between">
-                        <Badge tone={tone}><Icon size={18} aria-hidden="true" /></Badge>
-                        {to && <ArrowRight className="mes-muted" size={16} aria-hidden="true" />}
-                    </div>
-                    <p>{label}</p>
-                    {loading ? <span className="mes-skeleton" aria-hidden="true" />
-                        : <strong>{data ? <AnimatedNumber value={Number(data[key] ?? 0)} /> : '—'}</strong>}
-                </Card>
-            </StaggerItem>)}
-        </StaggerList>
-        {stages.length > 0 && <Card title="端到端业务流程" className="grid gap-3">
-            <nav aria-label="端到端业务流程"><ol className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-2 rounded-lg bg-[#10283f] p-3">
-                {stages.map(({ icon: Icon, path, title }) => <li key={path}>
-                    <Link to={path} className="flex h-full min-h-13 items-center gap-2 rounded-md border border-[#345468] bg-[#17374d] px-3 py-2 text-sm font-semibold text-white hover:border-teal-300 hover:bg-[#1c4758]">
-                        <Icon size={19} className="shrink-0 text-teal-300" aria-hidden="true" /><span className="min-w-0 flex-1 truncate">{title}</span><ArrowRight size={14} className="shrink-0 text-teal-300" aria-hidden="true" />
-                    </Link>
-                </li>)}
-            </ol></nav>
-        </Card>}
-        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))] items-start gap-4">
+        <div className="ws-stat-grid">
+            {metrics.map(({ key, label, icon: Icon, tone, to }) => (
+                <WorkbenchStat
+                    key={key}
+                    to={to ?? undefined}
+                    tone={tone === 'teal' ? 'brand' : tone}
+                    label={<span className="flex items-center justify-between gap-2">
+                        <span className="flex min-w-0 items-center gap-1.5"><Icon size={14} aria-hidden="true" /><span className="truncate">{label}</span></span>
+                        {to && <ArrowRight size={14} aria-hidden="true" />}
+                    </span>}
+                    value={loading ? <span className="mes-skeleton" aria-hidden="true" />
+                        : data ? <AnimatedNumber value={Number(data[key] ?? 0)} /> : '—'}
+                />
+            ))}
+        </div>
+        <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_20rem]">
+            <Card title="待办通知" actions={pending.length ? <Badge tone="warning">{pending.length} 类</Badge> : null}>
+                {loading ? <LoadingRows /> : pending.length ? <ul className="grid gap-0.5">
+                    {pending.map(({ key, notice, to, tone, icon: Icon }) => {
+                        const body = <>
+                            <span className={`ic ${issueTone[tone] ?? ''}`.trim()}><Icon size={15} aria-hidden="true" /></span>
+                            <div className="min-w-0 flex-1"><b>{notice}</b><span>{data[key]} 项待处理{to ? ' · 查看' : ''}</span></div>
+                            {to && <ArrowRight size={15} className="mes-muted mt-1 shrink-0" aria-hidden="true" />}
+                        </>;
+                        return <li key={key}>
+                            {to ? <Link to={to} className="ws-issue" aria-label={`查看${notice}`}>{body}</Link>
+                                : <div className="ws-issue">{body}</div>}
+                        </li>;
+                    })}
+                </ul> : <EmptyState icon={CheckCircle2} title={data ? '暂无待办通知' : '通知数据暂不可用'}
+                    description={data ? '冻结异常、坏件、发料与检验等待办都已处理完毕。' : '请稍后刷新总览。'} />}
+            </Card>
             <Card title="近期在制工单">
                 {loading ? <LoadingRows /> : orders.length ? <ul className="divide-y divide-slate-200">
                     {orders.map((order) => <li key={order.id} className="grid gap-2 py-3 tabular-nums">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                            {canAccessPage(pages.order, auth) ? <Link className="break-all font-semibold text-teal-800 underline" to={`/orders/${order.id}`}>{order.order_no}</Link> : <strong className="break-all">{order.order_no}</strong>}
+                            {canAccessPage(pages.order, auth) ? <Link className="mes-mono break-all font-semibold text-teal-800 underline" to={`/orders/${order.id}`}>{order.order_no}</Link> : <strong className="mes-mono break-all">{order.order_no}</strong>}
                             <Badge tone={order.status === 'BLOCKED' ? 'danger' : order.status === 'IN_PROGRESS' ? 'ok' : 'info'}>{orderStatuses[order.status] ?? order.status}</Badge>
                         </div>
                         <p className="text-sm mes-muted">完成 {order.produced_qty ?? 0} / {order.planned_qty ?? 0}</p>
                         <AnimatedProgressBar label={`${order.order_no} 完成进度`} value={Number(order.produced_qty ?? 0)} max={Number(order.planned_qty ?? 0)} />
                     </li>)}
-                </ul> : <EmptyState title={data ? '暂无在制工单' : '工单数据暂不可用'} />}
+                </ul> : <EmptyState title={data ? '暂无在制工单' : '工单数据暂不可用'}
+                    description={data ? '下达并投产工单后，这里会显示最近的在制进度。' : '请稍后刷新总览。'} />}
             </Card>
-            <Card title="待办通知">
-                {loading ? <LoadingRows /> : pending.length ? <ul className="divide-y divide-slate-200">
-                    {pending.map(({ key, notice, to, tone }) => <li className="flex items-center justify-between gap-3 py-3" key={key}>
-                        <div className="flex min-w-0 items-center gap-2"><Badge tone={tone} className="tabular-nums">{data[key]}</Badge><span>{notice}</span></div>
-                        {to && <Link to={to} className="mes-button mes-button--ghost shrink-0 whitespace-nowrap" aria-label={`查看${notice}`}>查看 <ArrowRight size={16} aria-hidden="true" /></Link>}
+            {stages.length > 0 && <Card title="端到端业务流程">
+                <nav aria-label="端到端业务流程"><ol className="grid gap-0.5">
+                    {stages.map(({ icon: Icon, path, title }, index) => <li key={path} className="flex items-center gap-1">
+                        <span className="w-6 shrink-0 text-right font-mono text-[11px] font-bold text-[var(--rd-ink-4)]" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+                        <Link to={path} className="ws-rail-item">
+                            <Icon size={15} className="shrink-0" aria-hidden="true" /><span className="nm">{title}</span><ArrowRight size={13} className="shrink-0 opacity-60" aria-hidden="true" />
+                        </Link>
                     </li>)}
-                </ul> : <EmptyState title={data ? '暂无待办通知' : '通知数据暂不可用'} />}
-            </Card>
+                </ol></nav>
+            </Card>}
         </div>
-    </PageTransition>;
+    </Workbench>;
 }

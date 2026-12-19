@@ -1,7 +1,9 @@
 import React, { useEffect, useId, useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { BadgeCheck, ChevronDown, ChevronRight, PackageCheck, RefreshCw, Search, Truck } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
+import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -58,6 +60,20 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
         onChange();
     }
 
+    const menu = useContextMenu();
+    const refresh = () => setRevision((value) => value + 1);
+    useWorkbenchCommands([
+        { id: 'fqc:refresh', group: 'FQC 终检放行', title: '刷新待放行整机', icon: RefreshCw, disabled: queue.loading, run: refresh },
+        ...[['all', '全部'], ['ready', '可放行'], ['shortage_blocked', '欠料拦截中']].map(([value, label]) => ({
+            id: `fqc:status:${value}`, group: 'FQC 终检放行', title: `筛选：${label}`, icon: BadgeCheck,
+            hint: value === status ? '当前筛选' : undefined, run: () => { setPage(1); setStatus(value); },
+        })),
+    ]);
+    const rowMenu = (row) => [
+        { label: `${row.sn ?? '整机'} · ${row.order_no ?? ''}` },
+        { t: row.fqc_blocked_by_shortage ? '查看欠料与证据' : '签署 FQC 放行', Icon: BadgeCheck, r: '双击', onClick: () => setSelected(row) },
+    ];
+
     const packingPath = canViewOrders && receipt?.orderId
         ? `/orders/${receipt.orderId}?${new URLSearchParams({
             ...(receipt.unitId != null ? { unit_id: String(receipt.unitId) } : {}),
@@ -82,35 +98,45 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
                     <div className="mes-button-row">
                         {packingPath && (
                             <Link className="mes-button mes-button--primary" to={packingPath}>
-                                前往流转卡「包装与入库」
+                                <PackageCheck size={14} aria-hidden="true" />前往流转卡「包装与入库」
                             </Link>
                         )}
                         {can('execution.ship') && <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
-                            前往发运管理
+                            <Truck size={14} aria-hidden="true" />前往发运管理
                         </Link>}
                     </div>
                 </div>
             </Card>}
-            <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
-                <div className="mes-button-row" role="group" aria-label="终检放行状态">
-                    {[['all', '全部'], ['ready', '可放行'], ['shortage_blocked', '欠料拦截中']].map(([value, label]) =>
-                        <Button key={value} variant={value === status ? 'primary' : 'secondary'} aria-pressed={value === status}
-                            onClick={() => { setPage(1); setStatus(value); }}>
-                            {label}{queue.meta?.counts && `（${queue.meta.counts[value]}）`}
-                        </Button>)}
+            <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={refresh}>
+                <RefreshCw size={14} aria-hidden="true" />刷新
+            </Button>}>
+                <div className="ws-toolbar">
+                    <div className="mes-button-row" role="group" aria-label="终检放行状态">
+                        {[['all', '全部'], ['ready', '可放行'], ['shortage_blocked', '欠料拦截中']].map(([value, label]) =>
+                            <button key={value} type="button" className="ws-chip" aria-pressed={value === status}
+                                onClick={() => { setPage(1); setStatus(value); }}>
+                                {label}{queue.meta?.counts && `（${queue.meta.counts[value]}）`}
+                            </button>)}
+                    </div>
+                    <div className="min-w-60 flex-1">
+                        <Input type="search" label="搜索成品 SN / PSN / 工单号" maxLength={120} value={term} onChange={(event) => setTerm(event.target.value)} />
+                    </div>
                 </div>
-                <Input type="search" label="搜索成品 SN / PSN / 工单号" maxLength={120} value={term} onChange={(event) => setTerm(event.target.value)} />
                 {queue.loading && <p role="status">正在读取待放行整机…</p>}
                 {queue.error && <InlineAlert tone="danger">{qualityError(queue.error)}</InlineAlert>}
-                {!queue.loading && !queue.error && !rows.length && <EmptyState title="暂无待放行整机" />}
+                {!queue.loading && !queue.error && !rows.length && <EmptyState icon={Search} title="暂无待放行整机"
+                    description={search || status !== 'all' ? '调整状态筛选或搜索条件后再试。' : '整机完成全部工序后会进入 FQC 终检队列。'}
+                    actions={search || status !== 'all' ? <Button variant="secondary" onClick={() => { setTerm(''); setSearch(''); setStatus('all'); setPage(1); }}>清空筛选</Button> : undefined} />}
                 {rows.length > 0 && <div className="mes-table">
                     <div className="mes-table__scroll">
                         <table aria-label="待 FQC 放行">
                             <thead><tr>{['工单', '成品 SN', '产品 / 版本', '已通过工序', '操作'].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
-                            <tbody>{rows.map((row) => <QueueRow key={row.card_id} row={row} canViewOrders={canViewOrders} onSelect={setSelected} />)}</tbody>
+                            <tbody>{rows.map((row) => <QueueRow key={row.card_id} row={row} canViewOrders={canViewOrders} onSelect={setSelected}
+                                selected={selected?.unit_id === row.unit_id} menu={menu} items={rowMenu(row)} />)}</tbody>
                         </table>
                     </div>
                 </div>}
+                <ContextMenu {...menu.props} />
                 <QualityPager meta={queue.meta} onPage={setPage} />
             </Card>
             <AnimatedDrawer open={Boolean(selected)} title="FQC 放行检查" size="xl" onClose={() => setSelected(null)}>
@@ -131,12 +157,15 @@ function FqcEvidence({ row, canViewOrders, onVerified }) {
     return <FqcChecklist row={{ ...row, detail: focus.data }} canViewOrders={canViewOrders} onVerified={onVerified} />;
 }
 
-function QueueRow({ row, onSelect, canViewOrders }) {
+function QueueRow({ row, onSelect, canViewOrders, selected, menu, items }) {
     return (
-        <tr className="mes-numeric">
-            <td>{canViewOrders ? <Link className="underline text-mes-teal-hover" to={travelerPath(row)}>{row.order_no ?? '查看工单'}</Link> : row.order_no}</td>
+        <tr className="mes-numeric" aria-selected={Boolean(selected)} tabIndex={0} title="右键或 Shift+F10 打开操作菜单"
+            onContextMenu={(event) => menu.open(event, items)}
+            onKeyDown={(event) => { if (event.target === event.currentTarget) menu.keyboard(items)(event); }}
+            onDoubleClick={(event) => { if (!event.target.closest?.('a, button')) onSelect(row); }}>
+            <td>{canViewOrders ? <Link className="underline text-mes-teal-hover mes-mono" to={travelerPath(row)}>{row.order_no ?? '查看工单'}</Link> : <span className="mes-mono">{row.order_no}</span>}</td>
             <td>
-                {row.sn}
+                <span className="mes-mono">{row.sn}</span>
                 {row.fqc_blocked_by_shortage && <div>
                     <Badge tone="danger">欠料拦截中（{row.open_shortages_count} 项）</Badge>
                     {Array.isArray(row.open_shortages_summary) && row.open_shortages_summary.map((item) =>

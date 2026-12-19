@@ -104,7 +104,7 @@ describe('线边仓', () => {
     it('keeps the summary, downloads and blank count sheet scoped to applied filters', async () => {
         const print = vi.spyOn(window, 'print').mockImplementation(() => {});
         await mount();
-        expect([...container.querySelectorAll('.mes-kpi strong')].map((node) => node.textContent)).toEqual(['1', '1', '1', '1']);
+        expect([...container.querySelectorAll('.ws-stat strong')].map((node) => node.textContent)).toEqual(['1', '1', '1', '1']);
         expect(get('table[aria-label="在库预装半成品明细"]').textContent).toContain('SN-9');
         await change('[name="q"]', ' 密封 ');
         await change('[name="category"]', 'consumable');

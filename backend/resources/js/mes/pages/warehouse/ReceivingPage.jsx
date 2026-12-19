@@ -1,11 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Lock, RefreshCw, ScanLine } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    CheckCircle2, ChevronDown, ChevronRight, CircleSlash, ClipboardCheck, ClipboardList, Eraser, FileBadge, FileCheck2, History, Lock,
+    PackageCheck, Printer, RefreshCw, ScanLine, Search, Truck,
+} from 'lucide-react';
 import { motion } from 'motion/react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { intakeModeLabel } from '../../lib/intakeMode.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
-import { AnimatedModal, AnimatedTabs, PageTransition, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal, AnimatedTabs, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
+import Workbench, { useViewShortcuts, WorkbenchStat } from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -20,9 +25,9 @@ const opening = `${warehouse}/opening-stock`;
 const LAST_BIN_STORAGE_KEY = 'mes.receiving.lastLocation';
 
 const topTabs = [
-    { value: 'intake', label: '扫码收货' },
-    { value: 'receipts', label: '收货与入库台账' },
-    { value: 'opening', label: '期初库存登记' },
+    { value: 'intake', label: '扫码收货', icon: ScanLine },
+    { value: 'receipts', label: '收货与入库台账', icon: ClipboardList },
+    { value: 'opening', label: '期初库存登记', icon: PackageCheck },
 ];
 const receiptTabs = [
     { value: 'all', label: '全部' },
@@ -67,7 +72,6 @@ const qty = (value) => value == null || value === '' ? '—' : Number(value).toF
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const formStrip = { alignItems: 'end' };
 const grid = { display: 'grid', gap: '.75rem', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 13rem), 1fr))' };
-const kpiGrid = { display: 'grid', gap: '.75rem', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))' };
 const splitSerials = (text) => text.split(/[\r\n,，]+/).map((item) => item.trim()).filter(Boolean);
 
 function readStoredBin() {
@@ -383,9 +387,8 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
     </form>;
 }
 
-function receiptRowActions(row, can, onOpen) {
+function availableReceiptActions(row, can) {
     const review = can('receiving.close') && ['unmatched', 'electronic_mismatch', 'purchase_unavailable', 'short', 'over'].includes(row.intake_hold);
-    const label = /^\/operator\/receiving\/[1-9]\d*\/label$/.test(row.label_url ?? '');
     const actions = [
         [review, 'review'],
         [can('receiving.close') && row.purchase_line_id && !row.purchase_line_closed && !review, 'close'],
@@ -394,11 +397,35 @@ function receiptRowActions(row, can, onOpen) {
         [can('execution.quality') && row.purchase_line_id && !row.put_away_at, 'standard'],
         [can('receiving.receive') && row.can_put_away, 'put-away'],
     ];
+    return actions.filter(([visible]) => visible).map(([, action]) => action);
+}
+
+const hasLabel = (row) => /^\/operator\/receiving\/[1-9]\d*\/label$/.test(row.label_url ?? '');
+const receiptActionIcons = {
+    review: ClipboardCheck, close: CircleSlash, certificate: FileBadge, 'refresh-standard': RefreshCw, standard: FileCheck2, 'put-away': PackageCheck,
+};
+
+function receiptRowActions(row, can, onOpen) {
+    const label = hasLabel(row);
     return <div className="mes-button-row">
-        {actions.filter(([visible]) => visible).map(([, action]) => <Button key={action} variant={action === 'put-away' ? 'primary' : 'secondary'}
+        {availableReceiptActions(row, can).map((action) => <Button key={action} variant={action === 'put-away' ? 'primary' : 'secondary'}
             style={{ whiteSpace: 'nowrap' }} onClick={() => onOpen({ action, receipt: row })}>{receiptActions[action]}</Button>)}
         {label && <a className="mes-button mes-button--secondary" style={{ whiteSpace: 'nowrap' }} href={row.label_url} target="_blank" rel="noopener noreferrer">打印标签</a>}
     </div>;
+}
+
+/** Right-click menu mirroring the row buttons of receiptRowActions (same permissions and handlers). */
+function receiptRowMenu(row, can, onOpen) {
+    const actions = availableReceiptActions(row, can);
+    const items = [{ label: `${row.delivery_no} / ${row.delivery_line_no}` }];
+    for (const action of actions) {
+        items.push({ t: receiptActions[action], Icon: receiptActionIcons[action], onClick: () => onOpen({ action, receipt: row }) });
+    }
+    if (hasLabel(row)) {
+        if (actions.length) items.push('-');
+        items.push({ t: '打印标签', Icon: Printer, onClick: () => window.open(row.label_url, '_blank', 'noopener,noreferrer') });
+    }
+    return items.length > 1 ? items : [];
 }
 
 function TodayReceiptsCard({ resource, onActionDone, onViewLedger }) {
@@ -438,12 +465,14 @@ function TodayReceiptsCard({ resource, onActionDone, onViewLedger }) {
             今日收货 {summary.received_lines} 行 · 已入库 {summary.put_away_lines} 行{summary.pending_putaway > 0 ? ` · 待上架 ${summary.pending_putaway}` : ''}
         </Badge>}
         <Button type="button" variant="ghost" onClick={resource.refresh}><RefreshCw size={15} aria-hidden="true" />刷新</Button>
-        <Button type="button" variant="secondary" onClick={onViewLedger}>查看完整台账</Button>
+        <Button type="button" variant="secondary" onClick={onViewLedger}><History size={15} aria-hidden="true" />查看完整台账</Button>
     </div>}>
         <div className="mes-form">
             {notice && <InlineAlert tone="ok" title={notice} />}
             {resource.error && <InlineAlert tone="danger" title="无法读取今日收货记录">{errorText(resource.error)}</InlineAlert>}
-            <DataTable label="今日收货与入库记录" columns={columns} rows={rows} loading={resource.loading && !resource.data} searchable={false} />
+            <DataTable label="今日收货与入库记录" columns={columns} rows={rows} loading={resource.loading && !resource.data} searchable={false}
+                rowMenu={(row) => receiptRowMenu(row, can, setModal)}
+                emptyTitle="今日尚无收货记录" emptyDescription="扫描采购单号或电子送货单号开始收货，提交后的记录会显示在这里。" />
         </div>
         <AnimatedModal open={Boolean(modal)} title={receiptActions[modal?.action]} onClose={() => setModal(null)}>
             {modal && <ReceiptAction {...modal} initialBins={bins} onSaved={(message) => {
@@ -941,7 +970,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         <Card title="采购与送货单收货" actions={<div className="mes-button-row">
             {locked && <Badge tone="warning"><Lock size={15} aria-hidden="true" />送货单抬头已锁定</Badge>}
             {(checklistRows.length > 0 || manualRows.length > 0 || docQuery.trim() !== '') && (
-                <Button type="button" variant="secondary" disabled={stagingBusy} onClick={() => clearAll(false)}>清空换单</Button>
+                <Button type="button" variant="secondary" disabled={stagingBusy} onClick={() => clearAll(false)}><Eraser size={15} aria-hidden="true" />清空换单</Button>
             )}
             <Button type="button" variant="ghost" onClick={() => setShowAdvanced((v) => !v)}>
                 {showAdvanced ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
@@ -1236,28 +1265,32 @@ function ReceiptQueue({ version, onChanged }) {
     ];
 
     const kpis = summary ? [
-        { key: 'today_received', label: '今日收货', value: `${summary.received_lines} 行`, sub: `${summary.received_deliveries} 单 · 数量 ${qty(summary.received_qty)}`, onClick: () => { setRange('today'); setFilter('all'); setPage(1); } },
-        { key: 'today_putaway', label: '今日已入库', value: `${summary.put_away_lines} 行`, sub: `数量 ${qty(summary.put_away_qty)}`, onClick: () => { setRange('today'); setFilter('put_away'); setPage(1); } },
-        { key: 'pending_putaway', label: '待上架', value: `${summary.pending_putaway} 行`, sub: '免检/放行待入库', onClick: () => { setRange('all'); setFilter('pending_putaway'); setPage(1); } },
-        { key: 'pending_iqc', label: '待 IQC', value: `${summary.pending_iqc} 行`, sub: '质检判定中', onClick: () => { setRange('all'); setFilter('pending_iqc'); setPage(1); } },
-        { key: 'held', label: '待处理异常', value: `${summary.held} 行`, sub: '核对/补证/标准', onClick: () => { setRange('all'); setFilter('held'); setPage(1); } },
+        { key: 'today_received', tone: 'brand', label: '今日收货', value: `${summary.received_lines} 行`, sub: `${summary.received_deliveries} 单 · 数量 ${qty(summary.received_qty)}`, onClick: () => { setRange('today'); setFilter('all'); setPage(1); } },
+        { key: 'today_putaway', tone: 'ok', label: '今日已入库', value: `${summary.put_away_lines} 行`, sub: `数量 ${qty(summary.put_away_qty)}`, onClick: () => { setRange('today'); setFilter('put_away'); setPage(1); } },
+        { key: 'pending_putaway', tone: 'info', label: '待上架', value: `${summary.pending_putaway} 行`, sub: '免检/放行待入库', onClick: () => { setRange('all'); setFilter('pending_putaway'); setPage(1); } },
+        { key: 'pending_iqc', tone: 'warning', label: '待 IQC', value: `${summary.pending_iqc} 行`, sub: '质检判定中', onClick: () => { setRange('all'); setFilter('pending_iqc'); setPage(1); } },
+        { key: 'held', tone: 'danger', label: '待处理异常', value: `${summary.held} 行`, sub: '核对/补证/标准', onClick: () => { setRange('all'); setFilter('held'); setPage(1); } },
     ] : [];
 
-    return <div className="mes-form">
-        {kpis.length > 0 && <div style={kpiGrid}>
-            {kpis.map((item) => <button key={item.key} type="button" className="mes-card mes-kpi"
-                style={{ textAlign: 'left', minHeight: '6.25rem', cursor: 'pointer' }} onClick={() => { setSearch(''); setInput(''); item.onClick(); }}>
-                <p>{item.label}</p>
-                <strong className="mes-numeric">{item.value}</strong>
-                <span className="mes-muted mes-numeric" style={{ fontSize: '.8rem' }}>{item.sub}</span>
-            </button>)}
+    return <div className="mes-stack">
+        {kpis.length > 0 && <div className="ws-stat-grid mes-numeric">
+            {kpis.map((item) => <WorkbenchStat key={item.key} label={item.label} value={item.value} hint={item.sub} tone={item.tone}
+                onClick={() => { setSearch(''); setInput(''); item.onClick(); }} />)}
         </div>}
 
-        <AnimatedTabs id="receipt-status" tabs={tabsWithCounts} value={filter} label="收货状态"
-            onChange={(status) => { setFilter(status); setPage(1); }} />
+        <section className="mes-card mes-form">
+        <div className="ws-section-h">
+            <AnimatedTabs id="receipt-status" tabs={tabsWithCounts} value={filter} label="收货状态"
+                onChange={(status) => { setFilter(status); setPage(1); }} />
+            <span className="ws-grow" />
+            <span className="mes-muted mes-numeric text-xs" role="status">
+                {resource.loading && !resource.data ? '正在读取收货记录…' : `共 ${resource.data?.meta?.total ?? resource.data?.data?.length ?? 0} 条`}
+            </span>
+            <Button type="button" variant="ghost" title="刷新收货台账（R）" onClick={resource.refresh}><RefreshCw size={15} aria-hidden="true" />刷新</Button>
+        </div>
 
         <div className="mes-form" role="tabpanel" id={`receipt-status-panel-${filter}`} aria-labelledby={`receipt-status-tab-${filter}`}>
-            <form className="mes-button-row" style={formStrip} onSubmit={(event) => {
+            <form className="ws-toolbar" role="search" aria-label="查询收货记录" onSubmit={(event) => {
                 event.preventDefault();
                 const term = input.trim();
                 if (term === search && page === 1) resource.refresh();
@@ -1271,13 +1304,17 @@ function ReceiptQueue({ version, onChanged }) {
                     <Input label="查收货记录" placeholder="送货单、采购单、物料、项目号、供应商或批次" maxLength={120}
                         value={input} onChange={(event) => setInput(event.target.value)} />
                 </div>
-                <Button variant="secondary" type="submit">查询</Button>
+                <Button variant="secondary" type="submit"><Search size={15} aria-hidden="true" />查询</Button>
             </form>
             {resource.error && <InlineAlert tone="danger" title="无法读取收货记录">{errorText(resource.error)}</InlineAlert>}
             {notice && <InlineAlert tone="ok" title={notice} />}
-            <DataTable label="收货记录" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading && !resource.data} searchable={false} />
+            <DataTable label="收货记录" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading && !resource.data} searchable={false}
+                rowMenu={(row) => receiptRowMenu(row, can, setModal)}
+                emptyTitle={search ? '没有匹配的收货记录' : '当前状态下没有收货记录'}
+                emptyDescription={range === 'all' ? '切换收货状态或调整查询条件后再试。' : '可将日期范围切换为「全部历史」，或调整收货状态。'} />
             <Pager page={page} meta={resource.data?.meta} onChange={setPage} />
         </div>
+        </section>
         <AnimatedModal open={Boolean(modal)} title={receiptActions[modal?.action]} onClose={() => setModal(null)}>
             {modal && <ReceiptAction {...modal} initialBins={bins} onSaved={(message) => {
                 setModal(null);
@@ -1370,19 +1407,33 @@ function OpeningStock() {
         { key: 'document_no', label: '库存单号' },
         { key: 'created_at', label: '登记时间', render: (row) => dateTime(row.created_at) },
         { key: 'recorded_by', label: '登记人', sortable: false, render: (row) => row.recorded_by?.name ?? '—' },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => can('inspections.disposition') && row.quality_state !== 'cleared' && <Button
-            variant="secondary" disabled={busy} onClick={() => {
-                const initial = row.initial_count ?? {};
-                setReview(row);
-                setTicket(null);
-                setDraft({ ...openingDraft, ...Object.fromEntries(Object.keys(openingDraft).filter((key) => initial[key] != null)
-                    .map((key) => [key, initial[key]])), source_reference: row.source_reference, source_row: row.source_row, quality_state: 'cleared',
-                    serial_labels: Array.isArray(initial.serial_labels) ? initial.serial_labels.join('\n') : initial.serial_labels ?? '' });
-            }}>复核该行</Button> },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => canReview(row) && <Button
+            variant="secondary" disabled={busy} onClick={() => startReview(row)}>复核该行</Button> },
     ];
 
-    return <div className="mes-stack">
-        <Card title={review ? '复核期初库存' : '录入盘点结果'}>
+    function canReview(row) {
+        return can('inspections.disposition') && row.quality_state !== 'cleared';
+    }
+
+    function startReview(row) {
+        const initial = row.initial_count ?? {};
+        setReview(row);
+        setTicket(null);
+        setDraft({ ...openingDraft, ...Object.fromEntries(Object.keys(openingDraft).filter((key) => initial[key] != null)
+            .map((key) => [key, initial[key]])), source_reference: row.source_reference, source_row: row.source_row, quality_state: 'cleared',
+            serial_labels: Array.isArray(initial.serial_labels) ? initial.serial_labels.join('\n') : initial.serial_labels ?? '' });
+    }
+
+    function resetDraft() {
+        setReview(null);
+        setTicket(null);
+        setDraft(openingDraft);
+    }
+
+    return <div className="grid items-start gap-4 2xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+        <Card title={review ? '复核期初库存' : '录入盘点结果'} actions={review
+            ? <Badge tone="warning">复核 {review.source_reference} / {review.source_row}</Badge>
+            : <Badge tone="neutral">预览后 30 分钟内确认过账</Badge>}>
             <form className="mes-form" onSubmit={book}>
                 <fieldset className="mes-form" disabled={busy}>
                     <div style={grid}>
@@ -1410,8 +1461,8 @@ function OpeningStock() {
                 {error && <InlineAlert tone="danger" title="操作失败">{error}</InlineAlert>}
                 {notice && <InlineAlert tone="ok" title={notice} />}
                 <div className="mes-button-row">
-                    <Button type="submit" disabled={busy}>预览并生成 30 分钟凭据</Button>
-                    {review && <Button variant="secondary" disabled={busy} onClick={() => { setReview(null); setTicket(null); setDraft(openingDraft); }}>结束复核</Button>}
+                    <Button type="submit" disabled={busy}><FileCheck2 size={15} aria-hidden="true" />预览并生成 30 分钟凭据</Button>
+                    {review && <Button variant="secondary" disabled={busy} onClick={resetDraft}>结束复核</Button>}
                 </div>
                 {ticket && <InlineAlert tone={seconds > 0 ? 'info' : 'warning'} title={seconds > 0 ? '期初库存预览' : '凭据已过期，请重新预览'}>
                     <div className="mes-form">
@@ -1426,7 +1477,7 @@ function OpeningStock() {
             </form>
         </Card>
         <Card title="最近期初盘点" className="mes-form">
-            <form className="mes-button-row" style={formStrip} onSubmit={(event) => {
+            <form className="ws-toolbar" role="search" aria-label="查询期初盘点" onSubmit={(event) => {
                 event.preventDefault();
                 if (input.trim() === query && page === 1) resource.refresh();
                 setQuery(input.trim());
@@ -1437,10 +1488,17 @@ function OpeningStock() {
                     <option value="">全部状态</option>
                     {Object.entries(openingStates).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
                 </Select>
-                <Button type="submit" variant="secondary">查询</Button>
+                <Button type="submit" variant="secondary"><Search size={15} aria-hidden="true" />查询</Button>
             </form>
             {resource.error && <InlineAlert tone="danger" title="无法读取盘点记录">{errorText(resource.error)}</InlineAlert>}
-            <DataTable label="期初盘点" columns={columns} rows={data?.counts ?? []} searchable={false} loading={resource.loading && !resource.data} />
+            <DataTable label="期初盘点" columns={columns} rows={data?.counts ?? []} searchable={false} loading={resource.loading && !resource.data}
+                rowMenu={(row) => canReview(row) ? [
+                    { label: `${row.source_reference} / ${row.source_row}` },
+                    { t: '复核该行', Icon: ClipboardCheck, r: '双击', disabled: busy, onClick: () => startReview(row) },
+                ] : []}
+                onRowOpen={(row) => { if (canReview(row) && !busy) startReview(row); }}
+                emptyTitle={query || state ? '没有匹配的期初盘点' : '尚未登记期初盘点'}
+                emptyDescription={query || state ? '调整搜索条件或盘点状态后再试。' : '在「录入盘点结果」中填写来源编号和行号，预览后确认过账。'} />
             <Pager page={page} meta={resource.data?.meta} onChange={setPage} />
         </Card>
     </div>;
@@ -1451,18 +1509,38 @@ export default function ReceivingPage() {
     const [tab, setTab] = useState(can('receiving.receive') ? 'intake' : 'receipts');
     const [openingVisited, setOpeningVisited] = useState(false);
     const [version, setVersion] = useState(0);
-    const tabs = topTabs.filter(({ value }) => value === 'receipts' || can('receiving.receive') || (value === 'opening' && can('inspections.disposition')));
+    const tabs = useMemo(() => topTabs.filter(({ value }) => (
+        value === 'receipts' || can('receiving.receive') || (value === 'opening' && can('inspections.disposition'))
+    )), [can]);
     const bumpVersion = () => setVersion((value) => value + 1);
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading"><h1>来料接收</h1></header>
-        <AnimatedTabs id="receiving" tabs={tabs} value={tab} onChange={(value) => {
-            setTab(value);
-            if (value === 'opening') setOpeningVisited(true);
-        }} label="来料接收" />
+
+    const selectTab = useCallback((value) => {
+        setTab(value);
+        if (value === 'opening') setOpeningVisited(true);
+    }, []);
+
+    // Keep scan drafts and preview tickets mounted in separate panels while hidden.
+    useViewShortcuts(tabs, selectTab);
+    useWorkbenchCommands([
+        ...tabs.map((item, index) => ({
+            id: `receiving:view:${item.value}`, group: '来料接收 · 视图', title: `切换到「${item.label}」`, icon: item.icon,
+            hint: item.value === tab ? '当前视图' : undefined, keywords: `${item.label} ${index + 1}`, run: () => selectTab(item.value),
+        })),
+        { id: 'receiving:refresh', group: '来料接收', title: '刷新收货记录', icon: RefreshCw, shortcut: 'r', run: bumpVersion },
+        tab !== 'receipts' && { id: 'receiving:ledger', group: '来料接收', title: '查看收货与入库台账', icon: History, shortcut: 'l', run: () => selectTab('receipts') },
+    ]);
+
+    return <Workbench
+        icon={Truck}
+        tone="sky"
+        title="来料接收"
+        subtitle={can('receiving.receive') ? '扫码收货 · 上架入库 · 期初库存登记' : '只读 · 收货与入库台账'}
+        actions={<AnimatedTabs id="receiving" className="ws-views" tabs={tabs} value={tab} onChange={selectTab} label="来料接收" />}
+    >
         {tabs.map(({ value }) => <div key={value} hidden={tab !== value} role="tabpanel" id={`receiving-panel-${value}`} aria-labelledby={`receiving-tab-${value}`}>
             {value === 'intake' && <PurchaseIntake version={version} onIntake={bumpVersion} onViewLedger={() => setTab('receipts')} />}
             {value === 'receipts' && tab === value && <ReceiptQueue version={version} onChanged={bumpVersion} />}
             {value === 'opening' && openingVisited && <OpeningStock />}
         </div>)}
-    </PageTransition>;
+    </Workbench>;
 }

@@ -271,6 +271,7 @@ function mountAdminSettings(fetcher, path = '/settings') {
 }
 
 function mountWorkers(fetcher, canManage = true) {
+    container.classList.add('mes-shell');
     const path = '/settings?tab=workers';
     return canManage ? mountAdminSettings(fetcher, path) : mount(<SettingsPage />, fetcher, { path });
 }
@@ -458,7 +459,11 @@ describe('生产电视大屏与出勤', () => {
 
         await click('暂停轮询');
         expect(reads()).toBe(3);
+        const clock = container.querySelector('.mes-tv__clock');
+        const pausedAt = clock.textContent;
+        expect(pausedAt).toMatch(/^\d{2}:\d{2}:\d{2}$/);
         await advance(30_000);
+        expect(clock.textContent).not.toBe(pausedAt);
         expect(reads()).toBe(3);
         await click('手动刷新');
         expect(reads()).toBe(5);
@@ -471,6 +476,17 @@ describe('生产电视大屏与出勤', () => {
         await act(async () => document.dispatchEvent(new Event('visibilitychange')));
         await advance(30_000);
         expect(reads()).toBe(resumedReads + 1);
+    });
+
+    it.each([null, undefined, '无记录'])('卡点时长为 %s 时显示 0 分，无冻结或异常时不报警', async (longest_elapsed_seconds) => {
+        await mount(<WallboardPage />, () => ok({ ...board, lines: [{
+            ...lineSnapshot, open_holds: 0, ng_or_held_count: 0,
+            bottlenecks: [{ ...lineSnapshot.bottlenecks[0], longest_elapsed_seconds }],
+        }] }));
+        const step = container.querySelector('.mes-tv__step');
+        expect(step.textContent).toContain('最长 0 分');
+        expect(step.textContent).not.toContain('NaN 分');
+        expect(container.querySelector('.mes-tv__tile[data-alert="true"]')).toBeNull();
     });
 
     it('renders the dark TV KPIs and changes native fullscreen without navigating', async () => {
@@ -494,15 +510,22 @@ describe('生产电视大屏与出勤', () => {
         expect(wall.querySelector('[aria-label="97.5%"]')).toBeTruthy();
         expect(wall.textContent).toContain('实到 10 / 应到 12 人 · 工时系数 ×3.000');
         expect(wall.textContent).toContain('最长 12 分');
+        expect(wall.querySelector('.mes-tv__tile[data-alert="true"] p').textContent).toBe('当前冻结/异常');
         expect(wall.querySelector('a[href="/"]').textContent).toBe('返回工作台');
         await click('深色 TV 大屏');
         expect(wall.dataset.theme).toBe('light');
         await click('进入全屏');
         expect(enter).toHaveBeenCalledOnce();
         expect(wall.dataset.fullscreen).toBe('true');
-        await click('退出全屏');
+        expect(wall.querySelector('.mes-tv__controls')).toBeNull();
+        const header = wall.querySelector('.mes-tv__header');
+        await click('暂停', header);
+        expect(header.textContent).toContain('轮询已暂停');
+        await click('恢复', header);
+        await click('退出全屏', header);
         expect(exit).toHaveBeenCalledOnce();
         expect(wall.dataset.fullscreen).toBe('false');
+        expect(wall.querySelector('.mes-tv__controls')).toBeTruthy();
         expect(container.querySelector('main')).toBe(wall);
         expect(container.querySelector('output').textContent).toBe('/wallboard');
         expect(requests.mock.calls.map(([url]) => url)).toEqual([`${apiRoot}/me`, `${apiRoot}/wallboard`]);
@@ -1161,7 +1184,7 @@ describe('系统设置与总览', () => {
     it('filters the roster by worker, line, craft and badge status, then clears the selection and filters', async () => {
         const requests = await mountWorkers(() => ok(roster()));
         await toggle('选择工人 终检员工（G012）');
-        expect(container.textContent).toContain('已选 1 人');
+        expect(container.querySelector(':scope > .ws-batchbar').textContent).toContain('已选 1 人');
         await change(field('产线'), String(line.id));
         expect(container.textContent).not.toContain('已选 1 人');
         await change(field('特殊技能'), String(wiring.id));
@@ -1369,9 +1392,10 @@ describe('系统设置与总览', () => {
         for (const mode of ['add', 'remove', 'replace']) {
             await toggle('选择工人 终检员工（G012）');
             await toggle('选择工人 张三（G013）');
-            expect(container.textContent).toContain('已选 2 人');
-            if (!admin) expect(container.textContent).not.toContain('批量调整所属产线');
-            await click(action);
+            const batchBar = container.querySelector(':scope > .ws-batchbar');
+            expect(batchBar.textContent).toContain('已选 2 人');
+            if (!admin) expect(batchBar.textContent).not.toContain('批量调整所属产线');
+            await click(action, batchBar);
             const editor = settingsDialog(action);
             await change(field('操作模式', editor), mode);
             await toggle(label, editor);

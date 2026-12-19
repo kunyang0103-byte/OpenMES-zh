@@ -115,7 +115,7 @@ function LotSerialDialog({ lotId, onClose, onSaved }) {
             {error && <InlineAlert tone="danger" actions={!lot && <Button variant="secondary"
                 onClick={() => { setError(''); setRevision((value) => value + 1); }}>重试</Button>}>{error}</InlineAlert>}
             {lot && <>
-                <strong>批号 {lot.lot_number} · 物料 {lot.material_code} · {lot.material_name}</strong>
+                <strong>批号 <span className="mes-mono">{lot.lot_number}</span> · 物料 <span className="mes-mono">{lot.material_code}</span> · {lot.material_name}</strong>
                 <div className="mes-button-row mes-numeric">
                     <Badge>已登记 {lot.registered_count}</Badge>
                     <Badge tone="ok">可用 {lot.available_registered}</Badge>
@@ -152,7 +152,8 @@ function LotSerialDialog({ lotId, onClose, onSaved }) {
                     {lot.serials?.length > 0 && <a className="mes-button mes-button--secondary" href={`${path}/serial-labels`}
                         target="_blank" rel="noopener noreferrer">打印全部本批 80×60 标签 (PDF)</a>}
                 </div>
-                <DataTable columns={columns} rows={lot.serials ?? []} label="已登记零件 SN" rowKey={(row) => row.serial_no} />
+                <DataTable columns={columns} rows={lot.serials ?? []} label="已登记零件 SN" rowKey={(row) => row.serial_no}
+                    emptyTitle="本批尚未登记零件 SN" emptyDescription={limit > 0 ? '在上方手工补录或自动生成 SN 后，可打印 80×60 标签。' : undefined} />
             </>}
         </div>
     </AnimatedModal>;

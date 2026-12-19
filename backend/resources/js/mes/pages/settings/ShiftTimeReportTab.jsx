@@ -1,5 +1,7 @@
 import React, { useId, useImperativeHandle, useRef, useState } from 'react';
-import { Clock3, Timer, Users } from 'lucide-react';
+import { Check, Clock3, Download, FilePenLine, Filter, RefreshCw, X } from 'lucide-react';
+import { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -30,7 +32,8 @@ const shiftColumns = [
 ];
 const segmentColumns = [
     { key: 'id', label: '工时段 ID', numeric: true }, { key: 'pass_id', label: '工序执行记录 ID', numeric: true },
-    { key: 'order_no', label: '工单' }, { key: 'serial_no', label: '序列号', value: (row) => row.serial_no ?? row.psn },
+    { key: 'order_no', label: '工单', render: (row) => <span className="mes-mono">{row.order_no}</span> },
+    { key: 'serial_no', label: '序列号', value: (row) => row.serial_no ?? row.psn, render: (row) => <span className="mes-mono">{row.serial_no ?? row.psn}</span> },
     { key: 'step', label: '工序', numeric: true, value: (row) => row.step_no ?? row.step },
     { key: 'workstation_code', label: '工位' },
     { key: 'user_name', label: '扫码人', value: (row) => row.user_id == null ? '设备时段' : row.user_name ?? '—' },
@@ -106,7 +109,7 @@ function CorrectionForm({ ref, onSaved, canReview, busy, setBusy }) {
             </fieldset>
             {notice && <InlineAlert tone={notice.tone}>{notice.text}</InlineAlert>}
             <div className="mes-button-row">
-                <Button type="submit" disabled={busy}>{busy ? '正在提交…' : '提交补正'}</Button>
+                <Button type="submit" disabled={busy}><FilePenLine size={15} aria-hidden="true" />{busy ? '正在提交…' : '提交补正'}</Button>
                 <Button variant="secondary" disabled={busy} onClick={() => { setFields(emptyCorrection); setNotice(null); }}>重置表单</Button>
             </div>
         </form>
@@ -120,6 +123,14 @@ function PendingCorrections({ rows, user, canReview, refresh }) {
     const [error, setError] = useState('');
     const noteId = useId();
     const rejecting = review?.decision === 'reject';
+    const reviewable = (row) => canReview && ![row.requested_by, row.user_id].some((id) => String(id) === String(user?.id));
+    const rowMenu = (row) => [
+        { label: `补正单 #${row.id}` },
+        ...(reviewable(row) ? [
+            { t: '审核通过', Icon: Check, onClick: () => openReview(row, 'approve') },
+            { t: '驳回', Icon: X, danger: true, onClick: () => openReview(row, 'reject') },
+        ] : [{ t: '待其他主管审批', disabled: true, onClick: () => {} }]),
+    ];
     function openReview(row, decision) {
         setError('');
         setNote('');
@@ -131,8 +142,7 @@ function PendingCorrections({ rows, user, canReview, refresh }) {
         { key: 'user_name', label: '扫码人', value: (row) => row.user_id == null ? '设备时段' : row.user_name ?? '—' }, { key: 'reason', label: '申请原因' },
         { key: 'started_at', label: '开始', value: (row) => localTime(row.started_at) }, { key: 'ended_at', label: '结束', value: (row) => localTime(row.ended_at) },
         { key: 'review', label: '审批', sortable: false, render: (row) => {
-            const independent = ![row.requested_by, row.user_id].some((id) => String(id) === String(user?.id));
-            return canReview && independent ? <div className="mes-button-row">
+            return reviewable(row) ? <div className="mes-button-row">
                 <Button variant="secondary" onClick={() => openReview(row, 'approve')}>审核通过</Button>
                 <Button variant="danger" onClick={() => openReview(row, 'reject')}>驳回</Button>
             </div> : <Badge tone="warning">待其他主管审批</Badge>;
@@ -155,7 +165,8 @@ function PendingCorrections({ rows, user, canReview, refresh }) {
     }
 
     return <Card title="待审批工时补正">
-        <DataTable label="待审批工时补正" columns={columns} rows={rows} searchable={false} />
+        <DataTable label="待审批工时补正" columns={columns} rows={rows} searchable={false} rowMenu={rowMenu}
+            emptyTitle="暂无待审批补正" emptyDescription="操作员或主管提交的工时补正会在这里等待独立审批。" />
         <ConfirmDialog open={Boolean(review)} title={rejecting ? '驳回工时补正' : '确认工时补正'} onCancel={() => setReview(null)}
             onConfirm={decide} busy={busy} destructive={rejecting} confirmLabel={rejecting ? '确认驳回' : '通过补正'}>
             <div className="grid gap-3">
@@ -194,9 +205,15 @@ function ShiftTimeReport({ user, can }) {
     const canCorrect = Boolean(lineId && (canReview || can('execution.operate')));
     const correction = useRef(null);
     const [submitting, setSubmitting] = useState(false);
+    const correctable = (row) => canCorrect && (canReview || row.user_id == null || String(row.user_id) === String(user.id));
+    const prefill = (row) => { if (!submitting) correction.current?.prefill(row); };
+    useWorkbenchCommands([
+        { id: 'settings:shift-time:refresh', group: '班报与工时补正', title: '刷新班报', icon: RefreshCw, shortcut: 'r',
+            disabled: !canQuery, run: report.refresh },
+    ]);
     const columns = canCorrect ? [...segmentColumns, {
         key: 'correct', label: '操作', sortable: false, render: (row) =>
-            canReview || row.user_id == null || String(row.user_id) === String(user.id)
+            correctable(row)
                 ? <Button variant="secondary" disabled={submitting} onClick={() => correction.current.prefill(row)}>发起补正</Button>
                 : '—',
     }] : segmentColumns;
@@ -213,11 +230,12 @@ function ShiftTimeReport({ user, can }) {
                 <Input label="生产日期" type="date" value={businessDate} onChange={(event) => setDate(event.target.value)} />
                 <Input label="班次" list={shiftId} maxLength={64} placeholder="全部班次" value={shiftInput} onChange={(event) => setShiftInput(event.target.value)} />
                 <datalist id={shiftId}>{shiftOptions.map((name) => <option key={name} value={name} />)}</datalist>
-                <Button type="submit" variant="secondary">应用班次</Button>
-                <Button variant="secondary" disabled={!canQuery} onClick={report.refresh}>刷新班报</Button>
+                <Button type="submit" variant="secondary"><Filter size={14} aria-hidden="true" />应用班次</Button>
+                <Button variant="secondary" title="刷新班报（R）" disabled={!canQuery} onClick={report.refresh}>
+                    <RefreshCw size={14} aria-hidden="true" />刷新班报</Button>
                 {['xlsx', 'csv'].map((format) => <a key={format} className="mes-button mes-button--secondary aria-disabled:opacity-50"
                     download aria-disabled={!canQuery} href={canQuery ? `${endpoint}/export?${query}&format=${format}` : undefined}>
-                    {format === 'xlsx' ? '导出 Excel' : '导出 CSV'}
+                    <Download size={14} aria-hidden="true" />{format === 'xlsx' ? '导出 Excel' : '导出 CSV'}
                 </a>)}
             </form>
         </Card>
@@ -225,12 +243,15 @@ function ShiftTimeReport({ user, can }) {
         {report.error && <InlineAlert tone="danger">{validationMessage(report.error)}</InlineAlert>}
         {(report.loading || board.loading) && !data && <p role="status">正在读取班报…</p>}
         {data && <>
-            <div className="grid gap-3 sm:grid-cols-2">
-                <Card className="grid gap-2 border-t-2 border-t-slate-500"><p className="flex items-center gap-2 mes-muted"><Timer size={18} />{recordedLabel}</p><strong className="text-3xl tabular-nums">{hours(data.recorded_man_hours)}</strong></Card>
-                <Card className="grid gap-2 border-t-2 border-t-teal-600"><p className="flex items-center gap-2 text-teal-800"><Users size={18} />{adjustedLabel}</p><strong className="text-3xl tabular-nums text-teal-900">{hours(data.crew_adjusted_man_hours)}</strong></Card>
+            <div className="ws-stat-grid tabular-nums">
+                <WorkbenchStat label={recordedLabel} value={hours(data.recorded_man_hours)} hint="按扫码人实际记录的工时段累计" />
+                <WorkbenchStat label={adjustedLabel} value={hours(data.crew_adjusted_man_hours)} tone="ok" hint="记录工时乘以班组定编系数" />
             </div>
             <Card title={`${data.line?.name ?? '产线'}班次汇总`}><DataTable label="班次汇总" columns={shiftColumns} rows={data.shifts ?? []} searchable={false} rowKey={({ shift: row }) => row.start} /></Card>
-            {segments.length > 0 && <Card title="扫码工时段" actions={<Clock3 size={18} />}><DataTable label="扫码工时段" columns={columns} rows={segments} /></Card>}
+            {segments.length > 0 && <Card title="扫码工时段" actions={<Clock3 size={16} aria-hidden="true" />}><DataTable label="扫码工时段" columns={columns} rows={segments}
+                rowMenu={canCorrect ? (row) => [{ label: `工时段 #${row.id}` },
+                    { t: '发起补正', Icon: FilePenLine, r: '双击', disabled: submitting || !correctable(row), onClick: () => prefill(row) }] : undefined}
+                onRowOpen={canCorrect ? (row) => { if (correctable(row)) prefill(row); } : undefined} /></Card>}
             <PendingCorrections rows={data.pending_corrections ?? []} user={user} canReview={canReview} refresh={report.refresh} />
         </>}
         {canCorrect && <CorrectionForm ref={correction} onSaved={report.refresh} canReview={canReview} busy={submitting} setBusy={setSubmitting} />}

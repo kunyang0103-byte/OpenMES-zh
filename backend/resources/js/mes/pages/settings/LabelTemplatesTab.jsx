@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { FileText, Pencil, Plus, RefreshCw, Search, Star, Trash2 } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -194,6 +195,30 @@ function TemplateList() {
         }
     }
 
+    const create = () => { clearMessages(); setEditor({ type }); };
+    const edit = (row) => { clearMessages(); setEditor(row); };
+    const makeDefault = (row) => submit(`/${row.id}/default`, 'POST', undefined, '已启用并设为默认模板。');
+    useWorkbenchCommands([
+        canManage && { id: 'settings:labels:create', group: '标签模板', title: '新建标签模板', icon: Plus, shortcut: 'n', disabled: busy, run: create },
+        { id: 'settings:labels:refresh', group: '标签模板', title: '刷新标签模板', icon: RefreshCw, shortcut: 'r',
+            run: () => { list.refresh(); catalog.refresh(); } },
+    ]);
+    const rowMenu = (row) => [
+        { label: row.name },
+        { t: '预览 PDF', Icon: FileText, r: canManage ? undefined : '双击', disabled: busy, onClick: () => setPreview(row) },
+        ...(canManage ? [
+            ...(!row.is_default ? [{ t: '设为默认', Icon: Star, disabled: busy, onClick: () => makeDefault(row) }] : []),
+            { t: '编辑', Icon: Pencil, r: '双击', disabled: busy || !options.fields_by_type[row.type], onClick: () => edit(row) },
+            '-',
+            { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => { clearMessages(); setDeleting(row); } },
+        ] : []),
+    ];
+    const openRow = (row) => {
+        if (busy) return;
+        if (canManage && options.fields_by_type[row.type]) edit(row);
+        else if (!canManage) setPreview(row);
+    };
+
     const columns = [
         { key: 'name', label: '模板名称' },
         { key: 'type', label: '类型', value: (row) => options?.types[row.type] ?? '未知类型' },
@@ -207,20 +232,20 @@ function TemplateList() {
             <Button variant="secondary" disabled={busy} onClick={() => setPreview(row)}>预览 PDF</Button>
             {canManage && <>
                 {!row.is_default && <Button variant="secondary" disabled={busy}
-                    onClick={() => submit(`/${row.id}/default`, 'POST', undefined, '已启用并设为默认模板。')}>设为默认</Button>}
-                <Button variant="secondary" disabled={busy || !options.fields_by_type[row.type]} onClick={() => { clearMessages(); setEditor(row); }}>编辑</Button>
+                    onClick={() => makeDefault(row)}>设为默认</Button>}
+                <Button variant="secondary" disabled={busy || !options.fields_by_type[row.type]} onClick={() => edit(row)}>编辑</Button>
                 <Button variant="ghost" disabled={busy} onClick={() => { clearMessages(); setDeleting(row); }}>删除</Button>
             </>}
         </div> },
     ];
 
-    return <Card title="标签模板" actions={canManage && <Button disabled={busy} onClick={() => { clearMessages(); setEditor({ type }); }}>
-        <Plus size={16} />新建标签模板</Button>}>
+    return <Card title="标签模板" actions={canManage && <Button disabled={busy} title="新建标签模板（N）" onClick={create}>
+        <Plus size={15} aria-hidden="true" />新建标签模板</Button>}>
         <div className="mes-stack">
             <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(1); }}>
                 <Input type="search" aria-label="搜索标签模板" placeholder="搜索模板名称" maxLength={120} value={search}
                     onChange={(event) => setSearch(event.target.value)} />
-                <Button type="submit" variant="secondary">搜索</Button>
+                <Button type="submit" variant="secondary"><Search size={14} aria-hidden="true" />搜索</Button>
                 <Select label="标签类型筛选" value={type} options={[{ value: '', label: '全部类型' }, ...choices(options?.types)]}
                     onChange={(event) => { setType(event.target.value); setPage(1); }} />
             </form>
@@ -228,7 +253,9 @@ function TemplateList() {
             <ResourceError resource={list} />
             {error && !editor && !deleting && <InlineAlert tone="danger">{error}</InlineAlert>}
             {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-            <DataTable label="标签模板" columns={columns} rows={rows} searchable={false} loading={list.loading || catalog.loading} />
+            <DataTable label="标签模板" columns={columns} rows={rows} searchable={false} loading={list.loading || catalog.loading}
+                rowMenu={rowMenu} onRowOpen={openRow} emptyTitle="暂无标签模板"
+                emptyDescription={canManage ? '调整筛选条件，或新建一个标签模板。' : '调整筛选条件后再试。'} />
             <Pagination meta={list.data?.meta} onChange={setPage} />
         </div>
         {editor && options && <TemplateEditor row={editor} options={options} busy={busy} error={error} onPreview={setPreview}

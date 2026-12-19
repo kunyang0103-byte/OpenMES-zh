@@ -1,8 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import {
+    Ban, Boxes, FileBox, GitBranch, Hash, Layers, Link2, Package, Pencil, Plus, Power, RefreshCw, Rocket, Trash2,
+    WandSparkles, Workflow,
+} from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
-import { AnimatedDrawer, AnimatedModal, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
+import Workbench, { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { EngineeringDocumentsPanel } from '../../components/EngineeringDocumentsPanel.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -234,6 +241,8 @@ export function ProductsPage() {
     const [bomOpen, setBomOpen] = useState(false);
     const [quickStartOpen, setQuickStartOpen] = useState(false);
     const [quickStartNotice, setQuickStartNotice] = useState('');
+    const navigate = useNavigate();
+    const menu = useContextMenu();
     const knownUnits = useKnownUnits({ enabled: permissions.materialRead && (editor?.kind === 'product' || quickStartOpen) });
 
     const term = query.trim().toLowerCase();
@@ -299,8 +308,133 @@ export function ProductsPage() {
         setConfirmation({ path, method, title, description, label, after });
     }
 
+    const noConfigure = !permissions.configure ? '需要工程配置或生产管理权限' : undefined;
+    const noProductEngineering = !permissions.productEngineering ? '需要产品工程配置权限' : undefined;
+
+    function revisionState(revision) {
+        const draft = revision.lifecycle_status === 'draft';
+        const released = revision.lifecycle_status === 'released';
+        const canRelease = selected.is_active && templateRows.some(({ id, is_active }) => id === revision.process_template_id && is_active);
+        return { draft, released, canRelease };
+    }
+
+    function askRelease(revision) {
+        ask(`/revisions/${revision.id}/release`, 'POST', '发布产品版本',
+            `确认发布版本 ${revision.revision_code}？发布后将锁定版本内容。`, '发布', revisions.reload);
+    }
+
+    function askObsolete(revision) {
+        ask(`/revisions/${revision.id}/obsolete`, 'POST', '作废产品版本',
+            `作废后，版本 ${revision.revision_code} 将停止用于新工单。`, '作废', revisions.reload);
+    }
+
+    function openRevisionDocs(revision) {
+        setDocsTarget({
+            entityType: 'product_revision', entityId: revision.id, defaultRevision: revision.revision_code,
+            title: `${selected.code} ${revision.revision_code} · 工程图纸与 3D`,
+        });
+    }
+
+    function openTemplateDocs(template) {
+        setDocsTarget({ entityType: 'process_template', entityId: template.id, title: `${template.name} · 工艺工程文档` });
+    }
+
+    function openBom(template) {
+        setBomTemplate(template);
+        setBomOpen(true);
+    }
+
+    function toggleTemplate(template) {
+        write(`/templates/${template.id}/toggle-active`, 'POST', undefined, templates.reload);
+    }
+
+    function selectProduct(product) {
+        mutation.clearError();
+        setSelectedId(product.id);
+    }
+
+    function refreshAll() {
+        products.reload();
+        if (productPath) {
+            revisions.reload();
+            templates.reload();
+        }
+    }
+
+    useWorkbenchCommands([
+        permissions.read && permissions.configure && {
+            id: 'product:create', group: '产品主数据', title: '新建产品', icon: Plus, shortcut: 'n',
+            disabled: busy, run: () => openEditor('product'),
+        },
+        permissions.productEngineering && {
+            id: 'product:quick-start', group: '产品主数据', title: '新产品一键向导', icon: WandSparkles, shortcut: 'q',
+            disabled: busy, run: () => setQuickStartOpen(true),
+        },
+        permissions.read && selected && permissions.productEngineering && selected.is_active && {
+            id: 'product:revision', group: '产品主数据', title: `为 ${selected.code} 新建草稿版本`, icon: GitBranch,
+            disabled: busy, run: () => openEditor('revision'),
+        },
+        permissions.read && selected && permissions.configure && selected.is_active && {
+            id: 'product:template', group: '产品主数据', title: `为 ${selected.code} 新建工艺模板`, icon: Layers,
+            disabled: busy, run: () => openEditor('template'),
+        },
+        permissions.read && { id: 'product:refresh', group: '产品主数据', title: '刷新产品主数据', icon: RefreshCw, shortcut: 'r', run: refreshAll },
+        permissions.materialRead && { id: 'product:materials', group: '产品主数据', title: '打开物料主数据', icon: Package, run: () => navigate('/engineering/materials') },
+    ]);
+
+    function productMenu(product) {
+        const path = `/products/${product.id}`;
+        return [
+            { label: `${product.code} · ${product.name}` },
+            { t: '编辑产品', Icon: Pencil, disabled: !permissions.configure || busy, title: noConfigure, onClick: () => openEditor('product', product) },
+            { t: product.is_active ? '停用产品' : '启用产品', Icon: Power, disabled: !permissions.configure || busy, title: noConfigure,
+                onClick: () => write(`${path}/toggle-active`, 'POST', undefined, products.reload) },
+            { t: '工程图纸 / 3D', Icon: FileBox, onClick: () => setDocsTarget({
+                entityType: 'product_type', entityId: product.id, title: `${product.name} · 工程图纸与 3D`,
+            }) },
+            canManageLotSequences && { t: '发号规则', Icon: Hash, onClick: () => navigate(`/settings?tab=lot-sequences&product_id=${product.id}`) },
+            '-',
+            { t: '删除产品', Icon: Trash2, danger: true, disabled: !permissions.production || busy,
+                title: !permissions.production ? '需要生产管理权限' : undefined,
+                onClick: () => ask(path, 'DELETE', '删除产品', `确定删除产品 ${product.code} 吗？`, '删除', products.reload) },
+        ].filter(Boolean);
+    }
+
+    const revisionMenu = (revision) => {
+        const { draft, released, canRelease } = revisionState(revision);
+        return [
+            { label: `版本 ${revision.revision_code}` },
+            permissions.routeRead
+                ? { t: revision.lifecycle_status === 'obsolete' ? '查看工艺路线' : '设计工艺路线', Icon: Workflow, r: '双击',
+                    onClick: () => navigate(`/engineering/routes/${revision.id}`) }
+                : { t: '设计工艺路线', Icon: Workflow, disabled: true, title: '需要工艺工程或质量权限' },
+            { t: '工程图纸 / 3D', Icon: FileBox, onClick: () => openRevisionDocs(revision) },
+            draft && '-',
+            draft && { t: revision.process_template_id ? '更换模板' : '关联模板', Icon: Link2,
+                disabled: !permissions.productEngineering || !hasActiveTemplate || busy,
+                title: noProductEngineering ?? (!hasActiveTemplate ? '请先新建或启用工艺模板' : undefined),
+                onClick: () => openEditor('association', revision) },
+            draft && { t: '发布版本', Icon: Rocket, disabled: !permissions.productEngineering || !canRelease || busy,
+                title: noProductEngineering ?? (!canRelease ? '请启用产品并关联启用的模板' : undefined),
+                onClick: () => askRelease(revision) },
+            released && '-',
+            released && { t: '作废版本', Icon: Ban, danger: true, disabled: !permissions.productEngineering || busy,
+                title: noProductEngineering, onClick: () => askObsolete(revision) },
+        ].filter(Boolean);
+    };
+
+    const templateMenu = (template) => [
+        { label: `${template.name} · V${template.version}` },
+        { t: '管理 BOM', Icon: Layers, r: '双击', onClick: () => openBom(template) },
+        { t: '工程图纸 / 3D', Icon: FileBox, onClick: () => openTemplateDocs(template) },
+        '-',
+        { t: '编辑模板', Icon: Pencil, disabled: !permissions.configure || busy, title: noConfigure, onClick: () => openEditor('template', template) },
+        { t: template.is_active ? '停用模板' : '启用模板', Icon: Power, disabled: !permissions.configure || busy, title: noConfigure,
+            onClick: () => toggleTemplate(template) },
+    ];
+
     const revisionColumns = [
-        { key: 'revision_code', label: '版本', render: (revision) => <strong>{revision.revision_code}</strong> },
+        { key: 'revision_code', label: '版本', render: (revision) => <strong className="mes-mono">{revision.revision_code}</strong> },
         { key: 'lifecycle_status', label: '状态', render: (revision) => {
             const status = lifecycle[revision.lifecycle_status];
             return <Badge tone={status?.tone}>{status?.label ?? revision.lifecycle_status}</Badge>;
@@ -310,9 +444,7 @@ export function ProductsPage() {
                 ?? (revision.process_template_id ? `模板 #${revision.process_template_id}` : '未关联')
         ) },
         { key: 'actions', label: '操作', sortable: false, render: (revision) => {
-            const draft = revision.lifecycle_status === 'draft';
-            const released = revision.lifecycle_status === 'released';
-            const canRelease = selected.is_active && templateRows.some(({ id, is_active }) => id === revision.process_template_id && is_active);
+            const { draft, released, canRelease } = revisionState(revision);
             return (
                 <div className="mes-button-row">
                     {draft && <>
@@ -323,15 +455,13 @@ export function ProductsPage() {
                         </Button>
                         <Button variant="secondary" disabled={!permissions.productEngineering || !canRelease || busy}
                             title={!permissions.productEngineering ? '需要产品工程配置权限' : !canRelease ? '请启用产品并关联启用的模板' : undefined}
-                            onClick={() => ask(`/revisions/${revision.id}/release`, 'POST', '发布产品版本',
-                                `确认发布版本 ${revision.revision_code}？发布后将锁定版本内容。`, '发布', revisions.reload)}>
+                            onClick={() => askRelease(revision)}>
                             发布版本
                         </Button>
                     </>}
                     {released && <Button variant="ghost" disabled={!permissions.productEngineering || busy}
                         title={!permissions.productEngineering ? '需要产品工程配置权限' : undefined}
-                        onClick={() => ask(`/revisions/${revision.id}/obsolete`, 'POST', '作废产品版本',
-                            `作废后，版本 ${revision.revision_code} 将停止用于新工单。`, '作废', revisions.reload)}>
+                        onClick={() => askObsolete(revision)}>
                         作废版本
                     </Button>}
                     {permissions.routeRead
@@ -339,10 +469,7 @@ export function ProductsPage() {
                             {revision.lifecycle_status === 'obsolete' ? '查看工艺路线 →' : '设计工艺路线 →'}
                         </Link>
                         : <Button variant="secondary" disabled title="需要工艺工程或质量权限">设计工艺路线 →</Button>}
-                    <Button variant="secondary" onClick={() => setDocsTarget({
-                        entityType: 'product_revision', entityId: revision.id, defaultRevision: revision.revision_code,
-                        title: `${selected.code} ${revision.revision_code} · 工程图纸与 3D`,
-                    })}>工程图纸 / 3D</Button>
+                    <Button variant="secondary" onClick={() => openRevisionDocs(revision)}>工程图纸 / 3D</Button>
                 </div>
             );
         } },
@@ -354,82 +481,158 @@ export function ProductsPage() {
         { key: 'is_active', label: '状态', render: (template) => <ActiveBadge active={template.is_active} /> },
         { key: 'actions', label: '操作', sortable: false, render: (template) => (
             <div className="mes-button-row">
-                <Button variant="secondary" onClick={() => { setBomTemplate(template); setBomOpen(true); }}>管理 BOM</Button>
-                <Button variant="secondary" onClick={() => setDocsTarget({
-                    entityType: 'process_template', entityId: template.id, title: `${template.name} · 工艺工程文档`,
-                })}>工程图纸 / 3D</Button>
+                <Button variant="secondary" onClick={() => openBom(template)}>管理 BOM</Button>
+                <Button variant="secondary" onClick={() => openTemplateDocs(template)}>工程图纸 / 3D</Button>
                 <Button variant="ghost" disabled={!permissions.configure || busy}
-                    title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
+                    title={noConfigure}
                     onClick={() => openEditor('template', template)}>编辑模板</Button>
                 <Button variant="ghost" disabled={!permissions.configure || busy}
-                    title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
-                    onClick={() => write(`/templates/${template.id}/toggle-active`, 'POST', undefined, templates.reload)}>
+                    title={noConfigure}
+                    onClick={() => toggleTemplate(template)}>
                     {template.is_active ? '停用模板' : '启用模板'}
                 </Button>
             </div>
         ) },
     ];
 
+    const revisionRows = revisions.data ?? [];
+    const releasedCount = revisionRows.filter(({ lifecycle_status: status }) => status === 'released').length;
+    const draftCount = revisionRows.filter(({ lifecycle_status: status }) => status === 'draft').length;
+    const activeTemplateCount = templateRows.filter(({ is_active: active }) => active).length;
+    const productCount = products.data?.length ?? 0;
+    const activeProductCount = (products.data ?? []).filter(({ is_active: active }) => active).length;
+
+    const live = mutation.busy
+        ? { state: 'busy', label: '正在保存…' }
+        : refreshing || products.loading ? { state: 'busy', label: '正在同步…' }
+            : products.error ? { state: 'error', label: '读取失败' } : { state: 'ok', label: '已同步' };
+
+    const actions = <>
+        {permissions.productEngineering && (
+            <Button disabled={busy} onClick={() => setQuickStartOpen(true)} title="新产品一键向导（Q）">
+                <WandSparkles size={15} aria-hidden="true" />新产品一键向导
+            </Button>
+        )}
+        {permissions.materialRead && !busy
+            ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">物料主数据</Link>
+            : <Button variant="secondary" disabled title={!permissions.materialRead ? '需要物料读取权限' : '正在处理，请稍候'}>物料主数据</Button>}
+    </>;
+
+    const banners = (quickStartNotice || (permissions.read && !editor && !confirmation && mutation.error)) ? <>
+        {quickStartNotice && <InlineAlert tone="ok">{quickStartNotice}</InlineAlert>}
+        {permissions.read && !editor && !confirmation && <EngineeringError error={mutation.error} title="产品主数据操作失败" />}
+    </> : null;
+
+    const overlays = <>
+        <AnimatedDrawer size="lg" open={Boolean(docsTarget)} title={docsTarget?.title ?? '工程图纸与 3D'} onClose={() => setDocsTarget(null)}>
+            {docsTarget && <EngineeringDocumentsPanel entityType={docsTarget.entityType} entityId={docsTarget.entityId}
+                defaultRevision={docsTarget.defaultRevision} canManage={canManageDocuments} />}
+        </AnimatedDrawer>
+        <AnimatedDrawer busy={mutation.busy} open={Boolean(editor)} title={editor?.title} onClose={closeEditor}>
+            {editor && <ProductEditor editor={editor} templates={templateRows} knownUnits={knownUnits.units} mutation={mutation} onClose={closeEditor} onSave={save} />}
+        </AnimatedDrawer>
+        <ConfirmDialog open={Boolean(confirmation)} title={confirmation?.title} confirmLabel={confirmation?.label}
+            busy={mutation.busy} destructive={confirmation?.label !== '发布'}
+            onCancel={() => { mutation.clearError(); setConfirmation(null); }}
+            onConfirm={() => write(confirmation.path, confirmation.method, undefined, () => {
+                confirmation.after();
+                setConfirmation(null);
+            })}>
+            {confirmation?.description}
+            <EngineeringError error={mutation.error} title="操作失败" />
+        </ConfirmDialog>
+        {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={templateRows.find(({ id }) => id === bomTemplate.id) ?? bomTemplate} products={products.data ?? []}
+            onClose={() => setBomOpen(false)} />}
+        <QuickStartModal open={quickStartOpen} products={products.data ?? []} knownUnits={knownUnits.units} onClose={() => setQuickStartOpen(false)}
+            onCreated={({ product, revision }) => {
+                knownUnits.remember(product?.unit_of_measure);
+                setQuickStartNotice(`已创建 ${product.code} · ${revision.revision_code} 和工艺路线草稿。`);
+                setSelectedId(product.id);
+                products.reload();
+                revisions.reload();
+                templates.reload();
+            }} />
+        <ContextMenu {...menu.props} />
+    </>;
+
+    if (!permissions.read) {
+        return (
+            <Workbench icon={Boxes} title="产品主数据" subtitle="产品、版本、工艺模板与 BOM" actions={actions} banners={banners}
+                layout="narrow" bodyClassName="mes-numeric">
+                {permissions.productEngineering
+                    ? <InlineAlert>可使用一键向导新建产品，或输入已有产品编码新增版本。当前权限无法查看产品列表。</InlineAlert>
+                    : <AccessDenied title="产品主数据" />}
+                {overlays}
+            </Workbench>
+        );
+    }
+
     return (
-        <PageTransition className="mes-stack mes-numeric">
-            <header className="mes-page-heading mes-page-heading--row">
-                <h1>产品主数据</h1>
-                <div className="mes-button-row">
-                    {permissions.productEngineering && (
-                        <Button disabled={busy} onClick={() => setQuickStartOpen(true)}>新产品一键向导</Button>
-                    )}
-                    {permissions.materialRead && !busy
-                        ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">物料主数据</Link>
-                        : <Button variant="secondary" disabled title={!permissions.materialRead ? '需要物料读取权限' : '正在处理，请稍候'}>物料主数据</Button>}
-                </div>
-            </header>
-            {quickStartNotice && <InlineAlert tone="ok">{quickStartNotice}</InlineAlert>}
-            {!permissions.read ? (permissions.productEngineering
-                ? <InlineAlert>可使用一键向导新建产品，或输入已有产品编码新增版本。当前权限无法查看产品列表。</InlineAlert>
-                : <AccessDenied title="产品主数据" />) : <>
-                <InlineAlert title="新产品投产流程">
-                    1. 建产品与版本 → 2. 关联模板并维护 BOM → 3. 发布版本 → 4. 进入可视化画布设计并发布工艺路线 → 5. 在产线与工位映射能力 → 6. 配置成品 SN / 过程码发号规则
-                </InlineAlert>
-                {!editor && !confirmation && <EngineeringError error={mutation.error} title="产品主数据操作失败" />}
-                <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
-                    <Card title="产品列表" className="min-w-0" actions={
-                        <Button disabled={!permissions.configure || busy} title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
-                            onClick={() => openEditor('product')}>新建产品</Button>
-                    }>
-                        <div className="grid gap-3">
-                            <Input type="search" aria-label="搜索产品" placeholder="搜索产品编码或名称" value={query}
-                                onChange={(event) => setQuery(event.target.value)} />
-                            <Select aria-label="产品状态筛选" value={activeFilter} options={activeOptions}
-                                onChange={(event) => setActiveFilter(event.target.value)} />
-                            <EngineeringError error={products.error} title="读取产品列表" onRetry={products.reload} />
-                            {products.loading && <p className="mes-muted" role="status">正在加载产品…</p>}
-                            {products.data && !visibleProducts.length && <EmptyState title="暂无匹配产品" />}
-                            <ul aria-label="产品列表" className="grid grid-cols-1 content-start auto-rows-max max-h-[36rem] gap-1 overflow-auto">
-                                {visibleProducts.map((product) => (
-                                    <li key={product.id}>
-                                        <button type="button" aria-current={selected?.id === product.id ? 'true' : undefined}
-                                            disabled={mutation.busy}
-                                            className="flex w-full items-start justify-between gap-2 rounded-lg border border-transparent px-3 py-2 text-left hover:bg-slate-50 aria-[current=true]:border-teal-200 aria-[current=true]:bg-teal-50"
-                                            onClick={() => { mutation.clearError(); setSelectedId(product.id); }}>
-                                            <span className="min-w-0 break-words"><strong className="block">{product.name}</strong>
-                                                <small className="mes-muted">{product.code}</small></span>
-                                            <ActiveBadge active={product.is_active} className="shrink-0" />
-                                        </button>
-                                    </li>
-                                ))}
-                            </ul>
+        <Workbench
+            icon={Boxes}
+            title="产品主数据"
+            subtitle={products.data
+                ? `${productCount} 个产品 · ${activeProductCount} 个启用${permissions.configure || permissions.productEngineering ? '' : ' · 只读'}`
+                : '产品、版本、工艺模板与 BOM'}
+            live={live}
+            actions={actions}
+            banners={banners}
+            layout="flush"
+            bodyClassName="mes-numeric"
+        >
+            <div className="ws-split">
+                <aside className="ws-rail" aria-label="产品目录">
+                    <div className="ws-rail-h">
+                        <div className="flex items-center justify-between gap-2">
+                            <h2>产品列表</h2>
+                            <Button disabled={!permissions.configure || busy} title={noConfigure ?? '新建产品（N）'}
+                                onClick={() => openEditor('product')}>
+                                <Plus size={14} aria-hidden="true" />新建产品
+                            </Button>
                         </div>
-                    </Card>
-                    {selected ? <div className="mes-stack min-w-0">
+                        <p>{products.data ? `共 ${visibleProducts.length} / ${productCount} 个产品 · 右键查看更多操作` : '产品、版本与工艺模板'}</p>
+                    </div>
+                    <div className="grid gap-2 px-3 pb-2">
+                        <Input type="search" aria-label="搜索产品" placeholder="搜索产品编码或名称" value={query}
+                            onChange={(event) => setQuery(event.target.value)} />
+                        <Select aria-label="产品状态筛选" value={activeFilter} options={activeOptions}
+                            onChange={(event) => setActiveFilter(event.target.value)} />
+                        <EngineeringError error={products.error} title="读取产品列表" onRetry={products.reload} />
+                        {products.loading && <p className="mes-muted text-xs" role="status">正在加载产品…</p>}
+                        {products.data && !visibleProducts.length && <EmptyState title="暂无匹配产品"
+                            description={term || activeFilter ? '调整搜索或状态筛选后再试。' : '点击「新建产品」或使用一键向导建档。'} />}
+                    </div>
+                    <ul aria-label="产品列表" className="ws-rail-list grid content-start auto-rows-max gap-0.5">
+                        {visibleProducts.map((product) => (
+                            <li key={product.id}>
+                                <button type="button" aria-current={selected?.id === product.id ? 'true' : undefined}
+                                    disabled={mutation.busy}
+                                    className="ws-rail-item"
+                                    onClick={() => selectProduct(product)}
+                                    onContextMenu={(event) => { selectProduct(product); menu.open(event, productMenu(product)); }}
+                                    onKeyDown={menu.keyboard(productMenu(product))}>
+                                    <span className="nm min-w-0 break-words"><strong className="block truncate">{product.name}</strong>
+                                        <small className="mes-muted mes-mono block truncate">{product.code}</small></span>
+                                    <ActiveBadge active={product.is_active} className="shrink-0" />
+                                </button>
+                            </li>
+                        ))}
+                    </ul>
+                </aside>
+                <div className="ws-body">
+                    <InlineAlert title="新产品投产流程">
+                        1. 建产品与版本 → 2. 关联模板并维护 BOM → 3. 发布版本 → 4. 进入可视化画布设计并发布工艺路线 → 5. 在产线与工位映射能力 → 6. 配置成品 SN / 过程码发号规则
+                    </InlineAlert>
+                    {selected ? <>
                         <Card title={selected.name} actions={<ActiveBadge active={selected.is_active} />}>
-                            <p className="mes-muted">{selected.code} · {selected.unit_of_measure ?? '—'}</p>
+                            <p className="mes-muted"><span className="mes-mono">{selected.code}</span> · {selected.unit_of_measure ?? '—'}</p>
                             {selected.description && <p className="mt-1 break-words">{selected.description}</p>}
                             <div className="mes-button-row mt-3">
                                 <Button variant="secondary" disabled={!permissions.configure || busy}
-                                    title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
+                                    title={noConfigure}
                                     onClick={() => openEditor('product', selected)}>编辑产品</Button>
                                 <Button variant="secondary" disabled={!permissions.configure || busy}
-                                    title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
+                                    title={noConfigure}
                                     onClick={() => write(`${productPath}/toggle-active`, 'POST', undefined, products.reload)}>
                                     {selected.is_active ? '停用产品' : '启用产品'}
                                 </Button>
@@ -446,13 +649,24 @@ export function ProductsPage() {
                                 </Button>
                             </div>
                         </Card>
+                        <div className="ws-stat-grid">
+                            <WorkbenchStat label="产品版本" value={revisions.data ? revisionRows.length : '—'} hint={revisions.data ? `草稿 ${draftCount}` : undefined} tone="brand" />
+                            <WorkbenchStat label="已发布版本" value={revisions.data ? releasedCount : '—'} hint="可用于新工单" tone="ok" />
+                            <WorkbenchStat label="工艺模板" value={templates.data ? templateRows.length : '—'} hint={templates.data ? `启用 ${activeTemplateCount}` : undefined} tone="info" />
+                            <WorkbenchStat label="待关联模板" value={revisions.data ? revisionRows.filter(({ process_template_id: id }) => !id).length : '—'}
+                                hint="草稿版本发布前需关联" tone={revisionRows.some(({ process_template_id: id }) => !id) ? 'warning' : undefined} />
+                        </div>
                         <Card title="产品版本" actions={
                             <Button disabled={!permissions.productEngineering || !selected.is_active || busy}
                                 title={!permissions.productEngineering ? '需要产品工程配置权限' : !selected.is_active ? '请先启用产品' : undefined}
                                 onClick={() => openEditor('revision')}>新建草稿版本</Button>
                         }>
                             <EngineeringError error={revisions.error} title="读取产品版本" onRetry={revisions.reload} />
-                            <DataTable label="产品版本" columns={revisionColumns} rows={revisions.data ?? []} loading={revisions.loading && !revisions.data} searchable={false} />
+                            <DataTable label="产品版本" columns={revisionColumns} rows={revisionRows} loading={revisions.loading && !revisions.data} searchable={false}
+                                rowMenu={revisionMenu}
+                                onRowOpen={permissions.routeRead ? (revision) => navigate(`/engineering/routes/${revision.id}`) : undefined}
+                                emptyTitle="该产品还没有版本"
+                                emptyDescription={permissions.productEngineering ? '新建草稿版本并关联工艺模板后即可发布。' : '需要产品工程配置权限才能新建版本。'} />
                         </Card>
                         <Card title="工艺模板" actions={
                             <Button disabled={!permissions.configure || !selected.is_active || busy}
@@ -460,40 +674,16 @@ export function ProductsPage() {
                                 onClick={() => openEditor('template')}>新建工艺模板</Button>
                         }>
                             <EngineeringError error={templates.error} title="读取工艺模板" onRetry={templates.reload} />
-                            <DataTable label="工艺模板" columns={templateColumns} rows={templateRows} loading={templates.loading && !templates.data} searchable={false} />
+                            <DataTable label="工艺模板" columns={templateColumns} rows={templateRows} loading={templates.loading && !templates.data} searchable={false}
+                                rowMenu={templateMenu} onRowOpen={openBom}
+                                emptyTitle="该产品还没有工艺模板"
+                                emptyDescription={permissions.configure ? '新建工艺模板后即可维护 BOM 并关联到版本。' : '需要工程配置或生产管理权限才能新建模板。'} />
                         </Card>
-                    </div> : <Card><EmptyState title="请选择产品" description="新建产品或从列表选择产品后，维护版本和工艺模板。" /></Card>}
+                    </> : <Card><EmptyState title="请选择产品" description="新建产品或从列表选择产品后，维护版本和工艺模板。" /></Card>}
                 </div>
-            </>}
-            <AnimatedDrawer size="lg" open={Boolean(docsTarget)} title={docsTarget?.title ?? '工程图纸与 3D'} onClose={() => setDocsTarget(null)}>
-                {docsTarget && <EngineeringDocumentsPanel entityType={docsTarget.entityType} entityId={docsTarget.entityId}
-                    defaultRevision={docsTarget.defaultRevision} canManage={canManageDocuments} />}
-            </AnimatedDrawer>
-            <AnimatedDrawer busy={mutation.busy} open={Boolean(editor)} title={editor?.title} onClose={closeEditor}>
-                {editor && <ProductEditor editor={editor} templates={templateRows} knownUnits={knownUnits.units} mutation={mutation} onClose={closeEditor} onSave={save} />}
-            </AnimatedDrawer>
-            <ConfirmDialog open={Boolean(confirmation)} title={confirmation?.title} confirmLabel={confirmation?.label}
-                busy={mutation.busy} destructive={confirmation?.label !== '发布'}
-                onCancel={() => { mutation.clearError(); setConfirmation(null); }}
-                onConfirm={() => write(confirmation.path, confirmation.method, undefined, () => {
-                    confirmation.after();
-                    setConfirmation(null);
-                })}>
-                {confirmation?.description}
-                <EngineeringError error={mutation.error} title="操作失败" />
-            </ConfirmDialog>
-            {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={templateRows.find(({ id }) => id === bomTemplate.id) ?? bomTemplate} products={products.data ?? []}
-                onClose={() => setBomOpen(false)} />}
-            <QuickStartModal open={quickStartOpen} products={products.data ?? []} knownUnits={knownUnits.units} onClose={() => setQuickStartOpen(false)}
-                onCreated={({ product, revision }) => {
-                    knownUnits.remember(product?.unit_of_measure);
-                    setQuickStartNotice(`已创建 ${product.code} · ${revision.revision_code} 和工艺路线草稿。`);
-                    setSelectedId(product.id);
-                    products.reload();
-                    revisions.reload();
-                    templates.reload();
-                }} />
-        </PageTransition>
+            </div>
+            {overlays}
+        </Workbench>
     );
 }
 

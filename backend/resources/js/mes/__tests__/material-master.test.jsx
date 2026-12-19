@@ -46,6 +46,7 @@ beforeEach(() => {
         HTMLDialogElement.prototype.close = function close() { this.open = false; };
     }
     container = document.createElement('div');
+    container.className = 'mes-shell';
     document.body.append(container);
     root = createRoot(container);
     writes = [];
@@ -166,7 +167,7 @@ describe('物料主数据页面', () => {
         await renderPage();
         expect(catalogQueries().map(({ params }) => params)).toEqual([{ page: '1' }]);
         await check('全选本页物料');
-        expect(container.textContent).toContain('已选 3 种物料');
+        expect(container.querySelector(':scope > .ws-batchbar').textContent).toContain('已选 3 种物料');
         await click('下一页');
         expect(catalogQueries().at(-1).params.page).toBe('2');
         expect(catalog().querySelector('input:checked')).toBeNull();
@@ -195,7 +196,7 @@ describe('物料主数据页面', () => {
         expect(catalogQueries().at(-1).params).toEqual({ page: '1' });
     });
 
-    it('单行切换先预览，无影响仅需原因，有影响还须勾选确认', async () => {
+    it('单行切换先预览，无影响可直接提交（原因选填），有影响还须勾选确认', async () => {
         reply = (body) => {
             materials = [{ ...materials[0], ...body }, ...materials.slice(1)];
             return Response.json({ data: materials[0] });
@@ -206,7 +207,9 @@ describe('物料主数据页面', () => {
         expect(dialog().textContent).toContain('当前无在库或在制影响');
         const first = dialog().querySelector('form');
         expect(first.elements.confirm_impact).toBeUndefined();
-        expect(first.checkValidity()).toBe(false);
+        // The change reason became optional in 2798d37; only impact confirmation gates the form.
+        expect(first.elements.tracking_reason.required).toBe(false);
+        expect(first.checkValidity()).toBe(true);
         expect(writes).toHaveLength(0);
         await submit(first, { tracking_reason: '逐件管理' });
         expect(catalog().querySelector('tbody tr').textContent).toContain('序列号 (SN)');
@@ -253,7 +256,7 @@ describe('物料主数据页面', () => {
         const form = dialog().querySelector('form');
         expect(form.textContent).toContain('本次将变更 1 种物料');
         expect(form.textContent).toContain('在库批次 3');
-        expect(form.elements.reason.required).toBe(true);
+        expect(form.elements.reason.required).toBe(false);
         expect(form.elements.confirm_impact.required).toBe(true);
         await act(async () => form.elements.confirm_impact.click());
         await submit(form, { reason: '批量调整' });
@@ -279,7 +282,8 @@ describe('物料主数据页面', () => {
         expect(catalog().querySelectorAll('tbody input:checked')).toHaveLength(2);
         expect(catalogQueries()).toHaveLength(1);
         await click('取消');
-        await click('取消选择');
+        expect(button('取消选择')).toBeUndefined();
+        await act(async () => container.querySelector('.ws-batchbar [aria-label="清除选择"]').click());
         expect(catalog().querySelector('input:checked')).toBeNull();
         expect(container.querySelector('[role="alert"]')).toBeNull();
         await click('刷新目录');

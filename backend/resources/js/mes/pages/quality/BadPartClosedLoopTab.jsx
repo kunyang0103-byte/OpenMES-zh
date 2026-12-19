@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { motion, useReducedMotion } from 'motion/react';
-import { Check } from 'lucide-react';
+import { Check, PackageX, Plus, RefreshCw } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedModal, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -75,24 +76,35 @@ export default function BadPartClosedLoopTab({ onChange = () => {}, can = unrest
         onChange();
     }
 
+    const canRegister = can('execution.operate') || can('execution.quality');
+    useWorkbenchCommands([
+        canRegister && { id: 'bad-part:create', group: '坏件闭环', title: '登记坏件', icon: Plus, shortcut: 'n', run: () => setRegistration(true) },
+        { id: 'bad-part:refresh', group: '坏件闭环', title: '刷新坏件列表', icon: RefreshCw, disabled: cases.loading,
+            run: () => setRevision((value) => value + 1) },
+    ]);
+
     return (
         <div className="grid gap-4">
             <Card title="坏件闭环" actions={<div className="mes-button-row">
-                <Button variant="secondary" disabled={cases.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>
-                {(can('execution.operate') || can('execution.quality')) && <Button onClick={() => setRegistration(true)}>+ 登记坏件</Button>}
+                <Button variant="secondary" disabled={cases.loading} onClick={() => setRevision((value) => value + 1)}>
+                    <RefreshCw size={14} aria-hidden="true" />刷新
+                </Button>
+                {canRegister && <Button title="登记坏件（N）" onClick={() => setRegistration(true)}>+ 登记坏件</Button>}
             </div>}>
-                <div className="mes-button-row" role="group" aria-label="坏件状态">
+                <div className="flex flex-wrap gap-2" role="group" aria-label="坏件状态">
                     {filters.map(([value, label]) => (
-                        <Button key={value} variant={filter === value ? 'primary' : 'secondary'} aria-pressed={filter === value}
+                        <button type="button" key={value} className="ws-chip" aria-pressed={filter === value}
                             onClick={() => { setFilter(value); setPage(1); }}>
-                            {label}{value && cases.meta?.counts?.[value] != null && <span className="mes-numeric">{cases.meta.counts[value]}</span>}
-                        </Button>
+                            {label}{value && cases.meta?.counts?.[value] != null && <span className="mes-count mes-numeric">{cases.meta.counts[value]}</span>}
+                        </button>
                     ))}
                 </div>
             </Card>
             {cases.loading && <p className="mes-muted" role="status">正在读取坏件…</p>}
             {cases.error && <InlineAlert tone="danger">{qualityError(cases.error)}</InlineAlert>}
-            {!cases.loading && !cases.error && !rows.length && <EmptyState title="此状态暂无坏件记录" />}
+            {!cases.loading && !cases.error && !rows.length && <section className="mes-card"><EmptyState icon={PackageX} title="此状态暂无坏件记录"
+                description={filter ? '切换到「全部」查看其他状态的坏件单。' : canRegister ? '点击「+ 登记坏件」开始，随后在这里跟踪隔离、补发、复装与复检。' : '工位或质量人员登记坏件后，会在这里跟踪隔离、补发、复装与复检。'}
+                actions={filter ? <Button variant="secondary" onClick={() => { setFilter(''); setPage(1); }}>查看全部</Button> : undefined} /></section>}
             <StaggerList className="grid gap-4">
                 {rows.map((row) => <StaggerItem key={row.id}>
                     <BadPartCase row={row} onChange={refresh} can={can} quarantineBins={quarantineBins} userId={userId} />
@@ -379,7 +391,7 @@ function BadPartCase({ row, onChange, can, quarantineBins = [], userId }) {
     }
 
     return (
-        <Card as="article" title={row.case_no} actions={<Badge tone={row.status === 'closed' ? 'ok' : 'info'}>{statuses[row.status] ?? '待核对'}</Badge>}>
+        <Card as="article" title={<span className="mes-mono">{row.case_no}</span>} actions={<Badge tone={row.status === 'closed' ? 'ok' : 'info'}>{statuses[row.status] ?? '待核对'}</Badge>}>
             <div className="grid gap-4">
                 <div className="text-sm">
                     <div className="mes-button-row">

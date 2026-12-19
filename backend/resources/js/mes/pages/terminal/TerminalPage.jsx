@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck, PauseCircle, Volume2, VolumeX } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Ellipsis, FileBox, ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck, PauseCircle, Volume2, VolumeX } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedModal, ScanFeedbackBanner as MotionScanFeedback } from '../../components/MotionPrimitives.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
@@ -36,21 +36,133 @@ const unitLabel = (job) => ({
     code: job.serial, document_url: stationRoot + '/label/' + job.unit,
 });
 
+const SUCCESS_VISIBLE_MS = 3000;
+
+// Success confirms a scan and fades on its own; warnings and errors stay until the next scan or until closed.
 function ScanFeedbackBanner(props) {
-    if (props.status === 'warning') return <InlineAlert tone="warning">
+    const key = props.feedbackId ?? props.message;
+    const success = props.status === 'success' || props.status === 'ok';
+    const [hidden, setHidden] = useState(null);
+    useEffect(() => {
+        if (!success || !props.message) return undefined;
+        const timer = setTimeout(() => setHidden(key), SUCCESS_VISIBLE_MS);
+        return () => clearTimeout(timer);
+    }, [success, props.message, key]);
+    if (!props.message || hidden === key) return null;
+    const close = !success && <button type="button" className="st-toast-close" aria-label="关闭提示" onClick={() => setHidden(key)}>×</button>;
+    if (props.status === 'warning') return <InlineAlert key={key} tone="warning" actions={close}>
         <span className="whitespace-pre-line">{props.message}</span>
     </InlineAlert>;
-    return <MotionScanFeedback {...props} />;
+    return <div key={key} className="st-toast" data-tone={success ? 'ok' : 'danger'}><MotionScanFeedback {...props} />{close}</div>;
 }
 
-function ScanGuide({ worker, job, completed }) {
-    const active = !worker ? 1 : job?.next?.kind === 'finish' || (!job && completed) ? 3 : 2;
+function scannerPrompt(intent, worker, job, scanMode, materialLabel) {
+    if (intent === 'enter') return '扫描接班员工牌';
+    if (intent === 'leave') return '扫描当前员工牌离岗';
+    if (!worker) return '扫描员工牌上岗';
+    if (!job) return '请扫描设备 SN 码';
+    if (scanMode === 'bin') return '扫描成品库位码';
+    if (scanMode === 'unit') return '回扫整机 SN 装箱 / 装托';
+    if (job.next?.kind === 'wait' || job.mode === 'inspection_hold') return '工位扫码';
+    if (job.mine && job.next?.pending_final_sn) return '回扫最终 SN';
+    if (job.mine && job.next?.kind === 'material') return materialLabel;
+    return '回扫整机 SN';
+}
+
+function ScanGuide({ worker, completed }) {
+    const active = !worker ? 1 : completed ? 3 : 2;
+    const steps = [['①', '刷工牌上岗'], ['②', '扫整机 / 物料条码作业'], ['③', '完工回扫 / 刷工牌下岗']];
     return <div className="st-guide">
         <ol aria-label="工位作业步骤">
-            {['① 刷工牌上岗', '② 扫整机 / 物料条码作业', '③ 完工回扫 / 刷工牌下岗'].map((label, index) =>
-                <li key={label} aria-current={active === index + 1 ? 'step' : undefined}>{label}</li>)}
+            {steps.map(([mark, label], index) => <li key={label} aria-current={active === index + 1 ? 'step' : undefined}
+                data-done={active > index + 1 ? 'true' : undefined}>
+                <span className="st-guide__mark" data-step={index + 1}>{mark}</span>{' '}<span className="st-guide__label">{label}</span>
+            </li>)}
         </ol>
         <p>再次刷同一工牌即离岗下线</p>
+    </div>;
+}
+
+// Only the operator pill needs to update every second, even with a long inspection sheet open.
+function StationOperator({ worker }) {
+    const expiry = useCountdown(worker?.expires_at);
+    const expiring = Number.isFinite(expiry) && expiry < 300;
+    return <div className="st-operator" data-on={worker ? 'true' : undefined}>
+        <span className="st-operator__avatar" aria-hidden="true">{worker?.name ? worker.name.slice(0, 1) : <UserRound size={18} />}</span>
+        <span className="st-operator__who"><span title={worker?.name}>{worker?.name ?? '未上岗'}</span></span>
+        {worker && <Badge tone={expiring ? 'warning' : 'teal'}>
+            {Number.isFinite(expiry) ? `${expiring ? '空闲注销' : '在岗 ·'} ${countdownText(expiry)}` : '在岗'}
+        </Badge>}
+    </div>;
+}
+
+/** Low-frequency station tools live behind one button so the header only shows what a worker uses every hour. */
+function MoreMenu({ children }) {
+    const [open, setOpen] = useState(false);
+    const root = useRef(null);
+    const menu = useRef(null);
+    useLayoutEffect(() => {
+        if (!open) return undefined;
+        // Keep the menu out of the scrolling toolbar's clip, even when the trigger is near the left edge.
+        const position = () => {
+            const rect = root.current.getBoundingClientRect();
+            const above = rect.top - 16;
+            const below = window.innerHeight - rect.bottom - 16;
+            const upwards = below < menu.current.scrollHeight && above > below;
+            const right = Math.min(window.innerWidth - rect.right, window.innerWidth - menu.current.offsetWidth - 8);
+            Object.assign(menu.current.style, {
+                right: Math.max(8, right) + 'px',
+                top: upwards ? 'auto' : Math.max(8, rect.bottom + 8) + 'px',
+                bottom: upwards ? Math.max(8, window.innerHeight - rect.top + 8) + 'px' : 'auto',
+                maxHeight: Math.min(window.innerHeight - 16, upwards ? above : below) + 'px',
+            });
+        };
+        position();
+        menu.current.querySelector('button:enabled')?.focus({ preventScroll: true });
+        const outside = (event) => { if (!root.current?.contains(event.target)) setOpen(false); };
+        window.addEventListener('resize', position);
+        window.addEventListener('scroll', position, true);
+        document.addEventListener('pointerdown', outside);
+        document.addEventListener('focusin', outside);
+        return () => {
+            window.removeEventListener('resize', position);
+            window.removeEventListener('scroll', position, true);
+            document.removeEventListener('pointerdown', outside);
+            document.removeEventListener('focusin', outside);
+        };
+    }, [open]);
+    function navigate(event) {
+        if (!open || event.nativeEvent.isComposing) return;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            setOpen(false);
+            root.current.querySelector('[aria-haspopup]')?.focus();
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            const items = [...menu.current.querySelectorAll('button:enabled')];
+            const next = items.indexOf(document.activeElement) + (event.key === 'ArrowDown' ? 1 : -1);
+            items[(next + items.length) % items.length]?.focus();
+        }
+    }
+    return <div className="st-more" ref={root} onKeyDown={navigate}>
+        <Button variant="ghost" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <Ellipsis size={17} />更多
+        </Button>
+        {open && <div className="st-more__menu" ref={menu} role="menu" aria-label="更多工位操作"
+            onClick={(event) => { if (event.target.closest('button')) setOpen(false); }}>
+            {children}
+        </div>}
+    </div>;
+}
+
+/** Decorative scanner: a barcode with a sweeping laser line (aria-hidden; motion stops under reduced motion). */
+function ScanArt({ badge = false }) {
+    return <div className={`st-art${badge ? ' st-art--badge' : ''}`} aria-hidden="true">
+        <div className="st-art__frame">
+            {badge ? <><span className="st-art__avatar" /><span className="st-art__line" /><span className="st-art__line st-art__line--short" /></>
+                : Array.from({ length: 15 }, (_, index) => <i key={index} style={{ '--w': [2, 1, 3, 1, 2, 4, 1, 2, 1, 3, 2, 1, 4, 1, 2][index] }} />)}
+            <span className="st-art__laser" />
+        </div>
     </div>;
 }
 
@@ -86,8 +198,9 @@ function StationCockpit({ model }) {
     const packing = usePackaging(job, session, queue.add);
     const [selected, setSelection] = useState(null);
     const [ledger, setLedger] = useState(null);
+    const [lastCompleted, setLastCompleted] = useState(null);
     const [intent, setIntent] = useState('auto');
-    const [masked, setMasked] = useState(!worker);
+    const masked = !worker || intent !== 'auto';
     const [muted, setMuted] = useState(isScanMuted);
     const [scannerReady, setScannerReady] = useState(false);
     const [choices, setChoices] = useState(null);
@@ -97,12 +210,12 @@ function StationCockpit({ model }) {
     const modal = operation?.key === focusKey ? operation : null;
     const [exceptionModal, setExceptionModal] = useState(null);
     const openExceptions = desk?.station_exceptions ?? [];
-    const [inspectionBlocked, setInspectionBlocked] = useState(false);
     const [docsOrderId, setDocsOrderId] = useState(null);
     const [materialSignOpen, setMaterialSignOpen] = useState(false);
     const scanner = useRef(null);
     const materialScanRef = useRef(null);
-    const expiry = useCountdown(worker?.expires_at);
+    const finishPrep = useRef(null);
+    const registerFinish = useCallback((prepare) => { finishPrep.current = prepare; }, []);
     const materialSignOnly = Boolean(worker && worker.can_operate === false && worker.can_material_sign);
     const showDocs = Boolean(worker && !materialSignOnly && job?.order_id && docsOrderId === job.order_id);
     const pendingMaterialSignCount = Number(session.pending_material_sign_count ?? 0);
@@ -129,15 +242,16 @@ function StationCockpit({ model }) {
     useEffect(() => {
         if (materialSignOnly) return;
         const rescue = (event) => {
+            if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
             if (event.ctrlKey || event.metaKey || event.altKey || (event.key?.length !== 1 && event.key !== 'Enter')) return;
             if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
             // Preserve keyboard activation when tabbing through actions. A scanner starts with printable input.
-            if (event.target?.closest?.('button') && ['Enter', ' '].includes(event.key)) return;
+            if (event.target?.closest?.('button, summary') && ['Enter', ' '].includes(event.key)) return;
             focusScanner();
         };
         const afterClick = (event) => {
             const button = event.target.closest?.('.st-terminal button');
-            if (!button || button.closest('dialog')) return;
+            if (!button || button.closest('dialog, button[aria-haspopup], button[aria-expanded], summary')) return;
             queueMicrotask(() => {
                 if (document.activeElement === button || document.activeElement === document.body) focusScanner();
             });
@@ -173,7 +287,7 @@ function StationCockpit({ model }) {
     }, [feedback, focusScanner]);
     useEffect(() => {
         setIntent('auto');
-        setMasked(!worker);
+        setLastCompleted(null);
         setChoices(null);
         setPendingPreparation(null);
         setPreview(null);
@@ -215,10 +329,15 @@ function StationCockpit({ model }) {
         return write('/crew-checkout', { ...focusOf(job), user_id: userId }, 'POST', { recoverable: false });
     }
 
+    function rememberCompletion(serial) {
+        if (serial) setLastCompleted((previous) => ({ serial, count: (previous?.count ?? 0) + 1 }));
+    }
+
     function acceptPreparation(result, serial) {
         if (result.status === 'preparation_required') {
             setPendingPreparation({ ...result, serial: result.serial || serial });
         } else if (result.job || ['completed', 'recorded'].includes(result.status)) {
+            if (result.status === 'completed') rememberCompletion(result.serial || job?.serial || serial);
             setPendingPreparation(null);
             focusScanner();
         }
@@ -259,6 +378,7 @@ function StationCockpit({ model }) {
         return request('/packaging/' + kind, values, 'POST', {
             message: kind === 'put-away' ? '包装完工，已登记成品入库。' : '包装记录已保存。',
             accept: (result) => {
+                if (kind === 'put-away') rememberCompletion(job.serial);
                 if (result.print_jobs?.length) queue.add(result.print_jobs);
                 packing.resource.refresh();
             },
@@ -314,6 +434,7 @@ function StationCockpit({ model }) {
         const send = stationWrite(session, '/action', { ...focusOf(job), kind: 'material', code, quantity });
         return run(async () => {
             const result = await send();
+            if (result.status === 'completed') rememberCompletion(result.serial || job.serial);
             acceptMaterials(result, code);
             return result;
         }, { expected: session, message: '物料已绑定。' });
@@ -322,11 +443,23 @@ function StationCockpit({ model }) {
     function workScan(code, selectedChoice) {
         if (!worker) return report('请先刷有效员工卡上岗。');
         const current = job && normalized(code) === normalized(job.serial);
-        if (current && job.mine && inspectionBlocked) {
-            report('存在未保存的检验记录或不合格项，请查看完工就绪与回扫栏。', 'warning');
-            focusScanner();
-            return null;
+        if (current && job.mine && finishPrep.current) {
+            // The SN rescan first commits this worker's self-check (save + self sign), then finishes as usual.
+            const prepare = finishPrep.current;
+            return (async () => {
+                const ready = await prepare();
+                if (!ready.ok) {
+                    if (ready.message) report(ready.message, ready.tone ?? 'warning');
+                    focusScanner();
+                    return null;
+                }
+                return sendWorkScan(code, selectedChoice, current);
+            })();
         }
+        return sendWorkScan(code, selectedChoice, current);
+    }
+
+    function sendWorkScan(code, selectedChoice, current) {
         if (scanMode === 'unit' && current && job.next?.name !== '等待本台 FQC 放行') {
             const validCarton = packing.resource.data.cartons.find((row) => String(row.id) === String(selection.carton));
             const validPallet = packing.resource.data.pallets.find((row) => String(row.id) === String(selection.pallet));
@@ -378,7 +511,6 @@ function StationCockpit({ model }) {
             setPendingPreparation(null);
         }
         setIntent('auto');
-        setMasked(result.status === 'left' || !(result.worker ?? worker));
         if (!result.message) report(result.status === 'left' ? '已离岗。' : result.status === 'debounced' ? '已识别同一次刷卡。'
             : (result.worker?.name ?? '操作员') + ' 已上岗。', 'success');
         return result;
@@ -397,10 +529,7 @@ function StationCockpit({ model }) {
 
     const { allPendingSerial } = materialBindingStatus(rows, allowShortage);
     const materialLabel = allPendingSerial ? '扫描核心件 SN' : '扫描物料批次码 / 序列号';
-    const scannerLabel = intent === 'enter' ? '扫描接班员工牌' : intent === 'leave' ? '扫描当前员工牌离岗'
-        : !worker ? '扫描员工牌上岗' : !job ? '请扫描设备 SN 码' : scanMode === 'bin' ? '扫描成品库位码'
-            : scanMode === 'unit' ? '回扫整机 SN 装箱 / 装托' : job?.next?.pending_final_sn ? '回扫最终 SN'
-                : job?.next?.kind === 'material' ? materialLabel : '回扫整机 SN';
+    const scannerLabel = scannerPrompt(intent, worker, job, scanMode, materialLabel);
     const queueCount = queue.jobs.filter((label) => label.status !== 'printed').length;
     const openBadPart = () => setOperation({ key: focusKey, type: 'badPart' });
     const openReprint = () => setOperation({ key: focusKey, type: 'reprint' });
@@ -418,7 +547,6 @@ function StationCockpit({ model }) {
     };
     const switchIntent = (next) => {
         setIntent(next);
-        setMasked(!worker || next === 'enter' || next === 'leave');
         if (scanner.current) scanner.current.value = '';
         focusScanner();
     };
@@ -427,21 +555,16 @@ function StationCockpit({ model }) {
         <header className="st-top">
             <div className="st-station">
                 <div className="st-brand"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></div>
-                <div><div className="st-kicker">{station.line_name}</div><h1>{station.name} <span>{station.code}</span>
-                    {session.terminal?.label && <Badge className="st-terminal-label">{session.terminal.label}</Badge>}</h1></div>
-            </div>
-            <div className="st-top-actions">
-                <div className="st-operator"><UserRound size={18} /><span>{worker?.name ?? '未上岗'}</span>
-                    {worker && <Badge tone={expiry < 60 ? 'warning' : 'teal'}>{countdownText(expiry)}</Badge>}
+                <div className="st-station__identity">
+                    <h1 title={[station.name, station.code, session.terminal?.label].filter(Boolean).join(' ')}>
+                        {station.name} <span>{station.code}</span>
+                        {session.terminal?.label && <Badge className="st-terminal-label">{session.terminal.label}</Badge>}
+                    </h1>
+                    {station.line_name && <span className="st-kicker" title={station.line_name}>{station.line_name}</span>}
                 </div>
-                <Button variant="ghost" aria-pressed={muted} onClick={() => {
-                    setScanMuted(!muted);
-                    setMuted(!muted);
-                    if (muted) prepareScanAudio();
-                    focusScanner();
-                }}>{muted ? <VolumeX size={17} /> : <Volume2 size={17} />}{muted ? '静音' : '声音开'}</Button>
-                <Button variant="ghost" disabled={!worker || locked} onClick={() => switchIntent('enter')}><Repeat2 size={17} />换人交接</Button>
-                <Button variant="ghost" disabled={!worker || locked} onClick={() => switchIntent('leave')}><LogOut size={17} />离岗</Button>
+            </div>
+            <StationOperator worker={worker} />
+            <div className="st-top-actions">
                 {materialSignOnly ? (
                     <Badge tone="teal">线边物料签收专台</Badge>
                 ) : (
@@ -455,18 +578,31 @@ function StationCockpit({ model }) {
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 &&
                                 <> <Badge tone="warning">({pendingMaterialSignCount})</Badge></>}
                         </Button>
+                        {Boolean(job?.unit || job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
+                            onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
                         <Button variant={openExceptions.length > 0 ? 'danger' : 'secondary'} disabled={!worker || locked}
                             onClick={() => setExceptionModal({ mode: 'open', job })}>
                             <PauseCircle size={17} />{openExceptions.length > 0 ? `异常停工中 (${openExceptions.length})` : '异常 / 停工'}
                         </Button>
-                        {worker && (Boolean(job?.unit) || queueCount > 0) &&
-                            <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
-                        {Boolean(job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
-                            onClick={() => setDocsOrderId(job.order_id)}>工程图纸 / 3D</Button>}
-                        {Boolean(job?.unit || job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
-                            onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
+                        {worker && queueCount > 0 && <Button variant="secondary" onClick={() => setDrawer(true)}>
+                            <Tags size={17} />待打标签 ({queueCount})
+                        </Button>}
                     </>
                 )}
+                <MoreMenu key={worker?.session_id}>
+                    <Button variant="ghost" role="menuitem" aria-pressed={muted} onClick={() => {
+                        setScanMuted(!muted);
+                        setMuted(!muted);
+                        if (muted) prepareScanAudio();
+                        focusScanner();
+                    }}>{muted ? <VolumeX size={17} /> : <Volume2 size={17} />}{muted ? '静音' : '声音开'}</Button>
+                    <Button variant="ghost" role="menuitem" disabled={!worker || locked} onClick={() => switchIntent('enter')}><Repeat2 size={17} />换人交接</Button>
+                    <Button variant="ghost" role="menuitem" disabled={!worker || locked} onClick={() => switchIntent('leave')}><LogOut size={17} />离岗</Button>
+                    {!materialSignOnly && worker && (Boolean(job?.unit) || queueCount > 0) &&
+                        <Button variant="ghost" role="menuitem" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
+                    {!materialSignOnly && Boolean(job?.order_id) && <Button variant="ghost" role="menuitem" disabled={!worker || locked}
+                        onClick={() => setDocsOrderId(job.order_id)}><FileBox size={17} />工程图纸 / 3D</Button>}
+                </MoreMenu>
             </div>
         </header>
         <div className="st-workstation">
@@ -485,31 +621,30 @@ function StationCockpit({ model }) {
                     onDismissRetry={model.dismissRetry}
                 />
             ) : <>
-                <ScanGuide worker={worker} job={job} completed={feedback?.outcome === 'completed'} />
-                <section className="st-scan" aria-label="工位扫码">
-                    <div className="st-scan-label">
-                        <span className="st-scanner-icon"><ScanBarcode size={26} /></span>
-                        <div><label htmlFor="st-scan">{scannerLabel}</label>
+                {!job && <ScanGuide worker={worker} completed={feedback?.outcome === 'completed'} />}
+                <div className="st-scanbox">
+                    <section className="st-scan" aria-label="工位扫码" data-ready={scannerReady ? 'true' : undefined}>
+                        <div className="st-scan-label">
                             <button type="button" className="st-beacon" data-ready={scannerReady}
-                                onClick={() => focusScanner()}><span />{scannerReady ? '扫码枪就绪' : '点击恢复扫码'}</button>
+                                onClick={focusScanner}><span />{scannerReady ? '扫码枪就绪' : '点击恢复扫码'}</button>
+                            <label htmlFor="st-scan">{scannerLabel}</label>
                         </div>
-                    </div>
-                    <form className="st-scan-form" onSubmit={scan}>
-                        <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
-                            maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} readOnly={locked}
-                            placeholder={allPendingSerial && scannerLabel === materialLabel ? scannerLabel : '扫码后按回车'}
-                            onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
-                        <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
-                        <Button type="submit">确认</Button>
-                        {intent !== 'auto' && <Button variant="ghost" onClick={() => switchIntent('auto')}>取消</Button>}
-                    </form>
-                </section>
+                        <form className="st-scan-form" onSubmit={scan}>
+                            <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
+                                maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} readOnly={locked}
+                                placeholder={allPendingSerial && scannerLabel === materialLabel ? scannerLabel : '扫码后按回车'}
+                                onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
+                            <Button type="submit">确认</Button>
+                            {intent !== 'auto' && <Button variant="ghost" onClick={() => switchIntent('auto')}>取消</Button>}
+                        </form>
+                    </section>
+                    <ScanFeedbackBanner {...feedback} />
+                </div>
                 {retry && <InlineAlert tone="warning" title="操作结果待确认" actions={<div className="mes-button-row">
                     <Button disabled={busy} onClick={model.retryWrite}>重试原请求</Button>
                     <Button variant="secondary" disabled={busy} onClick={model.dismissRetry}>放弃重试并刷新</Button>
                 </div>}>重试会沿用原操作编号。</InlineAlert>}
                 {error && <InlineAlert tone="warning" title="工位状态暂未刷新" actions={<Button onClick={() => refresh()}>重试</Button>}>{error.message}</InlineAlert>}
-                <ScanFeedbackBanner {...feedback} />
                 {worker && pendingSign && <div className="st-sign-callout" role="alert">
                     <strong>仓库已发料待产线签收（{pendingSign.pending_sign_count ?? pendingMaterialSignCount} 笔）</strong>
                     <Button disabled={locked} onClick={() => setMaterialSignOpen(true)}>
@@ -540,16 +675,19 @@ function StationCockpit({ model }) {
                         }} /> : job ? <TerminalJob key={worker.session_id + ':' + focusKey} onResolveException={resolveException}
                         {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
                             focusScanner, previewUnit: (unit) => previewLabel(unitLabel(unit)), packing, selection, select, pack,
-                            openBadPart, openReprint, openSnEscape, openShortage, allowShortage, setInspectionGate: setInspectionBlocked,
+                            openBadPart, openReprint, openSnEscape, openShortage, allowShortage, registerFinish,
                             crewCheckin, crewCheckout }} />
                         : <Card className="st-empty st-empty--scan">
-                            <ScanBarcode size={48} aria-hidden="true" />
+                            <ScanArt />
                             <h2>请扫描设备 SN 码</h2>
+                            {lastCompleted && <Badge className="st-last-completed" tone="ok">
+                                上一台已完工：{lastCompleted.serial} · 本班次已完工 {lastCompleted.count} 台
+                            </Badge>}
                             <p className={desk?.waiting ? 'text-amber-700 font-semibold' : 'mes-muted'}>
                                 {desk?.waiting || `当前工位：${station.name}（${station.code}）· 扫码后自动校验设备是否已到达本工序并进入作业流程`}
                             </p>
                         </Card>}
-                </div> : <Card className="st-empty"><UserRound size={38} /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
+                </div> : <Card className="st-empty st-empty--badge"><ScanArt badge /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
             </>}
         </div>
         <AnimatedModal title={choices?.type === 'badge' ? '确认扫码用途' : '选择本次工序'} open={Boolean(choices)} onClose={() => setChoices(null)}>

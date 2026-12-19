@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { FileText, RefreshCw } from 'lucide-react';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -23,7 +24,7 @@ export function StocktakePanel({ warehouseId, revision, open }) {
     const [page, setPage] = useState(1);
     const request = useRead('stocktakes', new URLSearchParams({ lineside_warehouse_id: warehouseId, ...(status && { status }), page }).toString(), revision);
     const columns = [
-        { key: 'stocktake_no', label: '盘点单号', render: (row) => <Button variant="secondary" onClick={() => open(row.id)}>{row.stocktake_no}</Button> },
+        { key: 'stocktake_no', label: '盘点单号', render: (row) => <Button variant="secondary" className="mes-mono" onClick={() => open(row.id)}>{row.stocktake_no}</Button> },
         { key: 'status', label: '状态', render: (row) => <Status value={row.status} /> },
         { key: 'scope', label: '范围', render: (row) => scopes[row.scope] },
         { key: 'project_ref', label: '项目号' },
@@ -34,10 +35,17 @@ export function StocktakePanel({ warehouseId, revision, open }) {
     return <Card title="盘点记录" className="mes-form" actions={<div className="mes-button-row">
         <Select aria-label="盘点状态" value={status} onChange={(event) => { setPage(1); setStatus(event.target.value); }}
             options={[{ value: '', label: '全部状态' }, ...options(statuses)]} />
-        <Button variant="secondary" onClick={request.reload}>刷新列表</Button>
+        <Button variant="secondary" onClick={request.reload}><RefreshCw size={15} aria-hidden="true" />刷新列表</Button>
     </div>}>
         <ReadStatus request={request} />
-        {request.data && <DataTable rows={request.data} columns={columns} searchable={false} label="盘点记录" />}
+        {request.data && <DataTable rows={request.data} columns={columns} searchable={false} label="盘点记录"
+            rowMenu={(row) => [
+                { label: row.stocktake_no },
+                { t: row.status === 'draft' ? '打开盘点单录入实盘' : '查看盘点单', Icon: FileText, r: '双击', onClick: () => open(row.id) },
+            ]}
+            onRowOpen={(row) => open(row.id)}
+            emptyTitle={status ? `暂无${statuses[status]}的盘点单` : '暂无线边盘点单'}
+            emptyDescription={status ? '切换盘点状态后再试。' : '在「余料统计与账面库存」中发起线边盘点后，盘点单会显示在这里。'} />}
         <Pagination meta={request.meta} onChange={setPage} />
     </Card>;
 }
