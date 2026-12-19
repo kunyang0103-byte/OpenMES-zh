@@ -20,10 +20,13 @@ function formatQty(value) {
 
 function Issuer({ item }) {
     const automatic = item.issued_source === 'erp';
-    return <span className="mes-button-row">
-        <span>发料人 {item.issued_by_name || (automatic ? 'ERP 自动发料' : '仓库')}</span>
-        {automatic && <Badge tone="info">ERP 自动同步</Badge>}
-        {item.erp_job_no && <Badge>ERP 任务 {item.erp_job_no}</Badge>}
+    return <span className="st-sign-issuer">
+        <span className="st-sign-kv whitespace-nowrap">
+            <span className="st-sign-kv__label">发料人</span>{' '}
+            <span className="st-sign-kv__value">{item.issued_by_name || (automatic ? 'ERP 自动发料' : '仓库')}</span>
+        </span>
+        {automatic && <Badge tone="info" className="whitespace-nowrap shrink-0">ERP 自动同步</Badge>}
+        {item.erp_job_no && <Badge className="whitespace-nowrap shrink-0">ERP 任务 {item.erp_job_no}</Badge>}
     </span>;
 }
 
@@ -572,19 +575,40 @@ export default function MaterialSignDesk({
                     {lockedVoucher && (
                         <Button variant="ghost" onClick={clearVoucherFilter}>查看全部待签发料单</Button>
                     )}
-                    {vouchers.map((voucher) => (
-                        <Button
-                            key={voucher.id}
-                            variant={lockedVoucher?.id === voucher.id ? 'primary' : 'secondary'}
-                            onClick={() => selectVoucherFilter(voucher)}
-                        >
-                            <div className="st-sign-voucher-btn">
-                                <strong className="mes-numeric">{voucher.voucher_no}</strong>
-                                <span>工单 {voucher.order_no} · 待签 {voucher.pending_count} 笔</span>
-                                {voucher.priority === 'urgent' && <Badge tone="danger">紧急</Badge>}
-                            </div>
-                        </Button>
-                    ))}
+                    {vouchers.map((voucher) => {
+                        const pendingCount = voucher.pending_count ?? voucher.items?.length ?? 0;
+                        return (
+                            <Button
+                                key={voucher.id}
+                                variant={lockedVoucher?.id === voucher.id ? 'primary' : 'secondary'}
+                                className="st-sign-voucher-trigger"
+                                onClick={() => selectVoucherFilter(voucher)}
+                            >
+                                <span className="st-sign-voucher-btn">
+                                    <span className="st-sign-voucher-btn__head">
+                                        <strong
+                                            className="st-sign-code font-mono mes-numeric truncate"
+                                            title={voucher.voucher_no}
+                                        >
+                                            {voucher.voucher_no}
+                                        </strong>
+                                        {voucher.priority === 'urgent' && (
+                                            <Badge tone="danger" className="whitespace-nowrap shrink-0">紧急</Badge>
+                                        )}
+                                    </span>
+                                    <span className="st-sign-voucher-btn__meta">
+                                        <span className="st-sign-kv min-w-0" title={voucher.order_no ? `工单 ${voucher.order_no}` : undefined}>
+                                            <span className="st-sign-kv__label whitespace-nowrap shrink-0">工单</span>{' '}
+                                            <span className="st-sign-kv__value font-mono mes-numeric truncate">{voucher.order_no || '—'}</span>
+                                        </span>
+                                        <span className="st-sign-voucher-count whitespace-nowrap shrink-0 mes-numeric">
+                                            待签 {pendingCount} 笔
+                                        </span>
+                                    </span>
+                                </span>
+                            </Button>
+                        );
+                    })}
                     {loadingQueue && !queueData && <p role="status">正在读取待签发料队列…</p>}
                     {!loadingQueue && !vouchers.length && <p className="mes-muted">本产线当前没有待签收发料单。</p>}
                 </div>
@@ -592,48 +616,79 @@ export default function MaterialSignDesk({
 
             <Card title={`待签批次明细 (${visibleItems.length})`}>
                 {visibleItems.length > 0 ? <ul className="st-materials">
-                    {visibleItems.map((item) => (
-                        <li key={item.transfer_id}>
-                            <div>
-                                <strong>{item.material_code} {item.material_name}</strong>{' '}
-                                {item.is_consumable || item.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
-                                    : item.tracking_type === 'serial' && <Badge tone="teal">核心件 · 需绑 SN</Badge>}
-                                <small className="mes-numeric">
-                                    版本 {item.material_revision ?? '无版本'} · 工序 {item.delivery_step_no ?? item.step_no ?? '—'}
-                                    {item.issue_step_no != null && item.step_no != null && Number(item.issue_step_no) !== Number(item.step_no)
-                                        ? `（供工序 ${item.step_no} 绑码）` : ''} · 批次 {item.lot_number}
-                                </small>
-                                <small className="mes-numeric">
-                                    发料单 {item.voucher_no} · 工单 {item.order_no} · 仓发 {formatQty(item.quantity)} {item.uom}
-                                    <Issuer item={item} />
-                                </small>
-                                {!item.can_sign && (
-                                    <small className="st-sign-blocked">
-                                        <ShieldAlert size={14} /> {item.blocked_reason}
-                                    </small>
-                                )}
-                            </div>
-                            <div className="mes-button-row">
-                                <Badge tone={item.can_sign ? 'teal' : 'danger'}>
-                                    {item.can_sign ? `${formatQty(item.quantity)} ${item.uom}` : '不可签'}
-                                </Badge>
-                                {item.can_sign && (
-                                    <Button
-                                        variant="secondary"
-                                        disabled={busy}
-                                        onClick={() => {
-                                            setPendingChoice(null);
-                                            setPendingVerify({ code: item.lot_number, transfer: item });
-                                            setVerifyQty(String(item.quantity));
-                                            setVerifyReason('');
-                                        }}
-                                    >
-                                        核量
-                                    </Button>
-                                )}
-                            </div>
-                        </li>
-                    ))}
+                    {visibleItems.map((item) => {
+                        const deliveryStep = item.delivery_step_no ?? item.step_no ?? '—';
+                        const isCrossStep = item.issue_step_no != null && item.step_no != null
+                            && Number(item.issue_step_no) !== Number(item.step_no);
+                        return (
+                            <li key={item.transfer_id} className="st-sign-item">
+                                <div className="st-sign-item__body">
+                                    <div className="st-sign-item__head">
+                                        <strong className="st-sign-item__title">{item.material_code} {item.material_name}</strong>
+                                        {item.is_consumable || item.supply_mode === 'factory_consumable'
+                                            ? <Badge tone="neutral" className="whitespace-nowrap shrink-0">一般件 · 免绑码</Badge>
+                                            : item.tracking_type === 'serial' && <Badge tone="teal" className="whitespace-nowrap shrink-0">核心件 · 需绑 SN</Badge>}
+                                        <Badge tone="neutral" className="whitespace-nowrap shrink-0 mes-numeric">工序 {deliveryStep}</Badge>
+                                        {isCrossStep && (
+                                            <Badge tone="info" className="whitespace-nowrap shrink-0 mes-numeric">供工序 {item.step_no} 绑码</Badge>
+                                        )}
+                                    </div>
+                                    <div className="st-sign-meta-row">
+                                        <span className="st-sign-kv whitespace-nowrap shrink-0">
+                                            <span className="st-sign-kv__label">版本</span>{' '}
+                                            <span className="st-sign-kv__value">{item.material_revision ?? '无版本'}</span>
+                                        </span>
+                                        <span className="st-sign-kv min-w-0 max-w-full" title={item.lot_number ? `批次 ${item.lot_number}` : undefined}>
+                                            <span className="st-sign-kv__label whitespace-nowrap shrink-0">批次</span>{' '}
+                                            <span className="st-sign-kv__value font-mono mes-numeric truncate">{item.lot_number || '—'}</span>
+                                        </span>
+                                    </div>
+                                    <div className="st-sign-meta-row">
+                                        <span className="st-sign-kv min-w-0 max-w-full" title={item.voucher_no ? `发料单 ${item.voucher_no}` : undefined}>
+                                            <span className="st-sign-kv__label whitespace-nowrap shrink-0">发料单</span>{' '}
+                                            <span className="st-sign-kv__value font-mono mes-numeric truncate">{item.voucher_no || '—'}</span>
+                                        </span>
+                                        <span className="st-sign-kv min-w-0 max-w-full" title={item.order_no ? `工单 ${item.order_no}` : undefined}>
+                                            <span className="st-sign-kv__label whitespace-nowrap shrink-0">工单</span>{' '}
+                                            <span className="st-sign-kv__value font-mono mes-numeric truncate">{item.order_no || '—'}</span>
+                                        </span>
+                                        <span className="st-sign-kv whitespace-nowrap shrink-0 mes-numeric">
+                                            <span className="st-sign-kv__label">仓发</span>{' '}
+                                            <span className="st-sign-kv__value">{formatQty(item.quantity)} {item.uom}</span>
+                                        </span>
+                                    </div>
+                                    <div className="st-sign-meta-row">
+                                        <Issuer item={item} />
+                                    </div>
+                                    {!item.can_sign && (
+                                        <small className="st-sign-blocked">
+                                            <ShieldAlert size={14} /> {item.blocked_reason}
+                                        </small>
+                                    )}
+                                </div>
+                                <div className="st-sign-item__actions">
+                                    <Badge tone={item.can_sign ? 'teal' : 'danger'} className="whitespace-nowrap shrink-0 mes-numeric">
+                                        {item.can_sign ? `${formatQty(item.quantity)} ${item.uom}` : '不可签'}
+                                    </Badge>
+                                    {item.can_sign && (
+                                        <Button
+                                            variant="secondary"
+                                            className="whitespace-nowrap shrink-0"
+                                            disabled={busy}
+                                            onClick={() => {
+                                                setPendingChoice(null);
+                                                setPendingVerify({ code: item.lot_number, transfer: item });
+                                                setVerifyQty(String(item.quantity));
+                                                setVerifyReason('');
+                                            }}
+                                        >
+                                            核量
+                                        </Button>
+                                    )}
+                                </div>
+                            </li>
+                        );
+                    })}
                 </ul> : <div className="st-empty">
                     <ScanBarcode size={34} />
                     <h2>{lockedVoucher ? '该发料单暂无待签批次' : '暂无待签物料'}</h2>
@@ -646,16 +701,35 @@ export default function MaterialSignDesk({
             <Card title={`今日已签记录 (${recentSigned.length})`}>
                 <ul className="st-materials">
                     {recentSigned.map((row) => (
-                        <li key={row.transfer_id}>
-                            <div>
-                                <strong>{row.material_code} · 批次 {row.lot_number}</strong>
-                                <small className="mes-numeric">
-                                    发料单 {row.voucher_no} · 工单 {row.order_no} · 实收 {formatQty(row.received_qty)} / 仓发 {formatQty(row.issued_qty)} {row.uom}
-                                </small>
+                        <li key={row.transfer_id} className="st-sign-item">
+                            <div className="st-sign-item__body">
+                                <div className="st-sign-item__head">
+                                    <strong>{row.material_code}</strong>
+                                    <span className="st-sign-kv min-w-0 max-w-full" title={row.lot_number ? `批次 ${row.lot_number}` : undefined}>
+                                        <span className="st-sign-kv__label whitespace-nowrap shrink-0">批次</span>{' '}
+                                        <span className="st-sign-kv__value font-mono mes-numeric truncate">{row.lot_number}</span>
+                                    </span>
+                                </div>
+                                <div className="st-sign-meta-row">
+                                    <span className="st-sign-kv min-w-0 max-w-full" title={row.voucher_no ? `发料单 ${row.voucher_no}` : undefined}>
+                                        <span className="st-sign-kv__label whitespace-nowrap shrink-0">发料单</span>{' '}
+                                        <span className="st-sign-kv__value font-mono mes-numeric truncate">{row.voucher_no}</span>
+                                    </span>
+                                    <span className="st-sign-kv min-w-0 max-w-full" title={row.order_no ? `工单 ${row.order_no}` : undefined}>
+                                        <span className="st-sign-kv__label whitespace-nowrap shrink-0">工单</span>{' '}
+                                        <span className="st-sign-kv__value font-mono mes-numeric truncate">{row.order_no}</span>
+                                    </span>
+                                    <span className="st-sign-kv whitespace-nowrap shrink-0 mes-numeric">
+                                        <span className="st-sign-kv__label">实收</span>{' '}
+                                        <span className="st-sign-kv__value">{formatQty(row.received_qty)} / 仓发 {formatQty(row.issued_qty)} {row.uom}</span>
+                                    </span>
+                                </div>
                             </div>
-                            <Badge tone={row.received_qty < row.issued_qty ? 'warning' : 'ok'}>
-                                {row.received_qty < row.issued_qty ? '差异已签' : '已签收'}
-                            </Badge>
+                            <div className="st-sign-item__actions">
+                                <Badge tone={row.received_qty < row.issued_qty ? 'warning' : 'ok'} className="whitespace-nowrap shrink-0">
+                                    {row.received_qty < row.issued_qty ? '差异已签' : '已签收'}
+                                </Badge>
+                            </div>
                         </li>
                     ))}
                 </ul>
