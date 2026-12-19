@@ -4,8 +4,12 @@ namespace App\Services\Execution;
 
 use App\Models\SerialUnit;
 use App\Models\User;
+use App\Models\Worker;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Scopes\TenantScope;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
@@ -17,6 +21,46 @@ class StepCrew
     public const TABLE = 'execution_step_crew_checkins';
 
     public function __construct(private StationAssignments $assignments, private ProductionTimeService $time) {}
+
+    private function activeAccounts(?int $tenantId): EloquentBuilder
+    {
+        $workers = Worker::where('tenant_id', $tenantId)->active()->select('id', 'code');
+
+        // Accounts without a worker profile can sign by username. A linked profile must still be active in this tenant.
+        return User::where('users.tenant_id', $tenantId)->where('users.account_type', 'user')->where('users.force_password_change', false)
+            ->leftJoinSub($workers, 'workers', 'workers.id', '=', 'users.worker_id')
+            ->where(fn ($users) => $users->whereNull('users.worker_id')->orWhereNotNull('workers.id'));
+    }
+
+    public function candidates(WorkOrder $order, array $step, Workstation $station, ?User $actor = null): array
+    {
+        if ($station->tenant_id !== $order->tenant_id || $station->line_id !== $order->line_id
+            || ($actor && $actor->tenant_id !== $order->tenant_id) || ! in_array($station->id, StationAssignments::stationIds($step), true)) {
+            return [];
+        }
+        $grants = fn ($permissions) => $permissions->where('guard_name', 'web')
+            ->whereIn('name', [Execution::OPERATE, Execution::QUALITY, Execution::FINAL, Execution::SUPERVISE]);
+
+        return $this->activeAccounts($order->tenant_id)
+            ->when($actor, fn ($users) => $users->whereKeyNot($actor->id))
+            ->whereHas('lines', fn ($lines) => $lines->whereKey($order->line_id)->where('lines.tenant_id', $order->tenant_id)->where('lines.is_active', true))
+            ->where(fn ($users) => $users->whereHas('permissions', $grants)->orWhereHas('roles.permissions', $grants))
+            ->orderBy('users.name')->orderBy('users.id')
+            ->get(['users.id', 'users.name', 'users.username', 'workers.code as worker_code'])->toArray();
+    }
+
+    private function resolveIdentifier(User $actor, string $identifier): int
+    {
+        // A username can also be someone else's worker code. Never guess which account should sign.
+        $matches = $this->activeAccounts($actor->tenant_id)
+            ->where(fn ($users) => $users->where('users.username', $identifier)->orWhere('workers.code', $identifier))
+            ->limit(2)->pluck('users.id');
+        if ($matches->count() !== 1) {
+            throw ValidationException::withMessages(['identifier' => '未找到匹配的协同人员账号，请核对工号或用户名。']);
+        }
+
+        return (int) $matches->first();
+    }
 
     public function change(SerialUnit $unit, array $data, int $station, User $actor, bool $checkIn, bool $shiftSupport = false): Collection
     {
@@ -51,9 +95,13 @@ class StepCrew
     {
         $station = $key['workstation_id'];
         $verifier = app(UnitQualitySignature::class);
-        $member = $data['method'] === 'badge'
-            ? $verifier->verifyBadge($actor, $data['badge_code'])
-            : $verifier->verifyInspectionCredential($actor, (int) $data['user_id'], $data['method'], $data['credential']);
+        if ($data['method'] === 'badge') {
+            $member = $verifier->verifyBadge($actor, $data['badge_code']);
+        } elseif (isset($data['user_id'])) {
+            $member = $verifier->verifyInspectionCredential($actor, (int) $data['user_id'], $data['method'], $data['credential']);
+        } else {
+            $member = $verifier->verifyResolvedInspectionCredential($actor, fn () => $this->resolveIdentifier($actor, $data['identifier']), $data['method'], $data['credential']);
+        }
         abort_if(isset($data['user_id']) && (int) $data['user_id'] !== $member->id, 403);
         $primary = $this->time->coordinator($pass) ?? $pass?->started_by ?? $this->assignments->record($card, $step)?->claimed_by;
         Execution::require($member->id !== $actor->id && $member->id !== (int) $primary, '协同或监护人员须与主操作人不同。');

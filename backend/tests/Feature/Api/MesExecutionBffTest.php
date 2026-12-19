@@ -22,6 +22,7 @@ use App\Models\Warehouse;
 use App\Models\Worker;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionSampleTemplates;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ProductionTimeService;
@@ -32,6 +33,7 @@ use App\Services\Quality\ReceivingSamplingService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
 use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -264,6 +266,47 @@ class MesExecutionBffTest extends TestCase
             $this->postJson("$url/disposition", ['disposition' => $disposition, 'notes' => 'SIP evidence verified'])
                 ->assertOk()->assertJsonPath('data.disposition', $disposition);
         }
+    }
+
+    public function test_bad_part_options_batch_serial_deficits_for_signed_lots_and_refresh_after_registration(): void
+    {
+        $path = '/bad-parts/options';
+        $this->getJson(self::API.'/quality'.$path)->assertUnauthorized();
+        $this->prepareVoucherFixture();
+        $this->fixture['material']->update(['tracking_type' => 'serial']);
+        $order = $this->releaseOrder(3);
+        $full = $this->stockLot('OPTIONS-A', stockQuantity: 1);
+        $partial = $this->stockLot('OPTIONS-B', stockQuantity: 2);
+        $registry = app(LotSerialRegistry::class);
+        foreach ([[$full, 1], [$partial, 2]] as [$lot, $quantity]) {
+            $registry->supplementLotSerials($lot, [$lot->lot_number.'-SN1']);
+            $input = ['order_id' => $order->id, 'lot' => $lot->lot_number, 'quantity' => $quantity];
+            $this->executionAction('receiving', 'dispatch-material', $input + ['reference' => $lot->lot_number]);
+            $transfer = DB::table('execution_transfers')->where('material_lot_id', $lot->id)->sole();
+            $this->executionAction('operator', 'sign-material', $input + ['transfer_id' => $transfer->id]);
+        }
+
+        $options = "$path?work_order_id={$order->id}";
+        $this->useFixtureRole('engineer')->getJson(self::API.'/quality'.$options)->assertForbidden();
+        $this->useFixtureRole('quality')->getJson(self::API.'/quality'.$path.'?work_order_id=0')
+            ->assertUnprocessable()->assertJsonValidationErrors('work_order_id');
+        $holdQueries = 0;
+        DB::listen(function (QueryExecuted $query) use (&$holdQueries) {
+            if (str_contains($query->sql, 'execution_lot_stop_units')) {
+                $holdQueries++;
+            }
+        });
+        $this->getJson(self::API.'/quality'.$options)->assertOk()->assertJsonCount(2, 'data.signed_lots')
+            ->assertJsonPath('data.signed_lots.0.material_lot_id', $full->id)->assertJsonPath('data.signed_lots.0.serial_deficit', 0)
+            ->assertJsonPath('data.signed_lots.1.material_lot_id', $partial->id)->assertJsonPath('data.signed_lots.1.serial_deficit', 1);
+        $this->assertSame(1, $holdQueries);
+        $this->fixture['users']['quality']->lines()->detach();
+        $this->getJson(self::API.'/quality'.$options)->assertNotFound();
+
+        $registry->supplementLotSerials($partial, ['OPTIONS-B-SN2']);
+        ProcessInspectionFixture::qualify($this->fixture);
+        $this->getJson(self::INLINE.$options, $this->badge('operator', 0))->assertOk()
+            ->assertJsonPath('data.signed_lots.1.material_lot_id', $partial->id)->assertJsonPath('data.signed_lots.1.serial_deficit', 0);
     }
 
     public function test_bad_part_quality_actor_registers_an_installed_component_without_supplying_the_station(): void

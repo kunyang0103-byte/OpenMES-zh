@@ -6,6 +6,8 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../lib/auth.jsx';
 import { ToastProvider } from '../components/ui/ToastProvider.jsx';
+import CommandPalette from '../components/workbench/CommandPalette.jsx';
+import { useWorkbench, WorkbenchProvider } from '../components/workbench/WorkbenchContext.jsx';
 import OrdersListPage from '../pages/orders/OrdersListPage.jsx';
 import OrderTravelerPage from '../pages/orders/OrderTravelerPage.jsx';
 import PreassemblyPage from '../pages/preassembly/PreassemblyPage.jsx';
@@ -79,11 +81,18 @@ function traveler(url, inspection) {
     });
 }
 
+function OrderCommands() {
+    const { commands } = useWorkbench();
+    return <CommandPalette items={commands} />;
+}
+
 async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator', badgeAssigned = false, fixtures = {}) {
     window.history.replaceState(null, '', path);
     vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
         const url = new URL(request, 'http://localhost');
-        if (url.pathname === `${base}/me`) return json({ user: { id: 7, badge_assigned: badgeAssigned }, tenant_id: 1, roles: [role], permissions });
+        if (url.pathname === `${base}/me`) return json({
+            user: { id: 7, badge_assigned: badgeAssigned, account_type: fixtures.accountType }, tenant_id: 1, roles: [role], permissions,
+        });
         if (!options.method || options.method === 'GET') {
             if (url.pathname === `${base}/orders/18/readiness`) return json(fixtures.readiness ?? { items: [], pending_sign_count: 0 });
             if (/^\/api\/mes\/v1\/orders\/units\/\d+\/shortages$/.test(url.pathname)) return json(fixtures.shortages ?? []);
@@ -93,7 +102,8 @@ async function mount(path, handle, permissions = ['execution.operate', 'executio
     await act(async () => {
         root.render(<MotionConfig reducedMotion="never"><BrowserRouter basename="/mes"><AuthProvider><ToastProvider>
             <Routes>
-                <Route path="/orders" element={<OrdersListPage />} />
+                <Route path="/orders" element={<WorkbenchProvider><OrdersListPage /><OrderCommands /></WorkbenchProvider>} />
+                <Route path="/planning" element={<h1>生产计划</h1>} />
                 <Route path="/orders/:orderId" element={<OrderTravelerPage />} />
                 <Route path="/preassembly" element={<PreassemblyPage />} />
             </Routes>
@@ -825,6 +835,44 @@ describe('电子流转卡', () => {
 });
 
 describe('办公室工单与预装', () => {
+    async function openOrders(permissions, accountType = 'user') {
+        await mount('/mes/orders', (url) => {
+            if (url.pathname === `${base}/planning/options`) return json({ lines: [order.line] });
+            if (url.pathname === `${base}/orders`) return json([order]);
+        }, permissions, 'operator', false, { accountType });
+        await find(() => container.querySelector('tbody'));
+    }
+
+    async function openCommands() {
+        await act(async () => {
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }));
+        });
+        return find(() => container.querySelector('[aria-label="命令面板"]'));
+    }
+
+    it.each(['工具栏', '命令面板'])('有建单和计划页权限时可从%s下达生产工单', async (entry) => {
+        await openOrders(['create work orders']);
+        const toolbar = container.querySelector('.ws-topbar');
+        const release = button('下达生产工单', toolbar);
+        expect(release.classList.contains('mes-button--primary')).toBe(true);
+        expect(release.querySelector('svg')).toBeTruthy();
+        await click('下达生产工单', entry === '工具栏' ? toolbar : await openCommands());
+        await find(() => container.querySelector('h1')?.textContent === '生产计划');
+        expect(window.location.pathname).toBe('/mes/planning');
+    });
+
+    it.each([
+        ['仅可查看工单', ['view work orders']],
+        ['可编辑但不可创建工单', ['view work orders', 'edit work orders']],
+        ['有建单权限但工位账号不可进入计划页', ['create work orders'], 'workstation'],
+    ])('%s时隐藏下达按钮和命令', async (_, permissions, accountType) => {
+        await openOrders(permissions, accountType);
+        expect(button('下达生产工单', container.querySelector('.ws-topbar'))).toBeUndefined();
+        const palette = await openCommands();
+        expect(palette.textContent).toContain('刷新工单列表');
+        expect(palette.textContent).not.toContain('下达生产工单');
+    });
+
     it('renders Chinese order states and submits the corresponding status filters', async () => {
         const states = [
             ['PAUSED', '已暂停'], ['BLOCKED', '异常阻塞'], ['CHANGE_HOLD', '变更冻结'], ['REJECTED', '已驳回'],

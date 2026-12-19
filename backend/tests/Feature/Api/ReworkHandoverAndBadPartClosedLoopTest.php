@@ -204,7 +204,8 @@ class ReworkHandoverAndBadPartClosedLoopTest extends TestCase
         $this->assertNotNull($order->tenant_id);
         $this->useFixtureRole('operator')->getJson(self::PARTS."/options?work_order_id={$order->id}")->assertOk()
             ->assertJsonPath('data.work_orders.0.id', $order->id)->assertJsonMissingPath('data.work_orders.0.tenant_id')
-            ->assertJsonPath('data.signed_lots.0.material_lot_id', $lot->id)->assertJsonPath('data.signed_lots.0.available_quantity', 1);
+            ->assertJsonPath('data.signed_lots.0.material_lot_id', $lot->id)->assertJsonPath('data.signed_lots.0.available_quantity', 1)
+            ->assertJsonStructure(['data' => ['signed_lots' => [['serial_deficit']]]])->assertJsonPath('data.signed_lots.0.serial_deficit', null);
         $unit = $this->launchUnit($order);
         $bin = ReceivingLocation::create(['warehouse_id' => $lot->warehouse_id, 'code' => 'QUAR-EMPTY', 'name' => '隔离区',
             'is_active' => true, 'is_quarantine' => true]);
@@ -312,12 +313,101 @@ class ReworkHandoverAndBadPartClosedLoopTest extends TestCase
         $this->assertEquals((int) $restored, $lot->refresh()->quantity_available);
         if ($restored) {
             $this->assertDatabaseHas('stock_documents', ['id' => $document, 'status' => 'posted']);
+            $this->useFixtureRole('operator')->postJson("$url/emergency-reissue")->assertConflict();
+            $this->assertDatabaseMissing('execution_material_vouchers', ['bad_part_case_id' => $case]);
         } else {
             $this->assertNull($document);
         }
         $this->asForeignUser(Execution::QUALITY);
         $this->getJson($url)->assertNotFound();
         $this->postJson("$url/dispose", $decision)->assertNotFound();
+    }
+
+    public function test_scrapped_unboxing_case_reopens_for_one_reissue_and_closes_on_receipt(): void
+    {
+        [$order, $lot, $payload] = $this->unboxing();
+        $case = $this->useFixtureRole('operator')->postJson(self::PARTS, $payload)->assertCreated()->json('data.id');
+        $this->quarantine($case, $lot);
+        $url = self::PARTS."/$case";
+        $decision = ['disposition' => 'scrapped', 'reference' => 'QC-SCRAP', 'notes' => '泵体破裂'];
+        $disposed = $this->postJson("$url/dispose", $decision)->assertOk()->assertJsonPath('data.status', 'closed')->json('data');
+        $this->getJson(self::PARTS."?work_order_id={$order->id}&status=closed")->assertOk()
+            ->assertJsonStructure(['data' => [['serial_unit_id', 'emergency_voucher_id', 'quarantine_scanned_at']]])
+            ->assertJsonPath('data.0.id', $case)->assertJsonPath('data.0.status', 'closed')->assertJsonPath('data.0.serial_unit_id', null)
+            ->assertJsonPath('data.0.quarantine_scanned_at', $disposed['quarantine_scanned_at'])
+            ->assertJsonPath('data.0.quarantine_disposition', 'scrapped')->assertJsonPath('data.0.emergency_voucher_id', null);
+        $this->postJson("$url/emergency-reissue")->assertForbidden();
+        $this->useFixtureRole('operator')->postJson("$url/emergency-reissue", ['notes' => str_repeat('补', 1501)])
+            ->assertUnprocessable()->assertJsonValidationErrors('notes');
+
+        $this->travel(5)->seconds();
+        $reissue = $this->postJson("$url/emergency-reissue")->assertCreated()
+            ->assertJsonPath('data.case.status', 'reissue_requested')->assertJsonPath('data.case.closed_at', null)
+            ->assertJsonPath('data.case.closed_by', null)->assertJsonPath('data.case.quarantine_disposition', 'scrapped')
+            ->assertJsonPath('data.case.quarantine_disposition_ref', $decision['reference'])
+            ->assertJsonPath('data.case.quarantine_disposition_notes', $decision['notes'])
+            ->assertJsonPath('data.case.quarantine_disposed_at', $disposed['quarantine_disposed_at'])->json('data');
+        $voucher = Voucher::findOrFail($reissue['voucher']['id']);
+        $this->assertSame($voucher->id, $reissue['case']['emergency_voucher_id']);
+        $this->postJson("$url/emergency-reissue")->assertCreated()->assertJsonPath('data.voucher.id', $voucher->id);
+        $this->postJson("$url/cancel", ['reason' => '已处置的坏件不可作废'])->assertUnprocessable();
+
+        $replacement = $this->supply($voucher, 'REISSUED-AFTER-SCRAP');
+        $this->assertSame(Voucher::RECEIVED, $voucher->refresh()->status);
+        $this->assertEquals(1, app(StepMaterials::class)->unreserved($order, $replacement));
+        $closedAt = $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'closed')
+            ->assertJsonPath('data.closed_by', $disposed['quarantine_disposed_by'])
+            ->assertJsonPath('data.quarantine_disposition', 'scrapped')->assertJsonPath('data.emergency_voucher_id', $voucher->id)
+            ->json('data.closed_at');
+        $this->assertNotNull($closedAt);
+        $this->assertNotSame($disposed['closed_at'], $closedAt);
+        $this->postJson("$url/emergency-reissue")->assertCreated()->assertJsonPath('data.voucher.id', $voucher->id)
+            ->assertJsonPath('data.case.status', 'closed');
+        $this->assertSame(1, Voucher::where('bad_part_case_id', $case)->count());
+        $this->asForeignUser(Execution::OPERATE)->postJson("$url/emergency-reissue")->assertNotFound();
+    }
+
+    public function test_cancelling_an_unissued_voucher_restores_the_disposed_unboxing_case(): void
+    {
+        [, $lot, $payload] = $this->unboxing();
+        $case = $this->useFixtureRole('operator')->postJson(self::PARTS, $payload)->assertCreated()->json('data.id');
+        $this->quarantine($case, $lot);
+        $url = self::PARTS."/$case";
+        $closed = $this->postJson("$url/dispose", ['disposition' => 'returned_to_supplier'])
+            ->assertOk()->assertJsonPath('data.status', 'closed')->json('data');
+        $this->travel(5)->seconds();
+        $voucher = $this->emergency($case, 'reissue_requested');
+        $this->useFixtureRole('receiving')->postJson("/api/mes/v1/warehouse/vouchers/{$voucher->id}/cancel", ['reason' => '暂缓补料'])
+            ->assertOk()->assertJsonPath('data.status', 'cancelled');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'closed')->assertJsonPath('data.emergency_voucher_id', null)
+            ->assertJsonPath('data.closed_at', $closed['quarantine_disposed_at'])->assertJsonPath('data.closed_by', $closed['quarantine_disposed_by'])
+            ->assertJsonPath('data.quarantine_disposition', 'returned_to_supplier');
+        $this->assertNotSame($voucher->id, $this->emergency($case, 'reissue_requested')->id);
+    }
+
+    public function test_exception_closing_a_returned_emergency_voucher_restores_disposed_unboxing_case_and_keeps_debit(): void
+    {
+        [$order, $lot, $payload] = $this->unboxing();
+        $case = $this->useFixtureRole('operator')->postJson(self::PARTS, $payload)->assertCreated()->json('data.id');
+        $this->quarantine($case, $lot);
+        $url = self::PARTS."/$case";
+        $closed = $this->postJson("$url/dispose", ['disposition' => 'scrapped'])
+            ->assertOk()->assertJsonPath('data.status', 'closed')->json('data');
+        $voucher = $this->emergency($case, 'reissue_requested');
+        $vouchers = app(MaterialVoucherService::class);
+        $issuer = $this->fixture['users']['receiving'];
+        $lost = $this->stockLot('UNBOX-REISSUE-LOSS', stockQuantity: 1);
+        $line = $vouchers->issueLine($voucher, $voucher->lines()->sole(), ['lot' => $lost->lot_number, 'quantity' => 1], $issuer);
+        $vouchers->receiveLine($voucher, $line, ['lot' => $lost->lot_number, 'quantity' => 0], $this->operator);
+        app(MaterialHandoffService::class)->adjustDiscrepancy($order, $line->linked_transfer_ids[0],
+            $lost->lot_number, 1, 'UNBOX-WRITE-OFF', '补料未到货核销', $issuer, writeOff: true);
+        $vouchers->closeVoucher($voucher, $issuer, '放弃本次紧急补发');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'closed')
+            ->assertJsonPath('data.emergency_voucher_id', null)
+            ->assertJsonPath('data.closed_at', $closed['quarantine_disposed_at'])
+            ->assertJsonPath('data.closed_by', $closed['quarantine_disposed_by'])
+            ->assertJsonPath('data.quarantine_disposition', 'scrapped');
+        $this->assertEquals(0, app(StepMaterials::class)->unreserved($order, $lot));
     }
 
     public function test_stations_and_quality_can_attach_photos_but_access_and_deletion_are_scoped(): void

@@ -94,9 +94,12 @@ class UnitQualitySignature
     public function verifyBadge(User $actor, string $code): User
     {
         return $this->limited('inspection-badge:'.$actor->id, function () use ($actor, $code) {
-            $signer = app(StationBadgeAccess::class)->signingUser($actor->tenant_id, $code);
+            $badges = app(StationBadgeAccess::class);
+            $signer = $badges->signingUser($actor->tenant_id, $code);
             if (! $signer) {
-                throw ValidationException::withMessages(['badge_code' => '工牌核验未通过。']);
+                throw ValidationException::withMessages(['badge_code' => $badges->isPrivilegedBadgeHolder($actor->tenant_id, $code)
+                    ? '管理员或主管账号不支持仅刷工牌核验，请切换为「个人 PIN」或「个人密码」签到。'
+                    : '工牌核验未通过。']);
             }
 
             return $signer;
@@ -108,6 +111,13 @@ class UnitQualitySignature
         $verify = fn () => $this->inspectionSigner($actor, $signerId, $method, $credential);
 
         return $signerId === $actor->id ? $verify() : $this->limited('inspection-credential:'.$actor->id, $verify);
+    }
+
+    public function verifyResolvedInspectionCredential(User $actor, callable $resolveSignerId, string $method, string $credential): User
+    {
+        return $this->limited('inspection-credential:'.$actor->id, function () use ($actor, $resolveSignerId, $method, $credential) {
+            return $this->inspectionSigner($actor, (int) $resolveSignerId(), $method, $credential);
+        });
     }
 
     private function inspectionSigner(User $actor, int $signerId, string $method, string $credential): User

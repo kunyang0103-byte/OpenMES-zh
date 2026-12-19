@@ -42,14 +42,14 @@ export default function SopDock({ job, sessionId }) {
     const [open, setOpen] = useState(false);
     const [expanded, setExpanded] = useState(() => !window.matchMedia?.('(max-width: 1023px)').matches);
     const release = job.release;
-    const instructions = job.actions?.filter((row) => ['instruction', 'check_item'].includes(row.kind)) ?? [];
+    const instructions = job.actions?.filter((row) => row.kind === 'instruction') ?? [];
     const photos = job.reference_photos ?? [];
     const sopMedia = job.sop_media ?? [];
     const ppe = job.ppe ?? [];
     const tools = job.tools ?? [];
     const consumables = job.consumables ?? [];
     const standards = normalizeStandards(job.general_standards);
-    const parts = [job.sop, job.instruction, ...instructions.filter((row) => row.kind === 'instruction').map((row) => row.parameters?.text)]
+    const parts = [job.sop, job.instruction, ...instructions.map((row) => row.parameters?.text)]
         .filter((text) => typeof text === 'string' && text.trim()).filter((text, index, all) => all.indexOf(text) === index).map(instructionParts);
     const items = [...sopMedia, ...photos, ...parts.flatMap((part) => part.images)];
     const index = Math.min(selected, Math.max(0, items.length - 1));

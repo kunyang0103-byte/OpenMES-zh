@@ -116,15 +116,20 @@ class StationTerminalExecution
             $otherJob = (int) $found->workOrder?->line_id === (int) $station->line_id
                 && $this->work->orders($station, $actor)->whereKey($found->work_order_id)->exists()
                 ? $this->work->forUnit($found, $station, $actor, session: $session) : null;
-            $openCoPack = $activeUnit
+            $sameOrderPacking = $activeUnit
                 && ($desk['job']['step'] ?? null)
                 && $found->work_order_id === $activeUnit->work_order_id
                 && $activeUnit->packed_at !== null
                 && (RouteRequirements::packStep(Execution::plan($desk['job']['release']))['number'] ?? null) === $desk['job']['step']
                 && $otherJob !== null
-                && (app(FinishedGoodsService::class)->packageStatus($activeUnit)['state'] === 'open' || $otherJob['mine'])
                 && (RouteRequirements::packStep(Execution::plan($otherJob['release']))['number'] ?? null) === $otherJob['step'];
+            $package = $sameOrderPacking ? app(FinishedGoodsService::class)->packageStatus($activeUnit) : null;
+            $packageState = $package['state'] ?? null;
+            $openCoPack = $sameOrderPacking && ($packageState === 'open' || $otherJob['mine']);
             if (! $openCoPack && ($otherJob['mode'] ?? null) !== 'preparation_required') {
+                Execution::require($packageState !== 'sealed', ($package['pallet_id'] ?? null) !== null
+                    ? '当前托盘已封托，请先扫码入库后再作业下一台。'
+                    : '当前外箱已封箱，暂不能直接扫入下一台。如需多箱合托，请先开新托盘并点击「本箱上托」后再扫下一台；如需直接入库，请先扫码入库。');
                 Execution::require(($desk['job']['next']['kind'] ?? null) === 'material' && $found->material_id !== null,
                     '当前工位人员已有在制设备，请扫描当前设备实物编号。');
                 $target = $this->lockUnit($desk['job']['unit'], $station, $actor);
@@ -340,7 +345,7 @@ class StationTerminalExecution
             $this->trace->unbindComponent($component, $actor, trim((string) ($data['reason'] ?? '')) ?: '现场误扫撤销',
                 $station->id, shiftSupport: true, restoreQuota: true);
 
-            return $this->result('material_saved', '已撤销误绑批次并恢复领料余量。', $unit, $job);
+            return $this->result('material_saved', '已撤销误绑物料并恢复领料余量。', $unit, $job);
         }
         if ($data['kind'] === 'cancel_finish') {
             Execution::require($job['finish_requested'], '当前工序没有本人的待完工请求。');

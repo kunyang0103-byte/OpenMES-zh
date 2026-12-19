@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-    ArrowLeftRight, ClipboardCheck, ClipboardList, FileText, Inbox, LayoutGrid, List, PackageCheck, RefreshCw, Search, Wrench,
+    ArrowLeftRight, ClipboardCheck, ClipboardList, FileText, Inbox, LayoutGrid, List, PackageCheck, Plus, RefreshCw, Search, Wrench,
 } from 'lucide-react';
 import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
@@ -186,8 +186,11 @@ function OrdersWorkspace({ auth }) {
 
     const canIssues = canAccessPage(pages.issues, auth);
     const canPreassembly = canAccessPage(pages.preassembly, auth);
+    const canRelease = canAccessPage(pages.planning, auth) && auth.can('create work orders');
+    const goToPlanning = () => navigate(pages.planning.path);
 
     useWorkbenchCommands([
+        canRelease && { id: 'orders:release', group: '生产工单', title: '下达生产工单', icon: Plus, run: goToPlanning },
         canViewChanges && { id: 'orders:changes', group: '生产工单', title: '打开变更审批队列', icon: ArrowLeftRight, shortcut: 'c',
             run: () => setChangeDrawerOpen(true) },
         canIssues && { id: 'orders:issues', group: '生产工单', title: '前往领退料签收', icon: PackageCheck, run: () => navigate('/warehouse/issues') },
@@ -203,6 +206,7 @@ function OrdersWorkspace({ auth }) {
                 {canViewChanges && <Button variant="secondary" title="变更审批队列（C）" onClick={() => setChangeDrawerOpen(true)}>变更审批队列</Button>}
                 {canIssues && <Link className="mes-button mes-button--secondary" to="/warehouse/issues"><PackageCheck size={14} aria-hidden="true" />领退料签收</Link>}
                 {canPreassembly && <Link className="mes-button mes-button--secondary" to="/preassembly"><Wrench size={14} aria-hidden="true" />预装作业</Link>}
+                {canRelease && <Button onClick={goToPlanning}><Plus size={15} aria-hidden="true" />下达生产工单</Button>}
             </>}
             bodyClassName="mes-numeric"
         >

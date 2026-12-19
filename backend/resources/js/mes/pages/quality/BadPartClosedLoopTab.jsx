@@ -325,7 +325,8 @@ function BadPartCase({ row, onChange, can, quarantineBins = [], userId }) {
     const [binCode, setBinCode] = useState(quarantineBins.length === 1 ? quarantineBins[0].code : '');
     const autoFilled = useRef(quarantineBins.length === 1);
     const trimmedBin = binCode.trim();
-    const voucherId = row.emergency_voucher_id ?? voucher?.id;
+    const voucherId = row.emergency_voucher_id;
+    const voucherNo = voucher?.id === voucherId ? voucher?.voucher_no : null;
     const canOperate = can('execution.operate');
     const canQuarantine = canOperate || can('receiving.receive') || can('execution.quality');
     const canClose = can('execution.quality');
@@ -333,6 +334,8 @@ function BadPartCase({ row, onChange, can, quarantineBins = [], userId }) {
     const canDispose = canClose || can('execution.supervise');
     const reissued = row.status === 'reissued';
     const replenish = row.replacement_source_mode === 'lineside_pool' && ['reinstalled', 'closed'].includes(row.status) && !voucherId;
+    const unboxingNeedsReissue = !row.serial_unit_id && row.status === 'closed' && !voucherId
+        && ['scrapped', 'returned_to_supplier'].includes(row.quarantine_disposition);
     const evidences = row.eligible_close_evidences ?? [];
     const [cancelling, setCancelling] = useState(false);
     const [inspectionSaved, setInspectionSaved] = useState(false);
@@ -396,7 +399,7 @@ function BadPartCase({ row, onChange, can, quarantineBins = [], userId }) {
                 <div className="text-sm">
                     <div className="mes-button-row">
                         {row.defect_code && <Badge tone="danger">{row.defect_code.code} · {row.defect_code.name}</Badge>}
-                        {!row.serial_unit_id && <Badge tone="warning">开箱坏件（工单领料待隔离）</Badge>}
+                        {!row.serial_unit_id && <Badge tone="warning">{row.status === 'registered' ? '开箱坏件（工单领料待隔离）' : '开箱坏件'}</Badge>}
                         {row.replacement_source_mode === 'lineside_pool' && <Badge tone="teal">线边库存顶替</Badge>}
                         {row.quarantine_disposition && <Badge tone={row.quarantine_disposition === 'scrapped' ? 'danger' : 'ok'}>
                             隔离处置 · {dispositions[row.quarantine_disposition] ?? '已处置'}
@@ -436,6 +439,17 @@ function BadPartCase({ row, onChange, can, quarantineBins = [], userId }) {
                         )}
                     </form>
                 )}
+                {(row.status === 'quarantined' || replenish || unboxingNeedsReissue) && canOperate && (
+                    <Button className="justify-self-start" disabled={busy} onClick={() => advance('emergency-reissue', {})}>
+                        {replenish ? '为线边池申请紧急补发回补库存' : unboxingNeedsReissue ? '发起紧急补发单（已处置待补料）' : '发起紧急补发单'}
+                    </Button>
+                )}
+                {voucherId && <div className="mes-button-row">
+                    <Link className="mes-button mes-button--secondary" to={`/warehouse/issues?voucher=${encodeURIComponent(voucherId)}`}>
+                        查看补发单 {voucherNo ?? `#${voucherId}`}
+                    </Link>
+                    {row.status === 'reissue_requested' && <span className="text-sm mes-muted">等待仓库发料及产线签收</span>}
+                </div>}
                 {row.quarantine_scanned_at && !row.quarantine_disposition && row.status !== 'cancelled' && canDispose && (
                     <form className="flex flex-wrap items-end gap-2 rounded-lg border border-mes-border p-3"
                         onSubmit={submit('dispose', (form) => ({
@@ -450,18 +464,7 @@ function BadPartCase({ row, onChange, can, quarantineBins = [], userId }) {
                         <Button type="submit" disabled={busy}>确认隔离处置</Button>
                     </form>
                 )}
-                {(row.status === 'quarantined' || replenish) && canOperate && (
-                    <Button className="justify-self-start" disabled={busy} onClick={() => advance('emergency-reissue', {})}>
-                        {replenish ? '为线边池申请紧急补发回补库存' : '发起紧急补发单'}
-                    </Button>
-                )}
-                {voucherId && <div className="mes-button-row">
-                    <Link className="mes-button mes-button--secondary" to={`/warehouse/issues?voucher=${encodeURIComponent(voucherId)}`}>
-                        查看补发单 {voucher?.voucher_no ?? `#${voucherId}`}
-                    </Link>
-                    {row.status === 'reissue_requested' && <span className="text-sm mes-muted">等待仓库发料及产线签收</span>}
-                </div>}
-                {['registered', 'quarantined', 'reissue_requested'].includes(row.status) && canCancel &&
+                {['registered', 'quarantined', 'reissue_requested'].includes(row.status) && !row.quarantine_disposition && canCancel &&
                     (cancelling ? <form className="flex flex-wrap items-end gap-2" onSubmit={submit('cancel', (form) => ({ reason: form.get('reason').trim() }))}>
                         <Input name="reason" label="作废原因" required pattern=".*\S.*" maxLength={1500} />
                         <Button type="submit" variant="danger" disabled={busy}>确认作废</Button>

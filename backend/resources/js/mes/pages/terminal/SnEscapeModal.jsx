@@ -14,10 +14,10 @@ export default function SnEscapeModal({ job, worker, source, materials, request,
     const [generated, setGenerated] = useState(null);
     const supplied = candidates?.length ? candidates : candidate ? [candidate] : null;
     const options = useBadPartOptions(supplied || !material ? null : job.order_id, job);
-    const lots = supplied ?? (options.data?.signed_lots ?? []).filter((lot) =>
+    const allMaterialLots = supplied ?? (options.data?.signed_lots ?? []).filter((lot) =>
         Number(lot.material_id) === Number(material?.id) && revision(lot) === (material?.revision ?? null)
-        && (lot.available_quantity == null || Number(lot.available_quantity) >= 1)
-        && (lot.serial_deficit == null || Number(lot.serial_deficit) > 0));
+        && Number(lot.available_quantity) >= 1);
+    const lots = allMaterialLots.filter((lot) => lot.serial_deficit == null || Number(lot.serial_deficit) > 0);
     const selectedId = selected || (lots.length === 1 ? String(lotId(lots[0])) : '');
     const lot = lots.find((item) => String(lotId(item)) === selectedId);
     const row = material ?? materials.find((item) => Number(item.id) === Number(lot?.material_id)
@@ -59,7 +59,11 @@ export default function SnEscapeModal({ job, worker, source, materials, request,
                 {options.error ? <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={options.refresh}>重新读取</Button>}>
                     {options.error.message}
                 </InlineAlert> : options.loading ? <p role="status">正在读取本工单已签收批次…</p>
-                    : !lots.length ? <InlineAlert tone="warning">暂无匹配的已签收批次，请先核对物料签收情况。</InlineAlert>
+                    : !lots.length ? <InlineAlert tone="warning">
+                        {allMaterialLots.length
+                            ? '本工单已签收批次的零件 SN 均已登记齐（缺码 0），无需无码应急补录，请直接扫描实物 SN 绑定。'
+                            : '暂无匹配的已签收批次，请先核对物料签收情况。'}
+                    </InlineAlert>
                         : <label className="st-field">已签收批次
                             <select name="lot_id" value={selectedId} required onChange={(event) => setSelected(event.target.value)}>
                                 {lots.length > 1 && <option value="">请选择实物来源批次</option>}

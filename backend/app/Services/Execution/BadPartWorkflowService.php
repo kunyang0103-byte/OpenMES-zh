@@ -244,11 +244,11 @@ class BadPartWorkflowService
 
     public function signedLots(WorkOrder $order): Collection
     {
-        return $this->lotBalances($order)->filter(fn ($lot) => $lot['available_quantity'] > 0)->values();
+        return $this->lotBalances($order, includeSerialDeficit: true)->filter(fn ($lot) => $lot['available_quantity'] > 0)->values();
     }
 
     /** Removed bindings keep their original debit. Unmounted defects reserve stock directly. */
-    private function lotBalances(WorkOrder $order, ?array $lotIds = null, ?int $exceptCase = null): Collection
+    private function lotBalances(WorkOrder $order, ?array $lotIds = null, ?int $exceptCase = null, bool $includeSerialDeficit = false): Collection
     {
         $transfers = $this->handoff->signedBindingTransfers($order->id)
             ->where('d.tenant_id', $order->tenant_id)->whereNull('t.substitute_approval_id')
@@ -266,22 +266,25 @@ class BadPartWorkflowService
             ->when($exceptCase !== null, fn ($q) => $q->whereKeyNot($exceptCase))
             ->groupBy('material_lot_id')->selectRaw('material_lot_id, sum(quantity) as qty')->pluck('qty', 'material_lot_id');
 
-        return MaterialLot::where('tenant_id', $order->tenant_id)->whereKey($transfers->keys())
-            ->with(['material' => fn ($q) => $q->where('tenant_id', $order->tenant_id)->select('id', 'code', 'name')])
-            ->orderBy('lot_number')->get()->filter(fn ($lot) => $lot->material !== null)
-            ->map(function ($lot) use ($transfers, $used, $reserved) {
-                $rows = $transfers->get($lot->id);
-                $received = $rows->sum(fn ($row) => $this->handoff->transferDecimilliunits($row)['net_received']);
-                $available = $received - MaterialHandoffService::decimilliunits($used->get($lot->id, 0))
-                    - MaterialHandoffService::decimilliunits($reserved->get($lot->id, 0));
+        $lots = MaterialLot::where('tenant_id', $order->tenant_id)->whereKey($transfers->keys())
+            ->with(['material' => fn ($q) => $q->where('tenant_id', $order->tenant_id)->select('id', 'code', 'name', 'tracking_type')])
+            ->orderBy('lot_number')->get()->filter(fn ($lot) => $lot->material !== null);
+        $pools = $includeSerialDeficit ? app(LotSerialRegistry::class)->poolsForLots($order->tenant_id, $lots) : [];
 
-                return [
-                    'id' => $lot->id, 'material_lot_id' => $lot->id, 'lot_number' => $lot->lot_number,
-                    'material_id' => $lot->material_id, 'material_code' => $lot->material->code, 'material_name' => $lot->material->name,
-                    'material_revision' => $rows->first()->actual_revision ?? $lot->extra_data['revision'] ?? null,
-                    'net_received' => $received / 10000, 'available_quantity' => $available / 10000,
-                ];
-            });
+        return $lots->map(function ($lot) use ($transfers, $used, $reserved, $pools) {
+            $rows = $transfers->get($lot->id);
+            $received = $rows->sum(fn ($row) => $this->handoff->transferDecimilliunits($row)['net_received']);
+            $available = $received - MaterialHandoffService::decimilliunits($used->get($lot->id, 0))
+                - MaterialHandoffService::decimilliunits($reserved->get($lot->id, 0));
+
+            return [
+                'id' => $lot->id, 'material_lot_id' => $lot->id, 'lot_number' => $lot->lot_number,
+                'material_id' => $lot->material_id, 'material_code' => $lot->material->code, 'material_name' => $lot->material->name,
+                'material_revision' => $rows->first()->actual_revision ?? $lot->extra_data['revision'] ?? null,
+                'net_received' => $received / 10000, 'available_quantity' => $available / 10000,
+                'serial_deficit' => $pools[$lot->id]['serial_deficit'] ?? null,
+            ];
+        });
     }
 
     private function signedLot(WorkOrder $order, int $lotId, int $materialId, string|float $quantity, ?string $revision, ?int $exceptCase = null): MaterialLot
@@ -542,7 +545,9 @@ class BadPartWorkflowService
     public static function canRequestEmergencyReissue(BadPartCase $case): bool
     {
         return $case->emergency_voucher_id !== null || $case->status === BadPartCase::QUARANTINED
-            || ($case->isLinesideReplenishment() && $case->quarantine_scanned_at !== null);
+            || ($case->isLinesideReplenishment() && $case->quarantine_scanned_at !== null)
+            || ($case->serial_unit_id === null && $case->quarantine_scanned_at !== null && $case->status === BadPartCase::CLOSED
+                && in_array($case->quarantine_disposition, ['scrapped', 'returned_to_supplier'], true));
     }
 
     public function requestEmergencyReissue(BadPartCase $case, User $actor, ?string $notes = null): Voucher

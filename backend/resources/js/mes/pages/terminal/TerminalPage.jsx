@@ -212,6 +212,7 @@ function StationCockpit({ model }) {
     const openExceptions = desk?.station_exceptions ?? [];
     const [docsOrderId, setDocsOrderId] = useState(null);
     const [materialSignOpen, setMaterialSignOpen] = useState(false);
+    const [materialSignDelegateFirst, setMaterialSignDelegateFirst] = useState(false);
     const scanner = useRef(null);
     const materialScanRef = useRef(null);
     const finishPrep = useRef(null);
@@ -539,6 +540,10 @@ function StationCockpit({ model }) {
         setOperation(null);
         setTimeout(focusScanner, 0);
     };
+    const openMaterialSign = (delegateFirst = false) => {
+        setMaterialSignDelegateFirst(delegateFirst);
+        setMaterialSignOpen(true);
+    };
     const closeMaterialSign = () => {
         setMaterialSignOpen(false);
         if (feedback?.shortage_diagnosis?.has_pending_sign) report(null);
@@ -573,7 +578,7 @@ function StationCockpit({ model }) {
                             variant="secondary"
                             title="仓库→产线整单收料（区别于本站单台装机绑码）"
                             disabled={!worker || locked}
-                            onClick={() => setMaterialSignOpen(true)}
+                            onClick={() => openMaterialSign()}
                         >
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 &&
                                 <> <Badge tone="warning">({pendingMaterialSignCount})</Badge></>}
@@ -647,7 +652,7 @@ function StationCockpit({ model }) {
                 {error && <InlineAlert tone="warning" title="工位状态暂未刷新" actions={<Button onClick={() => refresh()}>重试</Button>}>{error.message}</InlineAlert>}
                 {worker && pendingSign && <div className="st-sign-callout" role="alert">
                     <strong>仓库已发料待产线签收（{pendingSign.pending_sign_count ?? pendingMaterialSignCount} 笔）</strong>
-                    <Button disabled={locked} onClick={() => setMaterialSignOpen(true)}>
+                    <Button disabled={locked} onClick={() => openMaterialSign()}>
                         <PackageCheck size={18} />立即前往签收物料
                     </Button>
                 </div>}
@@ -661,7 +666,7 @@ function StationCockpit({ model }) {
                 </section>}
                 {feedback?.code === 'STATION_OCCUPIED_USE_MATERIAL_SIGN' && worker && (
                     <div className="mes-button-row">
-                        <Button variant="primary" onClick={() => setMaterialSignOpen(true)}>
+                        <Button variant="primary" disabled={locked} onClick={() => openMaterialSign(true)}>
                             <PackageCheck size={17} />打开「物料签收」临时刷卡弹窗
                         </Button>
                     </div>
@@ -708,7 +713,7 @@ function StationCockpit({ model }) {
         </AnimatedModal>
         <AnimatedModal title="产线物料签收" open={materialSignOpen && Boolean(worker) && !materialSignOnly} onClose={closeMaterialSign}>
             {materialSignOpen && worker && !materialSignOnly && (
-                <MaterialSignDesk variant="modal" session={session} onClose={closeMaterialSign} />
+                <MaterialSignDesk variant="modal" session={session} preferDelegation={materialSignDelegateFirst} onClose={closeMaterialSign} />
             )}
         </AnimatedModal>
         {worker && <LabelPrintQueueDrawer open={drawer} close={() => setDrawer(false)} queue={queue} preview={preview} show={setPreview}

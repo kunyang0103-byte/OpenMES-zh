@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useIsPresent } from 'motion/react';
 import { CheckCircle2, FilterX, KeyRound, PackageCheck, ScanBarcode, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -35,9 +36,110 @@ function errorMessageOf(error) {
     return validation || error?.message || '操作失败，请重试。';
 }
 
-export default function MaterialSignDesk({
-    variant = 'fullscreen',
+export default function MaterialSignDesk({ variant = 'fullscreen', session, preferDelegation = false, ...props }) {
+    // Drop credentials as soon as the modal starts closing, even during its exit animation.
+    const present = useIsPresent();
+    const key = `${sessionKey(session)}:${variant}:${preferDelegation}`;
+    return present ? <MaterialSignSession key={key} {...{ variant, session, preferDelegation }} {...props} /> : null;
+}
+
+function MaterialSignSession({ variant, session, preferDelegation, onClose, ...props }) {
+    const worker = session?.worker;
+    const directAuthorized = Boolean(worker?.can_material_sign);
+    const [wantDelegation, setWantDelegation] = useState(() => variant === 'modal' && Boolean(preferDelegation));
+    const [delegation, setDelegation] = useState(null);
+    const [authError, setAuthError] = useState('');
+    const authorized = Boolean(delegation?.token) || (directAuthorized && !wantDelegation);
+    const switchSigner = useCallback((delegate, message = '') => {
+        setWantDelegation(delegate);
+        setDelegation(null);
+        setAuthError(message);
+    }, []);
+
+    if (!authorized) {
+        return <SignerBadgeGate session={session} initialError={authError} onAuthorize={setDelegation} onClose={onClose}
+            onUseOperator={directAuthorized ? () => switchSigner(false) : undefined} />;
+    }
+
+    // A signer owns the queue, voucher filter, scan drafts and retry operation together.
+    return <SignQueue key={delegation ? 'delegated' : 'operator'}
+        {...{ variant, session, delegation, switchSigner, onClose }} {...props} />;
+}
+
+function SignerBadgeGate({ session, initialError, onAuthorize, onUseOperator, onClose }) {
+    const worker = session?.worker;
+    const [badgeCode, setBadgeCode] = useState('');
+    const [authBusy, setAuthBusy] = useState(false);
+    const [authError, setAuthError] = useState(initialError);
+    const badgeInput = useRef(null);
+
+    useEffect(() => {
+        if (!authBusy) badgeInput.current?.focus({ preventScroll: true });
+    }, [authBusy]);
+
+    async function authorizeWithBadge(event) {
+        event.preventDefault();
+        const code = badgeCode.trim();
+        if (!code || authBusy) return;
+        prepareScanAudio();
+        setBadgeCode('');
+        setAuthBusy(true);
+        setAuthError('');
+        try {
+            const send = materialSignWrite(session, '/authorize', { badge_code: code }, null, { includeOperation: false });
+            const result = await send();
+            if (!badgeInput.current) return;
+            if (typeof result?.token !== 'string' || !result.token.trim() || !result.signer?.name) {
+                throw new Error('临时签收授权无效，请重新刷签收员工牌。');
+            }
+            playScanTone('ok');
+            onAuthorize(result);
+        } catch (error) {
+            if (!badgeInput.current) return;
+            playScanTone('error');
+            setAuthError(errorMessageOf(error));
+        } finally {
+            if (badgeInput.current) setAuthBusy(false);
+        }
+    }
+
+    return <div className="st-stack" data-testid="material-sign-auth-gate">
+        <p className="mes-muted text-sm">{SIGN_SCOPE_HINT}</p>
+        <InlineAlert tone="info" title={`当前工位操作员 ${worker?.name ?? ''} 保持在岗`}>
+            不会顶掉当前装配员和工时。请产线物料签收专员或班组长刷本人有效工牌临时开启签收台。
+        </InlineAlert>
+        {authError && <InlineAlert tone="danger" title="工牌核验未通过">{authError}</InlineAlert>}
+        <form className="mes-form" onSubmit={authorizeWithBadge}>
+            <Input
+                ref={badgeInput}
+                label="扫描物料签收员工牌"
+                scanner
+                type="password"
+                autoComplete="off"
+                maxLength={128}
+                required
+                disabled={authBusy}
+                value={badgeCode}
+                onChange={(event) => setBadgeCode(event.target.value)}
+            />
+            <div className="mes-button-row">
+                <Button type="submit" disabled={authBusy || !badgeCode.trim()}>
+                    <KeyRound size={17} />{authBusy ? '正在核验…' : '核验工牌并进入签收'}
+                </Button>
+                {onUseOperator && <Button variant="secondary" onClick={onUseOperator}>
+                    改用当前在岗操作员（{worker.name}）直接签收
+                </Button>}
+                {onClose && <Button variant="secondary" onClick={onClose}>取消</Button>}
+            </div>
+        </form>
+    </div>;
+}
+
+function SignQueue({
+    variant,
     session,
+    delegation,
+    switchSigner,
     intent = 'auto',
     onResetIntent,
     onBadgeScan,
@@ -50,19 +152,22 @@ export default function MaterialSignDesk({
     onDismissRetry,
 }) {
     const worker = session?.worker;
-    const directAuthorized = Boolean(worker?.can_material_sign);
-    const [delegation, setDelegation] = useState(null);
-    const [badgeCode, setBadgeCode] = useState('');
-    const [authBusy, setAuthBusy] = useState(false);
-    const [authError, setAuthError] = useState('');
-    const [queueData, setQueueData] = useState(null);
+    const token = delegation?.token ?? null;
+    const [queueData, setQueueData] = useState(() => delegation && ({
+        vouchers: delegation.vouchers, recent_signed: delegation.recent_signed,
+    }));
+    const queueRequest = useRef(null);
     const [loadingQueue, setLoadingQueue] = useState(false);
     const [scanBusy, setScanBusy] = useState(false);
     const [uncertain, setUncertain] = useState(null);
     const sending = useRef(false);
     const [mode, setMode] = useState('quick');
     const [lockedVoucher, setLockedVoucher] = useState(null);
-    const [banner, setBanner] = useState(null);
+    const [banner, setBanner] = useState(() => delegation && ({
+        tone: 'info',
+        title: `签收授权已开启（${delegation.signer.name}）`,
+        detail: `当前在岗操作员 ${worker.name} 保持不变，请直接扫描物料批次条码或发料单号。`,
+    }));
     const [pendingChoice, setPendingChoice] = useState(null);
     const [pendingVerify, setPendingVerify] = useState(null);
     const [verifyQty, setVerifyQty] = useState('');
@@ -70,82 +175,70 @@ export default function MaterialSignDesk({
     const [scannerReady, setScannerReady] = useState(false);
     const [masked, setMasked] = useState(false);
     const scanInput = useRef(null);
-    const badgeInput = useRef(null);
     const sessionRef = useRef(session);
-    sessionRef.current = session;
     const lockedVoucherIdRef = useRef(null);
     lockedVoucherIdRef.current = lockedVoucher?.id ?? null;
-    const delegationTokenRef = useRef(null);
-    delegationTokenRef.current = delegation?.token ?? null;
     const lastExternalFeedbackIdRef = useRef(null);
     const delegationSeconds = useCountdown(delegation?.expires_at);
-    const authorized = directAuthorized || Boolean(delegation?.token);
     const signerName = delegation?.signer?.name ?? worker?.name;
-    const busy = authBusy || scanBusy || Boolean(uncertain || retry);
+    const busy = scanBusy || Boolean(uncertain || retry);
+
+    useLayoutEffect(() => {
+        sessionRef.current = session;
+    }, [session]);
+    useLayoutEffect(() => () => {
+        sessionRef.current = null;
+        queueRequest.current?.abort();
+    }, []);
 
     const focusScan = useCallback(() => {
-        if (!authorized || pendingChoice || pendingVerify) return;
+        if (pendingChoice || pendingVerify) return;
         const active = document.activeElement;
         if (active !== scanInput.current && active?.matches('input, textarea, select, [contenteditable="true"]')) return;
         scanInput.current?.focus({ preventScroll: true });
-    }, [authorized, pendingChoice, pendingVerify]);
+    }, [pendingChoice, pendingVerify]);
 
-    const loadQueue = useCallback(async (voucherId = lockedVoucherIdRef.current, token = delegationTokenRef.current) => {
+    const loadQueue = useCallback(async (voucherId = lockedVoucherIdRef.current) => {
         const currentSession = sessionRef.current;
-        if (!currentSession?.worker || (!directAuthorized && !token)) return;
+        if (!currentSession?.worker) return;
+        queueRequest.current?.abort();
+        const controller = new AbortController();
+        queueRequest.current = controller;
         setLoadingQueue(true);
         try {
             const path = voucherId ? `/queue?voucher_id=${encodeURIComponent(voucherId)}` : '/queue';
-            const data = await materialSignRead(currentSession, path, token);
-            setQueueData(data);
+            const data = await materialSignRead(currentSession, path, token, controller.signal);
+            if (!controller.signal.aborted) setQueueData(data);
         } catch (error) {
-            if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && !directAuthorized) {
-                setDelegation(null);
-                setQueueData(null);
-                setAuthError(errorMessageOf(error));
+            if (controller.signal.aborted) return;
+            if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && token) {
+                switchSigner(true, errorMessageOf(error));
             } else {
                 setBanner({ tone: 'danger', title: '无法读取待签发料队列', detail: errorMessageOf(error) });
             }
         } finally {
-            setLoadingQueue(false);
+            if (!controller.signal.aborted) setLoadingQueue(false);
         }
-    }, [directAuthorized]);
+    }, [token, switchSigner]);
 
     useEffect(() => {
-        setDelegation(null);
-        setUncertain(null);
-        setQueueData(null);
-        setLockedVoucher(null);
-        setPendingChoice(null);
-        setPendingVerify(null);
-        setBanner(null);
-        setAuthError('');
-    }, [worker?.session_id]);
+        if (!token) loadQueue(null);
+    }, [token, loadQueue]);
 
-    useEffect(() => {
-        if (!authorized || !directAuthorized || delegationTokenRef.current) return;
-        loadQueue(null, null);
-    }, [authorized, worker?.session_id, directAuthorized, loadQueue]);
-
-    useEffect(() => {
+    useLayoutEffect(() => {
         if (delegation && delegationSeconds === 0) {
-            setDelegation(null);
-            setUncertain(null);
-            setQueueData(null);
-            setPendingChoice(null);
-            setPendingVerify(null);
-            setAuthError('临时签收授权已过期，请重新刷签收员工牌。');
+            switchSigner(true, '临时签收授权已过期，请重新刷签收员工牌。');
         }
-    }, [delegation, delegationSeconds]);
+    }, [delegation, delegationSeconds, switchSigner]);
 
     useEffect(() => {
         if (intent !== 'auto') setMasked(true);
         else setMasked(false);
-        if (variant === 'fullscreen' && authorized) {
+        if (variant === 'fullscreen') {
             if (scanInput.current) scanInput.current.value = '';
             scanInput.current?.focus({ preventScroll: true });
         }
-    }, [intent, variant, authorized]);
+    }, [intent, variant]);
 
     useEffect(() => {
         if (!externalFeedback?.message || externalFeedback.feedbackId === lastExternalFeedbackIdRef.current) return;
@@ -154,15 +247,15 @@ export default function MaterialSignDesk({
     }, [externalFeedback?.feedbackId, externalFeedback?.message]);
 
     useEffect(() => {
-        if (!authorized) {
-            badgeInput.current?.focus({ preventScroll: true });
-            return;
-        }
         if (!busy) focusScan();
-    }, [authorized, busy, focusScan]);
+    }, [busy, focusScan]);
 
     const applyScanResult = useCallback((result) => {
-        if (result.queue) setQueueData(result.queue);
+        if (result.queue) {
+            queueRequest.current?.abort();
+            setLoadingQueue(false);
+            setQueueData(result.queue);
+        }
         setPendingChoice(null);
         setPendingVerify(null);
 
@@ -208,7 +301,7 @@ export default function MaterialSignDesk({
 
     const sendScan = useCallback(async (operation) => {
         if (sending.current) return;
-        const current = () => operation.session === sessionKey(sessionRef.current) && operation.token === delegationTokenRef.current;
+        const current = () => sessionRef.current && operation.session === sessionKey(sessionRef.current) && operation.token === token;
         if (!current()) {
             setUncertain(null);
             setBanner({ tone: 'warning', title: '工位或签收人已变化，请刷新核对签收结果。' });
@@ -232,10 +325,8 @@ export default function MaterialSignDesk({
                 return;
             }
             setUncertain(null);
-            if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && !directAuthorized) {
-                setDelegation(null);
-                setQueueData(null);
-                setAuthError(errorMessageOf(error));
+            if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && token) {
+                switchSigner(true, errorMessageOf(error));
             } else {
                 setBanner({ tone: 'danger', title: '扫码签收未通过', detail: errorMessageOf(error) });
             }
@@ -243,57 +334,24 @@ export default function MaterialSignDesk({
             sending.current = false;
             setScanBusy(false);
         }
-    }, [applyScanResult, directAuthorized]);
+    }, [applyScanResult, token, switchSigner]);
 
     const performMaterialScan = useCallback((code, extra = {}) => {
         const trimmed = String(code ?? '').trim();
-        if (!trimmed || busy) return;
+        if (!trimmed || busy || !sessionRef.current) return;
         const session = sessionRef.current;
-        const token = delegationTokenRef.current;
         const send = materialSignWrite(session, '/scan', {
             code: trimmed, mode,
             ...(lockedVoucher ? { voucher_id: lockedVoucher.id } : {}),
             ...extra,
         }, token);
         return sendScan({ send, session: sessionKey(session), token });
-    }, [busy, mode, lockedVoucher, sendScan]);
+    }, [busy, mode, lockedVoucher, sendScan, token]);
 
     useEffect(() => {
         onRegisterMaterialScan?.(performMaterialScan);
         return () => onRegisterMaterialScan?.(null);
     }, [onRegisterMaterialScan, performMaterialScan]);
-
-    async function authorizeWithBadge(event) {
-        event.preventDefault();
-        const code = badgeCode.trim();
-        if (!code || authBusy) return;
-        prepareScanAudio();
-        setAuthBusy(true);
-        setAuthError('');
-        try {
-            const send = materialSignWrite(sessionRef.current, '/authorize', { badge_code: code }, null, { includeOperation: false });
-            const result = await send();
-            playScanTone('ok');
-            setBadgeCode('');
-            setDelegation({ token: result.token, signer: result.signer, expires_at: result.expires_at });
-            setQueueData({
-                pending_count: result.pending_count,
-                vouchers: result.vouchers ?? [],
-                active_voucher: result.active_voucher ?? null,
-                recent_signed: result.recent_signed ?? [],
-            });
-            setBanner({
-                tone: 'info',
-                title: `签收授权已开启（${result.signer.name}）`,
-                detail: `当前在岗操作员 ${worker.name} 保持不变，请直接扫描物料批次条码或发料单号。`,
-            });
-        } catch (error) {
-            playScanTone('error');
-            setAuthError(errorMessageOf(error));
-        } finally {
-            setAuthBusy(false);
-        }
-    }
 
     function submitScanForm(event) {
         event.preventDefault();
@@ -351,36 +409,6 @@ export default function MaterialSignDesk({
     const visibleItems = visibleVouchers.flatMap((voucher) => voucher.items ?? []);
     const recentSigned = queueData?.recent_signed ?? [];
     const verifyShortage = pendingVerify && verifyQty !== '' && Number(verifyQty) < Number(pendingVerify.transfer.quantity);
-
-    if (!authorized) {
-        return <div className="st-stack" data-testid="material-sign-auth-gate">
-            <p className="mes-muted text-sm">{SIGN_SCOPE_HINT}</p>
-            <InlineAlert tone="info" title={`当前工位操作员 ${worker?.name ?? ''} 保持在岗`}>
-                不会顶掉当前装配员和工时。请产线物料签收专员或班组长刷本人有效工牌临时开启签收台。
-            </InlineAlert>
-            {authError && <InlineAlert tone="danger" title="工牌核验未通过">{authError}</InlineAlert>}
-            <form className="mes-form" onSubmit={authorizeWithBadge}>
-                <Input
-                    ref={badgeInput}
-                    label="扫描物料签收员工牌"
-                    scanner
-                    type="password"
-                    autoComplete="off"
-                    maxLength={128}
-                    required
-                    disabled={authBusy}
-                    value={badgeCode}
-                    onChange={(event) => setBadgeCode(event.target.value)}
-                />
-                <div className="mes-button-row">
-                    <Button type="submit" disabled={authBusy || !badgeCode.trim()}>
-                        <KeyRound size={17} />{authBusy ? '正在核验…' : '核验工牌并进入签收'}
-                    </Button>
-                    {onClose && <Button variant="secondary" onClick={onClose}>取消</Button>}
-                </div>
-            </form>
-        </div>;
-    }
 
     return <div className={`st-sign-desk st-sign-desk--${variant}`}>
         <InlineAlert tone="info">{SIGN_SCOPE_HINT}</InlineAlert>
@@ -442,6 +470,11 @@ export default function MaterialSignDesk({
                 <Badge tone="teal">签收人 · {signerName}</Badge>
                 {delegation && delegationSeconds != null && (
                     <Badge tone={delegationSeconds < 60 ? 'warning' : 'info'}>临时授权剩余 {countdownText(delegationSeconds)}</Badge>
+                )}
+                {variant === 'modal' && worker?.can_material_sign && (
+                    <Button variant="secondary" disabled={busy} onClick={() => switchSigner(!delegation)}>
+                        {delegation ? `切回本人（${worker.name}）` : '切换他人刷卡签收'}
+                    </Button>
                 )}
                 <Button variant="secondary" disabled={loadingQueue} onClick={() => loadQueue()}>刷新队列</Button>
                 {variant === 'modal' && onClose && (

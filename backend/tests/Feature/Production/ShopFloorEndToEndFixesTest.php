@@ -109,6 +109,24 @@ class ShopFloorEndToEndFixesTest extends TestCase
         $this->assertDatabaseHas('execution_passes', ['card_id' => Execution::card($unit)->id, 'finished_by' => $this->operator->id]);
     }
 
+    public function test_sealed_carton_guides_next_scan_until_the_carton_joins_an_open_pallet(): void
+    {
+        [$one, $two] = $this->packUnits('PACK-FIRST', 'PACK-NEXT');
+        $headers = $this->enter();
+        $focus = $this->startPacking($one, $headers);
+        $this->scan($two->serial_no, $headers)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '当前工位人员已有在制设备，请扫描当前设备实物编号。');
+        $carton = $this->openCarton($focus, $headers);
+        $this->pack($one, $carton, $focus, $headers);
+        $this->postJson(self::PACK."/cartons/$carton/close", compact('focus'), $headers)->assertOk();
+        $this->scan($two->serial_no, $headers)->assertUnprocessable()->assertJsonPath('errors.execution.0',
+            '当前外箱已封箱，暂不能直接扫入下一台。如需多箱合托，请先开新托盘并点击「本箱上托」后再扫下一台；如需直接入库，请先扫码入库。');
+        $this->assertDatabaseMissing('execution_passes', ['card_id' => Execution::card($two)->id]);
+        $pallet = $this->postJson(self::PACK.'/pallets', compact('focus'), $headers)->assertCreated()->json('data.container.id');
+        $this->postJson(self::PACK."/cartons/$carton/pallet", ['focus' => $focus, 'pallet_id' => $pallet], $headers)->assertOk();
+        $this->startPacking($two, $headers);
+    }
+
     public function test_two_terminals_keep_distinct_packaging_owners_and_presentations_and_reject_stale_requests(): void
     {
         [$one, $two] = $this->packUnits('PACK-A', 'PACK-B');

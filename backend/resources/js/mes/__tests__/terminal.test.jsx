@@ -95,7 +95,7 @@ async function mountTerminal(state, extra, stationSession = session) {
             { id: 8, code: 'D08', name: '外观破损', category: 'appearance', is_active: true },
         ]);
         if (path === '/station-terminal/inline/bad-parts/options') return data({
-            installed_components: state.job?.installed_components ?? [], signed_lots: [],
+            installed_components: state.job?.installed_components ?? [], signed_lots: state.signedLots ?? [],
         });
         if (path === '/station-terminal/work') {
             if (state.workStatus) return Response.json({ message: '工位会话已变化。' }, { status: state.workStatus });
@@ -228,6 +228,37 @@ describe('工位物料绑定与签收', () => {
         expect(scanner.placeholder).toBe('扫描核心件 SN');
         await click('扫描核心件 SN');
         expect(document.activeElement).toBe(scanner);
+    });
+
+    it('装机明细仅允许撤销可恢复的已签收序列号零件', async () => {
+        const job = { ...jobBase, next: { kind: 'material' }, materials: [serial], installed_components: [
+            { id: 31, material_code: serial.code, identifier: 'PUMP-001', lot_number: 'LOT-A', quantity: '1', can_undo_mistake: false },
+            { id: 32, material_code: serial.code, identifier: 'PUMP-002', lot_number: 'LOT-B', quantity: '1', can_undo_mistake: true },
+        ] };
+        await mountTerminal({ job }, (path) => {
+            if (path === '/station-terminal/action') return Response.json({ status: 'material_saved', job });
+        });
+        const undo = await button('撤销误绑');
+        expect(container.querySelectorAll('[aria-label="已装组件"] button')).toHaveLength(1);
+        expect(undo.closest('li').textContent).toContain('PUMP-002');
+        await act(async () => undo.click());
+        expect(JSON.parse(calls('/station-terminal/action')[0][1].body)).toMatchObject({
+            kind: 'unbind_mistake', component_id: 32, reason: '现场误扫撤销',
+        });
+    });
+
+    it('签收批次的 SN 已齐时提示直接扫码，其他版本和余量不足的批次不开放补录', async () => {
+        const lot = { id: 41, material_id: serial.id, revision: 'A', available_quantity: 1, serial_deficit: 0 };
+        await mountTerminal({ job: { ...jobBase, materials: [serial], next: { kind: 'material' } }, signedLots: [
+            lot, { ...lot, id: 42, revision: 'B', serial_deficit: 1 }, { ...lot, id: 43, available_quantity: 0, serial_deficit: 1 },
+        ] });
+        await click('无码应急');
+        await write('dialog[open] [name="serial_no"]', 'PUMP-003');
+        expect(container.querySelector('dialog[open]').textContent).toContain('缺码 0），无需无码应急补录，请直接扫描实物 SN 绑定');
+        expect((await button('确认补录并绑定')).disabled).toBe(true);
+        await click('生成并打印补录 SN 标签');
+        expect((await button('确认生成并预览标签')).disabled).toBe(true);
+        expect(calls('/station-terminal/inline/sn-escape/jit-register')).toHaveLength(0);
     });
 
     it('混合待绑可按批录入，批次核对通过后即使已展开也隐藏数量表单', async () => {
@@ -532,6 +563,30 @@ describe('fixed station terminal', () => {
         expect(container.querySelector('.st-operator').textContent).toContain(worker.name);
     });
 
+    it('手录已开测任务按本地秒预填结束时间，刷新保留编辑值，换任务重新预填', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.setSystemTime(new Date(2026, 0, 3, 9, 5, 7));
+            const test = { task: 'task-a', can_test: true, mine: true, started: true, reports: [] };
+            const state = { job: { ...jobBase, next: { kind: 'test', mode: 'manual', test } } };
+            await mountTerminal(state);
+            const field = () => container.querySelector('input[name="ended_at"]');
+            expect(field().step).toBe('1');
+            expect(field().defaultValue).toBe('2026-01-03T09:05:07');
+            expect(new Date(field().value).getTime()).toBe(Date.now());
+            field().value = '2026-01-03T09:05:15';
+            vi.setSystemTime(new Date(2026, 0, 3, 9, 5, 43));
+            await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+            expect(new Date(field().value).getSeconds()).toBe(15);
+            state.job.next.test = { ...test, task: 'task-b' };
+            await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+            expect(field().defaultValue).toBe('2026-01-03T09:05:43');
+            expect(new Date(field().value).getTime()).toBe(Date.now());
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it.each([false, true])('手录设备测试按工艺顺序上传原件与测项，已定义测项为 %s', async (structured) => {
         const definitions = structured ? [{ id: 'left', label: '左侧扭矩', min: 15, unit: 'N·m' }, { id: 'right', label: '右侧扭矩' }] : [];
         await mountTerminal({ job: { ...jobBase, next: { kind: 'test', mode: 'manual', measurement_definitions: definitions, test: {
@@ -543,7 +598,8 @@ describe('fixed station terminal', () => {
         expect(container.textContent).not.toContain('包装入库');
         const form = container.querySelector('input[name="run_key"]').form;
         form.elements.run_key.value = 'RUN-123';
-        form.elements.ended_at.value = '2026-12-06T20:15';
+        const endedAt = structured ? '2026-12-06T20:15:37' : '2026-12-06T20:15';
+        form.elements.ended_at.value = endedAt;
         if (structured) {
             const fields = form.querySelectorAll('input[name=measurements]');
             expect(fields).toHaveLength(2);
@@ -558,6 +614,7 @@ describe('fixed station terminal', () => {
         const body = calls('/station-terminal/inline/test/manual')[0][1].body;
         expect(body).toBeInstanceOf(FormData);
         expect(body.get('original').name).toBe('measurements.txt');
+        expect(body.get('ended_at')).toBe(new Date(endedAt).toISOString());
         expect(body.get('measurements')).toBe('["18.000000","19.000000"]');
         expect(body.get('unit_id')).toBe('7');
     });
@@ -878,6 +935,18 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
         });
         await act(async () => crewModal.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
         expect(requests.some(([path, body]) => path === '/station-terminal/crew-checkin' && body.badge_code === 'CREW-99')).toBe(true);
+    });
+
+    it('仅含勾选项的工序收起作业指导列，本站作业保留可操作的勾选项', async () => {
+        const check = { id: 'seated', kind: 'check_item', name: '检查定位', parameters: { label: '已安装到位' } };
+        await mountTerminal({ job: { ...jobBase, actions: [check], next: { kind: 'manual', name: '逐项核对', fields: [check] } } });
+        await button('确认作业记录');
+        expect(container.querySelector('.st-cockpit-grid > .st-sop-empty').textContent).toBe('本工序未配置作业指导');
+        expect(container.querySelector('.st-sop-dock')).toBeNull();
+        const field = container.querySelector('.st-work input[name="checks"]');
+        expect(field.labels[0].textContent).toContain('已安装到位');
+        await act(async () => field.click());
+        expect(field.checked).toBe(true);
     });
 
     it('normalizes multiline string general_standards in SOP without crashing', async () => {
