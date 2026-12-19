@@ -292,6 +292,77 @@ describe('平板过程巡检', () => {
         expect(button('保存 IPQC 复核').disabled).toBe(true);
     });
 
+    it('15 秒轮询保留已有详情，复核和抽检仍可提交', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        step.can_spot_check = true;
+        await open();
+        await change(width(), '2.21');
+        await change(find('[aria-label="现场抽检（不阻塞工序）"] input'), '复查符合要求');
+        let finishPoll;
+        respond = ({ path }) => path.endsWith('/ipqc-units/17') && new Promise((resolve) => { finishPoll = resolve; });
+        await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+        expect(finishPoll).toBeTypeOf('function');
+        expect(width().value).toBe('2.21');
+        expect(button('保存 IPQC 复核').disabled).toBe(false);
+        expect(button('提交现场抽检').disabled).toBe(false);
+        respond = () => undefined;
+        await click(button('保存 IPQC 复核'));
+        expect(writes()).toHaveLength(1);
+        expect(writes()[0].body.items).toEqual([{ item_id: 'width', value: '2.21', note: null }]);
+        await act(async () => finishPoll(Response.json({ data: null })));
+        expect(find('.ipqc-actions').textContent).toContain('IPQC 复核已保存。');
+    });
+
+    it('复核项有醒目标记，回车仅在数值框间跳转，最后聚焦保存且不会自动提交', async () => {
+        state.sheets[0].parameters.items.push(
+            { id: 'height', type: 'numeric', label: '高度', ipqc_verify: false },
+            { id: 'depth', type: 'numeric', label: '深度', ipqc_verify: true },
+        );
+        for (const item_id of ['height', 'depth']) {
+            state.items.push({ action_id: 'check', item_id, numeric_value: '2', verdict: 'ok' });
+        }
+        await open();
+        expect(container.querySelectorAll('.ipqc-item[data-ipqc-verify="true"]')).toHaveLength(3);
+        expect(find('.ipqc-item:not([data-ipqc-verify])').textContent).toContain('高度');
+        expect(find('.ipqc-reference :is(input, button)')).toBeNull();
+        const depth = find('input[aria-label="深度 IPQC 复核"]');
+        const enter = async (target, isComposing = false) => act(async () => {
+            target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing }));
+        });
+        await change(width(), '2.23');
+        width().focus();
+        await enter(width(), true);
+        expect(document.activeElement).toBe(width());
+        await enter(width());
+        expect(document.activeElement).toBe(depth);
+        await change(depth, '2');
+        await enter(depth);
+        expect(document.activeElement).toBe(button('保存 IPQC 复核'));
+        expect(writes()).toHaveLength(0);
+    });
+
+    it('复核成功后可直接进入下一台可处理设备，跳过同台、待自检和冻结记录', async () => {
+        const next = { ...row, unit_id: 20, sn: '成品-20', step_no: 5, queue_state: 'ipqc_ng' };
+        respond = ({ path }) => {
+            if (path.endsWith('/ipqc-queue')) return Response.json({ data: [
+                row, { ...row, step_no: 4 }, { ...row, unit_id: 18, queue_state: 'waiting_self' },
+                { ...row, unit_id: 19, queue_state: 'held' }, next,
+            ] });
+            if (path.endsWith('/ipqc-units/20')) return Response.json({ data: {
+                unit: next, active_step: { ...next, inspection: state }, steps: [next],
+            } });
+        };
+        await open();
+        expect(button('下一台待检 →')).toBeUndefined();
+        await change(width(), '2.26');
+        await click(button('保存 IPQC 复核'));
+        await click(button('下一台待检 →'));
+        expect(requests.at(-1).path).toBe(quality + '/ipqc-units/20');
+        expect(requests.at(-1).query.get('step')).toBe('5');
+        expect(find('.ipqc-detail .ipqc-serial').textContent).toContain('成品-20');
+        expect(button('下一台待检 →')).toBeUndefined();
+    });
+
     it('中途校验失败只重试未保存的表，切换轮次后清空旧草稿', async () => {
         state.sheets.push({ id: 'extra', parameters: { title: '复查表', items: [
             { id: 'memo', type: 'text', label: '外观说明', ipqc_verify: true },

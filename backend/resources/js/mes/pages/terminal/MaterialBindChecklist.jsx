@@ -96,9 +96,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
             const released = allowShortage && Number(row.authorized_short_qty) > 0;
             const identifiers = row.bound_identifiers ?? scans[key] ?? [];
             const serial = row.tracking_type === 'serial';
-            return <motion.li key={key} initial={false}
-                data-state={row.invalid ? 'invalid' : released ? 'released' : complete ? 'done' : 'todo'}
-                animate={{ backgroundColor: released ? '#fffbeb' : complete ? '#ecfdf5' : '#f8fafc' }} transition={quick}>
+            return <li key={key} data-state={row.invalid ? 'invalid' : released ? 'released' : complete ? 'done' : 'todo'}>
                 <span><strong>{row.code}</strong>{row.name ? ` · ${row.name}` : ''} {row.revision && <span className="mes-muted">版本 {row.revision}</span>}
                     {serial && <Badge tone="teal">核心件 · 扫SN</Badge>}
                     {row.issue_step_no != null && <Badge tone="info">工序 {row.issue_step_no} 提前领料</Badge>}
@@ -122,7 +120,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                 </details>}
                 {row.open_shortages?.map((shortage) => <OpenShortage key={shortage.id} material={row}
                     {...{ shortage, job, request, openShortage, busy }} />)}
-            </motion.li>;
+            </li>;
         })}</ul>
         {installedComponents.length > 0 && <details className="st-fold st-fold--inner">
             <summary>装机明细（{installedComponents.length}）</summary>
@@ -154,7 +152,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                 setQuantityEntry(false);
             }
         }}>
-            <label className="st-field">物料批次码<input name="code" required autoComplete="off" maxLength={100} /></label>
+            <label className="st-field">物料批次码<input autoFocus name="code" required autoComplete="off" maxLength={100} /></label>
             <label className="st-field">绑定数量<input name="quantity" required inputMode="decimal"
                 pattern="[0-9]{1,9}([.][0-9]{1,4})?" defaultValue={quantity} /></label>
             {substituteApprovals.length > 0 && <label className="st-field">代料审批（选填）

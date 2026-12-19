@@ -224,7 +224,7 @@ function ShiftSettings() {
         { t: row.is_active ? '停用' : '启用', Icon: Power, disabled: busy, onClick: () => changeState(row) },
         '-',
         { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => { clearFeedback(); setPendingDelete(row); } },
-    ] : [{ label: `${row.code} · ${row.name}（只读）` }] : undefined;
+    ] : [] : undefined;
 
     const columns = [
         { key: 'code', label: '编码', render: (row) => <span className="mes-mono">{row.code}</span> },

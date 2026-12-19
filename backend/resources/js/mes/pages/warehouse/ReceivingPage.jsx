@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     CheckCircle2, ChevronDown, ChevronRight, CircleSlash, ClipboardCheck, ClipboardList, Eraser, FileBadge, FileCheck2, History, Lock,
     PackageCheck, Printer, RefreshCw, ScanLine, Search, Truck,
@@ -9,7 +9,7 @@ import { intakeModeLabel } from '../../lib/intakeMode.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal, AnimatedTabs, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
-import Workbench, { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
+import Workbench, { useViewShortcuts, WorkbenchStat } from '../../components/workbench/Workbench.jsx';
 import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -1509,16 +1509,18 @@ export default function ReceivingPage() {
     const [tab, setTab] = useState(can('receiving.receive') ? 'intake' : 'receipts');
     const [openingVisited, setOpeningVisited] = useState(false);
     const [version, setVersion] = useState(0);
-    const tabs = topTabs.filter(({ value }) => value === 'receipts' || can('receiving.receive') || (value === 'opening' && can('inspections.disposition')));
+    const tabs = useMemo(() => topTabs.filter(({ value }) => (
+        value === 'receipts' || can('receiving.receive') || (value === 'opening' && can('inspections.disposition'))
+    )), [can]);
     const bumpVersion = () => setVersion((value) => value + 1);
 
-    function selectTab(value) {
+    const selectTab = useCallback((value) => {
         setTab(value);
         if (value === 'opening') setOpeningVisited(true);
-    }
+    }, []);
 
-    // The three views keep their scan drafts and preview tickets while hidden, so the
-    // view switcher lives here instead of Workbench `views` (which remounts on switch).
+    // Keep scan drafts and preview tickets mounted in separate panels while hidden.
+    useViewShortcuts(tabs, selectTab);
     useWorkbenchCommands([
         ...tabs.map((item, index) => ({
             id: `receiving:view:${item.value}`, group: '来料接收 · 视图', title: `切换到「${item.label}」`, icon: item.icon,
@@ -1527,19 +1529,6 @@ export default function ReceivingPage() {
         { id: 'receiving:refresh', group: '来料接收', title: '刷新收货记录', icon: RefreshCw, shortcut: 'r', run: bumpVersion },
         tab !== 'receipts' && { id: 'receiving:ledger', group: '来料接收', title: '查看收货与入库台账', icon: History, shortcut: 'l', run: () => selectTab('receipts') },
     ]);
-
-    useEffect(() => {
-        function onKeyDown(event) {
-            if (!event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
-            if (document.querySelector('dialog[open]')) return;
-            const digit = Number.parseInt(event.code?.replace('Digit', '') ?? event.key, 10);
-            if (!Number.isInteger(digit) || digit < 1 || digit > tabs.length) return;
-            event.preventDefault();
-            selectTab(tabs[digit - 1].value);
-        }
-        window.addEventListener('keydown', onKeyDown);
-        return () => window.removeEventListener('keydown', onKeyDown);
-    });
 
     return <Workbench
         icon={Truck}

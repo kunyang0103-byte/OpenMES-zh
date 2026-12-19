@@ -14,7 +14,7 @@ const WorkbenchContext = createContext(null);
 
 function typingTarget(target) {
     if (!(target instanceof Element)) return false;
-    return Boolean(target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+    return Boolean(target.closest('input, textarea, select, [contenteditable]'));
 }
 
 function studioOwnsShortcuts() {
@@ -39,23 +39,24 @@ export function WorkbenchProvider({ children }) {
 
     useEffect(() => {
         function onKeyDown(event) {
-            if (event.defaultPrevented || studioOwnsShortcuts()) return;
+            if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || studioOwnsShortcuts()) return;
+            if (document.querySelector('dialog[open]')) return;
             const mod = event.ctrlKey || event.metaKey;
             if (mod && !event.altKey && event.key.toLowerCase() === 'k') {
                 event.preventDefault();
                 setShortcutsOpen(false);
-                setPaletteOpen((open) => !open);
+                if (!event.repeat) setPaletteOpen((open) => !open);
                 return;
             }
             if (mod || event.altKey || typingTarget(event.target)) return;
-            if (document.querySelector('dialog[open]')) return;
+            if (paletteOpen || shortcutsOpen || event.repeat) return;
             if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
                 event.preventDefault();
                 setShortcutsOpen(true);
             } else if (event.key === '/') {
                 event.preventDefault();
                 setPaletteOpen(true);
-            } else {
+            } else if (!event.shiftKey) {
                 const command = commands.find((item) => item.shortcut && item.shortcut.toLowerCase() === event.key.toLowerCase() && !item.disabled);
                 if (command) {
                     event.preventDefault();
@@ -65,7 +66,7 @@ export function WorkbenchProvider({ children }) {
         }
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-    }, [commands]);
+    }, [commands, paletteOpen, shortcutsOpen]);
 
     const value = useMemo(() => ({
         commands,

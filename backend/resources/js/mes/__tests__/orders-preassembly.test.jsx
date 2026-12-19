@@ -877,6 +877,25 @@ describe('办公室工单与预装', () => {
         await find(() => container.textContent.includes('剩余预留 1 件'));
     });
 
+    it('预装快捷菜单保留批次、单件与分配卡片的真实标题', async () => {
+        const batch = { id: 8, code: 'PA-B-DEMO', item: '配件', quantity: 1, received: 1, available: 0, status: 'released' };
+        const detail = { ...batch, parts: [{ id: 12, code: 'PA-U-DEMO' }],
+            reservations: [{ id: 16, target_order_no: 'WO-DEMO', step_no: 30, remaining_qty: 1 }] };
+        await mount('/mes/preassembly', (url) => url.pathname.endsWith('/batches/8') ? json(detail) : json([batch]),
+            ['view work orders', 'create work orders']);
+
+        async function expectHeading(title) {
+            const heading = await find(() => container.querySelector('.mes-card[tabindex="0"] h2'));
+            expect(heading.textContent).toBe(title);
+            expect(heading.textContent).not.toContain('右键或 Shift+F10 打开操作菜单');
+        }
+        await expectHeading(batch.code);
+        await click('预装单件 PA-U-*');
+        await expectHeading(detail.parts[0].code);
+        await click('工单预留分配');
+        await expectHeading('主工单 WO-DEMO · 工序 30');
+    });
+
     it('只读台账保留列表展开，跨页签保留查询并显示库位码和主工单号', async () => {
         const batch = { id: 8, code: 'PA-B-DEMO', item: '配件', revision: 'A', location_code: 'CAB-B2', work_order_id: 27,
             quantity: 1, received: 1, available: 1, status: 'released' };

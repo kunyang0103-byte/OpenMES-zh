@@ -371,7 +371,6 @@ export default function PreassemblyPage() {
 
     const contextProps = (items) => ({
         tabIndex: 0,
-        title: '右键或 Shift+F10 打开操作菜单',
         onContextMenu: (event) => menu.open(event, items),
         onKeyDown: (event) => { if (event.target === event.currentTarget) menu.keyboard(items)(event); },
     });

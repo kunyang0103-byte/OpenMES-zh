@@ -1,4 +1,5 @@
 import React from 'react';
+import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
 import { X } from 'lucide-react';
 
@@ -9,27 +10,24 @@ import { X } from 'lucide-react';
  * leave stale batch buttons reachable.
  */
 export default function BatchBar({ count, label = '项', ariaLabel = '批量操作', onClear, children }) {
-    return (
-        <>
-            {count > 0 && (
-                <motion.div
-                    key="batchbar"
-                    className="ws-batchbar"
-                    role="toolbar"
-                    aria-label={ariaLabel}
-                    initial={{ opacity: 0, y: 24, x: '-50%' }}
-                    animate={{ opacity: 1, y: 0, x: '-50%' }}
-                    transition={{ type: 'spring', damping: 28, stiffness: 380 }}
-                >
-                    <span className="sel-n" role="status">已选 {count} {label}</span>
-                    {children}
-                    {onClear && (
-                        <button type="button" className="mes-button mes-button--ghost mes-icon-button" aria-label="清除选择" title="清除选择" onClick={onClear}>
-                            <X size={16} aria-hidden="true" />
-                        </button>
-                    )}
-                </motion.div>
+    if (!(count > 0) || typeof document === 'undefined') return null;
+    return createPortal(
+        <motion.div
+            className="ws-batchbar"
+            role="toolbar"
+            aria-label={ariaLabel}
+            initial={{ opacity: 0, y: 24, x: '-50%' }}
+            animate={{ opacity: 1, y: 0, x: '-50%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 380 }}
+        >
+            <span className="sel-n" role="status">已选 {count} {label}</span>
+            {children}
+            {onClear && (
+                <button type="button" className="mes-button mes-button--ghost mes-icon-button" aria-label="清除选择" title="清除选择" onClick={onClear}>
+                    <X size={16} aria-hidden="true" />
+                </button>
             )}
-        </>
+        </motion.div>,
+        document.querySelector('.mes-shell') ?? document.body,
     );
 }

@@ -147,6 +147,13 @@ async function scan(code) {
     await act(async () => container.querySelector('.st-scan-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
 }
 
+async function pressEnter(field) {
+    await act(async () => {
+        field.focus();
+        field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+}
+
 function calls(path) {
     return fetcher.mock.calls.filter(([url]) => new URL(url, location.origin).pathname === path);
 }
@@ -228,8 +235,10 @@ describe('工位物料绑定与签收', () => {
         await mountTerminal(state);
         await button('扫描物料');
         expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描物料批次码 / 序列号');
-        await click('按批录入数量');
+        const toggle = await button('按批录入数量');
+        await act(async () => { toggle.focus(); toggle.click(); });
         const checklist = container.querySelector('section[aria-label="物料绑定"]');
+        expect(document.activeElement).toBe(checklist.querySelector('input[name="code"]'));
         expect(checklist.querySelector('input[name="quantity"]').value).toBe('1');
         expect(checklist.textContent).toContain('绑定批次');
         state.job = { ...state.job, materials: [serial, batch] };
@@ -254,6 +263,15 @@ describe('工位物料绑定与签收', () => {
         await click('绑定批次');
         const [call] = calls('/station-terminal/action');
         expect(JSON.parse(call[1].body)).toMatchObject({ kind: 'material', code: 'LOT-01', quantity: '2' });
+    });
+
+    it('物料绑定已放行但仍有欠料时，默认展开补齐入口', async () => {
+        const material = { ...serial, authorized_short_qty: 1,
+            open_shortages: [{ id: 39, remaining_qty: 1, reason: '等待补发' }] };
+        await mountTerminal({ job: { ...jobBase, materials: [material], inspection: sheet() } });
+        const fold = (await button('扫码补齐')).closest('details.st-fold');
+        expect(fold.open).toBe(true);
+        expect(fold.querySelector('summary').textContent).toContain('有待闭环欠料');
     });
 
     it('待签明细同时标识核心件和免绑码的一般件', async () => {
@@ -384,15 +402,32 @@ describe('fixed station terminal', () => {
         });
     });
 
-    it('清空未保存录入或恢复同值时解除未保存提示，保留大数最后一位的修改', async () => {
+    it('恢复同值时解除未保存提示，保留大数最后一位的修改', async () => {
         const inspection = sheet({ rows: [measurement('123456789012.000001', 'ok')] });
         await mountTerminal({ job: { ...jobBase, inspection } });
         const selector = 'input[aria-label="螺钉 1 扭矩"]';
         const save = await button('保存检验记录');
         await write(selector, '123456789012.000002');
         expect(save.disabled).toBe(false);
-        await write(selector, '');
+        await write(selector, '123456789012.000001');
         expect(save.disabled).toBe(true);
+    });
+
+    it('清空已保存的数值后，轮询仍保留空白草稿并按未填项拦截完工', async () => {
+        const job = { ...jobBase, inspection: sheet({ signs: 'self', rows: [measurement('20', 'ok')] }) };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') && Response.json({ status: 'not_badge' }));
+        const selector = 'input[aria-label="螺钉 1 扭矩"]';
+        const field = await write(selector, '');
+        expect(field.value).toBe('');
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        expect(container.querySelector(selector).value).toBe('');
+        expect(container.textContent).toContain('0 / 1 已记录');
+        expect(container.textContent).toContain('1 项待保存');
+        await scan(job.serial);
+        expect(container.querySelector('.st-scanbox > .mes-alert--warning').textContent).toContain('还有 1 项自检未填');
+        expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
+        expect(calls('/station-terminal/inline/inspection/sign')).toHaveLength(0);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
     });
 
     it('IPQC 草稿与已保存值仅尾零不同，允许继续签认', async () => {
@@ -435,7 +470,9 @@ describe('fixed station terminal', () => {
         expect(field.type).toBe('text');
         expect(field.inputMode).toBe('decimal');
         expect(container.querySelector('.st-inspection-row .mes-badge').textContent).toBe('不合格');
-        await click('保存检验记录');
+        expect((await button('提交 NG 冻结并登记异常')).disabled).toBe(true);
+        expect((await button('先保存检验记录')).closest('.st-finish')).toBeTruthy();
+        await click('先保存检验记录');
         expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body)).toMatchObject({
             unit_id: 7, step: 4, cycle: 2, release: 41, action_id: 'sheet',
             items: [{ item_id: 'torque', value: '17.999999', note: null }],
@@ -708,11 +745,12 @@ describe('mobile photo grant', () => {
         expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
         const camera = await until(() => container.querySelector('input[type="file"]'));
         expect(camera.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
-        expect(camera.hasAttribute('capture')).toBe(false);
+        expect(camera.getAttribute('capture')).toBe('environment');
         expect(container.textContent).toContain('••••1234');
         const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
         Object.defineProperty(camera, 'files', { value: [picture] });
         await act(async () => camera.dispatchEvent(new Event('change', { bubbles: true })));
+        expect(container.querySelector('.st-mobile-actions button[type="submit"]')).toBe(await button('上传照片'));
         await click('上传照片');
         for (const [path, options] of fetcher.mock.calls) {
             expect(path).not.toContain(photoToken);
@@ -723,6 +761,7 @@ describe('mobile photo grant', () => {
         expect([...multipart.keys()]).toEqual(['photo']);
         expect(multipart.get('photo').name).toBe('camera.jpg');
         expect(container.textContent).toContain('照片已上传');
+        expect(container.querySelector('.st-mobile-actions')).toBeNull();
     });
 
     it.each([['/' + photoToken, '/mobile-upload/:token'], ['?token=' + photoToken, '/mobile-upload']])(
@@ -852,8 +891,46 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
         expect(container.textContent).toContain('出厂前完成清洁');
     });
 
+    it('作业指导可收起再展开，收起时仍提示安全警示和劳保要求', async () => {
+        const job = { ...jobBase, sop: '按对角顺序拧紧', safety_notes: '先断电', ppe: ['绝缘手套'] };
+        await mountTerminal({ job });
+        const toggle = await until(() => container.querySelector('.st-sop-toggle'));
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+        await act(async () => toggle.click());
+        expect(toggle.getAttribute('aria-expanded')).toBe('false');
+        const dock = container.querySelector('.st-sop-dock');
+        expect(dock.textContent).toContain(job.safety_notes);
+        expect(dock.textContent).toContain(job.ppe[0]);
+        await act(async () => toggle.click());
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+        expect(dock.textContent).toContain(job.sop);
+    });
+
+    it('待打标签同时显示在顶栏和更多菜单，展开更多时保留菜单操作焦点', async () => {
+        await mountTerminal({ job: { ...jobBase, mode: 'confirm_label', can_print: true, next: null } });
+        expect((await button('待打标签 (1)')).closest('.st-top')).toBeTruthy();
+        const more = await button('更多');
+        await act(async () => { more.focus(); more.click(); });
+        expect(container.querySelector('[role="menu"]').textContent).toContain('待打标签 (1)');
+        expect(document.activeElement).not.toBe(container.querySelector('#st-scan'));
+        expect(document.activeElement.closest('.st-more, [role="menu"]')).toBeTruthy();
+    });
+
+    it('等待放行时动作条保留准确指引，不高亮完工或提示回扫完工', async () => {
+        const job = { ...jobBase, product: '液冷主机', next: { kind: 'wait', name: '等待主管放行' },
+            actions: [{ id: 'sheet', kind: 'inspection_sheet', state: 'done' }, { id: 'finish', kind: 'finish_step', state: 'waiting' }] };
+        await mountTerminal({ job });
+        const heading = await until(() => container.querySelector('.st-job-heading'));
+        expect(heading.textContent).toContain(job.order_no);
+        expect(heading.textContent).toContain(job.product);
+        expect(heading.textContent).toContain(job.next.name);
+        expect(heading.querySelector('.st-actions [aria-current="step"]')).toBeNull();
+        expect(container.textContent).not.toContain('回扫整机 SN 完工');
+    });
+
     it('刷卡后等待设备扫码，开工时显示作业操作，完工后清空设备焦点', async () => {
         const state = { job: null, queue: [] };
+        const station = { ...session };
         let allowDeskRefresh;
         await mountTerminal(state, (path) => {
             if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
@@ -863,7 +940,7 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
                 if (completed) state.pendingDesk = new Promise((resolve) => { allowDeskRefresh = resolve; });
                 return Response.json({ status: completed ? 'completed' : 'started', unit: jobBase.unit, job: state.job, waiting: null, queue: [] });
             }
-        });
+        }, station);
         const idle = await until(() => container.querySelector('.st-empty--scan h2'));
         expect(idle.textContent).toBe('请扫描设备 SN 码');
         for (const text of ['待作业', '切换到此作业', '快速报坏件', '待打标签']) {
@@ -885,6 +962,10 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
         expect(new URL(refreshUrl, location.origin).searchParams.has('unit')).toBe(false);
         expect(calls('/station-terminal/work').every(([url]) => !String(url).includes('order_id='))).toBe(true);
         await act(async () => allowDeskRefresh());
+        expect(container.querySelector('.st-empty--scan').textContent).toContain('上一台已完工：SN-1234 · 本班次已完工 1 台');
+        station.worker = { ...worker, session_id: 'next-session' };
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        expect(container.querySelector('.st-empty--scan').textContent).not.toContain('上一台已完工');
     });
 
     it('在本站作业内登记最终 SN 并显示待回扫的编号', async () => {
@@ -896,7 +977,7 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             return Response.json({ status: 'recorded', job: state.job, waiting: null, queue: [] });
         });
         const field = await write('.st-work input[name="code"]', '最终-SN-01');
-        expect(container.querySelector('.st-sop-dock')).toBeTruthy();
+        expect(container.textContent).toContain('本工序未配置作业指导');
         await act(async () => field.form.requestSubmit());
         const [, options] = calls('/station-terminal/action')[0];
         expect(JSON.parse(options.body)).toMatchObject({ unit: 7, step: 4, cycle: 2, release: 41, kind: 'bind_final_sn', code: '最终-SN-01' });
@@ -1199,6 +1280,9 @@ describe('固定工位常驻作业区与扫码流程', () => {
             : path.includes('/inline/') ? data({ status: 'recorded' })
                 : Response.json({ status: 'completed', message: '本工序完工。', job: null }));
         await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        expect(container.textContent).toContain('自检：回扫整机 SN 时自动签认');
+        expect(container.textContent).toContain('1 / 1 已记录');
+        expect(container.textContent).toContain('1 项待保存');
         await scan(job.serial);
         await until(() => calls('/station-terminal/scan').length);
         const order = fetcher.mock.calls.map(([url]) => new URL(url, location.origin).pathname)
@@ -1210,20 +1294,158 @@ describe('固定工位常驻作业区与扫码流程', () => {
         expect(sign).toMatchObject({ action_id: 'sheet', role: 'self', quality_method: 'session' });
     });
 
-    it('自检数值按回车后回到扫码框，避免回扫 SN 打进检验栏', async () => {
-        const job = { ...jobBase, inspection: sheet() };
-        await mountTerminal({ job });
-        const field = await write('input[aria-label="螺钉 1 扭矩"]', '20');
-        field.focus();
-        await act(async () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    it.each([false, true])('回扫先保存自检并提示等待 IPQC，服务端已列出缺失复核项为 %s', async (listed) => {
+        const inspection = sheet({ signs: 'self', gate: { missing_ipqc_items: listed ? [reference] : [] } });
+        inspection.sheets[0].parameters.items[0].ipqc_verify = true;
+        // An old OK reading cannot override a fresh server requirement to verify again.
+        if (listed) inspection.ipqc_items = [measurement('20', 'ok')];
+        await mountTerminal({ job: { ...jobBase, inspection } }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/inspection/record')) {
+                inspection.items = [measurement('20', 'ok')];
+                return data(inspection);
+            }
+        });
+        await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        expect(container.textContent).not.toContain('自检：回扫整机 SN 时自动签认');
+        await scan(jobBase.serial);
+        const recorded = calls('/station-terminal/inline/inspection/record');
+        expect(recorded).toHaveLength(1);
+        expect(JSON.parse(recorded[0][1].body)).toMatchObject({ action_id: 'sheet', items: [{ item_id: 'torque', value: '20' }] });
+        expect(container.querySelector('.st-scanbox .mes-alert--ok').textContent).toContain('自检记录已保存，请等待质检员（IPQC）复核。');
+        expect(calls('/station-terminal/inline/inspection/sign')).toHaveLength(0);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+    });
+
+    it.each(['按钮', '回扫'])('双签表通过%s完成自检签认后才允许互检，不发起完工', async (method) => {
+        const inspection = sheet({ signs: 'both' });
+        await mountTerminal({ job: { ...jobBase, inspection } }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/inspection/record')) {
+                inspection.items = [measurement('20', 'ok')];
+                return data(inspection);
+            }
+            if (path.endsWith('/inspection/sign')) {
+                inspection.signatures = [{ action_id: 'sheet', role_type: 'self', signer_id: worker.user_id }];
+                return data(inspection);
+            }
+        });
+        await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        expect(container.textContent).not.toContain('自检：回扫整机 SN 时自动签认');
+        expect(await button('自检签认')).toBeTruthy();
+        expect((await button('互检签认')).disabled).toBe(true);
+        expect(container.textContent).toContain('请先完成自检签认');
+        if (method === '按钮') {
+            await click('保存检验记录');
+            expect((await button('互检签认')).disabled).toBe(true);
+            await click('自检签认');
+        } else {
+            await scan(jobBase.serial);
+            expect(container.querySelector('.st-scanbox .mes-alert--ok').textContent).toContain('请互检员刷卡签认');
+        }
+        expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(1);
+        const signatures = calls('/station-terminal/inline/inspection/sign');
+        expect(signatures).toHaveLength(1);
+        expect(JSON.parse(signatures[0][1].body)).toMatchObject({ action_id: 'sheet', role: 'self', quality_method: 'session' });
+        expect((await button('互检签认')).disabled).toBe(false);
+        expect(container.textContent).not.toContain('请先完成自检签认');
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+    });
+
+    it.each([false, true])('检验后仍有设备测试时，回扫只引导继续作业，已有有效自检签认为 %s', async (signed) => {
+        const inspection = sheet({ signs: 'self', rows: [measurement('20', 'ok')] });
+        if (signed) inspection.signatures = [{ action_id: 'sheet', role_type: 'self', signer_id: worker.user_id }];
+        const job = { ...jobBase, inspection, actions: [
+            { id: 'sheet', kind: 'inspection_sheet', state: 'ready' },
+            { id: 'test', kind: 'device_test', state: 'waiting' },
+            { id: 'finish', kind: 'finish_step', state: 'waiting' },
+        ] };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' }) : data({}));
+        if (!signed) expect((await button('自检签认')).disabled).toBe(false);
+        await scan(job.serial);
+        expect(calls('/station-terminal/inline/inspection/sign')).toHaveLength(signed ? 0 : 1);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        expect(container.querySelector('.st-scanbox .mes-alert--ok').textContent).toContain('请继续下一步作业');
+    });
+
+    it('自检已签但主管签核过期时，回扫提示主管补签，不重复自检或发起完工', async () => {
+        const inspection = sheet({ signs: 'self', rows: [measurement('20', 'ok')],
+            gate: { stale_signatures: [{ action_id: 'sheet', role_type: 'supervisor' }] } });
+        inspection.sheets[0].parameters.supervisor_sign = true;
+        inspection.signatures = [
+            { action_id: 'sheet', role_type: 'self', signer_id: worker.user_id },
+            { action_id: 'sheet', role_type: 'supervisor', signer_id: 9 },
+        ];
+        await mountTerminal({ job: { ...jobBase, inspection } }, (path) => path.endsWith('/badge') && Response.json({ status: 'not_badge' }));
+        await scan(jobBase.serial);
+        expect(container.querySelector('.st-scanbox .mes-alert--ok').textContent).toContain('主管');
+        expect(calls('/station-terminal/inline/inspection/sign')).toHaveLength(0);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+    });
+
+    it.each([
+        ['交接后只有他人的记录', { rows: [{ ...measurement('20', 'ok'), recorded_by: 8 }] }, /原记录人/],
+        ['照片无法核验', { rows: [measurement('20', 'ok')], gate: { invalid_evidence: [{ ...reference, evidence_id: 12 }] } }, /有照片无法核验，请作废后重新拍摄/],
+    ])('%s时就地警告，不尝试签认或完工', async (_, overrides, warning) => {
+        const job = { ...jobBase, inspection: sheet({ signs: 'self', ...overrides }) };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') && Response.json({ status: 'not_badge' }));
+        await scan(job.serial);
+        expect(container.querySelector('.st-scanbox > .mes-alert--warning').textContent).toMatch(warning);
+        expect(calls('/station-terminal/inline/inspection/sign')).toHaveLength(0);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+    });
+
+    it('自检回车跳至下一实测值，最后一项和备注回车都回到扫码框', async () => {
+        const inspection = sheet();
+        const items = inspection.sheets[0].parameters.items;
+        items.push({ ...items[0], id: 'second', label: '螺钉 2 扭矩' });
+        await mountTerminal({ job: { ...jobBase, inspection } });
+        const first = await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        await click('+ 备注');
+        const note = await write('input[aria-label="螺钉 1 扭矩备注"]', '复测');
+        await pressEnter(note);
         expect(document.activeElement).toBe(container.querySelector('#st-scan'));
+        await pressEnter(first);
+        const second = container.querySelector('input[aria-label="螺钉 2 扭矩"]');
+        expect(document.activeElement).toBe(second);
+        await pressEnter(second);
+        expect(document.activeElement).toBe(container.querySelector('#st-scan'));
+    });
+
+    it('IPQC 回车只在专检实测值间前进，最后一项不抢回扫码焦点', async () => {
+        const inspection = sheet({ rows: [measurement('20', 'ok'), { ...measurement('19', 'ok'), id: 12, item_id: 'second' }] });
+        const items = inspection.sheets[0].parameters.items;
+        items[0].ipqc_verify = true;
+        items.push({ ...items[0], id: 'second', label: '螺钉 2 扭矩' });
+        await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } });
+        const first = await write('input[aria-label="螺钉 1 扭矩 IPQC复核"]', '20');
+        await pressEnter(first);
+        const second = container.querySelector('input[aria-label="螺钉 2 扭矩 IPQC复核"]');
+        expect(document.activeElement).toBe(second);
+        await pressEnter(second);
+        expect(document.activeElement).not.toBe(container.querySelector('#st-scan'));
+    });
+
+    it('连续两次扫码成功且提示相同时也重新显示反馈', async () => {
+        await mountTerminal({ job: null }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' })
+            : Response.json({ status: 'recorded', message: '扫码成功。' }));
+        await scan('SN-01');
+        const first = await until(() => container.querySelector('.st-scanbox .st-toast'));
+        await scan('SN-02');
+        const second = container.querySelector('.st-scanbox .st-toast');
+        expect(calls('/station-terminal/scan')).toHaveLength(2);
+        expect(second).not.toBe(first);
+        expect(second.querySelector('.mes-alert--ok').textContent).toContain('扫码成功。');
     });
 
     it('成功提示 3 秒后自动消失；警告保留到关闭', async () => {
         const job = { ...jobBase, inspection: sheet() };
         await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' }) : data({}));
         await scan(job.serial);
-        const warning = await until(() => container.querySelector('.st-scanbox > .mes-alert--warning'));
+        const firstWarning = await until(() => container.querySelector('.st-scanbox > .mes-alert--warning'));
+        await scan(job.serial);
+        const warning = container.querySelector('.st-scanbox > .mes-alert--warning');
+        expect(warning).not.toBe(firstWarning);
         await act(async () => { await new Promise((resolve) => setTimeout(resolve, 3200)); });
         expect(container.querySelector('.st-scanbox > .mes-alert--warning')).toBe(warning);
         await act(async () => warning.querySelector('[aria-label="关闭提示"]').click());

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
     Building2, ChevronDown, ChevronRight, ExternalLink, Keyboard, LogOut, Menu, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, Search,
@@ -187,7 +187,7 @@ function TerminalMenu({ items }) {
 const routeEase = [0.2, 0.8, 0.2, 1];
 
 export default function MesShell() {
-    const { user, role, org, hasAny, logout } = useAuth();
+    const { user, role, home, org, hasAny, logout } = useAuth();
     const { pathname, search, key } = useLocation();
     const navigate = useNavigate();
     const { toast } = useToast();
@@ -220,10 +220,22 @@ export default function MesShell() {
         ], { duration: 380, easing: `cubic-bezier(${routeEase.join(',')})` });
     }, [pathname, reduced]);
 
+    const signOut = useCallback(async () => {
+        setSigningOut(true);
+        try {
+            await logout(key);
+            navigate('/login', { replace: true, state: null });
+        } catch (error) {
+            toast(error.message, { tone: 'danger' });
+        } finally {
+            setSigningOut(false);
+        }
+    }, [key, logout, navigate, toast]);
+
     const paletteItems = useMemo(() => {
         const access = { hasAny, role, user };
         const items = [];
-        if (canAccessPage(pages.home, access) && (role === 'supervisor' || role === 'admin')) {
+        if ((home === '/mes' || role === 'supervisor') && canAccessPage(pages.home, access)) {
             items.push({ id: 'page:home', group: '页面', title: pages.home.title, icon: pages.home.icon, run: () => navigate('/') });
         }
         for (const navGroup of navigationGroups) {
@@ -245,10 +257,9 @@ export default function MesShell() {
             ...items,
             { id: 'shell:sidebar', group: '工作台', title: collapseLabel, icon: collapsed ? PanelLeftOpen : PanelLeftClose, run: () => setCollapsed((value) => !value) },
             { id: 'shell:keys', group: '工作台', title: '查看键盘快捷键', icon: Keyboard, shortcut: '?', run: workbench.openShortcuts },
-            { id: 'shell:logout', group: '工作台', title: '退出登录', icon: LogOut, run: () => signOut() },
+            { id: 'shell:logout', group: '工作台', title: '退出登录', icon: LogOut, run: signOut },
         ];
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [hasAny, role, user, workbench.commands, collapsed, collapseLabel]);
+    }, [hasAny, role, home, user, navigate, signOut, workbench.commands, workbench.openShortcuts, collapsed, collapseLabel]);
 
     useEffect(() => {
         setMobileOpen(false);
@@ -262,18 +273,6 @@ export default function MesShell() {
         window.addEventListener('resize', closeOnDesktop);
         return () => window.removeEventListener('resize', closeOnDesktop);
     }, [mobileOpen]);
-
-    async function signOut() {
-        setSigningOut(true);
-        try {
-            await logout(key);
-            navigate('/login', { replace: true, state: null });
-        } catch (error) {
-            toast(error.message, { tone: 'danger' });
-        } finally {
-            setSigningOut(false);
-        }
-    }
 
     return (
         <div className={`mes-shell ${collapsed ? 'mes-shell--collapsed' : ''}`}>

@@ -1,10 +1,26 @@
 import React, { useEffect, useId, useRef } from 'react';
-import { motion, useAnimate, useReducedMotion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AnimatedTabs } from '../MotionPrimitives.jsx';
 import { useWorkbenchCommands } from './WorkbenchContext.jsx';
 
-const rise = { duration: 0.2, ease: [0.2, 0.8, 0.2, 1] };
+/** Shared by the workbench and screens with their own persistent tab panels. */
+export function useViewShortcuts(views, onViewChange) {
+    useEffect(() => {
+        if (!views?.length) return undefined;
+        function onKeyDown(event) {
+            if (!event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+            if (event.isComposing || event.keyCode === 229 || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+            if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+            const digit = Number(event.code?.replace('Digit', '') || event.key);
+            if (!Number.isInteger(digit) || digit < 1 || digit > 9 || digit > views.length) return;
+            event.preventDefault();
+            onViewChange?.(views[digit - 1].value);
+        }
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [views, onViewChange]);
+}
 
 /**
  * Full-bleed studio frame shared by every OpenMES v2 workspace, modelled on the
@@ -51,7 +67,7 @@ export default function Workbench({
     // Views sit as underline tabs on their own row under the title (editorial header);
     // a page may opt back into the inline segmented switcher with stackViews={false}.
     const stacked = hasViews && (stackViews ?? true);
-    const [panelRef, animatePanel] = useAnimate();
+    const panelRef = useRef(null);
     const shownView = useRef(view);
 
     // Switching views replays the entrance on the same panel instead of remounting it,
@@ -60,9 +76,12 @@ export default function Workbench({
     useEffect(() => {
         if (shownView.current === view) return;
         shownView.current = view;
-        if (reduced || !panelRef.current) return;
-        animatePanel(panelRef.current, { opacity: [0, 1], y: [6, 0] }, rise);
-    }, [view, reduced, animatePanel, panelRef]);
+        if (reduced || typeof panelRef.current?.animate !== 'function') return;
+        panelRef.current.animate([
+            { opacity: 0, transform: 'translateY(6px)' },
+            { opacity: 1, transform: 'none' },
+        ], { duration: 200, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' });
+    }, [view, reduced]);
     const BackIcon = back?.icon;
 
     useWorkbenchCommands(hasViews ? views.map((item, index) => ({
@@ -75,19 +94,7 @@ export default function Workbench({
         run: () => onViewChange?.(item.value),
     })) : []);
 
-    useEffect(() => {
-        if (!hasViews) return undefined;
-        function onKeyDown(event) {
-            if (!event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
-            if (document.querySelector('dialog[open]')) return;
-            const digit = Number.parseInt(event.code?.replace('Digit', '') ?? event.key, 10);
-            if (!Number.isInteger(digit) || digit < 1 || digit > views.length) return;
-            event.preventDefault();
-            onViewChange?.(views[digit - 1].value);
-        }
-        window.addEventListener('keydown', onKeyDown);
-        return () => window.removeEventListener('keydown', onKeyDown);
-    }, [hasViews, views, onViewChange]);
+    useViewShortcuts(views, onViewChange);
 
     const bodyClass = [
         'ws-body',

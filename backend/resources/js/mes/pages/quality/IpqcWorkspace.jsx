@@ -222,11 +222,22 @@ function showValue(item, value) {
     return value;
 }
 
+function advanceMeasurement(event) {
+    if (event.key !== 'Enter' || event.defaultPrevented || event.repeat || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const selector = '.ipqc-review-fields input[inputmode="decimal"]:enabled';
+    if (!event.target.matches(selector)) return;
+    event.preventDefault();
+    const detail = event.currentTarget.closest('.ipqc-detail');
+    const inputs = [...detail.querySelectorAll(selector)];
+    const next = inputs[inputs.indexOf(event.target) + 1] ?? detail.querySelector('.ipqc-save:enabled');
+    next?.focus();
+}
+
 function InspectionItem({ item, self, review, edited, operator, editable, canCapture, busy, update, upload, remove, zoom, missing }) {
     const photos = self.photos.map((photo) => ({ ...photo, caption: photo.original_name || photo.filename || item.label }));
     const ready = ['ok', 'ng'].includes(self.verdict) && self.value != null && self.value !== '';
     const allowPhoto = Object.hasOwn(photoPolicies, item.photo_policy) && canCapture;
-    return <article className="ipqc-item ipqc-stack">
+    return <article className="ipqc-item ipqc-stack" data-ipqc-verify={item.ipqc_verify ? 'true' : undefined}>
         <div className="mes-button-row">
             <h4>{item.label}</h4>
             {item.required && <Badge>必检</Badge>}
@@ -253,7 +264,7 @@ function InspectionItem({ item, self, review, edited, operator, editable, canCap
                 {edited && <Badge tone="warning">未保存</Badge>}
             </div>
             {editable && !ready && <p className="mes-muted">等待工人完成自检后方可复核</p>}
-            {editable && ready ? <>
+            {editable && ready ? <div className="ipqc-review-fields" onKeyDown={advanceMeasurement}>
                 <InspectionInput item={{ ...item, label: item.label + ' IPQC 复核' }} inputClassName="mes-input"
                     booleanLabels={['合格 / OK', '不合格 / NG']} row={review} edited={edited} editable={!busy} update={update} />
                 <Input label="复核备注" aria-label={item.label + '复核备注'} maxLength={2000} disabled={busy}
@@ -261,7 +272,7 @@ function InspectionItem({ item, self, review, edited, operator, editable, canCap
                         item.type === 'numeric' && !edited ? displayInspectionDecimal(review.value, item.precision) : review.value,
                         event.target.value,
                     )} />
-            </> : review.verdict !== 'pending' && <p>复核值 {showValue(item, review.value)} · 复核备注 {review.note || '无'}</p>}
+            </div> : review.verdict !== 'pending' && <p>复核值 {showValue(item, review.value)} · 复核备注 {review.note || '无'}</p>}
         </div>}
         {(photos.length > 0 || allowPhoto) && <div className="ipqc-stack">
             <Gallery items={photos} zoom={zoom} remove={allowPhoto ? remove : null} disabled={busy} />
@@ -391,8 +402,9 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, ope
     const codes = useQualityQuery(!spotPassed ? `${QUALITY_API}/defect-codes?is_active=1` : null);
     const [error, setError] = useState('');
     const [result, setResult] = useState(null);
-    const otherSteps = (query.data.unit_spot_checks ?? []).filter((entry) => Number(entry.step_no) !== Number(step.step_no));
-    const disabled = busy || query.loading || !spotNotes.trim();
+    const detail = query.data;
+    const otherSteps = (detail?.unit_spot_checks ?? []).filter((entry) => Number(entry.step_no) !== Number(step.step_no));
+    const disabled = busy || (!detail && query.loading) || !spotNotes.trim();
 
     async function submitSpotCheck(event) {
         event.preventDefault();
@@ -457,12 +469,13 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, ope
     </section>;
 }
 
-function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy, modal, setModal, openRework }) {
+function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy, setBusy, modal, setModal, openRework }) {
     const [drafts, setDrafts] = useState({});
     const [error, setError] = useState('');
-    const [message, setMessage] = useState('');
+    const [message, setMessage] = useState(null);
     const [viewer, setViewer] = useState(null);
     const detail = query.data;
+    const disabled = busy || (!detail && query.loading);
     const step = detail?.active_step;
     const cycle = step?.cycle;
     const summaries = [detail?.unit, detail];
@@ -483,7 +496,7 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
             setModal(null);
             setViewer(null);
             setError('');
-            setMessage('检验轮次已更新，请重新填写本轮复核值。');
+            setMessage({ text: '检验轮次已更新，请重新填写本轮复核值。' });
         }
         previousCycle.current = cycle;
     }, [cycle, query.error, setModal]);
@@ -527,6 +540,7 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
     }
 
     function updateDraft(key, item, value, note) {
+        setMessage(null);
         const saved = model.ipqcItems[key].saved;
         const savedValue = itemValue(item, saved);
         const nextNote = note ?? '';
@@ -543,7 +557,7 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
     }
     function open(dialog) {
         setError('');
-        setMessage('');
+        setMessage(null);
         setModal(dialog);
     }
     function close() {
@@ -557,7 +571,7 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
         if (busy) return;
         setBusy(true);
         setError('');
-        setMessage('');
+        setMessage(null);
         try {
             await operation();
             setModal(null);
@@ -589,7 +603,7 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
                     return next;
                 });
             }
-        }, 'IPQC 复核已保存。');
+        }, { text: 'IPQC 复核已保存。', canAdvance: true });
     }
     function upload(action_id, item_id, file) {
         write(async () => {
@@ -597,24 +611,24 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
             Object.entries({ ...focus, action_id, item_id }).forEach(([key, value]) => body.append(key, value));
             body.append('photo', await prepareTabletPhoto(file));
             await api(`${MES_API}/orders/units/${unitId}/inspection/evidence`, { method: 'POST', body });
-        }, '检验照片已上传。');
+        }, { text: '检验照片已上传。' });
     }
     function sign(sheet, credentials = { quality_method: 'session' }) {
         write(() => api(`${MES_API}/orders/units/${unitId}/inspection/sign`, {
             method: 'POST', body: { ...focus, action_id: sheet.id, role: 'mutual', ...credentials },
-        }), '互检签字已完成。');
+        }), { text: '互检签字已完成。', canAdvance: true });
     }
     function submit(values) {
         if (modal.kind === 'sign') return sign(modal.sheet, values);
         if (modal.kind === 'hold') {
             return write(() => api(`${MES_API}/orders/units/${unitId}/inspection/ng-hold`, {
                 method: 'POST', body: { ...focus, defect_code_id: values.defect_code_id, reason: values.reason },
-            }), '已冻结本台，请前往「返工复检与放行」处理。');
+            }), { text: '已冻结本台，请前往「返工复检与放行」处理。', canAdvance: true });
         }
         const { photo } = modal;
         write(() => api(`${MES_API}/orders/units/${unitId}/inspection/evidence/${photo.id}`, {
             method: 'DELETE', body: { ...focus, action_id: photo.action_id, item_id: photo.item_id, reason: values.reason },
-        }), '检验照片已作废。');
+        }), { text: '检验照片已作废。' });
     }
 
     return <>
@@ -660,7 +674,10 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
             {...{ unitId, step, query, noSheets, busy, setBusy, refresh, openRework }} />}
         {!noSheets && <footer className="ipqc-actions ipqc-stack">
             {error && !modal && <InlineAlert tone="danger">{error}</InlineAlert>}
-            {message && <InlineAlert tone="ok">{message}</InlineAlert>}
+            {message && <InlineAlert tone="ok" actions={message.canAdvance && nextUnit && !hasDrafts &&
+                <Button disabled={disabled} onClick={() => select(nextUnit.unit_id, nextUnit.step_no)}>下一台待检 →</Button>}>
+                {message.text}
+            </InlineAlert>}
             <div className="mes-button-row" aria-live="polite">
                 <strong>IPQC 复核 {reviewed} / {reviewRows.length}</strong>
                 <Badge tone={model.ng_items.length + model.ng_ipqc_items.length ? 'danger' : 'neutral'}>
@@ -670,15 +687,15 @@ function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy,
                 {incomplete && <span className="mes-muted">请检查未保存的复核值。</span>}
             </div>
             {editable && <div className="mes-button-row">
-                <Button disabled={busy || query.loading || !hasDrafts || incomplete} onClick={save}>保存 IPQC 复核</Button>
+                <Button className="ipqc-save" disabled={disabled || !hasDrafts || incomplete} onClick={save}>保存 IPQC 复核</Button>
                 {model.sheets.filter((sheet) => needsMutual(sheet, signatures)).map((sheet) => <Button key={sheet.id}
-                    variant="secondary" disabled={busy || query.loading || !canSign(sheet.id, model)}
+                    variant="secondary" disabled={disabled || !canSign(sheet.id, model)}
                     onClick={() => sheet.parameters.mutual_reauth ? open({ kind: 'sign', sheet, methods: detail.mutual_reauth_methods }) : sign(sheet)}>
                     {model.sheets.length > 1 && (sheet.parameters.title || sheet.name) + ' · '}互检签字
                 </Button>)}
                 {hasDrafts && (model.ng_items.length + model.ng_ipqc_items.length > 0 || failed.length > 0)
                     && <span className="text-amber-800">请先保存 IPQC 复核，再执行一键 NG 冻结。</span>}
-                {failed.length > 0 && <Button variant="danger" disabled={busy || query.loading || hasDrafts}
+                {failed.length > 0 && <Button variant="danger" disabled={disabled || hasDrafts}
                     onClick={() => open({ kind: 'hold' })}>一键 NG 冻结</Button>}
             </div>}
         </footer>}
@@ -747,6 +764,8 @@ function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevisio
     if (search.trim()) spotParams.set('q', search.trim());
     const queue = useQualityQuery(mode === 'queue' ? `${QUALITY_API}/ipqc-queue?${params}`
         : `${QUALITY_API}/ipqc-spot-units?${spotParams}`, revision);
+    const nextUnit = mode === 'queue' && queue.data?.find((row) => row.unit_id !== selected?.unitId
+        && ['ready_for_ipqc', 'ipqc_ng'].includes(row.queue_state));
     const detailParams = new URLSearchParams();
     if (selected?.step != null) detailParams.set('step', selected.step);
     if (mode === 'spot') detailParams.set('all_steps', '1');
@@ -780,7 +799,7 @@ function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevisio
     }, [active, busy, modal, camera, setRevision]);
 
     return <div className="ipqc-stack" data-view={showList ? 'queue' : 'detail'}>
-        <div className="mes-card ipqc-stack">
+        <div className="mes-card ipqc-stack ipqc-toolbar">
             <div role="group" aria-label="巡检模式" className="mes-button-row">
                 {[['queue', '待复核队列'], ['spot', '现场抽检（不阻塞）']].map(([key, label]) => <Button key={key}
                     aria-pressed={mode === key} variant={mode === key ? 'primary' : 'secondary'} disabled={busy}
@@ -810,7 +829,7 @@ function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevisio
             <section className="ipqc-detail ipqc-stack" aria-label="巡检详情">
                 <Button className="ipqc-back" variant="secondary" disabled={busy} onClick={() => setShowList(true)}>← 返回待检列表</Button>
                 {selected ? <UnitDetail key={`${selected.unitId}-${selected.step}`} query={detail}
-                    {...{ selected, select, revision, refresh, busy, setBusy, modal, setModal, openRework }} />
+                    {...{ selected, select, nextUnit, revision, refresh, busy, setBusy, modal, setModal, openRework }} />
                     : <EmptyState title="请选择待检单台" description="点击左侧工序卡片或扫描 SN / PSN 条码开始巡检。" />}
             </section>
         </div>

@@ -42,7 +42,42 @@ async function find(selector) {
     throw new Error(`Element ${selector} was not rendered.`);
 }
 
+async function keyHandled(target, key, options = {}) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options });
+    await act(async () => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+}
+
 describe('MES navigation', () => {
+    it('keeps IME, editing and modal keystrokes out of desktop shortcuts', async () => {
+        await mount('/mes/engineering/materials', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
+            ? { user: { id: 1 }, permissions: ['execution.engineer', 'execution.supervise'] }
+            : [] }) });
+        const search = await find('main input[type="search"]');
+        const main = container.querySelector('main');
+        const alt2 = { altKey: true, code: 'Digit2' };
+        expect(await keyHandled(search, '2', alt2)).toBe(false);
+        expect(await keyHandled(main, '2', { ...alt2, isComposing: true })).toBe(false);
+        expect(await keyHandled(main, '/', { repeat: true })).toBe(false);
+        expect(await keyHandled(main, 'N', { shiftKey: true })).toBe(false);
+        expect(await keyHandled(main, 'k', { ctrlKey: true, keyCode: 229 })).toBe(false);
+        expect(await keyHandled(main, '/')).toBe(true);
+        const palette = await find('.ws-palette [role="combobox"]');
+        expect(container.querySelector('.mes-sidebar').textContent).toContain('生产总览');
+        expect(container.querySelector('.ws-palette-list').textContent).toContain('生产总览');
+        expect(await keyHandled(palette, 'Enter', { isComposing: true })).toBe(false);
+        expect(await keyHandled(palette, 'Escape', { keyCode: 229 })).toBe(false);
+        expect(await keyHandled(main, '2', alt2)).toBe(false);
+        expect(await keyHandled(main, '?')).toBe(false);
+        expect(await keyHandled(main, 'Escape', { isComposing: true })).toBe(false);
+        expect(await keyHandled(main, 'Escape')).toBe(true);
+        expect(await keyHandled(main, '/', { shiftKey: true })).toBe(true);
+        const shortcuts = await find('dialog[open] .ws-shortcuts');
+        expect(await keyHandled(shortcuts, 'k', { metaKey: true })).toBe(false);
+        expect(await keyHandled(shortcuts, '2', alt2)).toBe(false);
+        expect(container.querySelector('main [role="tab"][aria-selected="true"]').textContent).toBe('物料目录');
+    });
+
     it.each(['execution.engineer', 'execution.quality', 'tab:materials'])('在工艺与主数据下直接打开物料主数据（%s）', async (grant) => {
         await mount('/mes/engineering/materials', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
             ? { user: { id: 1, account_type: 'user' }, permissions: [grant] }
@@ -350,7 +385,7 @@ describe('MES navigation', () => {
         expect(window.location.pathname + window.location.search).toBe(path);
     });
 
-    it('opens the badge terminal for a paired browser outside the workspace', async () => {
+    it('opens the paired badge terminal without intercepting scanner keys as workspace shortcuts', async () => {
         await mount('/mes/terminal', [], { fetcher: async (path) => {
             if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
             expect(path).toBe('/station-terminal/session');
@@ -361,6 +396,10 @@ describe('MES navigation', () => {
         expect(mark.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(window.location.pathname).toBe('/mes/terminal');
+        const main = container.querySelector('main');
+        expect(await keyHandled(main, '/')).toBe(false);
+        expect(await keyHandled(main, '?')).toBe(false);
+        expect(await keyHandled(main, 'k', { ctrlKey: true })).toBe(false);
     });
 
     it.each([true, false])('uses the fresh document token for the first bound terminal badge scan (valid=%s)', async (valid) => {
@@ -505,7 +544,7 @@ describe('MES mobile upload grant', () => {
             return Response.json({ data: { item_label: '接线照片', remaining_uploads: 5 } });
         } });
         const fileInput = await find('input[type="file"]');
-        expect(fileInput.getAttribute('capture')).toBeNull();
+        expect(fileInput.getAttribute('capture')).toBe('environment');
         expect(fileInput.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);

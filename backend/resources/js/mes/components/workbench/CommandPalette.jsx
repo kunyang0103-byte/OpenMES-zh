@@ -36,6 +36,17 @@ export default function CommandPalette({ items }) {
         };
     }, [paletteOpen]);
 
+    useEffect(() => {
+        if (!paletteOpen) return undefined;
+        function onEscape(event) {
+            if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            closePalette();
+        }
+        window.addEventListener('keydown', onEscape);
+        return () => window.removeEventListener('keydown', onEscape);
+    }, [paletteOpen, closePalette]);
+
     const results = useMemo(() => {
         const needle = query.trim().toLowerCase();
         const list = items.filter((item) => !item.disabled);
@@ -56,6 +67,7 @@ export default function CommandPalette({ items }) {
     }
 
     function onKeyDown(event) {
+        if (event.nativeEvent?.isComposing || event.isComposing || event.keyCode === 229) return;
         if (event.key === 'ArrowDown') {
             event.preventDefault();
             setActive((index) => (results.length ? (index + 1) % results.length : 0));

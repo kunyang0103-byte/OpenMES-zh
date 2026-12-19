@@ -44,7 +44,11 @@ export default function ContextMenu({ state, onClose }) {
         if (!state) return undefined;
         const origin = state.origin;
         function dismiss(event) {
-            if (event.type === 'keydown' && event.key !== 'Escape') return;
+            if (event.type === 'keydown') {
+                if (event.key !== 'Escape') return;
+                event.preventDefault();
+                event.stopPropagation();
+            }
             if (event.type === 'pointerdown' && ref.current?.contains(event.target)) return;
             onClose();
             if (event.type === 'keydown' && origin instanceof HTMLElement) origin.focus?.({ preventScroll: true });
@@ -108,6 +112,6 @@ export default function ContextMenu({ state, onClose }) {
                 );
             })}
         </div>,
-        document.body,
+        state.origin?.closest?.('dialog') ?? document.body,
     );
 }

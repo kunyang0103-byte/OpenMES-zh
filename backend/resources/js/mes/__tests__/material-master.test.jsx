@@ -46,6 +46,7 @@ beforeEach(() => {
         HTMLDialogElement.prototype.close = function close() { this.open = false; };
     }
     container = document.createElement('div');
+    container.className = 'mes-shell';
     document.body.append(container);
     root = createRoot(container);
     writes = [];
@@ -166,7 +167,7 @@ describe('物料主数据页面', () => {
         await renderPage();
         expect(catalogQueries().map(({ params }) => params)).toEqual([{ page: '1' }]);
         await check('全选本页物料');
-        expect(container.textContent).toContain('已选 3 种物料');
+        expect(container.querySelector(':scope > .ws-batchbar').textContent).toContain('已选 3 种物料');
         await click('下一页');
         expect(catalogQueries().at(-1).params.page).toBe('2');
         expect(catalog().querySelector('input:checked')).toBeNull();
@@ -281,7 +282,8 @@ describe('物料主数据页面', () => {
         expect(catalog().querySelectorAll('tbody input:checked')).toHaveLength(2);
         expect(catalogQueries()).toHaveLength(1);
         await click('取消');
-        await click('取消选择');
+        expect(button('取消选择')).toBeUndefined();
+        await act(async () => container.querySelector('.ws-batchbar [aria-label="清除选择"]').click());
         expect(catalog().querySelector('input:checked')).toBeNull();
         expect(container.querySelector('[role="alert"]')).toBeNull();
         await click('刷新目录');

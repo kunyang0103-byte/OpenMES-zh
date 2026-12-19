@@ -4,7 +4,7 @@ import {
     TriangleAlert, Wrench,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { AnimatedNumber, AnimatedProgressBar, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import { AnimatedNumber, AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
 import Workbench, { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
 import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -170,9 +170,10 @@ export default function HomeOverviewPage() {
     >
         {loading && <span className="sr-only" role="status">正在读取生产总览</span>}
         <UrgentNotices key={`${user?.tenant_id ?? 'g'}:${user?.id ?? 'anon'}`} data={data} auth={auth} refresh={overview.refresh} />
-        <StaggerList className="ws-stat-grid">
-            {metrics.map(({ key, label, icon: Icon, tone, to }) => <StaggerItem key={key} className="grid">
+        <div className="ws-stat-grid">
+            {metrics.map(({ key, label, icon: Icon, tone, to }) => (
                 <WorkbenchStat
+                    key={key}
                     to={to ?? undefined}
                     tone={tone === 'teal' ? 'brand' : tone}
                     label={<span className="flex items-center justify-between gap-2">
@@ -182,8 +183,8 @@ export default function HomeOverviewPage() {
                     value={loading ? <span className="mes-skeleton" aria-hidden="true" />
                         : data ? <AnimatedNumber value={Number(data[key] ?? 0)} /> : '—'}
                 />
-            </StaggerItem>)}
-        </StaggerList>
+            ))}
+        </div>
         <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_20rem]">
             <Card title="待办通知" actions={pending.length ? <Badge tone="warning">{pending.length} 类</Badge> : null}>
                 {loading ? <LoadingRows /> : pending.length ? <ul className="grid gap-0.5">

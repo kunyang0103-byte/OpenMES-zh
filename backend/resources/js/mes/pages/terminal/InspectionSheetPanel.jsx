@@ -8,7 +8,7 @@ import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
 import { InspectionInput, formatNumericSpec } from './InspectionInput.jsx';
 import SecondarySignModal from './SecondarySignModal.jsx';
 import MutualSignModal from './MutualSignModal.jsx';
-import { inspectionRoles, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
+import { inspectionWorkflow, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { inlineRoot, multipart } from './terminalApi.js';
 import { countdownText, DefectCodeField, Pulse, StationModal, useCountdown, useDefectCodes, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
@@ -42,7 +42,7 @@ function NoteField({ label, note, open, disabled, onChange }) {
         return <button type="button" className="st-note-toggle" disabled={disabled} onClick={() => setShown(true)}>+ 备注</button>;
     }
     return <label className="st-field">备注
-        <input type="text" aria-label={label + '备注'} maxLength={2000} value={note} autoFocus={shown && !note}
+        <input type="text" aria-label={label + '备注'} maxLength={2000} value={note ?? ''} autoFocus={shown && !note}
             disabled={disabled} onChange={(event) => onChange(event.target.value)} />
     </label>;
 }
@@ -100,7 +100,7 @@ function MobileQrModal({ grant, photos, refresh, label, close }) {
     </AnimatedModal>;
 }
 
-export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDraft, onSaved, busy, editable, signable,
+export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDraft, saveRecords, busy, editable, signable,
     job, permissions, ipqcDrafts, setIpqcDrafts, photoEditable = editable, worker, request, refresh, highlight }) {
     const [zoom, setZoom] = useState(null);
     const [qr, setQr] = useState(null);
@@ -127,31 +127,36 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
         if (await request('/inspection/evidence/' + photo.id, { action_id: action, item_id: item, reason }, 'DELETE')) setInvalidation(null);
     }
 
-    // Enter in a measured value moves to the next value; after the last one the scanner takes focus again,
-    // so the SN rescan never lands in a measurement field.
+    // The two inspectors share a panel, but each advances through their own measurements.
     function advance(event) {
-        if (event.key !== 'Enter' || !event.target.matches?.('.st-inspection-fields input[type="text"]:not([aria-label$="备注"])')) return;
+        if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229 || !event.target.matches('input[type="text"]')) return;
+        const self = event.target.closest('[data-self-check]');
+        if (!self && !event.target.closest('[data-ipqc-check]')) return;
         event.preventDefault();
-        const fields = [...event.currentTarget.querySelectorAll('.st-inspection-fields input[type="text"]:not([aria-label$="备注"]):not(:disabled)')];
-        const next = fields[fields.indexOf(event.target) + 1];
+        const scope = self ? '[data-self-check]' : '[data-ipqc-check]';
+        const fields = [...event.currentTarget.querySelectorAll(scope + ' .st-measure input[type="text"]:enabled')];
+        const index = fields.indexOf(event.target);
+        const next = index >= 0 && fields[index + 1];
         if (next) next.focus();
-        else document.getElementById('st-scan')?.focus();
+        else if (self) document.getElementById('st-scan')?.focus();
+        else event.currentTarget.querySelector('[data-save-ipqc]:enabled')?.focus();
     }
 
     return <section className="st-stack" aria-label="工序检验" onKeyDown={advance}>
         {activeSheets.map(({ id, parameters: sheet }) => {
-            const changed = model.unrecorded.filter((ref) => ref.action_id === id);
+            const { roles, changed, signed, autoRescan, handover, missingIpqc } = inspectionWorkflow(job, model, id, worker);
             const badFormat = model.invalid_values.some((ref) => ref.action_id === id);
-            const ipqcChanged = Object.keys(ipqcDrafts).filter((key) => key.startsWith(id + ':')).map((key) => key.slice(id.length + 1));
+            const ipqcChanged = model.ipqc_unrecorded.some((ref) => ref.action_id === id);
             const ipqcBadFormat = model.ipqc_invalid_values?.some((ref) => ref.action_id === id);
             const stale = model.stale_signatures.some((ref) => ref.action_id === id)
                 || (changed.length > 0 && inspection.signatures.some((row) => row.action_id === id));
-            const missing = [...model.missing_items, ...(model.missing_ipqc_items ?? []), ...model.missing_photos, ...model.invalid_evidence]
-                .some((ref) => ref.action_id === id);
-            const recorded = sheet.items.filter((item) => {
-                const verdict = model.items[itemKey(id, item.id)].saved?.verdict;
+            const missing = missingIpqc || ipqcChanged || [...model.missing_items, ...model.missing_photos, ...model.invalid_evidence]
+                .some((ref) => ref.action_id === id) || sheet.items.some((item) => item.required && model.items[itemKey(id, item.id)].verdict === 'pending');
+            const filled = sheet.items.filter((item) => {
+                const { verdict } = model.items[itemKey(id, item.id)];
                 return verdict === 'ok' || verdict === 'ng';
             }).length;
+            const selfPending = roles.includes('self') && !signed('self');
             const recorder = [...new Set(inspection.items.filter((row) => row.action_id === id && row.verdict !== 'pending')
                 .map((row) => row.recorded_by_name || (String(row.recorded_by) === String(worker?.user_id) ? worker.name : '姓名未知')))];
             const pendingIpqc = sheet.items.filter((item) => {
@@ -162,9 +167,15 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
             const needsIpqc = permissions?.needs_ipqc && (!canIpqc || editable);
             const needsSupervisor = permissions?.needs_supervisor_sign && sheet.supervisor_sign && !canSupervisor;
             return <article key={id} className="st-stack">
-                <div className="st-heading"><h3>{sheet.title}</h3><span className="mes-numeric">{recorded} / {sheet.items.length} 已记录</span></div>
-                <AnimatedProgressBar value={recorded} max={sheet.items.length} label="检验记录进度" />
-                {sheet.items.map((item) => {
+                <div className="st-heading">
+                    <h3>{sheet.title}</h3>
+                    <div className="mes-button-row">
+                        {changed.length > 0 && <Badge tone="warning">{changed.length} 项待保存</Badge>}
+                        <span className="mes-numeric">{filled} / {sheet.items.length} 已记录</span>
+                    </div>
+                </div>
+                <AnimatedProgressBar value={filled} max={sheet.items.length} label="检验记录进度" />
+                {sheet.items.map((item, index) => {
                     const key = itemKey(id, item.id);
                     const row = model.items[key];
                     const ipqcRow = model.ipqcItems?.[key];
@@ -175,26 +186,30 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                     const ipqcEdited = Object.hasOwn(ipqcDrafts, key);
                     const canIpqcEdit = Boolean(item.ipqc_verify && canIpqc && !editable && row.saved && row.saved.verdict !== 'pending');
                     const updateIpqc = (value, note) => setIpqcDrafts((prev) => ({ ...prev, [key]: { value, note } }));
-                    return <div key={key} className="st-inspection-row" id={rowId} tabIndex={-1} data-highlighted={highlight?.id === rowId || undefined}>
+                    return <div key={key} className="st-inspection-row" id={rowId} tabIndex={-1}
+                        data-verdict={row.verdict} data-highlighted={highlight?.id === rowId || undefined}>
                         <Pulse
                             className="st-inspection-body" active={highlight?.id === rowId || row.verdict === 'ng'}
                             danger={row.verdict === 'ng'}>
                             <div className="st-heading">
-                                <strong>{item.label} {item.required && <span className="st-required">必填</span>}
+                                <strong><span className="st-item-index">{index + 1}</span> {item.label} {item.required && <span className="st-required">必填</span>}
                                     {item.ipqc_verify && <> <Badge tone="info">IPQC 复核</Badge></>}
                                     {item.category && <> <Badge tone="neutral">{item.category}</Badge></>}
                                 </strong>
-                                {row.verdict !== 'pending' && <Badge tone={row.verdict === 'ok' ? 'ok' : 'danger'}>
+                                {row.verdict !== 'pending' && <Badge className="st-verdict" tone={row.verdict === 'ok' ? 'ok' : 'danger'}>
                                     {row.verdict === 'invalid' ? '格式有误' : row.verdict === 'ok' ? '合格' : '不合格'}
                                 </Badge>}
                             </div>
                             {(item.standard || item.method) && <p className="mes-muted text-sm">
                                 {[item.standard && `标准：${item.standard}`, item.method && `工具/方法：${item.method}`].filter(Boolean).join(' · ')}
                             </p>}
-                            <div className="st-inspection-fields">
-                                <div className="st-field">
+                            <div className="st-inspection-fields" data-self-check="true">
+                                <div className="st-field st-measure">
                                     {item.type === 'numeric' && <span className="st-spec">{formatNumericSpec(item)}</span>}
-                                    <InspectionInput item={item} row={row} edited={edited} editable={editable && !busy} update={update} booleanLabels={['合格', '不合格']} />
+                                    <div className="st-value" data-verdict={row.verdict}>
+                                        <InspectionInput item={item} row={row} edited={edited} editable={editable && !busy} update={update} booleanLabels={['合格', '不合格']} />
+                                        {item.type === 'numeric' && item.unit && <span className="st-unit-suffix">{item.unit}</span>}
+                                    </div>
                                 </div>
                                 <NoteField label={item.label} note={row.note} open={row.verdict === 'ng'}
                                     disabled={!editable || busy} onChange={(note) => update(
@@ -217,11 +232,14 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                                         {ipqcRow.saved.note ? ` · ${ipqcRow.saved.note}` : ''}
                                     </p>
                                 )}
-                                {canIpqcEdit && <div className="st-inspection-fields">
-                                    <div className="st-field">
+                                {canIpqcEdit && <div className="st-inspection-fields" data-ipqc-check="true">
+                                    <div className="st-field st-measure">
                                         <span className="st-spec">专检实测（{item.label}）</span>
-                                        <InspectionInput item={{ ...item, label: `${item.label} IPQC复核` }} row={ipqcRow ?? { value: '', note: '', verdict: 'pending' }}
-                                            edited={ipqcEdited} editable={!busy} update={updateIpqc} />
+                                        <div className="st-value" data-verdict={ipqcRow.verdict}>
+                                            <InspectionInput item={{ ...item, label: `${item.label} IPQC复核` }} row={ipqcRow}
+                                                edited={ipqcEdited} editable={!busy} update={updateIpqc} />
+                                            {item.type === 'numeric' && item.unit && <span className="st-unit-suffix">{item.unit}</span>}
+                                        </div>
                                     </div>
                                     <label className="st-field">IPQC 复核备注
                                         <input type="text" aria-label={`${item.label} IPQC复核备注`} maxLength={2000} value={ipqcRow?.note ?? ''}
@@ -262,48 +280,38 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                         </Pulse>
                     </div>;
                 })}
-                {editable && <Button variant="secondary" disabled={!changed.length || badFormat || busy} onClick={async () => {
-                    const items = changed.map(({ item_id }) => {
-                        const { value, note } = drafts[itemKey(id, item_id)];
-                        return { item_id, value: typeof value === 'string' ? value.trim() || null : value, note: note.trim() || null };
-                    });
-                    if (await request('/inspection/record', { action_id: id, items })) onSaved(changed.map((ref) => itemKey(id, ref.item_id)));
-                }}>保存检验记录</Button>}
-                {!editable && canIpqc && ipqcChanged.length > 0 && <Button disabled={ipqcBadFormat || busy} onClick={async () => {
-                    const items = ipqcChanged.map((item_id) => {
-                        const { value, note } = ipqcDrafts[itemKey(id, item_id)];
-                        return { item_id, value: typeof value === 'string' ? value.trim() || null : value, note: (note ?? '').trim() || null };
-                    });
-                    if (await request('/inspection/record', { action_id: id, inspector_role: 'ipqc', items })) {
-                        setIpqcDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => !key.startsWith(id + ':'))));
-                    }
-                }}>保存 IPQC 复核</Button>}
+                {editable && <Button variant="secondary" disabled={!changed.length || badFormat || busy}
+                    onClick={() => saveRecords(id)}>保存检验记录</Button>}
+                {!editable && canIpqc && ipqcChanged && <Button disabled={ipqcBadFormat || busy} data-save-ipqc
+                    onClick={() => saveRecords(id, true)}>保存 IPQC 复核</Button>}
                 {needsIpqc && <Button disabled={busy || !pendingIpqc.length || changed.length > 0}
                     onClick={() => setSecondary('ipqc')}>质检员现场复核（IPQC）</Button>}
                 {secondary && permissions?.action_id === id && <SecondarySignModal kind={secondary}
                     {...{ job, sheet, pendingIpqc, model, request, busy }} close={() => setSecondary(null)} />}
-                {inspectionRoles(sheet).length > 0 && <div className="st-signatures st-stack" id={inspectionRowId(id)} tabIndex={-1}
+                {roles.length > 0 && <div className="st-signatures st-stack" id={inspectionRowId(id)} tabIndex={-1}
                     data-highlighted={highlight?.id === inspectionRowId(id) || undefined}>
                     <Pulse key={highlight?.id === inspectionRowId(id) ? highlight.sequence : 'signatures'}
                         active={highlight?.id === inspectionRowId(id)} className="st-stack">
                         {stale && <Badge tone="warning">数据已改，需重新签认</Badge>}
                         <p className="mes-muted">记录人 · {recorder.length ? recorder.join('、') : '待记录'}</p>
+                        {handover && editable && <p className="st-required">请由原记录人签认，或交接后重新实测并保存。</p>}
+                        {missingIpqc && <p className="st-required">请先完成 IPQC 复核</p>}
+                        {selfPending && roles.includes('mutual') && <p className="st-required">请先完成自检签认</p>}
                         <div className="mes-button-row">
-                            {inspectionRoles(sheet).map((role) => {
-                                const signed = inspection.signatures.find((row) => row.action_id === id && row.role_type === role && !row.invalidated_at);
-                                const valid = signed && !changed.length && !model.stale_signatures.some((ref) => ref.action_id === id && ref.role_type === role);
-                                const allowed = role === 'self' ? editable : role === 'supervisor' ? (signable && canSupervisor)
-                                    : signable && (editable || canMutual !== false);
+                            {roles.map((role) => {
+                                const valid = signed(role);
+                                const allowed = role === 'self' ? editable && signable && !handover : role === 'supervisor' ? (signable && canSupervisor)
+                                    : signable && !selfPending && (editable || canMutual !== false);
                                 if (!valid && role === 'supervisor' && needsSupervisor) {
-                                    return <Button key={role} disabled={busy || !recorded || missing || changed.length > 0}
+                                    return <Button key={role} disabled={busy || !filled || missing || changed.length > 0}
                                         onClick={() => setSecondary('supervisor')}>主管现场签核</Button>;
                                 }
-                                if (!valid && role === 'self' && editable && signable) {
+                                if (!valid && role === 'self' && allowed && autoRescan) {
                                     return <Badge key={role} tone="neutral">自检：回扫整机 SN 时自动签认</Badge>;
                                 }
-                                return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {signed.signer_name || (String(signed.signer_id) === String(worker?.user_id)
+                                return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {valid.signer_name || (String(valid.signer_id) === String(worker?.user_id)
                                     ? worker.name : '姓名未知')}</Badge>
-                                    : <Button key={role} variant="secondary" disabled={!allowed || !recorded || missing || changed.length > 0 || busy}
+                                    : <Button key={role} variant="secondary" disabled={!allowed || !filled || missing || changed.length > 0 || busy}
                                         onClick={() => role === 'mutual' ? setMutual(id)
                                             : request('/inspection/sign', { action_id: id, role, quality_method: 'session' })}>{roleName(role)}签认</Button>;
                             })}

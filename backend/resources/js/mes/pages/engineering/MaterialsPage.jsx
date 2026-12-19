@@ -305,7 +305,6 @@ function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
                     <Button disabled={busy} onClick={() => batchTracking('serial')}>批量设为 SN 件</Button>
                     <Button variant="ghost" disabled={busy} onClick={() => batchTracking('batch')}>批量改为批次</Button>
                     <Button variant="ghost" disabled={busy} onClick={() => batchTracking('none')}>批量设为无需追溯</Button>
-                    <Button variant="ghost" disabled={busy} onClick={() => select([])}>取消选择</Button>
                 </BatchBar>
             )}
             <DataTable label="物料目录" rows={rows} columns={columns} loading={list.loading && !list.data} searchable={false}

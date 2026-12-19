@@ -327,7 +327,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
             <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] items-end" onSubmit={scan}>
                 <Input label="清单扫描" ref={input} scanner value={barcode} onChange={(event) => setBarcode(event.target.value)}
                     placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || scanning} required />
-                <Button type="submit" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
+                <Button type="submit" className="min-h-[52px]" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
                     <ScanLine size={15} aria-hidden="true" /> 加入清单
                 </Button>
             </form>
@@ -600,7 +600,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 }}>
                     <Input label="物理容器回扫" ref={scanner} scanner value={code} onChange={(event) => setCode(event.target.value)}
                         placeholder="扫描托盘或箱标签，回车确认" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy} required />
-                    <Button type="submit" disabled={busy || !code.trim()} title="回扫码（按 S 聚焦扫描框）"><ScanLine size={15} aria-hidden="true" /> 回扫码</Button>
+                    <Button type="submit" className="min-h-[52px]" disabled={busy || !code.trim()} title="回扫码（按 S 聚焦扫描框）"><ScanLine size={15} aria-hidden="true" /> 回扫码</Button>
                 </form>}
                 {feedback && <ScanFeedbackBanner {...feedback} />}
                 {error && !cancel && <InlineAlert tone="danger">{error}</InlineAlert>}
