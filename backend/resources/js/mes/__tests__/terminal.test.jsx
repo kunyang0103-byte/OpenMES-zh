@@ -1188,7 +1188,7 @@ describe('固定工位常驻作业区与扫码流程', () => {
         await scan(job.serial);
         expect(calls('/station-terminal/scan')).toHaveLength(0);
         expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
-        expect(container.querySelector('.st-workstation > .mes-alert--warning').textContent).toContain('还有 1 项自检未填：螺钉 1 扭矩');
+        expect(container.querySelector('.st-scanbox > .mes-alert--warning').textContent).toContain('还有 1 项自检未填：螺钉 1 扭矩');
         expect(container.querySelector('.st-inspection-row')).toBe(row);
         expect(container.textContent).not.toContain('全部条件齐备');
     });
@@ -1210,6 +1210,40 @@ describe('固定工位常驻作业区与扫码流程', () => {
         expect(sign).toMatchObject({ action_id: 'sheet', role: 'self', quality_method: 'session' });
     });
 
+    it('自检数值按回车后回到扫码框，避免回扫 SN 打进检验栏', async () => {
+        const job = { ...jobBase, inspection: sheet() };
+        await mountTerminal({ job });
+        const field = await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        field.focus();
+        await act(async () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+        expect(document.activeElement).toBe(container.querySelector('#st-scan'));
+    });
+
+    it('成功提示 3 秒后自动消失；警告保留到关闭', async () => {
+        const job = { ...jobBase, inspection: sheet() };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' }) : data({}));
+        await scan(job.serial);
+        const warning = await until(() => container.querySelector('.st-scanbox > .mes-alert--warning'));
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 3200)); });
+        expect(container.querySelector('.st-scanbox > .mes-alert--warning')).toBe(warning);
+        await act(async () => warning.querySelector('[aria-label="关闭提示"]').click());
+        expect(container.querySelector('.st-scanbox > .mes-alert--warning')).toBeNull();
+
+        await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        fetcher.mockImplementation(async (url) => {
+            const path = new URL(url, location.origin).pathname;
+            if (path === '/station-terminal/session') return Response.json(session);
+            if (path === '/station-terminal/work') return Response.json({ job });
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.includes('/inline/')) return data({ status: 'recorded' });
+            return Response.json({ status: 'recorded', message: '本台已完工。', job });
+        });
+        await scan(job.serial);
+        await until(() => container.querySelector('.st-scanbox .mes-alert--ok'));
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 3200)); });
+        expect(container.querySelector('.st-scanbox .mes-alert--ok')).toBeNull();
+    }, 10000);
+
     it('存在不合格项时回扫不保存也不完工，并定位到该项', async () => {
         const job = { ...jobBase, inspection: sheet() };
         await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' }) : data({}));
@@ -1217,7 +1251,7 @@ describe('固定工位常驻作业区与扫码流程', () => {
         await scan(job.serial);
         expect(calls('/station-terminal/scan')).toHaveLength(0);
         expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
-        expect(container.querySelector('.st-workstation > .mes-alert--warning').textContent).toContain('「螺钉 1 扭矩」不合格');
+        expect(container.querySelector('.st-scanbox > .mes-alert--warning').textContent).toContain('「螺钉 1 扭矩」不合格');
     });
 });
 

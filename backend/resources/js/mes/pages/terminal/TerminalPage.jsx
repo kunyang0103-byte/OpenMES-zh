@@ -36,11 +36,24 @@ const unitLabel = (job) => ({
     code: job.serial, document_url: stationRoot + '/label/' + job.unit,
 });
 
+const SUCCESS_VISIBLE_MS = 3000;
+
+// Success confirms a scan and fades on its own; warnings and errors stay until the next scan or until closed.
 function ScanFeedbackBanner(props) {
-    if (props.status === 'warning') return <InlineAlert tone="warning">
+    const key = props.feedbackId ?? props.message;
+    const success = props.status === 'success' || props.status === 'ok';
+    const [hidden, setHidden] = useState(null);
+    useEffect(() => {
+        if (!success || !props.message) return undefined;
+        const timer = setTimeout(() => setHidden(key), SUCCESS_VISIBLE_MS);
+        return () => clearTimeout(timer);
+    }, [success, props.message, key]);
+    if (!props.message || hidden === key) return null;
+    const close = !success && <button type="button" className="st-toast-close" aria-label="关闭提示" onClick={() => setHidden(key)}>×</button>;
+    if (props.status === 'warning') return <InlineAlert tone="warning" actions={close}>
         <span className="whitespace-pre-line">{props.message}</span>
     </InlineAlert>;
-    return <MotionScanFeedback {...props} />;
+    return <div className="st-toast" data-tone={success ? 'ok' : 'danger'}><MotionScanFeedback {...props} />{close}</div>;
 }
 
 function ScanGuide({ worker, job, completed }) {
@@ -543,6 +556,7 @@ function StationCockpit({ model }) {
                 />
             ) : <>
                 {!job && <ScanGuide worker={worker} job={job} completed={feedback?.outcome === 'completed'} />}
+                <div className="st-scanbox">
                 <section className="st-scan" aria-label="工位扫码" data-ready={scannerReady ? 'true' : undefined}>
                     <div className="st-scan-label">
                         <span className="st-scanner-icon"><ScanBarcode size={26} /></span>
@@ -561,12 +575,13 @@ function StationCockpit({ model }) {
                         {intent !== 'auto' && <Button variant="ghost" onClick={() => switchIntent('auto')}>取消</Button>}
                     </form>
                 </section>
+                <ScanFeedbackBanner {...feedback} />
+                </div>
                 {retry && <InlineAlert tone="warning" title="操作结果待确认" actions={<div className="mes-button-row">
                     <Button disabled={busy} onClick={model.retryWrite}>重试原请求</Button>
                     <Button variant="secondary" disabled={busy} onClick={model.dismissRetry}>放弃重试并刷新</Button>
                 </div>}>重试会沿用原操作编号。</InlineAlert>}
                 {error && <InlineAlert tone="warning" title="工位状态暂未刷新" actions={<Button onClick={() => refresh()}>重试</Button>}>{error.message}</InlineAlert>}
-                <ScanFeedbackBanner {...feedback} />
                 {worker && pendingSign && <div className="st-sign-callout" role="alert">
                     <strong>仓库已发料待产线签收（{pendingSign.pending_sign_count ?? pendingMaterialSignCount} 笔）</strong>
                     <Button disabled={locked} onClick={() => setMaterialSignOpen(true)}>

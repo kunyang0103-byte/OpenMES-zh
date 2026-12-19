@@ -127,7 +127,18 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
         if (await request('/inspection/evidence/' + photo.id, { action_id: action, item_id: item, reason }, 'DELETE')) setInvalidation(null);
     }
 
-    return <section className="st-stack" aria-label="工序检验">
+    // Enter in a measured value moves to the next value; after the last one the scanner takes focus again,
+    // so the SN rescan never lands in a measurement field.
+    function advance(event) {
+        if (event.key !== 'Enter' || !event.target.matches?.('.st-inspection-fields input[type="text"]:not([aria-label$="备注"])')) return;
+        event.preventDefault();
+        const fields = [...event.currentTarget.querySelectorAll('.st-inspection-fields input[type="text"]:not([aria-label$="备注"]):not(:disabled)')];
+        const next = fields[fields.indexOf(event.target) + 1];
+        if (next) next.focus();
+        else document.getElementById('st-scan')?.focus();
+    }
+
+    return <section className="st-stack" aria-label="工序检验" onKeyDown={advance}>
         {activeSheets.map(({ id, parameters: sheet }) => {
             const changed = model.unrecorded.filter((ref) => ref.action_id === id);
             const badFormat = model.invalid_values.some((ref) => ref.action_id === id);
@@ -286,6 +297,9 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                                 if (!valid && role === 'supervisor' && needsSupervisor) {
                                     return <Button key={role} disabled={busy || !recorded || missing || changed.length > 0}
                                         onClick={() => setSecondary('supervisor')}>主管现场签核</Button>;
+                                }
+                                if (!valid && role === 'self' && editable && signable) {
+                                    return <Badge key={role} tone="neutral">自检：回扫整机 SN 时自动签认</Badge>;
                                 }
                                 return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {signed.signer_name || (String(signed.signer_id) === String(worker?.user_id)
                                     ? worker.name : '姓名未知')}</Badge>

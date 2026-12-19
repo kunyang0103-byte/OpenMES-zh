@@ -515,3 +515,58 @@ body:has(.st-mobile) { background: radial-gradient(30rem 20rem at 100% -6rem, rg
 .st-row-help > summary::-webkit-details-marker { display: none; }
 .st-row-help > summary:hover { color: #0f766e; }
 .st-row-help[open] > summary { color: #0f766e; }
+
+/* ---------- Scan feedback lives with the scan bar ---------- */
+.st-scanbox { position: relative; display: grid; gap: .75rem; flex-shrink: 0; }
+.st-scanbox > .st-toast, .st-scanbox > .mes-alert { position: relative; }
+.st-scanbox .mes-alert {
+    align-items: center; gap: .75rem; padding: .875rem 1.125rem; border-radius: 16px; font-size: 1.02rem; font-weight: 600;
+    animation: st-feedback-in .45s cubic-bezier(.34, 1.4, .64, 1) both;
+}
+.st-scanbox .mes-alert > svg { width: 26px; height: 26px; }
+.st-scanbox .mes-alert--ok { border-color: #86efac; color: #14532d; }
+.st-scanbox .mes-alert--danger { border-color: #fca5a5; color: #7f1d1d; }
+.st-toast[data-tone="ok"] { animation: st-toast-out .4s ease-in 2.6s both; }
+.st-toast-close {
+    display: grid; place-items: center; width: 44px; height: 44px; flex: none; border: 0; border-radius: 12px;
+    background: transparent; color: inherit; font-size: 1.5rem; line-height: 1; cursor: pointer; opacity: .6;
+}
+.st-toast-close:hover { opacity: 1; background: rgba(15, 23, 42, .06); }
+.st-toast > .st-toast-close { position: absolute; top: 50%; right: .5rem; transform: translateY(-50%); }
+.st-toast .mes-alert { padding-right: 3.5rem; }
+@keyframes st-toast-out { to { opacity: 0; } }
+
+/* ---------- One screen, no page scrolling (terminal-sized displays) ---------- */
+@media (min-width: 1024px) {
+    /* Feedback floats under the scan bar instead of pushing the work area down. */
+    .st-scanbox > .st-toast, .st-scanbox > .mes-alert {
+        position: absolute; z-index: 25; top: calc(100% + .5rem); left: 50%; width: min(760px, 92%); transform: translateX(-50%);
+        box-shadow: 0 24px 48px -18px rgba(10, 17, 32, .45);
+    }
+    .st-scanbox > .st-toast .mes-alert { box-shadow: 0 24px 48px -18px rgba(10, 17, 32, .45); }
+    .st-scanbox > .mes-alert--warning { background: #fffbeb; border-color: #fcd34d; color: #78350f; }
+
+    .st-workstation { overflow: hidden; padding-bottom: .875rem; gap: .75rem; }
+    .st-stage { display: flex; flex-direction: column; overflow: hidden; container-type: normal; padding: 0; min-height: 0; }
+    .st-stage > .st-job { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .st-stage > .st-empty, .st-stage > .mes-card { flex: 1; min-height: 0; overflow: auto; }
+    .st-job > .st-job-heading { flex-shrink: 0; padding-block: .75rem; }
+    .st-job > .st-cockpit-grid { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+    .st-cockpit-grid > .st-sop-dock, .st-cockpit-grid > .st-work, .st-cockpit-grid > section {
+        position: static; max-height: none; height: 100%; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+    }
+    .st-scan { padding-block: .625rem; }
+    .st-scan-form .mes-input, .st-scan-form .mes-button { min-height: 52px; }
+    .st-job-heading h2 { font-size: clamp(1.3rem, 2.2vw, 1.75rem); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .st-toast[data-tone="ok"] { animation: none; }
+}
+@media (min-width: 1024px) {
+    .st-now { padding: .625rem .875rem; gap: .75rem; border-radius: 16px; }
+    .st-now__icon { width: 42px; height: 42px; border-radius: 13px; }
+    .st-now__icon svg { width: 20px; height: 20px; }
+    .st-now h3 { font-size: 1.15rem; margin: 0; }
+    .st-now p { font-size: .95rem; }
+    .st-work.st-stack { gap: .75rem; }
+}
