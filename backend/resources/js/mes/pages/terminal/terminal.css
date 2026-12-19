@@ -380,11 +380,29 @@
 .st-sign-banner--info { background: #e0f2fe; border-color: #0284c7; color: #0c4a6e; }
 .st-sign-banner--danger { background: #fee2e2; border-color: #dc2626; color: #7f1d1d; }
 .st-sign-panel { border: 2px solid #0d766b; background: #f8fcfb; }
-.st-sign-grid { display: grid; grid-template-columns: minmax(15rem, 21rem) minmax(0, 1fr); gap: .9rem; align-items: start; }
-.st-sign-voucher-btn { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; align-content: start; justify-items: start; text-align: left; gap: .2rem; width: 100%; overflow-wrap: anywhere; }
-.st-sign-blocked { display: inline-flex; align-items: center; gap: .25rem; color: #b91c1c; font-weight: 600; }
-.mes-overlay__panel:has(.st-sign-desk--modal) { width: min(100%, 66rem); }
-@media (max-width: 780px) {
+.st-sign-grid { display: grid; grid-template-columns: minmax(18rem, 25rem) minmax(0, 1fr); gap: .9rem; align-items: start; }
+.st-sign-voucher-trigger { width: 100%; min-width: 0; justify-content: flex-start; padding: .65rem .8rem; font-weight: 500; }
+.st-sign-voucher-btn { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; align-content: start; text-align: left; gap: .35rem; width: 100%; }
+.st-sign-voucher-btn__head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-width: 0; width: 100%; }
+.st-sign-voucher-btn__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .5rem; min-width: 0; width: 100%; font-size: .82rem; }
+.st-sign-code { font-size: .8125rem; font-weight: 700; min-width: 0; }
+.st-sign-voucher-count { padding: .12rem .45rem; border-radius: 999px; background: #e2e8f0; color: #1e293b; font-size: .75rem; font-weight: 650; }
+.mes-button--primary .st-sign-voucher-count { background: rgba(255, 255, 255, .18); color: #fff; }
+.mes-button--primary .st-sign-kv__label { color: rgba(255, 255, 255, .82); }
+.mes-button--primary .st-sign-kv__value { color: #fff; }
+.st-materials li.st-sign-item { align-items: flex-start; gap: .65rem .9rem; padding: .75rem .85rem; }
+.st-materials li.st-sign-item > .st-sign-item__body { flex: 1 1 min(100%, 20rem); min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; overflow-wrap: normal; }
+.st-sign-item__head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .45rem; min-width: 0; }
+.st-sign-item__title { font-size: .95rem; line-height: 1.35; overflow-wrap: break-word; }
+.st-sign-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .85rem; min-width: 0; font-size: .83rem; line-height: 1.45; color: #3a5d6f; }
+.st-sign-kv { display: inline-flex; align-items: baseline; gap: .25rem; min-width: 0; max-width: 100%; }
+.st-sign-kv__label { color: #52647a; font-weight: 500; }
+.st-sign-kv__value { color: #142840; font-weight: 560; min-width: 0; }
+.st-sign-issuer { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; min-width: 0; }
+.st-sign-item__actions { display: flex; align-items: center; gap: .5rem; flex-shrink: 0; flex-wrap: nowrap; }
+.st-sign-blocked { display: inline-flex; align-items: center; gap: .25rem; color: #b91c1c; font-weight: 600; overflow-wrap: break-word; }
+.mes-overlay__panel:has(.st-sign-desk--modal) { width: min(100%, 74rem); }
+@media (max-width: 860px) {
     .st-sign-grid { grid-template-columns: minmax(0, 1fr); }
 }
 

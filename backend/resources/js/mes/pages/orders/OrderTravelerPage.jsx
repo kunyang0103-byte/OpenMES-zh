@@ -1625,15 +1625,54 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                     {!installed.length && !(data.preassembly_bindings ?? []).length && <p className="mes-muted">本台尚无实装记录。</p>}
                     {installed.map((row) => {
                         const entry = trace.data?.materials?.find((item) => same(row.id, item.id) && item.parent === serial(data.unit));
+                        const normalize = (value) => {
+                            const text = String(value ?? '').trim();
+                            return text || null;
+                        };
+                        const componentSn = normalize(entry?.component_sn)
+                            ?? ((entry?.captured_tracking_type === 'serial'
+                                || row.captured_tracking_type === 'serial'
+                                || row.component_serial_unit_id)
+                                ? normalize(entry?.identifier ?? row.identifier)
+                                : null);
+                        const lotNumber = normalize(entry?.lot_number ?? row.lot_number);
+                        const fallbackIdentifier = normalize(row.identifier) ?? `绑定 #${row.id}`;
+                        const hasDistinctLot = Boolean(lotNumber && lotNumber !== componentSn);
                         return (
-                            <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
-                                <div>
-                                    <strong>{row.material?.code ?? row.material?.name ?? '组件'}</strong>
-                                    <p>{entry?.lot_number ?? entry?.component_sn ?? row.identifier ?? `绑定 #${row.id}`} · 数量 {row.quantity}
-                                        {row.actual_revision && ` · 版本 ${row.actual_revision}`}</p>
-                                    {row.substitute_approval_id && <Badge tone="info">代料批准 #{row.substitute_approval_id}</Badge>}
+                            <div key={row.id} className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 pb-2">
+                                <div className="min-w-0 flex-1 grid gap-1">
+                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                        <strong className="whitespace-nowrap">{row.material?.code ?? row.material?.name ?? '组件'}</strong>
+                                        {row.material?.code && row.material?.name && (
+                                            <span className="text-sm mes-muted">{row.material.name}</span>
+                                        )}
+                                        {componentSn && <Badge tone="teal" className="whitespace-nowrap">核心件 SN</Badge>}
+                                        {row.substitute_approval_id && <Badge tone="info" className="whitespace-nowrap">代料批准 #{row.substitute_approval_id}</Badge>}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm mes-numeric min-w-0">
+                                        {componentSn ? (
+                                            <>
+                                                <span className="inline-flex items-baseline gap-1 min-w-0 max-w-full" title={`SN ${componentSn}`}>
+                                                    <span className="mes-muted whitespace-nowrap shrink-0">SN</span>{' '}
+                                                    <span className="font-mono font-medium truncate">{componentSn}</span>
+                                                </span>
+                                                {hasDistinctLot && (
+                                                    <span className="inline-flex items-baseline gap-1 min-w-0 max-w-full" title={`批号 ${lotNumber}`}>
+                                                        <span className="mes-muted whitespace-nowrap shrink-0">批号</span>{' '}
+                                                        <span className="font-mono truncate">{lotNumber}</span>
+                                                    </span>
+                                                )}
+                                            </>
+                                        ) : (
+                                            <span className="inline-flex items-baseline gap-1 min-w-0 max-w-full" title={lotNumber ?? fallbackIdentifier}>
+                                                <span className="font-mono truncate">{lotNumber ?? fallbackIdentifier}</span>
+                                            </span>
+                                        )}
+                                        <span className="whitespace-nowrap shrink-0">数量 {row.quantity}</span>
+                                        {row.actual_revision && <span className="whitespace-nowrap shrink-0">版本 {row.actual_revision}</span>}
+                                    </div>
                                 </div>
-                                {operate && <Button variant="secondary" disabled={!row.removal_station_id}
+                                {operate && <Button variant="secondary" className="whitespace-nowrap shrink-0" disabled={!row.removal_station_id}
                                     title={!row.removal_station_id ? '整机或工序当前状态不允许拆除该组件' : undefined} onClick={() => setAction({
                                     title: '拆除实装组件', context, path: `${orders}/execution/remove`,
                                     fields: <>
