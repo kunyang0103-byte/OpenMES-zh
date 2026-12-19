@@ -232,6 +232,94 @@ describe('电子流转卡', () => {
         expect(buttons[1].disabled).toBe(false);
     });
 
+    it('实装批次与序列号：核心件同时有 component_sn 与 lot_number 时优先展示 SN 并同屏展示批号，纯批次件与兜底标识不变', async () => {
+        const longLot = 'ERP:SZ1:ZYCL::B088001321::20261105';
+        const batchLot = 'ERP:SZ1:BATCH::SEAL::20261105';
+        await mount('/mes/orders/18?unit=101&step=20&tab=materials', async (url) => {
+            if (url.pathname.includes('/trace/')) {
+                return json({
+                    materials: [
+                        {
+                            id: 11, parent: 'SN-A', identifier: 'ACC-FLT-261219-001',
+                            component_sn: 'ACC-FLT-261219-001', lot_number: longLot,
+                            captured_tracking_type: 'serial', quantity: 1,
+                        },
+                        {
+                            id: 12, parent: 'SN-A', identifier: 'ACC-PUMP-261219-009',
+                            component_sn: 'ACC-PUMP-261219-009', lot_number: null,
+                            captured_tracking_type: 'serial', quantity: 1,
+                        },
+                        {
+                            id: 13, parent: 'SN-A', identifier: batchLot,
+                            component_sn: null, lot_number: batchLot,
+                            captured_tracking_type: 'batch', quantity: 4,
+                        },
+                    ],
+                });
+            }
+            const response = await traveler(url).json();
+            response.data.materials = [
+                {
+                    id: 11, identifier: 'ACC-FLT-261219-001', component_serial_unit_id: 901, material_lot_id: 501,
+                    captured_tracking_type: 'serial', quantity: 1, actual_revision: 'R1', removal_station_id: 8,
+                    material: { id: 1, code: 'B088001321', name: '过滤器' },
+                },
+                {
+                    id: 12, identifier: 'ACC-PUMP-261219-009', component_serial_unit_id: 902, material_lot_id: null,
+                    captured_tracking_type: 'serial', quantity: 1, removal_station_id: 8,
+                    material: { id: 2, code: 'PUMP-01', name: '循环泵' },
+                },
+                {
+                    id: 13, identifier: batchLot, component_serial_unit_id: null, material_lot_id: 502,
+                    captured_tracking_type: 'batch', quantity: 4, removal_station_id: 8,
+                    material: { id: 3, code: 'SEAL-02', name: '密封圈' },
+                },
+                {
+                    id: 14, identifier: 'LOT-FALLBACK-01', component_serial_unit_id: null, material_lot_id: null,
+                    quantity: 2, removal_station_id: 8,
+                    material: { id: 4, code: 'TAPE-03' },
+                },
+            ];
+            return Response.json(response);
+        }, ['execution.operate']);
+
+        const card = await find(() => [...container.querySelectorAll('section.mes-card')]
+            .find((el) => el.textContent.includes('实装批次与序列号') && el.textContent.includes('ACC-FLT-261219-001') && el.textContent.includes(longLot)));
+        const rows = [...card.querySelectorAll('.border-b')];
+        expect(rows).toHaveLength(4);
+
+        // 1. 同时具备 component_sn 和 lot_number 的核心件：优先展示 SN，同行展示批号
+        const [coreWithLot, coreOnlySn, pureBatch, fallbackRow] = rows;
+        expect(coreWithLot.textContent).toContain('B088001321');
+        expect(coreWithLot.textContent).toContain('过滤器');
+        expect(coreWithLot.textContent).toContain('核心件 SN');
+        expect(coreWithLot.textContent).toContain('SN ACC-FLT-261219-001');
+        expect(coreWithLot.textContent).toContain(`批号 ${longLot}`);
+        expect(coreWithLot.textContent.indexOf('SN ACC-FLT-261219-001'))
+            .toBeLessThan(coreWithLot.textContent.indexOf(`批号 ${longLot}`));
+        expect(coreWithLot.textContent).toContain('数量 1');
+        expect(coreWithLot.textContent).toContain('版本 R1');
+        expect(coreWithLot.querySelector('[title="SN ACC-FLT-261219-001"] .font-mono.truncate')).toBeTruthy();
+        expect(coreWithLot.querySelector(`[title="批号 ${longLot}"] .font-mono.truncate`)).toBeTruthy();
+
+        // 2. 仅有 component_sn 的核心件：只展示 SN，不出现冗余批号标签
+        expect(coreOnlySn.textContent).toContain('核心件 SN');
+        expect(coreOnlySn.textContent).toContain('SN ACC-PUMP-261219-009');
+        expect(coreOnlySn.textContent).not.toContain('批号');
+
+        // 3. 仅有 lot_number 的纯批次件：保持批号展示，不标为核心件 SN
+        expect(pureBatch.textContent).toContain(batchLot);
+        expect(pureBatch.textContent).toContain('数量 4');
+        expect(pureBatch.textContent).not.toContain('核心件 SN');
+        expect(pureBatch.querySelector(`[title="${batchLot}"] .font-mono.truncate`)).toBeTruthy();
+
+        // 4. 无 trace 命中时兜底展示 row.identifier
+        expect(fallbackRow.textContent).toContain('TAPE-03');
+        expect(fallbackRow.textContent).toContain('LOT-FALLBACK-01');
+        expect(fallbackRow.textContent).toContain('数量 2');
+        expect(fallbackRow.textContent).not.toContain('核心件 SN');
+    });
+
     it.each(['claimed', 'awaiting_retest'])('返工 %s 时可绑定批次，重试复用回执，误扫撤销须主动勾选', async (status) => {
         const posts = [];
         await mount('/mes/orders/18?unit=101&step=20&tab=materials', async (url, options) => {

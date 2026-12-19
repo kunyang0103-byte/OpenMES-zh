@@ -310,4 +310,104 @@ describe('fixed terminal material sign-off', () => {
         expect(scans[1]).toEqual(scans[0]);
         expect(modal.textContent).not.toContain('重试原请求');
     });
+
+    it('长发料单号、长批号与跨工序提示采用结构化不拆行布局，完整保留悬浮提示与徽章', async () => {
+        const longVoucherNo = 'ISS-202612-01MA6RGFKWWH7XFZJBYY56PWFE';
+        const longOrderNo = 'WO-ACC-PREISSUE-001';
+        const longLotNo = 'ERP:SZ1:ZYCL::B088001321::20261105';
+        const crossStepItem = {
+            transfer_id: 201, voucher_id: 21, voucher_no: longVoucherNo, voucher_line_id: 31, line_no: 1,
+            work_order_id: 41, order_no: longOrderNo, material_id: 8, material_code: 'B088001321', material_name: '过滤器',
+            material_revision: null, tracking_type: 'serial', step_no: 30, issue_step_no: 20, delivery_step_no: 20,
+            uom: 'pcs', lot_number: longLotNo, quantity: 2, issued_by_name: '合成仓库收货员',
+            can_sign: true, blocked_reason: null,
+        };
+        const sameStepItem = {
+            ...crossStepItem, transfer_id: 202, material_code: 'B088001322', material_name: '密封垫',
+            tracking_type: 'batch', step_no: 20, issue_step_no: 20, delivery_step_no: 20,
+            material_revision: 'REV-A', lot_number: 'LOT-LOCAL-202612', quantity: 5,
+        };
+        const leadSession = {
+            station,
+            worker: { id: 15, user_id: 9, name: 'QA2612 操作员1', session_id: 'lead-layout', expires_at: '2099-01-01T00:00:00Z', can_operate: true, can_material_sign: true },
+            pending_material_sign_count: 2,
+            revision: 30,
+            personal_login: false,
+        };
+
+        stub((path) => {
+            if (path === '/station-terminal/session') return Response.json(leadSession);
+            if (path === '/station-terminal/work') return Response.json({ job: null, waiting: '等待扫码作业' });
+            if (path === '/station-terminal/material-sign/queue') {
+                return Response.json({
+                    signer: { user_id: 9, name: 'QA2612 操作员1' },
+                    pending_count: 2,
+                    vouchers: [{
+                        id: 21, voucher_no: longVoucherNo, voucher_type: 'auto_on_release', status: 'issued', priority: 'normal',
+                        work_order_id: 41, order_no: longOrderNo, pending_count: 1, signable_count: 2,
+                        items: [crossStepItem, sameStepItem],
+                    }],
+                    recent_signed: [],
+                });
+            }
+        });
+
+        await act(async () => root.render(<MotionConfig reducedMotion="always"><MemoryRouter><AuthProvider enabled={false}><TerminalPage /></AuthProvider></MemoryRouter></MotionConfig>));
+        await click('物料签收 (2)');
+        const modal = await until(() => container.querySelector('dialog[open]'));
+        await until(() => modal.textContent.includes(longVoucherNo));
+
+        // 左侧待签发料单：单号使用 font-mono + truncate 配完整 title，工单与「待签 N 笔」各自成组防拆散
+        const voucherBtn = modal.querySelector('.st-sign-voucher-trigger');
+        expect(voucherBtn).toBeTruthy();
+        const voucherCode = voucherBtn.querySelector('.st-sign-code');
+        expect(voucherCode.textContent).toBe(longVoucherNo);
+        expect(voucherCode.getAttribute('title')).toBe(longVoucherNo);
+        expect(voucherCode.classList.contains('font-mono')).toBe(true);
+        expect(voucherCode.classList.contains('truncate')).toBe(true);
+
+        const voucherOrderKv = voucherBtn.querySelector('.st-sign-kv');
+        expect(voucherOrderKv.textContent).toBe(`工单 ${longOrderNo}`);
+        expect(voucherOrderKv.getAttribute('title')).toBe(`工单 ${longOrderNo}`);
+        expect(voucherOrderKv.querySelector('.st-sign-kv__value').classList.contains('truncate')).toBe(true);
+
+        const voucherCount = voucherBtn.querySelector('.st-sign-voucher-count');
+        expect(voucherCount.textContent.trim()).toBe('待签 1 笔');
+        expect(voucherCount.classList.contains('whitespace-nowrap')).toBe(true);
+
+        // 右侧待签批次明细：跨工序条目展示胶囊徽章，各键值独立成单元且不再用 ' · ' 串联
+        const items = [...modal.querySelectorAll('.st-sign-item')];
+        expect(items).toHaveLength(2);
+
+        const [first, second] = items;
+        const firstBadges = [...first.querySelectorAll('.st-sign-item__head .mes-badge')].map((el) => el.textContent.trim());
+        expect(firstBadges).toEqual(['核心件 · 需绑 SN', '工序 20', '供工序 30 绑码']);
+        expect(first.querySelectorAll('.st-sign-item__head .mes-badge.whitespace-nowrap')).toHaveLength(3);
+
+        const firstKvs = [...first.querySelectorAll('.st-sign-kv')];
+        const kvTexts = firstKvs.map((el) => el.textContent.trim());
+        expect(kvTexts).toEqual([
+            '版本 无版本',
+            `批次 ${longLotNo}`,
+            `发料单 ${longVoucherNo}`,
+            `工单 ${longOrderNo}`,
+            '仓发 2 pcs',
+            '发料人 合成仓库收货员',
+        ]);
+        expect(firstKvs[1].getAttribute('title')).toBe(`批次 ${longLotNo}`);
+        expect(firstKvs[1].querySelector('.st-sign-kv__value').classList.contains('font-mono')).toBe(true);
+        expect(firstKvs[1].querySelector('.st-sign-kv__value').classList.contains('truncate')).toBe(true);
+        expect(firstKvs[2].getAttribute('title')).toBe(`发料单 ${longVoucherNo}`);
+        expect(firstKvs[3].getAttribute('title')).toBe(`工单 ${longOrderNo}`);
+        expect(firstKvs[4].classList.contains('whitespace-nowrap')).toBe(true);
+
+        const actions = first.querySelector('.st-sign-item__actions');
+        expect(actions.textContent).toContain('2 pcs');
+        expect(actions.querySelector('button').classList.contains('whitespace-nowrap')).toBe(true);
+
+        // 同工序非跨工序条目仅展示本工序徽章，不显示「供工序 X 绑码」
+        const secondBadges = [...second.querySelectorAll('.st-sign-item__head .mes-badge')].map((el) => el.textContent.trim());
+        expect(secondBadges).toEqual(['工序 20']);
+        expect(second.textContent).not.toContain('绑码');
+    });
 });
