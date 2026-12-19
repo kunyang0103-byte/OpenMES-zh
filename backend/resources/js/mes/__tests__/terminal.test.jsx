@@ -434,7 +434,7 @@ describe('fixed station terminal', () => {
         const field = await write('input[aria-label="螺钉 1 扭矩"]', '17.999999');
         expect(field.type).toBe('text');
         expect(field.inputMode).toBe('decimal');
-        expect(container.querySelector('.st-inspection-row .mes-badge').textContent).toBe('NG');
+        expect(container.querySelector('.st-inspection-row .mes-badge').textContent).toBe('不合格');
         await click('保存检验记录');
         expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body)).toMatchObject({
             unit_id: 7, step: 4, cycle: 2, release: 41, action_id: 'sheet',
@@ -870,7 +870,9 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             expect(container.textContent).not.toContain(text);
         }
         expect(container.textContent).toContain('物料签收');
-        expect(container.textContent).toContain('换人交接');
+        expect(container.textContent).not.toContain('换人交接');
+        await click('更多');
+        expect(container.querySelector('[role="menu"]').textContent).toContain('换人交接');
 
         await scan(jobBase.serial);
         expect(await button('快速报坏件')).toBeTruthy();
@@ -1178,17 +1180,44 @@ describe('固定工位常驻作业区与扫码流程', () => {
         expect(calls('/station-terminal/action')).toHaveLength(0);
     });
 
-    it('提前回扫展示待办清单，不触发完工或卸载检验表', async () => {
+    it('提前回扫时就地指出未填的自检项，不发起完工也不卸载检验表', async () => {
         const job = { ...jobBase, inspection: sheet({ gate: { missing_items: [reference] } }) };
         await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' })
             : Response.json({ status: 'not_ready', message: '请补齐以下待办', blockers: ['登记扭矩', '上传照片'], job }));
         const row = container.querySelector('.st-inspection-row');
         await scan(job.serial);
-        expect(calls('/station-terminal/scan')).toHaveLength(1);
-        expect(calls('/station-terminal/action')).toHaveLength(0);
-        expect(container.querySelector('.st-workstation > .mes-alert--warning').textContent).toContain('登记扭矩\n上传照片');
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
+        expect(container.querySelector('.st-workstation > .mes-alert--warning').textContent).toContain('还有 1 项自检未填：螺钉 1 扭矩');
         expect(container.querySelector('.st-inspection-row')).toBe(row);
         expect(container.textContent).not.toContain('全部条件齐备');
+    });
+
+    it('填完后回扫 SN 一次完成：保存自检、本人签认，再发起完工扫码', async () => {
+        const job = { ...jobBase, inspection: sheet({ signs: 'self' }) };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' })
+            : path.includes('/inline/') ? data({ status: 'recorded' })
+                : Response.json({ status: 'completed', message: '本工序完工。', job: null }));
+        await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        await scan(job.serial);
+        await until(() => calls('/station-terminal/scan').length);
+        const order = fetcher.mock.calls.map(([url]) => new URL(url, location.origin).pathname)
+            .filter((path) => ['/station-terminal/inline/inspection/record', '/station-terminal/inline/inspection/sign', '/station-terminal/scan'].includes(path));
+        expect(order).toEqual(['/station-terminal/inline/inspection/record', '/station-terminal/inline/inspection/sign', '/station-terminal/scan']);
+        const record = JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body);
+        expect(record).toMatchObject({ action_id: 'sheet', items: [{ item_id: 'torque', value: '20', note: null }] });
+        const sign = JSON.parse(calls('/station-terminal/inline/inspection/sign')[0][1].body);
+        expect(sign).toMatchObject({ action_id: 'sheet', role: 'self', quality_method: 'session' });
+    });
+
+    it('存在不合格项时回扫不保存也不完工，并定位到该项', async () => {
+        const job = { ...jobBase, inspection: sheet() };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' }) : data({}));
+        await write('input[aria-label="螺钉 1 扭矩"]', '30');
+        await scan(job.serial);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
+        expect(container.querySelector('.st-workstation > .mes-alert--warning').textContent).toContain('「螺钉 1 扭矩」不合格');
     });
 });
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck, PauseCircle, Volume2, VolumeX } from 'lucide-react';
+import { Ellipsis, FileBox, ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck, PauseCircle, Volume2, VolumeX } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedModal, ScanFeedbackBanner as MotionScanFeedback } from '../../components/MotionPrimitives.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
@@ -57,6 +57,31 @@ function ScanGuide({ worker, job, completed }) {
     </div>;
 }
 
+/** Low-frequency station tools live behind one button so the header only shows what a worker uses every hour. */
+function MoreMenu({ children, alert }) {
+    const [open, setOpen] = useState(false);
+    const root = useRef(null);
+    useEffect(() => {
+        if (!open) return undefined;
+        const outside = (event) => { if (!root.current?.contains(event.target)) setOpen(false); };
+        const escape = (event) => { if (event.key === 'Escape') setOpen(false); };
+        document.addEventListener('pointerdown', outside);
+        document.addEventListener('keydown', escape);
+        return () => {
+            document.removeEventListener('pointerdown', outside);
+            document.removeEventListener('keydown', escape);
+        };
+    }, [open]);
+    return <div className="st-more" ref={root}>
+        <Button variant="ghost" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <Ellipsis size={17} />更多{alert && <span className="st-more__dot" aria-label="有待处理事项" />}
+        </Button>
+        {open && <div className="st-more__menu" role="menu" onClick={(event) => { if (event.target.closest('button')) setOpen(false); }}>
+            {children}
+        </div>}
+    </div>;
+}
+
 /** Decorative scanner: a barcode with a sweeping laser line (aria-hidden; motion stops under reduced motion). */
 function ScanArt({ badge = false }) {
     return <div className={`st-art${badge ? ' st-art--badge' : ''}`} aria-hidden="true">
@@ -111,11 +136,12 @@ function StationCockpit({ model }) {
     const modal = operation?.key === focusKey ? operation : null;
     const [exceptionModal, setExceptionModal] = useState(null);
     const openExceptions = desk?.station_exceptions ?? [];
-    const [inspectionBlocked, setInspectionBlocked] = useState(false);
     const [docsOrderId, setDocsOrderId] = useState(null);
     const [materialSignOpen, setMaterialSignOpen] = useState(false);
     const scanner = useRef(null);
     const materialScanRef = useRef(null);
+    const finishPrep = useRef(null);
+    const registerFinish = useCallback((prepare) => { finishPrep.current = prepare; }, []);
     const expiry = useCountdown(worker?.expires_at);
     const materialSignOnly = Boolean(worker && worker.can_operate === false && worker.can_material_sign);
     const showDocs = Boolean(worker && !materialSignOnly && job?.order_id && docsOrderId === job.order_id);
@@ -336,11 +362,23 @@ function StationCockpit({ model }) {
     function workScan(code, selectedChoice) {
         if (!worker) return report('请先刷有效员工卡上岗。');
         const current = job && normalized(code) === normalized(job.serial);
-        if (current && job.mine && inspectionBlocked) {
-            report('存在未保存的检验记录或不合格项，请查看完工就绪与回扫栏。', 'warning');
-            focusScanner();
-            return null;
+        if (current && job.mine && finishPrep.current) {
+            // The SN rescan first commits this worker's self-check (save + self sign), then finishes as usual.
+            const prepare = finishPrep.current;
+            return (async () => {
+                const ready = await prepare();
+                if (!ready.ok) {
+                    if (ready.message) report(ready.message, 'warning');
+                    focusScanner();
+                    return null;
+                }
+                return sendWorkScan(code, selectedChoice, current);
+            })();
         }
+        return sendWorkScan(code, selectedChoice, current);
+    }
+
+    function sendWorkScan(code, selectedChoice, current) {
         if (scanMode === 'unit' && current && job.next?.name !== '等待本台 FQC 放行') {
             const validCarton = packing.resource.data.cartons.find((row) => String(row.id) === String(selection.carton));
             const validPallet = packing.resource.data.pallets.find((row) => String(row.id) === String(selection.pallet));
@@ -451,14 +489,6 @@ function StationCockpit({ model }) {
                 {worker && <Badge tone={expiry < 60 ? 'warning' : 'teal'}>{countdownText(expiry)}</Badge>}
             </div>
             <div className="st-top-actions">
-                <Button variant="ghost" aria-pressed={muted} onClick={() => {
-                    setScanMuted(!muted);
-                    setMuted(!muted);
-                    if (muted) prepareScanAudio();
-                    focusScanner();
-                }}>{muted ? <VolumeX size={17} /> : <Volume2 size={17} />}{muted ? '静音' : '声音开'}</Button>
-                <Button variant="ghost" disabled={!worker || locked} onClick={() => switchIntent('enter')}><Repeat2 size={17} />换人交接</Button>
-                <Button variant="ghost" disabled={!worker || locked} onClick={() => switchIntent('leave')}><LogOut size={17} />离岗</Button>
                 {materialSignOnly ? (
                     <Badge tone="teal">线边物料签收专台</Badge>
                 ) : (
@@ -472,18 +502,28 @@ function StationCockpit({ model }) {
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 &&
                                 <> <Badge tone="warning">({pendingMaterialSignCount})</Badge></>}
                         </Button>
+                        {Boolean(job?.unit || job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
+                            onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
                         <Button variant={openExceptions.length > 0 ? 'danger' : 'secondary'} disabled={!worker || locked}
                             onClick={() => setExceptionModal({ mode: 'open', job })}>
                             <PauseCircle size={17} />{openExceptions.length > 0 ? `异常停工中 (${openExceptions.length})` : '异常 / 停工'}
                         </Button>
-                        {worker && (Boolean(job?.unit) || queueCount > 0) &&
-                            <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
-                        {Boolean(job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
-                            onClick={() => setDocsOrderId(job.order_id)}>工程图纸 / 3D</Button>}
-                        {Boolean(job?.unit || job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
-                            onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
                     </>
                 )}
+                <MoreMenu alert={queueCount > 0}>
+                    <Button variant="ghost" role="menuitem" aria-pressed={muted} onClick={() => {
+                        setScanMuted(!muted);
+                        setMuted(!muted);
+                        if (muted) prepareScanAudio();
+                        focusScanner();
+                    }}>{muted ? <VolumeX size={17} /> : <Volume2 size={17} />}{muted ? '静音' : '声音开'}</Button>
+                    <Button variant="ghost" role="menuitem" disabled={!worker || locked} onClick={() => switchIntent('enter')}><Repeat2 size={17} />换人交接</Button>
+                    <Button variant="ghost" role="menuitem" disabled={!worker || locked} onClick={() => switchIntent('leave')}><LogOut size={17} />离岗</Button>
+                    {!materialSignOnly && worker && (Boolean(job?.unit) || queueCount > 0) &&
+                        <Button variant="ghost" role="menuitem" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
+                    {!materialSignOnly && Boolean(job?.order_id) && <Button variant="ghost" role="menuitem" disabled={!worker || locked}
+                        onClick={() => setDocsOrderId(job.order_id)}><FileBox size={17} />工程图纸 / 3D</Button>}
+                </MoreMenu>
             </div>
         </header>
         <div className="st-workstation">
@@ -502,7 +542,7 @@ function StationCockpit({ model }) {
                     onDismissRetry={model.dismissRetry}
                 />
             ) : <>
-                <ScanGuide worker={worker} job={job} completed={feedback?.outcome === 'completed'} />
+                {!job && <ScanGuide worker={worker} job={job} completed={feedback?.outcome === 'completed'} />}
                 <section className="st-scan" aria-label="工位扫码" data-ready={scannerReady ? 'true' : undefined}>
                     <div className="st-scan-label">
                         <span className="st-scanner-icon"><ScanBarcode size={26} /></span>
@@ -557,7 +597,7 @@ function StationCockpit({ model }) {
                         }} /> : job ? <TerminalJob key={worker.session_id + ':' + focusKey} onResolveException={resolveException}
                         {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
                             focusScanner, previewUnit: (unit) => previewLabel(unitLabel(unit)), packing, selection, select, pack,
-                            openBadPart, openReprint, openSnEscape, openShortage, allowShortage, setInspectionGate: setInspectionBlocked,
+                            openBadPart, openReprint, openSnEscape, openShortage, allowShortage, registerFinish,
                             crewCheckin, crewCheckout }} />
                         : <Card className="st-empty st-empty--scan">
                             <ScanArt />

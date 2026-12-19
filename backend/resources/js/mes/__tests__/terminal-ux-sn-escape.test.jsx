@@ -134,17 +134,23 @@ describe('工位引导和误扫保护', () => {
         await scan('工牌示例');
         expect(post('/badge').intent).toBe('enter');
         expect(container.querySelector('#st-scan').type).toBe('text');
-        expect(steps[1].getAttribute('aria-current')).toBe('step');
+        // With a unit in hand the generic guide gives way to the step's own route actions.
+        expect(container.querySelector('ol[aria-label="工位作业步骤"]')).toBeNull();
+        expect(container.querySelector('.st-job')).toBeTruthy();
+        await click('更多');
         await click('换人交接');
         expect(container.querySelector('#st-scan').type).toBe('password');
     });
 
     it('浏览器不支持 Web Audio 时仍可静音与恢复，保存本机偏好', async () => {
         await mount({ current: null });
+        await click('更多');
         await click('声音开');
+        await click('更多');
         expect(button('静音').getAttribute('aria-pressed')).toBe('true');
         expect(localStorage.getItem('openmes_terminal_mute')).toBe('1');
         await click('静音');
+        await click('更多');
         expect(button('声音开').getAttribute('aria-pressed')).toBe('false');
         expect(localStorage.getItem('openmes_terminal_mute')).toBe('0');
     });

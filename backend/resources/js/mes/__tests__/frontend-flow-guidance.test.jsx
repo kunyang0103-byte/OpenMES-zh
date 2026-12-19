@@ -347,7 +347,7 @@ describe('#11 固定工位终端「物料签收 vs 物料绑定」职责区分�
         });
 
         const checklist = await find(() => container.querySelector('section[aria-label="物料绑定"]'));
-        expect(checklist.textContent).toContain('当前整机逐台装机扫码追溯（与右上角整单「物料签收」区分）');
+        expect(checklist.textContent).toContain('本台逐件扫码装机；整单收料请用「物料签收」');
 
         const signBtn = await find(() => [...container.querySelectorAll('button')].find((el) => el.textContent.includes('物料签收')));
         expect(signBtn.getAttribute('title')).toBe('仓库→产线整单收料（区别于本站单台装机绑码）');

@@ -35,6 +35,18 @@ export function NgHoldModal({ job, request, busy, close }) {
     </StationModal>;
 }
 
+// A note is only needed for an NG or an unusual observation, so the field stays one tap away.
+function NoteField({ label, note, open, disabled, onChange }) {
+    const [shown, setShown] = useState(false);
+    if (!(shown || open || note)) {
+        return <button type="button" className="st-note-toggle" disabled={disabled} onClick={() => setShown(true)}>+ 备注</button>;
+    }
+    return <label className="st-field">备注
+        <input type="text" aria-label={label + '备注'} maxLength={2000} value={note} autoFocus={shown && !note}
+            disabled={disabled} onChange={(event) => onChange(event.target.value)} />
+    </label>;
+}
+
 function verifiedValue(item, saved) {
     const value = item.type === 'boolean' ? saved.text_value : itemValue(item, saved);
     if (value == null || value === '') return '—';
@@ -162,7 +174,7 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                                     {item.category && <> <Badge tone="neutral">{item.category}</Badge></>}
                                 </strong>
                                 {row.verdict !== 'pending' && <Badge tone={row.verdict === 'ok' ? 'ok' : 'danger'}>
-                                    {row.verdict === 'invalid' ? '格式有误' : row.verdict.toUpperCase()}
+                                    {row.verdict === 'invalid' ? '格式有误' : row.verdict === 'ok' ? '合格' : '不合格'}
                                 </Badge>}
                             </div>
                             {(item.standard || item.method) && <p className="mes-muted text-sm">
@@ -171,15 +183,12 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                             <div className="st-inspection-fields">
                                 <div className="st-field">
                                     {item.type === 'numeric' && <span className="st-spec">{formatNumericSpec(item)}</span>}
-                                    <InspectionInput item={item} row={row} edited={edited} editable={editable && !busy} update={update} />
+                                    <InspectionInput item={item} row={row} edited={edited} editable={editable && !busy} update={update} booleanLabels={['合格', '不合格']} />
                                 </div>
-                                <label className="st-field">备注
-                                    <input type="text" aria-label={item.label + '备注'} maxLength={2000} value={row.note}
-                                        disabled={!editable || busy} onChange={(event) => update(
-                                            item.type === 'numeric' && !edited ? displayInspectionDecimal(row.value, item.precision) : row.value,
-                                            event.target.value,
-                                        )} />
-                                </label>
+                                <NoteField label={item.label} note={row.note} open={row.verdict === 'ng'}
+                                    disabled={!editable || busy} onChange={(note) => update(
+                                        item.type === 'numeric' && !edited ? displayInspectionDecimal(row.value, item.precision) : row.value, note,
+                                    )} />
                             </div>
                             {item.ipqc_verify && <div className="st-subpanel st-stack">
                                 <div className="st-heading">
@@ -242,7 +251,7 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                         </Pulse>
                     </div>;
                 })}
-                {editable && <Button disabled={!changed.length || badFormat || busy} onClick={async () => {
+                {editable && <Button variant="secondary" disabled={!changed.length || badFormat || busy} onClick={async () => {
                     const items = changed.map(({ item_id }) => {
                         const { value, note } = drafts[itemKey(id, item_id)];
                         return { item_id, value: typeof value === 'string' ? value.trim() || null : value, note: note.trim() || null };
