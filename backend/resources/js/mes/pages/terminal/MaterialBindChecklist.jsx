@@ -83,8 +83,8 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
     return <section className="st-stack" aria-label="物料绑定">
         <div className="st-heading">
             <div className="min-w-0">
-                <h3>物料绑定</h3>
-                <p className="mes-muted text-sm">当前整机逐台装机扫码追溯（与右上角整单「物料签收」区分）</p>
+                <h3>关键件扫码</h3>
+                <p className="mes-muted text-sm">本台逐件扫码装机；整单收料请用「物料签收」</p>
             </div>
             <strong className="mes-numeric">{bound} / {materials.length} {hasReleases ? '已绑或已放行' : '已绑'}</strong>
         </div>
@@ -96,8 +96,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
             const released = allowShortage && Number(row.authorized_short_qty) > 0;
             const identifiers = row.bound_identifiers ?? scans[key] ?? [];
             const serial = row.tracking_type === 'serial';
-            return <motion.li key={key} initial={false}
-                animate={{ backgroundColor: released ? '#fffbeb' : complete ? '#ecfdf5' : '#f8fafc' }} transition={quick}>
+            return <li key={key} data-state={row.invalid ? 'invalid' : released ? 'released' : complete ? 'done' : 'todo'}>
                 <span><strong>{row.code}</strong>{row.name ? ` · ${row.name}` : ''} {row.revision && <span className="mes-muted">版本 {row.revision}</span>}
                     {serial && <Badge tone="teal">核心件 · 扫SN</Badge>}
                     {row.issue_step_no != null && <Badge tone="info">工序 {row.issue_step_no} 提前领料</Badge>}
@@ -111,16 +110,21 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                         initial={reduced ? false : { opacity: 0, scale: 0.8 }}
                         animate={{ opacity: 1, scale: 1 }} transition={quick}>✓ 已绑</motion.span> : '待绑'}
                 </Badge>
-                {remaining > 0 && (serial || allowShortage) && <div className="mes-button-row st-material-actions">
-                    {serial && <Button variant="secondary" disabled={busy} onClick={() => openSnEscape(row)}>无码应急</Button>}
-                    {allowShortage && <Button variant="ghost" disabled={busy}
-                        onClick={() => openShortage(row)}>主管授权欠料放行</Button>}
-                </div>}
+                {remaining > 0 && (serial || allowShortage) && <details className="st-row-help">
+                    <summary>{serial ? '无码 / 缺件？' : '缺件？'}</summary>
+                    <div className="mes-button-row st-material-actions">
+                        {serial && <Button variant="secondary" disabled={busy} onClick={() => openSnEscape(row)}>无码应急</Button>}
+                        {allowShortage && <Button variant="secondary" disabled={busy}
+                            onClick={() => openShortage(row)}>主管授权欠料放行</Button>}
+                    </div>
+                </details>}
                 {row.open_shortages?.map((shortage) => <OpenShortage key={shortage.id} material={row}
                     {...{ shortage, job, request, openShortage, busy }} />)}
-            </motion.li>;
+            </li>;
         })}</ul>
-        {installedComponents.length > 0 && <ul className="st-materials" aria-label="已装组件">
+        {installedComponents.length > 0 && <details className="st-fold st-fold--inner">
+            <summary>装机明细（{installedComponents.length}）</summary>
+            <ul className="st-materials" aria-label="已装组件">
             {installedComponents.map((row) => <li key={row.id}>
                 <span>{[row.material_code ?? row.material?.code, row.identifier].filter(Boolean).join(' · ')}
                     {row.lot_number && row.lot_number !== row.identifier && <small>批次 {row.lot_number}</small>}
@@ -129,7 +133,8 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                 {row.can_undo_mistake === true && onUndoMistake && <Button variant="ghost" disabled={busy}
                     onClick={() => onUndoMistake(row)}>撤销误绑</Button>}
             </li>)}
-        </ul>}
+            </ul>
+        </details>}
         {canScan && allPendingSerial && <p className="mes-muted text-sm">核心物料须逐件扫描已登记零件 SN（每次绑定 1 件）。</p>}
         {canScan && <div className="mes-button-row">
             <Button onClick={focusScanner} disabled={busy}>{allPendingSerial ? '扫描核心件 SN' : '扫描物料'}</Button>
@@ -147,7 +152,7 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
                 setQuantityEntry(false);
             }
         }}>
-            <label className="st-field">物料批次码<input name="code" required autoComplete="off" maxLength={100} /></label>
+            <label className="st-field">物料批次码<input autoFocus name="code" required autoComplete="off" maxLength={100} /></label>
             <label className="st-field">绑定数量<input name="quantity" required inputMode="decimal"
                 pattern="[0-9]{1,9}([.][0-9]{1,4})?" defaultValue={quantity} /></label>
             {substituteApprovals.length > 0 && <label className="st-field">代料审批（选填）

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { KeyRound, RotateCcw, ShieldCheck, Timer } from 'lucide-react';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -111,22 +112,26 @@ function SignatureForm({ summary, endpoint, payload, busy, onVerified }) {
 
     return (
         <form className="grid gap-4" onSubmit={submit}>
-            <div className="rounded-lg border border-mes-border bg-mes-canvas p-3">{summary}</div>
+            <div className="flex items-start gap-2 rounded-lg border border-mes-border bg-mes-canvas p-3">
+                <ShieldCheck size={16} className="mt-0.5 shrink-0 text-mes-teal-hover" aria-hidden="true" />
+                <div className="min-w-0 flex-1">{summary}</div>
+            </div>
             {preparing && <p role="status">正在获取签字挑战…</p>}
             {challenge && <div className="mes-button-row">
                 <Badge tone={remaining > 0 ? 'info' : 'danger'} className="mes-numeric">
+                    <Timer size={12} aria-hidden="true" />
                     <span role="timer" aria-label="挑战剩余时间">{remaining > 0 ? `剩余 ${remaining} 秒` : '挑战已过期'}</span>
                 </Badge>
             </div>}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-            {!preparing && remaining === 0 && <Button variant="secondary" onClick={renew} disabled={submitting}>重新获取挑战</Button>}
+            {!preparing && remaining === 0 && <Button variant="secondary" onClick={renew} disabled={submitting}><RotateCcw size={14} aria-hidden="true" />重新获取挑战</Button>}
             {challenge && <fieldset className="grid gap-3" disabled={remaining === 0 || submitting}>
                 <legend className="mb-2 text-sm font-medium">核验方式</legend>
                 <div className="mes-button-row">
                     {challenge.methods.map((choice) => (
                         <Button key={choice} variant={choice === method ? 'primary' : 'secondary'} aria-pressed={choice === method}
                             onClick={() => { setMethod(choice); setCredential(''); setCredentialError(''); }}>
-                            {methodLabels[choice]}
+                            <KeyRound size={14} aria-hidden="true" />{methodLabels[choice]}
                         </Button>
                     ))}
                 </div>
@@ -135,7 +140,7 @@ function SignatureForm({ summary, endpoint, payload, busy, onVerified }) {
                     inputMode={method === 'pin' ? 'numeric' : undefined}
                     value={credential} error={credentialError} onChange={(event) => { setCredential(event.target.value); setCredentialError(''); }} required />
             </fieldset>}
-            <Button type="submit" disabled={preparing || submitting || remaining === 0 || !credential}>确认签署</Button>
+            <Button type="submit" disabled={preparing || submitting || remaining === 0 || !credential}><ShieldCheck size={15} aria-hidden="true" />确认签署</Button>
         </form>
     );
 }

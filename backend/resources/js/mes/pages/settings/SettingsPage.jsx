@@ -1,7 +1,13 @@
 import React, { useId, useState } from 'react';
-import { MonitorCheck, Plus, Server, Settings } from 'lucide-react';
+import {
+    CalendarClock, ClipboardList, Hash, IdCard, KeyRound, Link2Off, MonitorCheck, Pencil, Plus, RefreshCw, Ruler,
+    ScrollText, Search, Server, Settings, ShieldCheck, Tags, Timer, Trash2, UserPlus, Users, Webhook, Wrench,
+} from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
 import { useSearchParams } from 'react-router-dom';
-import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -38,7 +44,7 @@ function SearchBox({ label, onSearch, maxLength = 100 }) {
     const [query, setQuery] = useState('');
     return <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); onSearch(query.trim()); }}>
         <Input aria-label={label} placeholder={label} type="search" maxLength={maxLength} value={query} onChange={(event) => setQuery(event.target.value)} />
-        <Button type="submit" variant="secondary">搜索</Button>
+        <Button type="submit" variant="secondary"><Search size={14} aria-hidden="true" />搜索</Button>
     </form>;
 }
 
@@ -92,7 +98,7 @@ function TerminalSettings() {
     }
 
     const stations = [
-        { key: 'code', label: '工位编码', value: (row) => row.station.code }, { key: 'name', label: '工位名称', value: (row) => row.station.name },
+        { key: 'code', label: '工位编码', value: (row) => row.station.code, render: (row) => <span className="mes-mono">{row.station.code}</span> }, { key: 'name', label: '工位名称', value: (row) => row.station.name },
         { key: 'line', label: '产线', value: (row) => lineNames.get(row.station.line_id) },
         { key: 'execution_capacity', label: '并发容量', value: (row) => row.station.execution_capacity ?? 1, numeric: true },
         { key: 'bound_count', label: '已绑定终端', render: (row) => <div className="grid gap-2">
@@ -118,15 +124,32 @@ function TerminalSettings() {
             : existingCount > 0 ? `将为该工位新增一台绑定终端，不影响已绑定的其他 ${existingCount} 台电脑。` : '将为该工位绑定当前浏览器。',
         unbind: `${pending?.terminal?.label || `终端 #${pending?.terminal?.id}`} 的在岗会话将结束。`,
     };
+    const bindBlocked = (row) => data?.this_browser_station != null && data.this_browser_station !== row.station.id;
+    const rowMenu = (row) => [
+        { label: `${row.station.code} · ${row.station.name}` },
+        { t: data?.this_browser_station === row.station.id ? '替换本机绑定' : '绑定当前浏览器为此工位', Icon: MonitorCheck, r: '双击',
+            disabled: bindBlocked(row), onClick: () => choose('bind', row) },
+        ...((row.terminals ?? []).length ? ['-'] : []),
+        ...(row.terminals ?? []).map((terminal) => ({
+            t: `解绑 ${terminal.label || `终端 #${terminal.id}`}`, Icon: Link2Off, danger: true, onClick: () => choose('unbind', row, terminal),
+        })),
+    ];
+
+    useWorkbenchCommands([
+        { id: 'settings:terminals:refresh', group: '工位终端', title: '刷新工位终端', icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+    ]);
 
     return <div className="mes-stack">
         <ResourceError resource={resource} />
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        <Card title="工位终端绑定" className="grid grid-cols-1 gap-3" actions={<MonitorCheck size={20} />}>
+        <Card title="工位终端绑定" className="grid grid-cols-1 gap-3" actions={<Button variant="secondary" title="刷新工位终端（R）"
+            disabled={resource.loading} onClick={resource.refresh}><RefreshCw size={14} aria-hidden="true" />刷新</Button>}>
             <p>每个物理工位默认绑定 1 台固定 PC 终端。请在对应电脑上打开本页，绑定当前浏览器。</p>
             <p className="mes-muted">产线划定作业范围，设备能力用于匹配工位。操作员刷工牌上岗，系统按工序要求核对工种和有效证书。</p>
             <p className="mes-muted">人员录入、发牌和换牌请前往「车间工人与工牌」。</p>
-            <DataTable label="工位终端" columns={stations} rows={data?.stations ?? []} loading={resource.loading} rowKey={(row) => row.station.id} />
+            <DataTable label="工位终端" columns={stations} rows={data?.stations ?? []} loading={resource.loading} rowKey={(row) => row.station.id}
+                rowMenu={rowMenu} onRowOpen={(row) => { if (!bindBlocked(row)) choose('bind', row); }}
+                emptyTitle="暂无可绑定的工位" emptyDescription="请先在工艺与主数据中维护产线和工位，再回到此处绑定终端。" />
         </Card>
         <ConfirmDialog open={Boolean(pending)} title={titles[pending?.kind]} onCancel={() => setPending(null)}
             onConfirm={apply} busy={busy} confirmLabel={pending?.kind === 'bind' ? '绑定并进入终端' : '确认'} destructive={pending?.kind === 'unbind'}>
@@ -277,7 +300,7 @@ function UserSettings() {
     const [saved, setSaved] = useState('');
     const columns = [
         { key: 'id', label: 'ID', numeric: true, value: (row) => `#${row.id}` },
-        { key: 'name', label: '姓名', nowrap: true }, { key: 'username', label: '账号', nowrap: true },
+        { key: 'name', label: '姓名', nowrap: true }, { key: 'username', label: '账号', nowrap: true, render: (row) => <span className="mes-mono">{row.username}</span> },
         { key: 'email', label: '邮箱', value: (row) => row.email || '—' },
         { key: 'account_type', label: '类型', nowrap: true, value: (row) => row.account_type === 'workstation' ? '工位账号' : row.workbench_login_enabled === false ? '仅工牌' : '工作台账号' },
         { key: 'roles', label: '角色', value: (row) => row.roles.map(roleLabel).join('、') },
@@ -285,22 +308,30 @@ function UserSettings() {
         { key: 'line_ids', label: '分配产线', value: (row) => row.lines?.map((line) => `${line.code} · ${line.name}`).join('、') || row.line_ids.join('、') || '—' },
         { key: 'badge_assigned', label: '工牌状态', value: (row) => row.badge_assigned ? '已生效' : '未发牌' },
         { key: 'last_login_at', label: '最近登录', value: (row) => localTime(row.last_login_at) },
-        { key: 'edit', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => { setSaved(''); setSelection(row); }}>编辑</Button> },
+        { key: 'edit', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => edit(row)}>编辑</Button> },
     ];
     const onSaved = (message) => { setSelection(null); setSaved(message); resource.refresh(); };
+    const edit = (row) => { setSaved(''); setSelection(row); };
+    useWorkbenchCommands([
+        { id: 'settings:users:create', group: '工作台账号与权限', title: '新增用户', icon: Plus, shortcut: 'n', run: () => edit({}) },
+        { id: 'settings:users:batch', group: '工作台账号与权限', title: '批量注册用户', icon: UserPlus, shortcut: 'b', run: () => edit({ batch: true }) },
+        { id: 'settings:users:refresh', group: '工作台账号与权限', title: '刷新用户列表', icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+    ]);
     return <Card title="工作台账号与权限" className="grid gap-3" actions={<div className="mes-button-row">
-        <Button onClick={() => { setSaved(''); setSelection({}); }}><Plus size={16} />新增用户</Button>
-        <Button variant="secondary" onClick={() => { setSaved(''); setSelection({ batch: true }); }}>批量注册</Button>
+        <Button title="新增用户（N）" onClick={() => edit({})}><Plus size={15} aria-hidden="true" />新增用户</Button>
+        <Button variant="secondary" title="批量注册（B）" onClick={() => edit({ batch: true })}><UserPlus size={14} aria-hidden="true" />批量注册</Button>
     </div>}>
-        <div className="mes-button-row" role="group" aria-label="账号视图">
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="账号视图">
             {[['workbench', '工作台账号'], ['workstation', '工位账号'], ['all', '全部账号']].map(([value, label]) =>
-                <Button key={value} variant={accessMode === value ? 'primary' : 'secondary'} aria-pressed={accessMode === value}
-                    onClick={() => { setAccessMode(value); page.setPage(1); }}>{label}</Button>)}
+                <button key={value} type="button" className="ws-chip" aria-pressed={accessMode === value}
+                    onClick={() => { setAccessMode(value); page.setPage(1); }}>{label}</button>)}
         </div>
         <SearchBox label="搜索姓名、账号或邮箱" onSearch={page.search} />
         <ResourceError resource={resource} />
         {saved && <InlineAlert tone="ok">{saved}</InlineAlert>}
-        <DataTable label="租户用户" rows={resource.data?.data ?? []} columns={columns} loading={resource.loading} searchable={false} />
+        <DataTable label="租户用户" rows={resource.data?.data ?? []} columns={columns} loading={resource.loading} searchable={false}
+            rowMenu={(row) => [{ label: `${row.name} · ${row.username}` }, { t: '编辑用户', Icon: Pencil, r: '双击', onClick: () => edit(row) }]}
+            onRowOpen={edit} emptyTitle="没有符合条件的账号" emptyDescription="调整账号视图或搜索条件，或新增用户。" />
         <Pagination meta={resource.data?.meta} onChange={page.setPage} />
         {selection?.batch
             ? <BatchUsers onClose={() => setSelection(null)} onSaved={onSaved} />
@@ -335,7 +366,12 @@ function ErpStatus() {
         return api(`${MES_API}/settings/erp-sync/trigger`, { method: 'POST', body: { source } });
     }
 
-    return <Card title="ERP 同步状态" className="grid gap-3" actions={<Button variant="secondary" onClick={resource.refresh}>刷新状态</Button>}>
+    useWorkbenchCommands([
+        { id: 'settings:erp:refresh', group: 'ERP 同步状态', title: '刷新 ERP 同步状态', icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+    ]);
+
+    return <Card title="ERP 同步状态" className="grid gap-3" actions={<Button variant="secondary" title="刷新状态（R）" onClick={resource.refresh}>
+        <RefreshCw size={14} aria-hidden="true" />刷新状态</Button>}>
         <ResourceError resource={resource} />
         {resource.loading && !data && <p role="status">正在读取 ERP 同步状态…</p>}
         {data && <>
@@ -352,7 +388,7 @@ function ErpStatus() {
             <ul className="grid gap-3 sm:grid-cols-3">{sources.map(([key, label]) => {
                 const snapshot = data.sources?.[key];
                 const [status, tone] = conditions[snapshot?.condition] ?? ['未知', 'neutral'];
-                return <li key={key} className="grid gap-2 rounded-md border border-slate-200 p-3 tabular-nums">
+                return <li key={key} className="ws-stat grid gap-2 tabular-nums">
                     <div className="flex flex-wrap items-center gap-2"><strong>{label}</strong><Badge tone={tone}>{status}</Badge></div>
                     <span className="text-sm mes-muted">快照 {localTime(snapshot?.snapshot_at)}</span>
                 </li>;
@@ -377,10 +413,15 @@ const auditColumns = [
 function AuditLogs() {
     const page = usePageQuery();
     const resource = useSettingsResource(`audit-logs?${page.params}`);
-    return <Card title="审计日志" className="grid gap-3">
+    useWorkbenchCommands([
+        { id: 'settings:audit:refresh', group: '审计日志', title: '刷新审计日志', icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+    ]);
+    return <Card title="审计日志" className="grid gap-3" actions={<Button variant="secondary" title="刷新（R）" onClick={resource.refresh}>
+        <RefreshCw size={14} aria-hidden="true" />刷新</Button>}>
         <SearchBox label="搜索操作人、动作或对象类型" onSearch={page.search} />
         <ResourceError resource={resource} />
-        <DataTable label="审计日志" rows={resource.data?.data ?? []} columns={auditColumns} loading={resource.loading} searchable={false} />
+        <DataTable label="审计日志" rows={resource.data?.data ?? []} columns={auditColumns} loading={resource.loading} searchable={false}
+            emptyTitle="暂无审计记录" emptyDescription="调整搜索条件后再试；系统设置和主数据的变更会记录在这里。" />
         <Pagination meta={resource.data?.meta} onChange={page.setPage} />
     </Card>;
 }
@@ -413,7 +454,7 @@ function PasswordSettings() {
         finally { setBusy(false); }
     }
 
-    return <Card title="更改个人密码" className="max-w-xl">
+    return <Card title="更改个人密码">
         <form onSubmit={changePassword} className="grid gap-3">
             {error?.message && <InlineAlert tone="danger">{error.message}</InlineAlert>}
             {saved && <InlineAlert tone="ok">密码已更新。</InlineAlert>}
@@ -458,7 +499,7 @@ function PinSettings() {
         finally { setBusy(false); }
     }
 
-    return <Card title="PIN 登录码" className="max-w-xl">
+    return <Card title="PIN 登录码">
         <ResourceError resource={resource} />
         {pin && <form noValidate onSubmit={save} className="grid gap-3">
             <p className="mes-muted">个人 PIN {pin.has_pin ? '已设置' : '未设置'} · 系统 PIN 登录{pin.pin_login_enabled ? '已启用' : '已停用'}</p>
@@ -482,12 +523,69 @@ function PinSettings() {
 }
 
 function AccountSecurity() {
-    return <div className="mes-stack"><PasswordSettings /><PinSettings /><TwoFactorCard /></div>;
+    return <div className="grid items-start gap-4 xl:grid-cols-2"><PasswordSettings /><PinSettings /><TwoFactorCard /></div>;
+}
+
+const sectionGroups = [
+    { title: '现场与人员', values: ['terminals', 'workers', 'crafts', 'users'] },
+    { title: '班次与工时', values: ['shifts', 'shift-time', 'handovers'] },
+    { title: '编码与主数据', values: ['labels', 'lot-sequences', 'unit-aliases'] },
+    { title: '集成与接口', values: ['erp', 'webhooks', 'api-keys'] },
+    { title: '审计与安全', values: ['audit', 'trash', 'security'] },
+];
+
+/**
+ * Studio left rail listing the settings modules. Keeps tablist semantics
+ * (role="tab", aria-selected, aria-controls, roving tabindex, arrow keys) so
+ * deep links, assistive tech and tests address the modules exactly like tabs.
+ */
+function SettingsRail({ id, tabs, value, onChange }) {
+    const focusIndex = Math.max(0, tabs.findIndex((tab) => tab.value === value));
+    const groups = sectionGroups.map((group) => ({ ...group, tabs: tabs.filter((tab) => group.values.includes(tab.value)) }))
+        .filter((group) => group.tabs.length);
+
+    function onKeyDown(event, index) {
+        const keys = {
+            ArrowUp: (index - 1 + tabs.length) % tabs.length, ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+            ArrowDown: (index + 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+            Home: 0, End: tabs.length - 1,
+        };
+        if (!Object.hasOwn(keys, event.key)) return;
+        event.preventDefault();
+        const next = tabs[keys[event.key]];
+        onChange(next.value);
+        document.getElementById(`${id}-tab-${next.value}`)?.focus();
+    }
+
+    return <aside className="ws-rail">
+        <div className="ws-rail-h">
+            <h2>设置模块</h2>
+            <p>共 {tabs.length} 个可用模块</p>
+        </div>
+        <div className="ws-rail-list" role="tablist" aria-label="设置模块" aria-orientation="vertical">
+            {groups.map((group) => <React.Fragment key={group.title}>
+                <div className="ws-rail-sec" aria-hidden="true">{group.title}</div>
+                {group.tabs.map((tab) => {
+                    const index = tabs.indexOf(tab);
+                    const active = tab.value === value;
+                    const Icon = tab.icon;
+                    return <button key={tab.value} type="button" role="tab" id={`${id}-tab-${tab.value}`}
+                        className="ws-rail-item" aria-selected={active} aria-current={active ? 'true' : undefined}
+                        aria-controls={`${id}-panel-${tab.value}`} tabIndex={index === focusIndex ? 0 : -1}
+                        onClick={() => onChange(tab.value)} onKeyDown={(event) => onKeyDown(event, index)}>
+                        {Icon && <Icon size={15} aria-hidden="true" />}
+                        <span className="nm">{tab.label}</span>
+                    </button>;
+                })}
+            </React.Fragment>)}
+        </div>
+    </aside>;
 }
 
 export default function SettingsPage() {
     const { role, user, can } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
+    const reduced = useReducedMotion();
     const requested = searchParams.get('tab');
     const workersTab = ['certifications', 'qualifications'].includes(requested) ? 'certifications' : 'roster';
     const selected = workersTab === 'roster' ? requested : 'workers';
@@ -499,22 +597,22 @@ export default function SettingsPage() {
         && user?.account_type !== 'workstation';
     const canManageLotSequences = admin || can('execution.engineer') || can('tab:production');
     const tabs = [
-        { value: 'terminals', label: '工位终端', component: TerminalSettings, allowed: admin },
-        { value: 'workers', label: '车间工人与工牌', component: WorkersSettings, allowed: admin || supervisor },
-        { value: 'crafts', label: '特殊技能库', component: CraftCatalog, allowed: !admin && !supervisor && can('execution.engineer') },
-        { value: 'users', label: '工作台账号与权限', component: UserSettings, allowed: admin },
-        { value: 'shifts', label: '班次设置', component: ShiftsTab, allowed: managesSettings || supervisor },
-        { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
-        { value: 'handovers', label: '交接班记录', component: ShiftHandoverTab, allowed: admin || supervisor },
-        { value: 'labels', label: '标签模板', component: LabelTemplatesTab, allowed: managesSettings },
-        { value: 'lot-sequences', label: '发号规则', component: LotSequencesTab, allowed: canManageLotSequences },
-        { value: 'unit-aliases', label: '计量单位别名', component: UnitAliasesSettings, allowed: admin || can('execution.engineer') || can('tab:materials') },
-        { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },
-        { value: 'webhooks', label: 'Webhook 回调', component: WebhooksTab, allowed: managesIntegrations },
-        { value: 'api-keys', label: 'API 密钥', component: ApiKeysTab, allowed: managesIntegrations },
-        { value: 'audit', label: '审计日志', component: AuditLogs, allowed: admin },
-        { value: 'trash', label: '回收站', component: TrashTab, allowed: managesIntegrations },
-        { value: 'security', label: '账号安全', component: AccountSecurity, allowed: Boolean(user?.id) },
+        { value: 'terminals', label: '工位终端', icon: MonitorCheck, component: TerminalSettings, allowed: admin },
+        { value: 'workers', label: '车间工人与工牌', icon: IdCard, component: WorkersSettings, allowed: admin || supervisor },
+        { value: 'crafts', label: '特殊技能库', icon: Wrench, component: CraftCatalog, allowed: !admin && !supervisor && can('execution.engineer') },
+        { value: 'users', label: '工作台账号与权限', icon: Users, component: UserSettings, allowed: admin },
+        { value: 'shifts', label: '班次设置', icon: CalendarClock, component: ShiftsTab, allowed: managesSettings || supervisor },
+        { value: 'shift-time', label: '班报与工时补正', icon: Timer, component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
+        { value: 'handovers', label: '交接班记录', icon: ClipboardList, component: ShiftHandoverTab, allowed: admin || supervisor },
+        { value: 'labels', label: '标签模板', icon: Tags, component: LabelTemplatesTab, allowed: managesSettings },
+        { value: 'lot-sequences', label: '发号规则', icon: Hash, component: LotSequencesTab, allowed: canManageLotSequences },
+        { value: 'unit-aliases', label: '计量单位别名', icon: Ruler, component: UnitAliasesSettings, allowed: admin || can('execution.engineer') || can('tab:materials') },
+        { value: 'erp', label: 'ERP 同步状态', icon: Server, component: ErpStatus, allowed: admin },
+        { value: 'webhooks', label: 'Webhook 回调', icon: Webhook, component: WebhooksTab, allowed: managesIntegrations },
+        { value: 'api-keys', label: 'API 密钥', icon: KeyRound, component: ApiKeysTab, allowed: managesIntegrations },
+        { value: 'audit', label: '审计日志', icon: ScrollText, component: AuditLogs, allowed: admin },
+        { value: 'trash', label: '回收站', icon: Trash2, component: TrashTab, allowed: managesIntegrations },
+        { value: 'security', label: '账号安全', icon: ShieldCheck, component: AccountSecurity, allowed: Boolean(user?.id) },
     ].filter((tab) => tab.allowed);
     const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : managesSettings ? 'shifts' : canManageLotSequences ? 'lot-sequences' : 'security';
     const active = tabs.find(({ value }) => value === selected) ?? tabs.find(({ value }) => value === defaultTab) ?? tabs[0];
@@ -522,6 +620,7 @@ export default function SettingsPage() {
     const productId = searchParams.get('product_id') ?? '';
     const purpose = searchParams.get('purpose') ?? '';
     const autoCreate = searchParams.get('create') === '1';
+    const activeGroup = sectionGroups.find((group) => group.values.includes(active?.value))?.title;
 
     function selectTab(value) {
         const next = new URLSearchParams(searchParams);
@@ -534,21 +633,34 @@ export default function SettingsPage() {
         setSearchParams(next, { replace: true });
     }
 
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading"><h1 className="flex items-center gap-2"><Settings size={24} />系统设置</h1></header>
-        {active ? <>
-            <div className="mes-settings-tabs">
-                <style>{`
-                    .mes-settings-tabs .mes-tabs { flex-wrap:wrap; overflow:visible; gap:.25rem; }
-                    .mes-settings-tabs .mes-tabs > button { flex:1 1 9.5rem; padding-inline:.5rem; white-space:normal; }
-                `}</style>
-                <AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={selectTab} />
-            </div>
-            <div key={`${user?.tenant_id}:${user?.id}`} role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}>
+    useWorkbenchCommands(tabs.map((tab) => ({
+        id: `settings:${tab.value}`,
+        group: '系统设置 · 模块',
+        title: `打开「${tab.label}」`,
+        hint: tab.value === active?.value ? '当前模块' : sectionGroups.find((group) => group.values.includes(tab.value))?.title,
+        icon: tab.icon,
+        keywords: `${tab.label} ${tab.value} 设置`,
+        run: () => selectTab(tab.value),
+    })));
+
+    if (!active) {
+        return <Workbench icon={Settings} tone="slate" title="系统设置" subtitle="当前账号没有可用的设置模块">
+            <AccessDenied title="系统设置" />
+        </Workbench>;
+    }
+
+    return <Workbench icon={Settings} tone="slate" title="系统设置" layout="flush"
+        subtitle={activeGroup ? `${activeGroup} · ${active.label}` : active.label}>
+        <div className="ws-split">
+            <SettingsRail id={id} tabs={tabs} value={active.value} onChange={selectTab} />
+            <motion.div key={`${user?.tenant_id}:${user?.id}:${active.value}`} role="tabpanel" id={`${id}-panel-${active.value}`}
+                aria-labelledby={`${id}-tab-${active.value}`} className="ws-body ws-body--narrow"
+                initial={reduced ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.2, ease: [0.2, 0.8, 0.2, 1] }}>
                 {active.value === 'lot-sequences'
                     ? <LotSequencesTab key={`${productId}:${purpose}:${autoCreate}`} initialProductId={productId} initialPurpose={purpose} autoCreate={autoCreate} />
                     : active.value === 'workers' ? <WorkersSettings key={workersTab} initialTab={workersTab} /> : <Panel />}
-            </div>
-        </> : <AccessDenied title="系统设置" />}
-    </PageTransition>;
+            </motion.div>
+        </div>
+    </Workbench>;
 }

@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { CalendarRange, Pencil, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -93,18 +95,20 @@ function Report({ data }) {
     const { iqc, bad_parts: cases } = ncr;
     const validCases = cases.total - cases.cancelled;
     const metrics = [
-        ['一次直通率（FPY）', percent(fpy.fpy_rate), `一次通过 ${fpy.first_pass_units} / 完成 ${fpy.total_units} 台`],
-        ['IQC 来料合格率', percent(iqc.pass_rate), `合格 ${iqc.passed} / 已检 ${iqc.inspected} 批 · 全厂`],
-        ['坏件闭环（进行中 / 总计）', `${cases.in_progress} / ${cases.total}`, `已关闭 ${cases.closed} · 已取消 ${cases.cancelled}`],
-        ['区间报废总量', scrap.total_qty, `工单登记 ${scrap.total_entries} 笔 · 整机报废 ${fpy.scrapped_units} 台`],
+        ['一次直通率（FPY）', percent(fpy.fpy_rate), `一次通过 ${fpy.first_pass_units} / 完成 ${fpy.total_units} 台`, 'brand'],
+        ['IQC 来料合格率', percent(iqc.pass_rate), `合格 ${iqc.passed} / 已检 ${iqc.inspected} 批 · 全厂`, 'info'],
+        ['坏件闭环（进行中 / 总计）', `${cases.in_progress} / ${cases.total}`, `已关闭 ${cases.closed} · 已取消 ${cases.cancelled}`,
+            cases.in_progress ? 'warning' : 'ok'],
+        ['区间报废总量', scrap.total_qty, `工单登记 ${scrap.total_entries} 笔 · 整机报废 ${fpy.scrapped_units} 台`,
+            Number(scrap.total_qty) > 0 ? 'danger' : 'ok'],
     ];
     return <>
-        <div className="mes-kpi-grid">
-            {metrics.map(([title, value, hint]) => <Card key={title} className="mes-kpi">
+        <div className="ws-stat-grid">
+            {metrics.map(([title, value, hint, tone]) => <div key={title} className={`ws-stat ws-stat--${tone} mes-kpi`}>
                 <span>{title}</span>
                 <strong className="mes-numeric">{value}</strong>
-                <small className="mes-muted">{hint}</small>
-            </Card>)}
+                <small>{hint}</small>
+            </div>)}
         </div>
         <Card title="质量异常与坏件排行" actions={<Badge tone={ncr.overdue_actions_count ? 'warning' : 'ok'}>
             当前逾期未闭合措施 {ncr.overdue_actions_count} 项
@@ -215,13 +219,24 @@ function ReasonDictionary({ onSaved }) {
     }
 
     const columns = [
-        { key: 'code', label: '编码' },
+        { key: 'code', label: '编码', render: (row) => <span className="mes-mono">{row.code}</span>, value: (row) => row.code },
         { key: 'name', label: '原因名称', value: (row) => localizeReasonName(row.name) },
         { key: 'category', label: '5M 分类', render: (row) => <Badge tone="info">{categories[row.category] ?? '未分类'}</Badge> },
         { key: 'description', label: '说明' },
         { key: 'sort_order', label: '排序号', numeric: true },
         { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
     ];
+    useWorkbenchCommands([
+        editable && { id: 'scrap-reason:create', group: '报废原因字典', title: '新建报废原因', icon: Plus, shortcut: 'n',
+            disabled: busy || !!draft, run: () => edit(blankReason) },
+    ]);
+    const rowMenu = editable ? (row) => [
+        { label: `${row.code} · ${localizeReasonName(row.name)}` },
+        { t: '编辑', Icon: Pencil, r: '双击', disabled: busy || !!draft, onClick: () => edit(row) },
+        { t: row.is_active ? '停用' : '启用', Icon: Power, disabled: busy || !!draft, onClick: () => write('toggle', row) },
+        '-',
+        { t: '删除', Icon: Trash2, danger: true, disabled: busy || !!draft, onClick: () => setDeleting(row) },
+    ] : undefined;
     if (editable) columns.push({ key: 'actions', label: '操作', sortable: false, render: (row) =>
         <div className="mes-button-row">
             <Button variant="secondary" disabled={busy || !!draft} onClick={() => edit(row)}>编辑</Button>
@@ -230,7 +245,7 @@ function ReasonDictionary({ onSaved }) {
         </div> });
 
     return <Card title="报废原因字典" className="mes-stack" actions={editable
-        ? <Button disabled={busy || !!draft} onClick={() => edit(blankReason)}>新建报废原因</Button>
+        ? <Button disabled={busy || !!draft} title="新建报废原因（N）" onClick={() => edit(blankReason)}><Plus size={15} aria-hidden="true" />新建报废原因</Button>
         : list.meta?.read_only && <Badge>只读</Badge>}>
         {feedback && <InlineAlert tone={feedback.tone}>{feedback.message}</InlineAlert>}
         {editable && draft && <ReasonEditor draft={draft} setDraft={edit} busy={busy}
@@ -245,7 +260,10 @@ function ReasonDictionary({ onSaved }) {
         </fieldset>
         {list.error ? <InlineAlert tone="danger" actions={<Button onClick={() => setRevision(revision + 1)}>重试</Button>}>
             {qualityError(list.error)}
-        </InlineAlert> : <DataTable label="报废原因字典" columns={columns} rows={rows} loading={list.loading} searchable={false} />}
+        </InlineAlert> : <DataTable label="报废原因字典" columns={columns} rows={rows} loading={list.loading} searchable={false}
+            rowMenu={rowMenu} onRowOpen={editable ? (row) => { if (!busy && !draft) edit(row); } : undefined}
+            emptyTitle="没有符合条件的报废原因"
+            emptyDescription={editable ? '调整筛选条件，或新建一条报废原因。' : '调整筛选条件后再试。'} />}
         {!busy && !draft && <QualityPager meta={list.meta} onPage={setPage} />}
         {editable && deleting && <ConfirmDialog open title="删除报废原因" confirmLabel="确认删除" busy={busy} destructive
             onCancel={() => setDeleting(null)} onConfirm={() => write('delete', deleting)}>
@@ -263,8 +281,17 @@ export default function QualityAnalyticsTab({ onChange }) {
     const report = useQualityQuery(`${QUALITY_API}/analytics/overview?${params}`, revision);
     const refresh = () => setRevision((value) => value + 1);
     const lines = report.data?.lines ?? [];
+    useWorkbenchCommands([
+        { id: 'quality-analytics:refresh', group: '质量统计与报废', title: '刷新质量统计', icon: RefreshCw, disabled: report.loading, run: refresh },
+        ...[7, 30, 0].map((days) => ({
+            id: `quality-analytics:range:${days}`, group: '质量统计与报废', title: `统计区间：${days ? `近 ${days} 天` : '本月'}`,
+            icon: CalendarRange, run: () => setRange(dateRange(days)),
+        })),
+    ]);
     return <div className="mes-stack">
-        <Card className="mes-stack" title="质量统计分析" actions={<Button variant="secondary" onClick={refresh} disabled={report.loading}>刷新</Button>}>
+        <Card className="mes-stack" title="质量统计分析" actions={<Button variant="secondary" onClick={refresh} disabled={report.loading}>
+            <RefreshCw size={14} aria-hidden="true" />刷新
+        </Button>}>
             <div className="grid gap-3 md:grid-cols-3">
                 <Input label="开始日期" type="date" required value={range.from} onChange={(event) => setRange({ ...range, from: event.target.value })} />
                 <Input label="结束日期" type="date" required value={range.to} onChange={(event) => setRange({ ...range, to: event.target.value })} />
@@ -274,10 +301,16 @@ export default function QualityAnalyticsTab({ onChange }) {
                     {lines.map((item) => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}
                 </Select>
             </div>
-            <div className="mes-button-row">
-                {[7, 30, 0].map((days) => <Button key={days} variant="secondary" onClick={() => setRange(dateRange(days))}>
-                    {days ? `近 ${days} 天` : '本月'}
-                </Button>)}
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="快捷日期范围">
+                <CalendarRange size={15} className="mes-muted" aria-hidden="true" />
+                {[7, 30, 0].map((days) => {
+                    const preset = dateRange(days);
+                    return <button type="button" key={days} className="ws-chip"
+                        aria-pressed={preset.from === range.from && preset.to === range.to}
+                        onClick={() => setRange(preset)}>
+                        {days ? `近 ${days} 天` : '本月'}
+                    </button>;
+                })}
             </div>
         </Card>
         {report.loading && <p role="status">正在读取质量统计…</p>}

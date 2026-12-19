@@ -1,19 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import SopDock from './SopDock.jsx';
 import SecondarySignModal from './SecondarySignModal.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Card from '../../components/ui/Card.jsx';
-import { AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import InspectionSheetPanel, { NgHoldModal } from './InspectionSheetPanel.jsx';
 import TerminalReworkPanel from './TerminalReworkPanel.jsx';
 import InlineTestPanel from './InlineTestPanel.jsx';
 import InlinePackagingPanel, { packagingScanMode } from './InlinePackagingPanel.jsx';
 import MaterialBindChecklist from './MaterialBindChecklist.jsx';
-import { inspectionModel, inspectionRowId, itemKey, itemValue, roleName, scaledDecimal } from './inspectionState.js';
+import { inspectionModel, inspectionRowId, inspectionWorkflow, itemKey, matchesSavedDraft, roleName } from './inspectionState.js';
 import { CredentialForm, Pulse, StationModal } from './TerminalUI.jsx';
+import StationActionStrip from './StationActionStrip.jsx';
 
 function CrewPanel({ job, busy, crewCheckin, crewCheckout }) {
     const [open, setOpen] = useState(false);
@@ -202,9 +202,15 @@ const gapLabels = {
     missing_signatures: '缺少签认', stale_signatures: '签认已过期', unrecorded: '尚未保存', invalid_values: '数值格式有误',
 };
 
-function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScanner, packing }) {
+function FinishBar({ job, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }) {
     const [holdOpen, setHoldOpen] = useState(false);
-    const gaps = Object.entries(gapLabels).flatMap(([type, label]) => (model[type] ?? []).map((ref) => ({ ...ref, label, type })));
+    const autoCommitted = (type, ref) => job.mine && job.next?.kind === 'inspection_sheet' && job.next.action_id === ref.action_id
+        && (type === 'unrecorded' || (flow?.autoRescan && !flow.handover
+            && ['missing_signatures', 'stale_signatures'].includes(type) && ref.role_type === 'self'));
+    const gaps = Object.entries(gapLabels).flatMap(([type, label]) => (model[type] ?? [])
+        .filter((ref) => !autoCommitted(type, ref)
+            && !(type === 'missing_items' && ['ok', 'ng'].includes(model.items[itemKey(ref.action_id, ref.item_id)]?.verdict)))
+        .map((ref) => ({ ...ref, label, type })));
     const named = (ref) => {
         const sheet = model.sheets.find((sheet) => sheet.id === ref.action_id)?.parameters;
         return ref.item_id ? sheet?.items.find((item) => item.id === ref.item_id)?.label ?? ref.item_id
@@ -213,43 +219,45 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
     const allNg = [...model.ng_items, ...(model.ng_ipqc_items ?? [])];
     const ready = !gaps.length && !allNg.length && job.mine && job.next?.kind === 'finish';
     const canHold = (job.mine || job.next?.can_ipqc) && !model.unrecorded.length && !model.ipqc_unrecorded.length;
-    const packingMode = packagingScanMode(job, packing);
-    const progress = [...Object.values(model.items), ...Object.values(model.ipqcItems)];
-    const done = progress.filter(({ verdict }) => verdict === 'ok').length;
-    return <section className="st-stack st-finish" aria-label="完工就绪与回扫">
-        <div className="st-heading"><h3>完工就绪与回扫</h3><Badge tone={ready ? 'ok' : 'warning'}>{ready ? '已就绪' : '待完成'}</Badge></div>
-        <AnimatedProgressBar value={ready || packingMode === 'bin' ? progress.length + 1 : done}
-            max={progress.length + 1} label="完工条件进度" />
+    const pending = job.mine ? model.unrecorded[0] : model.ipqc_unrecorded[0];
+    const invalid = (job.mine ? model.invalid_values : model.ipqc_invalid_values).find((ref) => ref.action_id === pending?.action_id);
+    const filling = job.mine && job.next?.kind === 'inspection_sheet';
+    if (job.mode !== 'inspection_hold' && !allNg.length && !gaps.length && !ready && !scanMode && !filling) return null;
+    return <section className="st-stack st-finish" aria-label="完工就绪与回扫" data-ready={ready || undefined}>
         {job.mode === 'inspection_hold' ? <InlineAlert tone="danger" title="已冻结">等待质量人员处置。</InlineAlert>
             : allNg.length > 0 && <>
                 <Pulse active danger key={allNg.map((ref) => itemKey(ref.action_id, ref.item_id)).join(',')}>
                     <InlineAlert tone="danger" title="存在 NG，完工已阻止">
-                        {allNg.map((ref, idx) => <Button key={`${itemKey(ref.action_id, ref.item_id)}-${idx}`} variant="ghost"
-                            onClick={() => goToGap(ref)}>{named(ref)} · NG</Button>)}
+                        <div className="st-gap-list">{allNg.map((ref, idx) => <Button key={`${itemKey(ref.action_id, ref.item_id)}-${idx}`} variant="ghost"
+                            onClick={() => goToGap(ref)}>{named(ref)} · NG</Button>)}</div>
                     </InlineAlert>
                 </Pulse>
                 <div className="mes-button-row">
+                    {!canHold && (job.mine || job.next?.can_ipqc) && pending && <Button disabled={busy}
+                        onClick={() => invalid ? goToGap(invalid) : saveRecords(pending.action_id, !job.mine)}>
+                        {invalid ? '先修正检验数值' : '先保存检验记录'}
+                    </Button>}
                     <Button variant="danger" disabled={busy || !canHold}
                         onClick={() => setHoldOpen(true)}>提交 NG 冻结并登记异常</Button>
                     <Button variant="secondary" onClick={openBadPart}>登记坏件</Button>
                 </div>
-                {!canHold && <p className="mes-muted">{!job.mine && !job.next?.can_ipqc
-                    ? '请由当前作业人或有复核权限的质检员提交冻结。' : '请先保存检验记录。'}</p>}
+                {!canHold && !job.mine && !job.next?.can_ipqc && <p className="mes-muted">请由当前作业人或有复核权限的质检员提交冻结。</p>}
                 {holdOpen && canHold && <NgHoldModal {...{ job, request, busy }} close={() => setHoldOpen(false)} />}
             </>}
-        {gaps.length > 0 && <InlineAlert tone="warning" title="待补齐的完工条件">
+        {gaps.length > 0 && <InlineAlert tone="warning" title="完工前还需">
             <ul className="st-gap-list">{gaps.map((ref) => <li key={ref.type + ':' + ref.action_id + ':' + (ref.item_id ?? ref.role_type) + ':' + (ref.evidence_id ?? '')}>
                 <Button variant="ghost" onClick={() => goToGap(ref)}>{named(ref)} · {ref.label}</Button>
             </li>)}</ul>
         </InlineAlert>}
-        {ready && <InlineAlert tone="ok" title="全部条件齐备，请回扫整机 SN 完工">
-            <Button onClick={focusScanner} disabled={busy}>恢复扫码</Button>
-        </InlineAlert>}
-        {packingMode && <InlineAlert tone="info" title={packingMode === 'bin' ? '扫描成品库位码' : '回扫整机 SN 装箱 / 装托'}>
+        {ready && <button type="button" className="st-finish-cta" onClick={focusScanner} disabled={busy}>
+            <strong>全部条件齐备，请回扫整机 SN 完工</strong><span>{job.serial}</span>
+        </button>}
+        {filling && !allNg.length && !gaps.length && <p className="st-finish-hint">
+            {flow?.autoRescan && !flow.handover ? '填完后直接回扫整机 SN，自动保存自检、签认并完工。' : '请按检验表要求完成记录和签认。'}
+        </p>}
+        {scanMode && <InlineAlert tone="info" title={scanMode === 'bin' ? '扫描成品库位码' : '回扫整机 SN 装箱 / 装托'}>
             <Button onClick={focusScanner}>恢复扫码</Button>
         </InlineAlert>}
-        {!ready && !gaps.length && !allNg.length && !packingMode && job.mode !== 'inspection_hold'
-            && <InlineAlert tone="warning" title="等待当前工序">请完成本站作业或扫描实物接手。</InlineAlert>}
     </section>;
 }
 
@@ -283,20 +291,15 @@ function reconcileDrafts(inspection, drafts, ipqc = false) {
             const draft = drafts[key];
             if (!draft) continue;
             const row = rows?.find((entry) => entry.action_id === sheet.id && entry.item_id === item.id);
-            const saved = itemValue(item, row);
-            if ((row?.note ?? '') !== (draft.note ?? '').trim()) continue;
-            // Compare the scaled values as well, since large decimals can share the same JS Number.
-            const numeric = item.type === 'numeric' && Number(saved) === Number(draft.value)
-                && scaledDecimal(saved) !== null && scaledDecimal(saved) === scaledDecimal(draft.value);
-            if (draft.value === '' || numeric || saved === draft.value) delete pending[key];
+            if (matchesSavedDraft(item, row, draft)) delete pending[key];
         }
     }
     return Object.keys(pending).length === Object.keys(drafts).length ? drafts : pending;
 }
 
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
-    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout, onResolveException,
-    openReprint, openSnEscape, openShortage, allowShortage }) {
+    previewUnit, packing, selection, select, pack, openBadPart, crewCheckin, crewCheckout, onResolveException,
+    openReprint, openSnEscape, openShortage, allowShortage, registerFinish }) {
     const [fqcOpen, setFqcOpen] = useState(false);
     const [ipqcDrafts, setIpqcDrafts] = useState({});
     const [drafts, setDrafts] = useState({});
@@ -319,12 +322,18 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
     const completedSheets = model.sheets.filter((sheet) =>
         job.actions?.some((row) => row.id === sheet.id && row.state === 'done'));
     const canEdit = job.mine && shownAction && (shownAction === inspectionAction || completedSheets.some((sheet) => sheet.id === shownAction));
-    const blocked = Boolean(model.unrecorded.length || model.ipqc_unrecorded.length || model.ng_items.length || model.ng_ipqc_items.length);
+    const flow = inspectionWorkflow(job, model, inspectionAction, worker);
+    const scanMode = packagingScanMode(job, packing);
+    const bindingNow = next?.kind === 'material';
+    const hasShortage = materials.some((row) => row.open_shortages?.length > 0);
+    const commit = useRef(null);
+    commit.current = () => commitForFinish();
 
     useEffect(() => {
-        setInspectionGate(blocked);
-        return () => setInspectionGate(false);
-    }, [blocked, setInspectionGate]);
+        if (!registerFinish) return undefined;
+        registerFinish(() => commit.current());
+        return () => registerFinish(null);
+    }, [registerFinish]);
     useEffect(() => {
         if (!highlight) return;
         const timer = setTimeout(() => {
@@ -339,32 +348,119 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
     useEffect(() => {
         setDrafts((previous) => reconcileDrafts(job.inspection, previous));
         setIpqcDrafts((previous) => reconcileDrafts(job.inspection, previous, true));
-    }, [job.inspection, drafts, ipqcDrafts]);
+    }, [job.inspection]);
 
-    function dropDrafts(keys) {
-        setDrafts((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !keys.includes(key))));
+    async function saveRecords(id, ipqc = false) {
+        const source = ipqc ? ipqcDrafts : drafts;
+        const changed = (ipqc ? model.ipqc_unrecorded : model.unrecorded).filter((ref) => ref.action_id === id);
+        if (!changed.length) return null;
+        const items = changed.map(({ item_id }) => {
+            const { value, note } = source[itemKey(id, item_id)];
+            return { item_id, value: typeof value === 'string' ? value.trim() || null : value, note: (note ?? '').trim() || null };
+        });
+        const result = await request('/inspection/record', { action_id: id, items, ...(ipqc && { inspector_role: 'ipqc' }) },
+            'POST', { message: ipqc ? 'IPQC 复核已保存。' : '自检已保存。' });
+        if (result) {
+            const update = ipqc ? setIpqcDrafts : setDrafts;
+            update((previous) => {
+                const pending = { ...previous };
+                for (const { item_id } of changed) {
+                    const key = itemKey(id, item_id);
+                    if (pending[key] === source[key]) delete pending[key];
+                }
+                return pending;
+            });
+        }
+        return result;
     }
 
     function goToGap(ref) {
-        setReviewAction(ref.action_id);
+        setReviewAction(ref.action_id === inspectionAction ? null : ref.action_id);
         setHighlight((previous) => ({ id: inspectionRowId(ref.action_id, ref.item_id), sequence: (previous?.sequence ?? 0) + 1 }));
     }
 
+    // Rescanning the unit SN is the worker's single "done" gesture: it saves the self-check values,
+    // signs them as the badged-in worker and then lets the scan finish the step. Other people's
+    // signatures (mutual, supervisor, IPQC) and NG handling stay explicit.
+    async function commitForFinish() {
+        if (!job.mine || !job.inspection) return { ok: true };
+        const label = (ref) => model.sheets.find((sheet) => sheet.id === ref.action_id)?.parameters.items
+            .find((item) => item.id === ref.item_id)?.label ?? '检验项';
+        const stop = (ref, message) => {
+            goToGap(ref);
+            return { ok: false, message };
+        };
+        if (model.ipqc_unrecorded.length) return stop(model.ipqc_unrecorded[0], 'IPQC 复核值尚未保存，请先点「保存 IPQC 复核」。');
+        const ng = [...model.ng_items, ...model.ng_ipqc_items];
+        if (ng.length) return stop(ng[0], `「${label(ng[0])}」不合格，不能完工。请提交 NG 冻结或登记坏件。`);
+        const elsewhere = model.unrecorded.find((ref) => ref.action_id !== inspectionAction);
+        if (elsewhere) return stop(elsewhere, `「${label(elsewhere)}」的修改尚未保存，请先保存该检验表。`);
+        if (next?.kind !== 'inspection_sheet' || !flow) return { ok: true };
+        const id = inspectionAction;
+        const { sheet, changed } = flow;
+        const invalid = model.invalid_values.find((ref) => ref.action_id === id);
+        if (invalid) return stop(invalid, `「${label(invalid)}」数值格式有误，请重新填写。`);
+        const empty = sheet.items.filter((item) => item.required && model.items[itemKey(id, item.id)].verdict === 'pending');
+        if (empty.length) {
+            return stop({ action_id: id, item_id: empty[0].id },
+                `还有 ${empty.length} 项自检未填：${empty.map((item) => item.label).join('、')}`);
+        }
+        const invalidPhoto = model.invalid_evidence.find((ref) => ref.action_id === id);
+        if (invalidPhoto) return stop(invalidPhoto, '有照片无法核验，请作废后重新拍摄。');
+        const photo = model.missing_photos.find((ref) => ref.action_id === id);
+        if (photo) return stop(photo, `「${label(photo)}」需要拍照留证。`);
+        let state = flow;
+        if (changed.length) {
+            const saved = await saveRecords(id);
+            if (!saved) return { ok: false };
+            // Recording can invalidate an earlier IPQC result. Prefer the returned
+            // sheet over the snapshot from before the write.
+            if (saved.sheets && saved.items && saved.evidences && saved.signatures) {
+                const updated = inspectionModel(saved);
+                state = inspectionWorkflow({ ...job, inspection: saved }, updated, id, worker) ?? flow;
+                const evidence = updated.invalid_evidence.find((ref) => ref.action_id === id);
+                if (evidence) return stop(evidence, '有照片无法核验，请作废后重新拍摄。');
+            }
+        }
+        const pause = (message) => ({ ok: false, tone: 'success', message });
+        if (state.missingIpqc) return pause('自检记录已保存，请等待质检员（IPQC）复核。');
+        if (state.handover) return stop({ action_id: id }, '本表由其他人员记录，请由原记录人签认，或交接后重新实测并保存。');
+        const self = state.roles.includes('self');
+        if (self && !state.signed('self')) {
+            if (!await request('/inspection/sign', { action_id: id, role: 'self', quality_method: 'session' }, 'POST', { message: '自检已签认。' })) {
+                return { ok: false };
+            }
+        }
+        const saved = self ? '自检已保存并签认' : '检验记录已保存';
+        if (state.pendingRole === 'mutual') return pause(`${saved}，请互检员刷卡签认。`);
+        if (state.pendingRole === 'supervisor') return pause(`${saved}，请主管签认。`);
+        if (state.following) return pause(`${saved}，请继续下一步作业。`);
+        return { ok: true };
+    }
+
     return <Card className="st-job" as="section">
-        <div className="st-heading st-job-heading">
-            <div><span className="st-kicker">{job.product || job.order_no}</span><h2>{job.step_name}</h2></div>
-            <div className="mes-button-row">
+        <div className="st-job-heading">
+            <div className="st-job-context">
+                <span className="st-kicker">{[job.order_no, job.product].filter(Boolean).join(' · ')}</span>
+                <div className="mes-button-row">
+                    <h2>{job.step_name}</h2>
+                    {job.time_clock && <Badge tone={job.time_clock.state === 'paused' ? 'warning' : 'teal'}>
+                        {job.time_clock.state === 'paused' ? '已暂停' : '计时中'}
+                    </Badge>}
+                </div>
+            </div>
+            <div className="st-unit"><span>{job.unit ? '当前设备' : '当前工单'}</span><strong>{job.serial ?? job.order_no}</strong></div>
+            <div className="mes-button-row st-job-utilities">
                 {job.mode === 'work' && job.mine && !job.finish_requested && !job.installed_components?.length &&
                     <CancelMisscan {...{ job, action, busy }} />}
                 {Boolean(job.unit && job.serial) && <Button variant="secondary" disabled={busy} onClick={openReprint}>补打整机标签</Button>}
             </div>
-            <div className="st-unit"><span>{job.unit ? '当前设备' : '当前工单'}</span><strong>{job.serial ?? job.order_no}</strong></div>
+            {!rework && <StationActionStrip {...{ job, scanMode, flow }} />}
         </div>
         <div className="st-cockpit-grid">
             <SopDock job={job} sessionId={worker.session_id} />
             {rework ? <TerminalReworkPanel key={job.rework_id} {...{ job, busy, action, request, openBadPart, binding, FeederFields }} />
                 : <section className="st-work st-stack" aria-label="本站作业">
-                <h3>本站作业</h3>
                 {job.waiting && <InlineAlert tone="warning" title="作业等待">{job.waiting}</InlineAlert>}
                 {job.mode === 'start' && <InlineAlert tone="info" title="回扫整机 SN 开工"><Button onClick={focusScanner}>恢复扫码</Button></InlineAlert>}
                 {job.mode === 'fqc' && job.can_fqc !== false && <FqcPanel {...{ job, busy, action }} />}
@@ -405,8 +501,14 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                     </InlineAlert>
                     : <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>)}
                 <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
-                {job.mine && (next?.kind === 'material' || materials.length > 0 || binding.installedComponents.length > 0) &&
-                    <MaterialBindChecklist {...binding} />}
+                {job.mine && bindingNow && <MaterialBindChecklist {...binding} />}
+                {job.mine && !bindingNow && (materials.length > 0 || binding.installedComponents.length > 0) &&
+                    <details className="st-fold" open={hasShortage}>
+                        <summary>本台已装物料（{binding.installedComponents.length || materials.length} 项）· 查看 / 撤销误绑
+                            {hasShortage && <Badge tone="warning">有待闭环欠料</Badge>}
+                        </summary>
+                        <MaterialBindChecklist {...binding} />
+                    </details>}
                 {completedSheets.length > 0 && <div className="mes-button-row">
                     {completedSheets.filter((sheet) => sheet.id !== inspectionAction).map((sheet) => <Button key={sheet.id}
                         variant="secondary" aria-pressed={reviewAction === sheet.id}
@@ -417,7 +519,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 </div>}
                 {job.inspection && <InspectionSheetPanel
                     inspection={job.inspection} actionId={shownAction} model={model} drafts={drafts}
-                    onDraft={(key, patch) => setDrafts((previous) => ({ ...previous, [key]: patch }))} onSaved={dropDrafts}
+                    onDraft={(key, patch) => setDrafts((previous) => ({ ...previous, [key]: patch }))} saveRecords={saveRecords}
                     editable={canEdit}
                     photoEditable={canEdit || (job.mode === 'inspection_hold' && job.presented)}
                     signable={job.presented && shownAction === inspectionAction && job.mode !== 'inspection_hold'}
@@ -427,8 +529,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 <WorkForms {...{ job, busy, action, request }} />
                 {packing.enabled && <InlinePackagingPanel {...{ job, packing, selection, select, busy, pack, action, focusScanner }} />}
                 <OtherActions {...{ job, busy, action }} />
-                {next?.kind === 'wait' && !packing.enabled && !shownAction && <InlineAlert tone="warning">{next.name}</InlineAlert>}
-                {Boolean(job.unit) && <FinishBar {...{ job, model, busy, goToGap, request, openBadPart, focusScanner, packing }} />}
+                {Boolean(job.unit) && <FinishBar {...{ job, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }} />}
             </section>}
         </div>
     </Card>;

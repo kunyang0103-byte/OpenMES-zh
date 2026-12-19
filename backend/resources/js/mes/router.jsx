@@ -7,6 +7,7 @@ import AccessDenied, { accessDeniedTitle } from './components/ui/AccessDenied.js
 import Button from './components/ui/Button.jsx';
 import InlineAlert from './components/ui/InlineAlert.jsx';
 import { ToastProvider } from './components/ui/ToastProvider.jsx';
+import { WorkbenchProvider } from './components/workbench/WorkbenchContext.jsx';
 import MesShell from './layouts/MesShell.jsx';
 
 const LoginPage = lazy(() => import('./pages/LoginPage.jsx'));
@@ -106,7 +107,7 @@ function Workspace() {
     const { status, signedOutKey } = useAuth();
     const { pathname, key } = useLocation();
     if (status === 'guest' && signedOutKey !== key && !currentPage(pathname)) return <Outlet />;
-    return <RequireSession><MesShell /></RequireSession>;
+    return <RequireSession><WorkbenchProvider><MesShell /></WorkbenchProvider></RequireSession>;
 }
 
 function RouteContent({ children }) {

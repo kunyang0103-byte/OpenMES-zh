@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -326,6 +327,22 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
         }
     }
 
+    const create = () => {
+        setNotice('');
+        setEditor({ scopeId: scopeFilter === 'global' ? '' : scopeFilter, purpose: purposeFilter || 'unit_serial' });
+    };
+    const askDelete = (row) => { setDeleteError(''); setNotice(''); setPendingDelete(row); };
+    useWorkbenchCommands([
+        { id: 'settings:lot-sequences:create', group: '发号规则', title: '新建发号规则', icon: Plus, shortcut: 'n', run: create },
+        { id: 'settings:lot-sequences:refresh', group: '发号规则', title: '刷新发号规则', icon: RefreshCw, shortcut: 'r', run: list.refresh },
+    ]);
+    const rowMenu = (row) => [
+        { label: row.name },
+        { t: '编辑', Icon: Pencil, r: '双击', onClick: () => setEditor({ editing: row }) },
+        '-',
+        { t: '删除', Icon: Trash2, danger: true, onClick: () => askDelete(row) },
+    ];
+
     const columns = [
         { key: 'name', label: '规则名称' },
         { key: 'scope', label: '适用范围', value: (row) => row.material?.code ?? row.product_type?.code, render: (row) => {
@@ -339,16 +356,16 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
             return row.product_type_id ? <Badge tone="warning">产品不可用</Badge> : <Badge tone="info">全局默认</Badge>;
         } },
         { key: 'purpose', label: '发号类型', value: (row) => shortPurposes[row.purpose] ?? '—' },
-        { key: 'format', label: '编码格式', sortable: false, render: (row) => <code className="font-mono">
+        { key: 'format', label: '编码格式', sortable: false, render: (row) => <code className="mes-mono">
             {row.mode === 'pattern' ? row.pattern : `${row.prefix}${row.year_prefix ? '-[year]' : ''}-[seq]${row.suffix ? `-${row.suffix}` : ''}`}
         </code> },
-        { key: 'next_preview', label: '下一发号预览', render: (row) => <code className="font-mono">{row.next_preview}</code> },
+        { key: 'next_preview', label: '下一发号预览', render: (row) => <code className="mes-mono">{row.next_preview}</code> },
         { key: 'next_number', label: '下一序号', numeric: true },
         { key: 'pad_size', label: '位数', numeric: true },
         { key: 'reset_period', label: '重置周期', value: (row) => shortResets[row.reset_period] ?? '—' },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="flex gap-1">
             <Button variant="secondary" onClick={() => setEditor({ editing: row })}>编辑</Button>
-            <Button variant="ghost" onClick={() => { setDeleteError(''); setNotice(''); setPendingDelete(row); }}>删除</Button>
+            <Button variant="ghost" onClick={() => askDelete(row)}>删除</Button>
         </div> },
     ];
 
@@ -358,16 +375,14 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
             原料核心件序列号（MSN）可按物料配置。每个发号类型下，同一产品或物料只能配置一条规则，留空则作为全局默认。
         </InlineAlert>
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        <Card title="发号规则" actions={<Button onClick={() => {
-            setNotice('');
-            setEditor({ scopeId: scopeFilter === 'global' ? '' : scopeFilter, purpose: purposeFilter || 'unit_serial' });
-        }}><Plus size={16} />新建发号规则</Button>}>
+        <Card title="发号规则" actions={<Button title="新建发号规则（N）" onClick={create}>
+            <Plus size={15} aria-hidden="true" />新建发号规则</Button>}>
             <div className="mes-stack">
                 <div className="flex flex-wrap items-end gap-2">
                     <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(1); }}>
                         <Input type="search" aria-label="搜索发号规则" placeholder="搜索规则、产品、物料或编码格式" maxLength={120}
                             value={search} onChange={(event) => setSearch(event.target.value)} />
-                        <Button type="submit" variant="secondary">搜索</Button>
+                        <Button type="submit" variant="secondary"><Search size={14} aria-hidden="true" />搜索</Button>
                     </form>
                     <Select label="发号类型筛选" value={purposeFilter} onChange={(event) => {
                         if (scopeKey(event.target.value) !== scopeKey(purposeFilter)) setSelectedScope('');
@@ -386,7 +401,9 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
                 {list.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={list.refresh}>重试</Button>}>
                     {chineseMessage(list.error.message, '无法加载发号规则。')}
                 </InlineAlert>}
-                <DataTable label="发号规则" columns={columns} rows={rows} loading={list.loading || (!list.data && optionsResource.loading)} searchable={false} />
+                <DataTable label="发号规则" columns={columns} rows={rows} loading={list.loading || (!list.data && optionsResource.loading)} searchable={false}
+                    rowMenu={rowMenu} onRowOpen={(row) => setEditor({ editing: row })}
+                    emptyDescription={query || purposeFilter || scopeFilter ? '调整筛选条件，或点击「查看全部」。' : '新建发号规则，让系统自动生成 SN、PSN 或 MSN。'} />
                 <Pagination meta={list.data?.meta} onChange={setPage} />
             </div>
         </Card>

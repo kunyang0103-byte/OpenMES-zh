@@ -40,7 +40,7 @@ function Thumbnail({ item, sessionId, release, selected, onSelect }) {
 export default function SopDock({ job, sessionId }) {
     const [selected, setSelected] = useState(0);
     const [open, setOpen] = useState(false);
-    const [expanded, setExpanded] = useState(false);
+    const [expanded, setExpanded] = useState(() => !window.matchMedia?.('(max-width: 1023px)').matches);
     const release = job.release;
     const instructions = job.actions?.filter((row) => ['instruction', 'check_item'].includes(row.kind)) ?? [];
     const photos = job.reference_photos ?? [];
@@ -49,13 +49,15 @@ export default function SopDock({ job, sessionId }) {
     const tools = job.tools ?? [];
     const consumables = job.consumables ?? [];
     const standards = normalizeStandards(job.general_standards);
-    const parts = [job.sop, job.instruction, ...instructions.filter((row) => row.kind === 'instruction').map((row) => row.parameters.text)]
+    const parts = [job.sop, job.instruction, ...instructions.filter((row) => row.kind === 'instruction').map((row) => row.parameters?.text)]
         .filter((text) => typeof text === 'string' && text.trim()).filter((text, index, all) => all.indexOf(text) === index).map(instructionParts);
     const items = [...sopMedia, ...photos, ...parts.flatMap((part) => part.images)];
     const index = Math.min(selected, Math.max(0, items.length - 1));
     const current = items[index];
     const preview = useSopPhoto(current, sessionId, release, true);
     const hasDetails = tools.length || consumables.length || standards.length || instructions.length || parts.some((part) => part.wording.trim());
+    const hasSop = Boolean(hasDetails || current || ppe.length || job.safety_notes || job.doc_code || job.doc_revision);
+    if (!hasSop) return <p className="st-sop-empty">本工序未配置作业指导</p>;
     return <aside className="st-sop-dock st-stack" aria-label="作业指导" data-expanded={expanded}>
         <div className="st-heading">
             <h3>作业指导（SOP）</h3>
@@ -63,9 +65,11 @@ export default function SopDock({ job, sessionId }) {
                 {expanded ? '收起作业指导' : '展开作业指导'}
             </button>
         </div>
-        {job.safety_notes && <InlineAlert tone="warning" title="安全警示"><span className="st-safety">{job.safety_notes}</span></InlineAlert>}
-        {ppe.length > 0 && <div className="mes-button-row" aria-label="劳保防护要求">
-            <strong>劳保要求</strong>{ppe.map((item) => <Badge key={item} tone="warning">{item}</Badge>)}
+        {(job.safety_notes || ppe.length > 0) && <div className="st-sop-safety">
+            {job.safety_notes && <InlineAlert tone="warning" title="安全警示"><span className="st-safety">{job.safety_notes}</span></InlineAlert>}
+            {ppe.length > 0 && <div className="mes-button-row" aria-label="劳保防护要求">
+                <strong>劳保要求</strong>{ppe.map((item) => <Badge key={item} tone="warning">{item}</Badge>)}
+            </div>}
         </div>}
         {(job.doc_code || job.doc_revision) && <p className="mes-muted text-sm">工艺文件 {[job.doc_code, job.doc_revision].filter(Boolean).join(' · ')}</p>}
         {current && <>
@@ -83,7 +87,6 @@ export default function SopDock({ job, sessionId }) {
                     }} />)}
             </div>
         </>}
-        {!hasDetails && !current && !ppe.length && !job.safety_notes && <p className="mes-muted">本工序未配置作业指导。</p>}
         {Boolean(hasDetails) && <details className="st-sop-details" open>
             <summary>作业要点与工艺要求</summary>
             <div className="st-stack">
@@ -110,7 +113,7 @@ export default function SopDock({ job, sessionId }) {
                     </li>)}</ul>
                 </div>}
                 {instructions.length > 0 && <ul className="st-materials">
-                    {instructions.map((row) => <li key={row.id}><span>{row.parameters.label || row.name}</span>
+                    {instructions.map((row) => <li key={row.id}><span>{row.parameters?.label || row.name}</span>
                         <Badge tone={row.recorded ? 'ok' : 'info'}>{row.recorded ? '✓ 已确认' : '待确认'}</Badge></li>)}
                 </ul>}
             </div>

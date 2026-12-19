@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -80,17 +81,23 @@ export function CraftCatalog() {
             : api(`${endpoint}/crafts`, { method: 'POST', body }), '特殊技能已保存。', () => setEditing(null));
     }
 
+    const edit = (row) => { write.clear(); setEditing(row); };
+    useWorkbenchCommands([
+        { id: 'settings:crafts:create', group: '特殊技能库', title: '新增特殊技能', icon: Plus, shortcut: 'n',
+            disabled: !resource.data || write.busy, run: () => edit({}) },
+        { id: 'settings:crafts:refresh', group: '特殊技能库', title: '刷新特殊技能库', icon: RefreshCw, shortcut: 'r', run: resource.refresh },
+    ]);
     const columns = [
         { key: 'name', label: '名称' },
         { key: 'description', label: '适用说明', value: (row) => row.description || '—' },
         { key: 'user_count', label: '持有人数', numeric: true },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
-            <Button variant="secondary" disabled={write.busy} onClick={() => { write.clear(); setEditing(row); }}>编辑</Button>
+            <Button variant="secondary" disabled={write.busy} onClick={() => edit(row)}>编辑</Button>
             <Button variant="ghost" disabled={write.busy} onClick={() => { write.clear(); setDeleting(row); }}>删除</Button>
         </div> },
     ];
-    return <Card title="特殊技能库" className="grid gap-3" actions={<Button disabled={!resource.data || write.busy}
-        onClick={() => { write.clear(); setEditing({}); }}>新增特殊技能</Button>}>
+    return <Card title="特殊技能库" className="grid gap-3" actions={<Button disabled={!resource.data || write.busy} title="新增特殊技能（N）"
+        onClick={() => edit({})}><Plus size={15} aria-hidden="true" />新增特殊技能</Button>}>
         <ResourceError resource={resource} />
         {write.error && !editing && !deleting && <InlineAlert tone="danger">{write.error}</InlineAlert>}
         {write.notice && <InlineAlert tone="ok">{write.notice}</InlineAlert>}
@@ -99,7 +106,11 @@ export function CraftCatalog() {
             <Button disabled={write.busy} onClick={() => write.submit(
                 () => api(`${endpoint}/crafts/presets`, { method: 'POST' }), '常用车间特殊技能已载入。',
             )}>一键载入常用车间特殊技能</Button>
-        </InlineAlert> : <DataTable label="特殊技能库" rows={items} columns={columns} loading={resource.loading} searchable={false} />}
+        </InlineAlert> : <DataTable label="特殊技能库" rows={items} columns={columns} loading={resource.loading} searchable={false}
+            rowMenu={(row) => [{ label: row.name },
+                { t: '编辑', Icon: Pencil, r: '双击', disabled: write.busy, onClick: () => edit(row) }, '-',
+                { t: '删除', Icon: Trash2, danger: true, disabled: write.busy, onClick: () => { write.clear(); setDeleting(row); } }]}
+            onRowOpen={(row) => { if (!write.busy) edit(row); }} />}
         <AnimatedModal open={Boolean(editing)} title={editing?.id ? '编辑特殊技能' : '新增特殊技能'} onClose={() => {
             if (write.busy) return;
             write.clear();
@@ -204,9 +215,9 @@ export function CertificationsSettings() {
     }
     const columns = [
         { key: 'user_name', label: '员工姓名', render: (row) => row.user_name ? `${row.user_name} (${row.username ?? ''}) · #${row.user_id}` : `#${row.user_id}` },
-        { key: 'cert_code', label: '资质代码' },
+        { key: 'cert_code', label: '资质代码', render: (row) => <span className="mes-mono">{row.cert_code}</span> },
         { key: 'cert_name', label: '资质名称' },
-        { key: 'cert_no', label: '证书编号', value: (row) => row.cert_no ?? '—' },
+        { key: 'cert_no', label: '证书编号', value: (row) => row.cert_no ?? '—', render: (row) => <span className="mes-mono">{row.cert_no ?? '—'}</span> },
         { key: 'valid_until', label: '有效期至', numeric: true },
         { key: 'status', label: '状态', value: (row) => isValid(row) ? '有效' : '已过期', render: (row) => {
             const valid = isValid(row);
@@ -244,7 +255,7 @@ export function CertificationsSettings() {
                     <Input ref={expiry} label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
                 </div>
                 <div className="mes-button-row">
-                    <Button type="submit" disabled={busy || peopleResource.loading}><Plus size={16} />{busy ? '保存中…' : '保存资质证书'}</Button>
+                    <Button type="submit" disabled={busy || peopleResource.loading}><Plus size={15} aria-hidden="true" />{busy ? '保存中…' : '保存资质证书'}</Button>
                     {editing && <Button variant="secondary" disabled={busy} onClick={() => fillCertificate(null)}>取消编辑</Button>}
                 </div>
             </form>
@@ -256,7 +267,12 @@ export function CertificationsSettings() {
             <Input aria-label="按员工 ID 筛选" placeholder="按员工 ID 筛选" type="number" min="1"
                 value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)} />
         )}>
-            <DataTable label="人员资质证书名册" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading} searchable={false} />
+            <DataTable label="人员资质证书名册" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading} searchable={false}
+                rowMenu={(row) => [{ label: `${row.user_name ?? `#${row.user_id}`} · ${row.cert_name}` },
+                    { t: '编辑/续期', Icon: Pencil, r: '双击', disabled: busy, onClick: () => fillCertificate(row) }, '-',
+                    { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => { setError(''); setPendingDelete(row); } }]}
+                onRowOpen={(row) => { if (!busy) fillCertificate(row); }}
+                emptyTitle="暂无资质证书" emptyDescription="在上方录入员工的特种作业资质，工位终端会按工序要求核对有效证书。" />
         </Card>
         <ConfirmDialog open={Boolean(pendingDelete)} title="删除资质证书" onCancel={() => { setPendingDelete(null); setError(''); }} onConfirm={confirmDelete} busy={busy} destructive>
             <p>确认删除员工 {pendingDelete?.user_name ?? `#${pendingDelete?.user_id}`} 的「{pendingDelete?.cert_name}（{pendingDelete?.cert_code}）」资质记录吗？</p>

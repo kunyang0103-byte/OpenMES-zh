@@ -1,7 +1,11 @@
-import React, { useEffect, useId, useState } from 'react';
-import { Download, ImageOff, PackageCheck, ScanBarcode, Search, ZoomIn } from 'lucide-react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import {
+    Download, Factory, ImageOff, PackageCheck, RefreshCw, ScanBarcode, Search, ShieldCheck, ZoomIn,
+} from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -19,7 +23,10 @@ import { tracePermissions } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import MaterialTreeView from './MaterialTreeView.jsx';
 
-const tabs = [{ value: 'internal', label: '内部全链路追溯' }, { value: 'after-sales', label: '售后出厂 SN 视图' }];
+const tabs = [
+    { value: 'internal', label: '内部全链路追溯', icon: Factory },
+    { value: 'after-sales', label: '售后出厂 SN 视图', icon: ShieldCheck },
+];
 const types = [
     { value: '', label: '自动识别' }, { value: 'serial', label: '序列号' },
     { value: 'component_sn', label: '关键件 SN' }, { value: 'lot', label: '物料批次' },
@@ -670,7 +677,7 @@ function ShippedDossier({ data }) {
         <TestReports tests={data.tests ?? []} serial={serial} />
         <ReworkHistory rows={data.reworks ?? []} badPartCases={data.bad_part_cases ?? []} />
         <Card title="发运与随货单据" actions={(data.packing_list_available ?? shipment.packing_list_available) && (
-            <a className="mes-button mes-button--secondary" href={fileUrl('packing-list', serial)} target="_blank" rel="noopener"><Download size={16} />下载出厂装箱单 PDF</a>
+            <a className="mes-button mes-button--secondary" href={fileUrl('packing-list', serial)} target="_blank" rel="noopener"><Download size={15} aria-hidden="true" />下载出厂装箱单 PDF</a>
         )}>
             <Facts fields={[
                 ['发运单号', shipment.shipment_no], ['ERP 参考号', shipment.erp_reference], ['发运确认时间', dateTime(shipment.confirmed_at)],
@@ -686,12 +693,17 @@ function ShippedDossier({ data }) {
 function SearchForm({ internal, term, type, onSearch, busy }) {
     const [input, setInput] = useState(term);
     const [searchType, setSearchType] = useState(type);
+    const field = useRef(null);
+    useWorkbenchCommands([
+        { id: 'trace:focus', group: '产品追溯', title: internal ? '聚焦追溯标识输入框' : '聚焦出厂 SN 输入框', icon: Search, shortcut: 's',
+            run: () => { field.current?.focus(); field.current?.select?.(); } },
+    ]);
     return <Card>
         <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); if (input.trim()) onSearch(input.trim(), searchType); }}>
             {internal && <Select label="标识类型" options={types} value={searchType} onChange={(event) => setSearchType(event.target.value)} />}
-            <div className="min-w-52 flex-1"><Input scanner label={internal ? '追溯标识' : '出厂 SN'} maxLength={internal ? 255 : UNIT_IDENTIFIER_MAX_LENGTH} required autoComplete="off"
+            <div className="min-w-52 flex-1"><Input ref={field} scanner label={internal ? '追溯标识' : '出厂 SN'} maxLength={internal ? 255 : UNIT_IDENTIFIER_MAX_LENGTH} required autoComplete="off"
                 value={input} onChange={(event) => setInput(event.target.value)} placeholder={internal ? '扫描或输入整机 SN / 关键件 SN / 批次号 / 工单号' : '扫描或输入整机出厂 SN'} /></div>
-            <Button type="submit" disabled={busy}><Search size={17} />{busy ? '查询中…' : '查询'}</Button>
+            <Button type="submit" disabled={busy} title="查询（按 S 聚焦输入框）"><Search size={15} aria-hidden="true" />{busy ? '查询中…' : '查询'}</Button>
         </form>
     </Card>;
 }
@@ -721,17 +733,47 @@ export default function TracePage() {
         setParams(query);
     }
 
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading"><h1 className="flex items-center gap-2"><ScanBarcode size={25} />{internalAllowed ? '产品追溯' : '售后整机出厂追溯（只读）'}</h1></header>
-        {showTabs && <AnimatedTabs id={id} label="追溯门户" tabs={tabs} value={view} onChange={(next) => { if (next !== view) setParams({ view: next }); }} />}
-        <div className="mes-stack" {...(showTabs ? { role: 'tabpanel', id: `${id}-panel-${view}`, 'aria-labelledby': `${id}-tab-${view}` } : {})}>
-            <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
-            {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
-                {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
-            </InlineAlert>}
-            {lookup.data && !lookup.loading && !lookup.error && (internal
-                ? <InternalResult key={`${term}:${type}`} result={lookup.data} />
-                : <ShippedDossier key={term} data={lookup.data} />)}
-        </div>
-    </PageTransition>;
+    useWorkbenchCommands([
+        term && { id: 'trace:refresh', group: '产品追溯', title: `重新查询 ${term}`, icon: RefreshCw, shortcut: 'r',
+            disabled: lookup.loading, run: lookup.refresh },
+    ]);
+
+    const title = internalAllowed ? '产品追溯' : '售后整机出厂追溯（只读）';
+    const subtitle = term
+        ? `${internal ? '追溯标识' : '出厂 SN'} ${term}${internal && type ? ` · ${types.find((item) => item.value === type)?.label ?? type}` : ''}`
+        : internal ? '整机 SN · 关键件 SN · 物料批次 · 生产工单 · 托盘 · 预装件' : '扫描整机出厂 SN 查看出厂档案';
+    const live = !term ? undefined : lookup.loading ? { state: 'busy', label: '查询中…' }
+        : lookup.error && lookup.error.status !== 404 ? { state: 'error', label: '查询失败' } : { state: 'ok', label: '已加载' };
+
+    const body = <>
+        <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
+        {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
+            {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
+        </InlineAlert>}
+        {!term && <section className="mes-card"><EmptyState icon={ScanBarcode}
+            title={internal ? '扫描或输入追溯标识开始查询' : '扫描或输入整机出厂 SN 开始查询'}
+            description={internal ? '支持整机 SN / PSN、关键件 SN、物料批次、生产工单、托盘码与预装件，可在「标识类型」中指定。'
+                : '仅可查询已发运整机的出厂档案：用料、检验、测试、返工与随货单据。'} /></section>}
+        {lookup.data && !lookup.loading && !lookup.error && (internal
+            ? <InternalResult key={`${term}:${type}`} result={lookup.data} />
+            : <ShippedDossier key={term} data={lookup.data} />)}
+    </>;
+
+    return <Workbench
+        icon={ScanBarcode}
+        tone="indigo"
+        title={title}
+        subtitle={subtitle}
+        live={live}
+        actions={term ? <Button variant="secondary" disabled={lookup.loading} onClick={lookup.refresh} title="重新查询（R）">
+            <RefreshCw size={14} aria-hidden="true" />重新查询
+        </Button> : undefined}
+        layout="default"
+        {...(showTabs ? {
+            views: tabs, view, viewsId: id, viewsLabel: '追溯门户',
+            onViewChange: (next) => { if (next !== view) setParams({ view: next }); },
+        } : {})}
+    >
+        {body}
+    </Workbench>;
 }

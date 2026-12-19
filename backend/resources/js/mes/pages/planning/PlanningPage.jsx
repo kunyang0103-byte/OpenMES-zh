@@ -1,10 +1,14 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Plus } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+    Ban, CalendarClock, CalendarRange, ClipboardList, Factory, FileText, Gauge, Link2, Minus, Plus, RefreshCw, Rocket, Search, Tag,
+} from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
-import { AnimatedDrawer, AnimatedModal, AnimatedNumber, AnimatedProgressBar, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal, AnimatedNumber, AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
+import Workbench, { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -19,9 +23,9 @@ import CapacityLoadTab from './CapacityLoadTab.jsx';
 
 const planning = `${MES_API}/planning`;
 const tabs = [
-    { value: 'orders', label: '工单下达' },
-    { value: 'schedule', label: '甘特排程' },
-    { value: 'capacity', label: '产能负荷' },
+    { value: 'orders', label: '工单下达', icon: ClipboardList },
+    { value: 'schedule', label: '甘特排程', icon: CalendarRange },
+    { value: 'capacity', label: '产能负荷', icon: Gauge },
 ];
 const labelPrintLimit = 200;
 const statuses = {
@@ -39,7 +43,7 @@ const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().j
 
 function VoucherLinks({ vouchers = [] }) {
     return <div className="mes-button-row">{vouchers.map((voucher) => (
-        <Link key={voucher.id} to={voucherLink(voucher.id)}><Badge tone="teal">{voucher.voucher_no}</Badge></Link>
+        <Link key={voucher.id} to={voucherLink(voucher.id)}><Badge tone="teal" className="mes-mono">{voucher.voucher_no}</Badge></Link>
     ))}</div>;
 }
 
@@ -422,22 +426,29 @@ export default function PlanningPage() {
     const [drawer, setDrawer] = useState(false);
     const id = useId();
 
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading mes-page-heading--row">
-            <h1>生产计划</h1>
-            {tab === 'orders' && can('create work orders') && <Button onClick={() => setDrawer(true)}><Plus size={18} aria-hidden="true" />下达生产工单</Button>}
-        </header>
-        <AnimatedTabs id={id} label="生产计划" tabs={tabs} value={tab} onChange={setTab} />
-        <section className="mes-stack" role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
-            {tab === 'orders' && <OrdersTab drawer={drawer} setDrawer={setDrawer} />}
-            {tab === 'schedule' && <ScheduleGanttTab />}
-            {tab === 'capacity' && <CapacityLoadTab />}
-        </section>
-    </PageTransition>;
+    return <Workbench
+        icon={Factory}
+        tone="sky"
+        title="生产计划"
+        subtitle="工单下达、甘特排程与产线产能负荷"
+        views={tabs}
+        view={tab}
+        onViewChange={setTab}
+        viewsId={id}
+        viewsLabel="生产计划"
+        actions={tab === 'orders' && can('create work orders') && (
+            <Button title="下达生产工单（N）" onClick={() => setDrawer(true)}><Plus size={15} aria-hidden="true" />下达生产工单</Button>
+        )}
+    >
+        {tab === 'orders' && <OrdersTab drawer={drawer} setDrawer={setDrawer} />}
+        {tab === 'schedule' && <ScheduleGanttTab />}
+        {tab === 'capacity' && <CapacityLoadTab />}
+    </Workbench>;
 }
 
 function OrdersTab({ drawer, setDrawer }) {
     const { can } = useAuth();
+    const navigate = useNavigate();
     const canPlan = can('create work orders');
     const [query, setQuery] = useState('');
     const [search, setSearch] = useState('');
@@ -461,14 +472,36 @@ function OrdersTab({ drawer, setDrawer }) {
     const meta = orders.data?.meta;
     const active = (row) => !['DONE', 'CANCELLED', 'REJECTED'].includes(row.status);
     const counts = [
-        ['在制工单', rows.filter((row) => active(row) && Number(row.launched_qty) > 0).length],
-        ['待投产', rows.filter((row) => active(row) && !Number(row.launched_qty)).length],
-        ['已完工', rows.filter((row) => row.status === 'DONE').length],
-        ['有冻结异常', rows.filter((row) => Number(row.held_qty) > 0 || row.status === 'CHANGE_HOLD').length],
+        ['在制工单', rows.filter((row) => active(row) && Number(row.launched_qty) > 0).length, 'brand'],
+        ['待投产', rows.filter((row) => active(row) && !Number(row.launched_qty)).length, 'info'],
+        ['已完工', rows.filter((row) => row.status === 'DONE').length, 'ok'],
+        ['有冻结异常', rows.filter((row) => Number(row.held_qty) > 0 || row.status === 'CHANGE_HOLD').length, 'danger'],
     ];
+    const filtered = Boolean(search || status || lineId);
+    const canLaunchRow = (row) => row.status === 'ACCEPTED' && Boolean(row.can_batch_launch ?? canPlan) && remainingLaunch(row) > 0;
+    const openLaunchModal = (row) => setLabelModal({ ...row, can_batch_launch: row.can_batch_launch ?? canPlan });
+    const canEditErp = (row) => can('edit work orders') && row.status !== 'CANCELLED';
+    const canLabels = (row) => !canLaunchRow(row) && active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0));
+    const canAdjust = (row) => canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0;
+
+    useWorkbenchCommands([
+        canPlan && { id: 'planning:release', group: '生产计划', title: '下达生产工单', icon: Plus, shortcut: 'n', run: () => setDrawer(true) },
+        { id: 'planning:refresh', group: '生产计划', title: '刷新工单列表', icon: RefreshCw, shortcut: 'r', run: orders.refresh },
+    ]);
+
+    const rowMenu = (row) => [
+        { label: row.order_no },
+        canLaunchRow(row) && { t: '投产 / 发号', Icon: Rocket, onClick: () => openLaunchModal(row) },
+        { t: '查看流转卡', Icon: FileText, r: '双击', onClick: () => navigate(orderLink(row.id)) },
+        canEditErp(row) && { t: 'ERP 关联', Icon: Link2, onClick: () => setBinding(row) },
+        canLabels(row) && { t: 'SN 标签', Icon: Tag, onClick: () => setLabelModal(row) },
+        canAdjust(row) && '-',
+        canAdjust(row) && { t: '减量', Icon: Minus, onClick: () => setAdjustment({ order: row, action: 'reduce-quantity' }) },
+        canAdjust(row) && Number(row.launched_qty) === 0 && { t: '取消', Icon: Ban, danger: true, onClick: () => setAdjustment({ order: row, action: 'cancel' }) },
+    ].filter(Boolean);
 
     const columns = [
-        { key: 'order_no', label: '工单号', render: (row) => <strong>{row.order_no}</strong> },
+        { key: 'order_no', label: '工单号', render: (row) => <strong className="mes-mono">{row.order_no}</strong> },
         { key: 'erp', label: 'ERP 关联', sortable: false, render: (row) => <ErpOrderBadges order={row} compact /> },
         { key: 'product', label: '产品 / 锁定版本', sortable: false, render: (row) => <>{row.product?.code} {row.product?.name}<br /><Badge>{row.revision?.revision_code ?? '—'}</Badge></> },
         { key: 'line', label: '产线', value: (row) => row.line?.code, render: (row) => row.line ? `${row.line.code} · ${row.line.name}` : '—' },
@@ -483,20 +516,19 @@ function OrdersTab({ drawer, setDrawer }) {
         </div> },
         { key: 'sales_order', label: '销售行', render: (row) => row.sales_order ? `${row.sales_order}${row.sales_line_no ? ` · 行 ${row.sales_line_no}` : row.sales_line_id ? ` · 行 #${row.sales_line_id}` : ''}` : '—' },
         { key: 'vouchers', label: '自动发料单', sortable: false, render: (row) => row.vouchers?.length ? <VoucherLinks vouchers={row.vouchers} /> : '—' },
-        { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{displayPlantTime(row.planned_start_at)}</time> },
+        { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric inline-flex items-center gap-1"><CalendarClock size={13} aria-hidden="true" className="text-[var(--rd-ink-4)]" />{displayPlantTime(row.planned_start_at)}</time> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => {
-            const canLaunch = row.status === 'ACCEPTED' && Boolean(row.can_batch_launch ?? canPlan) && remainingLaunch(row) > 0;
-            const openLaunchModal = () => setLabelModal({ ...row, can_batch_launch: row.can_batch_launch ?? canPlan });
-            return <div className="mes-button-row">
+            const canLaunch = canLaunchRow(row);
+            return <div className="mes-button-row min-w-max">
                 {canLaunch && (
-                    <Button variant="primary" title="批量生成整机 SN 并启动投产" onClick={openLaunchModal}>投产 / 发号</Button>
+                    <Button variant="primary" title="批量生成整机 SN 并启动投产" onClick={() => openLaunchModal(row)}>投产 / 发号</Button>
                 )}
                 <Link className="mes-button mes-button--secondary" to={orderLink(row.id)}>查看流转卡</Link>
-                {can('edit work orders') && row.status !== 'CANCELLED' &&
+                {canEditErp(row) &&
                     <Button variant="secondary" onClick={() => setBinding(row)}>ERP 关联</Button>}
-                {!canLaunch && active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
+                {canLabels(row) &&
                     <Button variant="secondary" onClick={() => setLabelModal(row)}>SN 标签</Button>}
-                {canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0 && <>
+                {canAdjust(row) && <>
                     <Button variant="secondary" onClick={() => setAdjustment({ order: row, action: 'reduce-quantity' })}>减量</Button>
                     {Number(row.launched_qty) === 0 && <Button variant="ghost" onClick={() => setAdjustment({ order: row, action: 'cancel' })}>取消</Button>}
                 </>}
@@ -505,12 +537,11 @@ function OrdersTab({ drawer, setDrawer }) {
     ];
 
     return <>
-        <section aria-label="本页工单统计">
-            <p className="mes-muted" style={{ marginBottom: '.5rem' }}>本页工单统计</p>
-            <div className="mes-kpi-grid">
-                {counts.map(([label, value]) => <Card key={label} className="mes-kpi" style={{ minHeight: '5.5rem' }}>
-                    <p>{label}</p><strong><AnimatedNumber value={value} /></strong>
-                </Card>)}
+        <section aria-label="本页工单统计" className="ws-section">
+            <div className="ws-section-h"><p>本页工单统计</p></div>
+            <div className="ws-stat-grid">
+                {counts.map(([label, value, tone]) => <WorkbenchStat key={label} label={label} tone={tone}
+                    value={<AnimatedNumber value={value} />} />)}
             </div>
         </section>
         {result && <InlineAlert tone="ok" title={`已下达 ${result.orders.length} 张生产工单`}>
@@ -537,7 +568,7 @@ function OrdersTab({ drawer, setDrawer }) {
                     <option value="">全部产线</option>
                     {options.data.data.lines.map((line) => <option key={line.id} value={line.id}>{line.code} · {line.name}</option>)}
                 </Select>}
-                <Button variant="secondary" type="submit">查询</Button>
+                <Button variant="secondary" type="submit"><Search size={14} aria-hidden="true" />查询</Button>
             </form>
             {orders.error && <InlineAlert tone="danger" title="无法读取工单" actions={<Button variant="secondary" onClick={orders.refresh}>重试</Button>}>
                 {errorText(orders.error)}
@@ -545,8 +576,12 @@ function OrdersTab({ drawer, setDrawer }) {
             <p className="mes-muted" style={{ marginBottom: '.75rem' }}>
                 提示：状态为「待投产」的工单，可点击「投产 / 发号」批量生成整机 SN 并转入「在制」，或点击「查看流转卡」在首站发号建台。
             </p>
-            <DataTable label="生产工单" rows={rows} columns={columns} loading={orders.loading && !orders.data} searchable={false} />
-            {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric" style={{ marginTop: '.75rem' }}>
+            <DataTable label="生产工单" rows={rows} columns={columns} loading={orders.loading && !orders.data} searchable={false}
+                rowMenu={rowMenu} onRowOpen={(row) => navigate(orderLink(row.id))}
+                emptyTitle={filtered ? '没有符合条件的工单' : '暂无生产工单'}
+                emptyDescription={filtered ? '调整搜索词、状态或产线筛选后再试。' : canPlan ? '点击「下达生产工单」按销售行或产品版本下达。' : '等待计划员下达生产工单。'}
+                emptyActions={!filtered && canPlan ? <Button onClick={() => setDrawer(true)}><Plus size={14} aria-hidden="true" />下达工单</Button> : undefined} />
+            {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric justify-end" style={{ marginTop: '.75rem' }}>
                 <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
                 <span>{page} / {meta?.last_page ?? '—'} 页{meta && ` · 共 ${meta.total} 张`}</span>
                 <Button variant="secondary" disabled={page >= (meta?.last_page ?? page)} onClick={() => setPage(page + 1)}>下一页</Button>

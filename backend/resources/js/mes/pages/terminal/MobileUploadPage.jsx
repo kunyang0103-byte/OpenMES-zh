@@ -141,7 +141,7 @@ export function MobileUploadPage() {
     return <main className="mes-mobile-upload st-mobile">
         <PageTransition className="mes-stack">
             <header className="mes-page-heading"><Camera size={26} /><h1>上传作业照片</h1></header>
-            <Card className="st-stack">
+            <Card as="form" className="st-stack" onSubmit={submit}>
                 {data && <div className="st-stack">
                     <div className="st-meta [overflow-wrap:anywhere]"><span>{data.step_label}</span><span>{data.masked_ref}</span></div>
                     <h2 className="[overflow-wrap:anywhere]">{data.item_label}</h2>
@@ -157,14 +157,16 @@ export function MobileUploadPage() {
                     actions={<Button onClick={grant.refresh}>重试</Button>}>{grant.error.message}</InlineAlert>}
                 {failure && !closed && <InlineAlert tone="danger">{failure.message}</InlineAlert>}
                 {preview && <img className="st-mobile-preview" src={preview} alt={receipt ? '已上传照片' : '待上传照片'} />}
-                {data && !closed && !receipt && <form className="mes-form" onSubmit={submit}>
+                {data && !closed && !receipt && <>
                     <label className="st-camera">
                         <Camera size={28} />{preparing ? '正在处理照片…' : photo ? '重新选择照片' : '拍摄或选择照片'}
-                        <input type="file" accept={photoTypes.join(',')} aria-label="拍摄照片"
+                        <input type="file" accept={photoTypes.join(',')} capture="environment" aria-label="拍摄照片"
                             disabled={pending || preparing} onChange={selectPhoto} />
                     </label>
-                    <Button type="submit" disabled={!photo || pending}>{pending ? '正在上传…' : '上传照片'}</Button>
-                </form>}
+                    {photo ? <footer className="st-mobile-actions">
+                        <Button type="submit" disabled={pending}>{pending ? '正在上传…' : '上传照片'}</Button>
+                    </footer> : <Button type="submit" disabled>上传照片</Button>}
+                </>}
                 {receipt && !closed && <Button variant="secondary" onClick={() => { setReceipt(null); setPhoto(null); }}>再拍一张</Button>}
             </Card>
         </PageTransition>

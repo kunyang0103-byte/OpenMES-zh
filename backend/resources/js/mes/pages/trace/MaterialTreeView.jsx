@@ -1,5 +1,5 @@
 import React, { useId, useState } from 'react';
-import { ChevronDown, ChevronRight, Component, Layers3 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Component, Layers3, List, ListTree } from 'lucide-react';
 import { AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -7,9 +7,11 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import { formatDateTime } from '../../lib/format.js';
 
-const tabs = [{ value: 'tree', label: '嵌套 BOM 树' }, { value: 'flat', label: '平铺清单' }];
+const tabs = [{ value: 'tree', label: '嵌套 BOM 树', icon: ListTree }, { value: 'flat', label: '平铺清单', icon: List }];
 const columns = [
-    { key: 'identifier', label: '物料标识' }, { key: 'name', label: '物料名称' }, { key: 'component_sn', label: '部件 SN' },
+    { key: 'identifier', label: '物料标识', render: (row) => <span className="mes-mono">{row.identifier ?? '—'}</span>, value: (row) => row.identifier },
+    { key: 'name', label: '物料名称' },
+    { key: 'component_sn', label: '部件 SN', render: (row) => <span className="mes-mono">{row.component_sn ?? '—'}</span>, value: (row) => row.component_sn },
     { key: 'parent', label: '上级 SN' }, { key: 'lot_number', label: '内部批次' }, { key: 'supplier_lot', label: '供应商批次' },
     { key: 'quantity', label: '数量', numeric: true }, { key: 'bound_at', label: '绑定时间', value: (row) => formatDateTime(row.bound_at) },
     { key: 'status', label: '绑定状态', sortable: false, render: (row) => <BindingStatus row={row} /> },
@@ -27,13 +29,13 @@ function MaterialBranch({ node }) {
     const hasChildren = Boolean(node.children?.length);
     const name = node.name ?? node.material ?? node.identifier;
     return <li className="grid gap-2">
-        <div className="rounded-md border border-slate-200 p-3">
+        <div className="rounded-lg border border-[var(--rd-line)] bg-white p-3 transition-colors hover:border-[var(--rd-line-3)]">
             <div className="flex flex-wrap items-center gap-2">
                 {hasChildren ? <button type="button" aria-expanded={open} aria-controls={id}
                     className="mes-button mes-button--ghost" onClick={() => setOpen(!open)}>
-                    {open ? <ChevronDown size={17} /> : <ChevronRight size={17} />}{name}
-                </button> : <span className="flex items-center gap-2 font-semibold"><Component size={17} />{name}</span>}
-                <code className="break-all text-sm">{node.identifier}</code><BindingStatus row={node} />
+                    {open ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}{name}
+                </button> : <span className="flex items-center gap-2 font-semibold"><Component size={15} aria-hidden="true" />{name}</span>}
+                <code className="break-all text-sm mes-mono">{node.identifier}</code><BindingStatus row={node} />
             </div>
             <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-sm mes-muted tabular-nums">
                 {node.component_sn && <span>部件 SN {node.component_sn}</span>}
@@ -45,7 +47,7 @@ function MaterialBranch({ node }) {
                 {node.unbound_at && <span>拆下 <time dateTime={node.unbound_at}>{formatDateTime(node.unbound_at)}</time></span>}
             </div>
         </div>
-        {hasChildren && <div id={id} hidden={!open}>{open && <ul className="ml-4 grid gap-2 border-l-2 border-teal-200 pl-3">
+        {hasChildren && <div id={id} hidden={!open}>{open && <ul className="ml-4 grid gap-2 border-l-2 border-[var(--rd-brand-100)] pl-3">
             {node.children.map((child) => <MaterialBranch key={child.id} node={child} />)}
         </ul>}</div>}
     </li>;
@@ -59,11 +61,11 @@ export default function MaterialTreeView({ tree = [], materials = [], serial }) 
         <AnimatedTabs id={id} label="用料视图" tabs={tabs} value={view} onChange={setView} />
         <div role="tabpanel" id={`${id}-panel-${view}`} aria-labelledby={`${id}-tab-${view}`}>
             {view === 'tree' ? <div className="grid gap-3">
-                {serial && <div className="flex items-center gap-2 font-semibold"><Layers3 size={18} />{serial}</div>}
+                {serial && <div className="flex items-center gap-2 font-semibold"><Layers3 size={16} aria-hidden="true" /><span className="mes-mono">{serial}</span></div>}
                 {tree.length ? <div className="overflow-x-auto">
                     <ul className="grid gap-2">{tree.map((node) => <MaterialBranch key={node.id} node={node} />)}</ul>
-                </div> : <EmptyState title="暂无嵌套用料" />}
-            </div> : <DataTable label="用料清单" columns={columns} rows={materials} />}
+                </div> : <EmptyState title="暂无嵌套用料" description={materials.length ? '切换到「平铺清单」查看已绑定的用料。' : undefined} />}
+            </div> : <DataTable label="用料清单" columns={columns} rows={materials} emptyTitle="暂无用料记录" />}
         </div>
     </Card>;
 }

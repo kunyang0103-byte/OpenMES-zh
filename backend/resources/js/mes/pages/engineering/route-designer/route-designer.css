@@ -71,7 +71,7 @@
     --rd-drawer-w: min(760px, 56vw);
     display: flex;
     flex-direction: column;
-    height: calc(100dvh - 68px);
+    height: calc(100dvh - var(--mes-topbar-h, 56px));
     min-height: 560px;
     background: var(--rd-bg);
     overflow: hidden;

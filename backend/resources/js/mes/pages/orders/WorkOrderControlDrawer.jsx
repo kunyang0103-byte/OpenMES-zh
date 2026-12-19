@@ -260,7 +260,7 @@ function Control({ id, onChanged }) {
         <Feedback resource={resource} write={write} />
         {resource.error && <Button variant="secondary" onClick={resource.refresh}>重新加载</Button>}
         {order && <>
-            <Card title={order.order_no} actions={<Badge>{orderStates[order.status] ?? '状态未知'}</Badge>} className="grid gap-3">
+            <Card title={<span className="mes-mono">{order.order_no}</span>} actions={<Badge>{orderStates[order.status] ?? '状态未知'}</Badge>} className="grid gap-3">
                 <p className="mes-muted">已生产 {order.produced_qty} / 计划 {order.planned_qty} · 版本 {order.snapshot_version ?? '—'}</p>
                 {stop && <InlineAlert tone="warning" title={typeLabel(stopTypes, stop.type, stop.type_label)}>
                     {stop.reason} · 已暂停 {stop.duration_minutes} 分钟

@@ -5,7 +5,10 @@ import {
     Plus, RefreshCw, Save, Search, Send, ShieldCheck, Trash2, Workflow, Zap,
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AnimatedDrawer, AnimatedModal, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
 import { EngineeringDocumentsPanel } from '../../components/EngineeringDocumentsPanel.jsx';
 import Button from '../../components/ui/Button.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
@@ -162,6 +165,7 @@ function bridgeEdgesOnDelete(edges, sid) {
 }
 
 function RoutesIndex() {
+    const navigate = useNavigate();
     const [page, setPage] = useState(1);
     const { input, setInput, query } = useDebouncedSearch(setPage);
     const [response, setResponse] = useState(null);
@@ -178,60 +182,84 @@ function RoutesIndex() {
         return () => controller.abort();
     }, [page, query, retry]);
 
+    const rows = response?.data ?? [];
+    const lastPage = response?.meta?.last_page ?? 1;
+    const total = response?.meta?.total ?? rows.length;
+    const openRoute = (row) => navigate(routesPath + '/' + row.id);
+
+    useWorkbenchCommands([
+        { id: 'routes:refresh', group: '工艺路线', title: '刷新产品版本列表', icon: RefreshCw, shortcut: 'r', run: () => setRetry((value) => value + 1) },
+        page > 1 && { id: 'routes:prev', group: '工艺路线', title: '上一页', icon: ArrowLeft, run: () => setPage(page - 1) },
+        page < lastPage && { id: 'routes:next', group: '工艺路线', title: '下一页', icon: ChevronRight, run: () => setPage(page + 1) },
+        ...rows.slice(0, 20).map((row) => ({
+            id: 'routes:open:' + row.id, group: '工艺路线 · 打开设计器', title: row.product.code + ' ' + row.revision_code + ' · ' + row.product.name,
+            icon: GitBranch, keywords: row.product.name + ' ' + row.product.code + ' ' + row.revision_code, run: () => openRoute(row),
+        })),
+    ]);
+
+    const rowMenu = (row) => [
+        { label: row.product.code + ' · ' + row.revision_code },
+        { t: '打开设计器', Icon: GitBranch, r: '双击', onClick: () => openRoute(row) },
+    ];
+
+    const columns = [
+        { key: 'product', label: '产品', sortable: false, render: (row) => (
+            <div className="min-w-36"><strong>{row.product.name}</strong><small className="rd-code mes-mono">{row.product.code}</small></div>
+        ) },
+        { key: 'revision_code', label: '产品版本', sortable: false, render: (row) => <span className="mes-mono">{row.revision_code}</span> },
+        { key: 'published', label: '最新发布', sortable: false, render: (row) => (row.published ? <span className="rd-pill">v{row.published.version}</span> : '—') },
+        { key: 'has_draft', label: '草稿', sortable: false, render: (row) => (row.has_draft ? <span className="rd-pill rd-pill--teal">v0 草稿中</span> : '—') },
+        { key: 'template', label: '工艺模板', sortable: false, render: (row) => row.template?.name ?? '—' },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => (
+            <Link className="mes-button mes-button--secondary" to={routesPath + '/' + row.id}>
+                <GitBranch size={16} />打开设计器
+            </Link>
+        ) },
+    ];
+
     return (
-        <PageTransition className="mes-stack">
-            <header className="mes-page-heading">
-                <h1>工艺路线</h1>
-                <p>按已发布的产品版本编制工艺路线、分配 BOM 物料并发布版本快照。</p>
-            </header>
-            <div className="mes-card rd-fields">
-                <form className="rd-search" onSubmit={(event) => event.preventDefault()}>
-                    <Input label="搜索产品或版本" placeholder="产品编码、产品名称或版本号" value={input} maxLength={120}
-                        onChange={(event) => setInput(event.target.value)} />
-                </form>
+        <Workbench
+            icon={GitBranch}
+            tone="indigo"
+            title="工艺路线"
+            subtitle="按已发布的产品版本编制工艺路线、分配 BOM 物料并发布版本快照。"
+            live={error ? { state: 'error', label: '读取失败' } : !response ? { state: 'busy', label: '正在加载…' } : { state: 'ok', label: '已同步' }}
+            actions={(
+                <Button variant="secondary" onClick={() => setRetry(retry + 1)} title="刷新列表（R）">
+                    <RefreshCw size={14} aria-hidden="true" />刷新
+                </Button>
+            )}
+        >
+            <section className="mes-card rd-fields">
+                <div className="ws-toolbar">
+                    <form className="rd-search ws-grow" role="search" aria-label="搜索工艺路线" onSubmit={(event) => event.preventDefault()}>
+                        <Input label="搜索产品或版本" placeholder="产品编码、产品名称或版本号" value={input} maxLength={120}
+                            onChange={(event) => setInput(event.target.value)} />
+                    </form>
+                    <span className="mes-muted text-sm" role="status">
+                        {error ? '读取失败' : !response ? '正在加载已发布的产品版本…' : '共 ' + total + ' 个产品版本 · 双击或右键打开设计器'}
+                    </span>
+                </div>
                 {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRetry(retry + 1)}>重试</Button>}>{error}</InlineAlert>}
-                {!response && !error && <p role="status">正在加载已发布的产品版本…</p>}
-                {response && (
-                    <div className="mes-table">
-                        <div className="mes-table__scroll">
-                            <table>
-                                <thead>
-                                    <tr>
-                                        {['产品', '产品版本', '最新发布', '草稿', '工艺模板', '操作'].map((label) => (
-                                            <th key={label} scope="col">{label}</th>
-                                        ))}
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {response.data.map((row) => (
-                                        <tr key={row.id}>
-                                            <td><strong>{row.product.name}</strong><small className="rd-code">{row.product.code}</small></td>
-                                            <td>{row.revision_code}</td>
-                                            <td>{row.published ? <span className="rd-pill">v{row.published.version}</span> : '—'}</td>
-                                            <td>{row.has_draft ? <span className="rd-pill rd-pill--teal">v0 草稿中</span> : '—'}</td>
-                                            <td>{row.template?.name ?? '—'}</td>
-                                            <td>
-                                                <Link className="mes-button mes-button--secondary" to={routesPath + '/' + row.id}>
-                                                    <GitBranch size={16} />打开设计器
-                                                </Link>
-                                            </td>
-                                        </tr>
-                                    ))}
-                                    {!response.data.length && <tr><td colSpan={6}>没有匹配的产品版本。</td></tr>}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                )}
-                {response?.meta?.last_page > 1 && (
-                    <div className="mes-button-row">
-                        <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
-                        <span>第 {page} 页，共 {response.meta.last_page} 页</span>
-                        <Button variant="secondary" disabled={page >= response.meta.last_page} onClick={() => setPage(page + 1)}>下一页</Button>
-                    </div>
-                )}
-            </div>
-        </PageTransition>
+            </section>
+            {(response || !error) && (
+                <section className="mes-card rd-fields">
+                    <DataTable label="已发布产品版本" columns={columns} rows={rows} loading={!response && !error} searchable={false}
+                        rowMenu={rowMenu} onRowOpen={openRoute}
+                        emptyTitle="没有匹配的产品版本。"
+                        emptyDescription={query ? '换个关键词，或清空搜索查看全部产品版本。' : '请先在产品主数据中发布产品版本，再回到这里编制工艺路线。'}
+                        emptyActions={query ? <Button variant="secondary" onClick={() => setInput('')}>清空搜索</Button>
+                            : <Link className="mes-button mes-button--secondary" to="/engineering/products">前往产品主数据</Link>} />
+                    {lastPage > 1 && (
+                        <nav aria-label="记录分页" className="mes-button-row justify-end">
+                            <span className="mes-muted">第 {page} 页，共 {lastPage} 页</span>
+                            <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                            <Button variant="secondary" disabled={page >= lastPage} onClick={() => setPage(page + 1)}>下一页</Button>
+                        </nav>
+                    )}
+                </section>
+            )}
+        </Workbench>
     );
 }
 

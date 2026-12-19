@@ -1,5 +1,13 @@
 import React, { useId, useState } from 'react';
-import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import {
+    Activity, Ban, Cable, Eye, FileSearch, Gauge, KeyRound, Pencil, Plus, Power, RefreshCw, RotateCcw, Router, Settings2,
+    Trash2, Zap,
+} from 'lucide-react';
+import {
+    AnimatedDrawer, AnimatedModal, AnimatedProgressBar, StaggerItem, StaggerList,
+} from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -257,11 +265,11 @@ function DeviceDrawer({ device, settings, refresh, onClose }) {
         <div className="mes-stack">
             <div className={buttons}>
                 <Badge>{protocols[protocol]}</Badge>
-                <Button onClick={() => setEdit({ type: mqtt ? 'topic' : 'tag', row: {} })}>{mqtt ? '新增主题' : '新增点位'}</Button>
+                <Button onClick={() => setEdit({ type: mqtt ? 'topic' : 'tag', row: {} })}><Plus size={15} aria-hidden="true" />{mqtt ? '新增主题' : '新增点位'}</Button>
             </div>
             <LoadError resource={details} />
             {!items.length && !details.loading && <p className="mes-muted">{mqtt ? '请新增订阅主题，再添加动作映射。' : '请新增采集点位并关联工位。'}</p>}
-            {items.map((row) => mqtt ? <Card key={row.id} title={row.topic_pattern} actions={change('topic', row)}>
+            {items.map((row) => mqtt ? <Card key={row.id} title={<span className="mes-mono">{row.topic_pattern}</span>} actions={change('topic', row)}>
                 <div className="mes-stack">
                     <div className={buttons}><Badge>{row.is_active ? '已启用' : '已停用'}</Badge>{row.description}
                         <Button variant="secondary" onClick={() => setEdit({ type: 'mapping', row: {}, parent: row.id })}>新增动作映射</Button>
@@ -272,14 +280,15 @@ function DeviceDrawer({ device, settings, refresh, onClose }) {
                     </div>)}
                 </div>
             </Card> : <Card key={row.id} title={row.name} actions={change('tag', row)}>
-                <p>{row.address} · {signals[row.signal_type]} · {row.is_active ? '已启用' : '已停用'}</p>
+                <p><span className="mes-mono">{row.address}</span> · {signals[row.signal_type]} · {row.is_active ? '已启用' : '已停用'}</p>
             </Card>)}
             <Card title="最近报文">
                 <LoadError resource={log} />
                 <DataTable label="最近报文" loading={log.loading} searchable={false} rows={log.data?.data ?? []} columns={[
-                    { key: 'received_at', label: '接收时间', value: (r) => time(r.received_at) }, { key: 'topic', label: '主题' },
+                    { key: 'received_at', label: '接收时间', value: (r) => time(r.received_at) },
+                    { key: 'topic', label: '主题', render: (r) => <span className="mes-mono">{r.topic}</span> },
                     { key: 'processing_status', label: '处理状态', value: (r) => ({ ok: '成功', error: '异常', skipped: '跳过' })[r.processing_status] },
-                ]} />
+                ]} emptyTitle="暂无报文" emptyDescription="设备连接上线并上报数据后，最近报文会显示在这里。" />
                 <Pagination meta={log.data?.meta} onChange={setPage} />
             </Card>
         </div>
@@ -298,9 +307,23 @@ function Connections({ settings, refresh }) {
         list.refresh();
         refresh();
     }
-    return <Card title="设备连接" actions={<Button onClick={() => setEdit({})}>新增连接</Button>}>
+    useWorkbenchCommands([
+        { id: 'connectivity:connection:create', group: '设备连接配置', title: '新增连接', icon: Plus, shortcut: 'n', run: () => setEdit({}) },
+        { id: 'connectivity:connection:refresh', group: '设备连接配置', title: '刷新设备连接', icon: RefreshCw, shortcut: 'r',
+            run: () => { list.refresh(); refresh(); } },
+    ]);
+    const rowMenu = (row) => [
+        { label: `${row.name} · ${protocols[row.protocol] ?? row.protocol}` },
+        { t: '详情', Icon: Eye, r: '双击', onClick: () => setDetail(row) },
+        { t: '编辑', Icon: Pencil, onClick: () => setEdit(row) },
+        { t: row.is_active ? '停用' : '启用', Icon: Power, onClick: () => setPending(row) },
+        '-',
+        { t: '删除', Icon: Trash2, danger: true, onClick: () => setPending({ ...row, remove: true }) },
+    ];
+    return <Card title="设备连接" actions={<Button title="新增连接（N）" onClick={() => setEdit({})}><Plus size={15} aria-hidden="true" />新增连接</Button>}>
         <LoadError resource={list} />
-        <DataTable label="设备连接" rows={list.data?.data ?? []} loading={!list.data && list.loading} columns={[
+        <DataTable label="设备连接" rows={list.data?.data ?? []} loading={!list.data && list.loading} rowMenu={rowMenu} onRowOpen={setDetail}
+            emptyTitle="暂无设备连接" emptyDescription="新增 MQTT、Modbus 或 OPC UA 连接，开始采集设备数据。" columns={[
             { key: 'name', label: '连接名称' }, { key: 'protocol', label: '协议', value: (row) => protocols[row.protocol] },
             { key: 'line_id', label: '产线', value: (row) => settings.lines.find((line) => line.id === row.line_id)?.name },
             { key: 'status', label: '运行状态', render: (row) => <Badge tone={row.status === 'connected' ? 'ok' : row.status === 'error' ? 'danger' : 'neutral'}>
@@ -340,7 +363,8 @@ function ReadingDrawer({ row, settings, onClose, refresh }) {
     }
     return <AnimatedDrawer title={`${row.label} · 读数记录`} open size="lg" onClose={onClose}>
         <LoadError resource={list} />
-        <DataTable label="计数器读数" loading={list.loading} searchable={false} rows={list.data?.data ?? []} columns={[
+        <DataTable label="计数器读数" loading={list.loading} searchable={false} rows={list.data?.data ?? []}
+            emptyTitle="暂无读数" emptyDescription="计数器采集到设备读数后会显示在这里。" columns={[
             { key: 'observed_at', label: '采集时间', value: (r) => time(r.observed_at) }, { key: 'raw_value', numeric: true, label: '读数' },
             { key: 'delta', numeric: true, label: '增量' }, { key: 'applied_qty', numeric: true, label: '已计入' },
             { key: 'status', label: '状态', value: (r) => readings[r.status] ?? '待确认' },
@@ -409,10 +433,23 @@ function Counters({ settings }) {
     const [row, setRow] = useState(null);
     const [notice, setNotice] = useState('');
     const list = usePolledResource(({ signal }) => api(`${MES_API}/connectivity/counters`, { signal }));
-    return <Card title="计数通道" actions={<Button onClick={() => setEdit({ type: 'register' })}>注册计数器</Button>}>
+    useWorkbenchCommands([
+        { id: 'connectivity:counter:register', group: '设备计数器', title: '注册计数器', icon: Plus, shortcut: 'n', run: () => setEdit({ type: 'register' }) },
+        { id: 'connectivity:counter:refresh', group: '设备计数器', title: '刷新设备计数器', icon: RefreshCw, shortcut: 'r', run: list.refresh },
+    ]);
+    const rowMenu = (r) => [
+        { label: r.label },
+        { t: '查看读数', Icon: FileSearch, r: '双击', onClick: () => setRow(r) },
+        { t: '配置', Icon: Settings2, onClick: () => setEdit({ type: 'configure', row: r }) },
+        ...(r.mode === 'cumulative' && r.configured_at ? [{ t: '重置', Icon: RotateCcw, onClick: () => setEdit({ type: 'reset', row: r }) }] : []),
+        ...(r.is_simulated ? [{ t: '模拟脉冲', Icon: Zap, onClick: () => setEdit({ type: 'simulate', row: r }) }] : []),
+    ];
+    return <Card title="计数通道" actions={<Button title="注册计数器（N）" onClick={() => setEdit({ type: 'register' })}>
+        <Plus size={15} aria-hidden="true" />注册计数器</Button>}>
         <LoadError resource={list} />
         {notice && <InlineAlert>{notice}</InlineAlert>}
-        <DataTable label="设备计数器" loading={list.loading} rows={list.data?.data ?? []} columns={[
+        <DataTable label="设备计数器" loading={list.loading} rows={list.data?.data ?? []} rowMenu={rowMenu} onRowOpen={setRow}
+            emptyTitle="暂无计数器" emptyDescription="注册计数点位或 MQTT 计数映射，把设备产量计入工序。" columns={[
             { key: 'label', label: '来源' }, { key: 'mode', label: '计数模式', value: (r) => modes[r.mode] },
             { key: 'kind', label: '统计类型', value: (r) => kinds[r.kind] },
             { key: 'workstation_id', label: '工位', value: (r) => settings.workstations.find((s) => s.id === r.workstation_id)?.name },
@@ -438,26 +475,31 @@ function Monitor({ settings }) {
         await api(`${MES_API}/connectivity/monitor/workstations/${station.id}/state`, { method: 'POST', body });
         list.refresh();
     }
+    useWorkbenchCommands([
+        { id: 'connectivity:monitor:refresh', group: '产线设备监控', title: '刷新工位状态', icon: RefreshCw, shortcut: 'r', run: list.refresh },
+    ]);
     return <div className="mes-stack">
         <LoadError resource={list} />
         {list.loading && !list.data && <p role="status">正在读取工位状态…</p>}
         {list.data?.data?.length === 0 && <InlineAlert>暂无可监控的工位，请先启用产线和工位。</InlineAlert>}
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {list.data?.data?.map((row) => <Card key={row.id} title={row.name} actions={<Badge tone={row.state === 'RUNNING' ? 'ok' : ['STOPPED', 'FAULT'].includes(row.state) ? 'danger' : 'neutral'}>
+        <StaggerList className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {list.data?.data?.map((row) => <StaggerItem key={row.id}><Card className="h-full" title={row.name} actions={<Badge tone={row.state === 'RUNNING' ? 'ok' : ['STOPPED', 'FAULT'].includes(row.state) ? 'danger' : 'neutral'}>
                 {states[row.state] ?? '暂无信号'}</Badge>}>
                 <div className="mes-stack">
-                    <p className="mes-muted">{settings.lines.find((l) => l.id === row.line_id)?.name} · {row.code} · {time(row.since)}</p>
+                    <p className="mes-muted">{settings.lines.find((l) => l.id === row.line_id)?.name} · <span className="mes-mono">{row.code}</span> · {time(row.since)}</p>
                     <div className="grid grid-cols-2 gap-3 tabular-nums">
-                        <div>今日可用率<p className="text-2xl font-semibold">{percentage(row.availability)}</p></div>
-                        <div>今日合格率<p className="text-2xl font-semibold">{percentage(row.quality)}</p></div>
+                        <div className="grid gap-1">今日可用率<p className="text-2xl font-semibold">{percentage(row.availability)}</p>
+                            {row.availability != null && <AnimatedProgressBar value={Number(row.availability)} max={100} label={`${row.name} 今日可用率`} />}</div>
+                        <div className="grid gap-1">今日合格率<p className="text-2xl font-semibold">{percentage(row.quality)}</p>
+                            {row.quality != null && <AnimatedProgressBar value={Number(row.quality)} max={100} label={`${row.name} 今日合格率`} />}</div>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span>合格 {row.good} · 不合格 {row.reject}</span>
+                        <span className="tabular-nums">合格 {row.good} · 不合格 {row.reject}</span>
                         <Button variant="secondary" onClick={() => setStation(row)}>手动切换状态</Button>
                     </div>
                 </div>
-            </Card>)}
-        </div>
+            </Card></StaggerItem>)}
+        </StaggerList>
         {station && <Editor title={`切换工位状态 · ${station.name}`} onSave={change} onClose={() => setStation(null)}>
             <InlineAlert tone="warning">切换状态会同步更新工位停机记录。</InlineAlert>
             <Select name="state" label="目标状态" required options={[{ value: '', label: '请选择状态' }, ...choices(states)]}
@@ -493,9 +535,15 @@ function GatewayTokens() {
             setFeedback('无法访问剪贴板，请手动复制。');
         }
     }
-    return <Card title="我的网关令牌" actions={<Button onClick={() => setIssue(true)}>签发令牌</Button>}>
+    useWorkbenchCommands([
+        { id: 'connectivity:token:issue', group: '网关令牌', title: '签发令牌', icon: KeyRound, shortcut: 'n', run: () => setIssue(true) },
+        { id: 'connectivity:token:refresh', group: '网关令牌', title: '刷新网关令牌', icon: RefreshCw, shortcut: 'r', run: list.refresh },
+    ]);
+    return <Card title="我的网关令牌" actions={<Button title="签发令牌（N）" onClick={() => setIssue(true)}><KeyRound size={15} aria-hidden="true" />签发令牌</Button>}>
         <LoadError resource={list} />
-        <DataTable label="网关令牌" loading={list.loading} rows={list.data?.data ?? []} columns={[
+        <DataTable label="网关令牌" loading={list.loading} rows={list.data?.data ?? []}
+            rowMenu={(row) => [{ label: row.name }, { t: '吊销', Icon: Ban, danger: true, onClick: () => setRemove(row) }]}
+            emptyTitle="暂无网关令牌" emptyDescription="签发令牌后，OPC UA / Modbus 网关可使用它向 OpenMES 上报数据。" columns={[
             { key: 'name', label: '令牌名称' }, { key: 'created_at', label: '签发时间', value: (r) => time(r.created_at) },
             { key: 'last_used_at', label: '最近使用', value: (r) => time(r.last_used_at) },
             actionsColumn((row) => <Button variant="ghost" onClick={() => setRemove(row)}>吊销</Button>),
@@ -529,25 +577,35 @@ function Connectivity() {
     const resource = usePolledResource(({ signal }) => api(`${MES_API}/connectivity/options`, { signal }), { intervalMs: 60000 });
     const settings = resource.data?.data;
     const tabs = [
-        ...(settings?.can_manage ? [{ value: 'connections', label: '设备连接配置' }] : []),
-        { value: 'counters', label: '设备计数器' }, { value: 'monitor', label: '产线设备监控' },
-        ...(settings?.is_admin ? [{ value: 'gateway-tokens', label: '网关令牌' }] : []),
+        ...(settings?.can_manage ? [{ value: 'connections', label: '设备连接配置', icon: Cable }] : []),
+        { value: 'counters', label: '设备计数器', icon: Gauge }, { value: 'monitor', label: '产线设备监控', icon: Activity },
+        ...(settings?.is_admin ? [{ value: 'gateway-tokens', label: '网关令牌', icon: KeyRound }] : []),
     ];
     const tab = tabs.find((item) => item.value === selected)?.value ?? tabs[0].value;
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading"><h1>工业设备联网</h1></header>
-        <LoadError resource={resource} />
+    const live = resource.error ? { state: 'error', label: '配置读取失败' }
+        : resource.loading ? { state: 'busy', label: '正在同步…' } : { state: 'ok', label: '已同步' };
+    return <Workbench
+        icon={Router}
+        tone="sky"
+        title="工业设备联网"
+        subtitle={settings ? (settings.can_manage ? 'MQTT / Modbus / OPC UA 连接、计数通道与工位状态' : '只读连接 · 计数通道与工位状态') : '设备连接、计数通道与工位状态'}
+        views={settings ? tabs : undefined}
+        viewsId={id}
+        viewsLabel="工业设备联网"
+        view={tab}
+        onViewChange={setSelected}
+        live={settings || resource.error ? live : undefined}
+        banners={resource.error ? <LoadError resource={resource} /> : undefined}
+        bodyClassName="mes-numeric"
+    >
         {!settings && resource.loading && <p role="status">正在读取设备配置…</p>}
         {settings && <>
-            <div className="overflow-x-auto"><AnimatedTabs id={id} tabs={tabs} value={tab} onChange={setSelected} label="工业设备联网" /></div>
-            <section role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
-                {tab === 'connections' && <Connections settings={settings} refresh={resource.refresh} />}
-                {tab === 'counters' && <Counters settings={settings} />}
-                {tab === 'monitor' && <Monitor settings={settings} />}
-                {tab === 'gateway-tokens' && <GatewayTokens />}
-            </section>
+            {tab === 'connections' && <Connections settings={settings} refresh={resource.refresh} />}
+            {tab === 'counters' && <Counters settings={settings} />}
+            {tab === 'monitor' && <Monitor settings={settings} />}
+            {tab === 'gateway-tokens' && <GatewayTokens />}
         </>}
-    </PageTransition>;
+    </Workbench>;
 }
 
 export default function ConnectivityPage() {

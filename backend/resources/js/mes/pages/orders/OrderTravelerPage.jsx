@@ -1,7 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { AnimatePresence, motion } from 'motion/react';
-import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
+import { motion } from 'motion/react';
+import {
+    ArrowLeft, Boxes, ClipboardCheck, Download, FileText, FlaskConical, Layers3, PackageCheck, Printer, RefreshCw, ScanLine,
+    ShieldCheck, SlidersHorizontal, Workflow,
+} from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
@@ -10,8 +13,10 @@ import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import {
-    AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs, PageTransition,
+    AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs,
 } from '../../components/MotionPrimitives.jsx';
+import Workbench from '../../components/workbench/Workbench.jsx';
+import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -24,7 +29,7 @@ import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
-import { OrderReadiness } from './OrdersListPage.jsx';
+import { OrderReadiness, OrderStatusBadge } from './OrdersListPage.jsx';
 import TestLogImportModal from './TestLogImportModal.jsx';
 import TravelerDagStrip from './TravelerDagStrip.jsx';
 import WorkOrderControlDrawer from './WorkOrderControlDrawer.jsx';
@@ -32,11 +37,11 @@ import WorkOrderControlDrawer from './WorkOrderControlDrawer.jsx';
 const orders = `${MES_API}/orders`;
 const quality = `${MES_API}/quality`;
 const tabs = [
-    { value: 'steps', label: '工艺与执行' },
-    { value: 'materials', label: '物料与绑定' },
-    { value: 'testing', label: '测试与报告' },
-    { value: 'quality', label: '质量与返工' },
-    { value: 'packing', label: '包装与入库' },
+    { value: 'steps', label: '工艺与执行', icon: Workflow },
+    { value: 'materials', label: '物料与绑定', icon: Boxes },
+    { value: 'testing', label: '测试与报告', icon: FlaskConical },
+    { value: 'quality', label: '质量与返工', icon: ShieldCheck },
+    { value: 'packing', label: '包装与入库', icon: PackageCheck },
 ];
 const aliases = { inspection: 'steps', tests: 'testing', rework: 'quality' };
 const unitStates = {
@@ -189,16 +194,38 @@ function OrderTraveler({ orderId }) {
         const result = await readTraveler(orderId, requestedUnit, requestedStep, signal);
         if (!signal.aborted) setState((current) => current?.key === key ? { key, ...result } : current);
     }, [key, orderId, requestedUnit, requestedStep]);
+    const order = data?.order;
+    const orderProduct = order?.productType ?? order?.product_type;
+
+    useWorkbenchCommands([
+        canControl && order && { id: 'traveler:control', group: '电子流转卡', title: '工单控制与变更', icon: SlidersHorizontal, shortcut: 'c',
+            run: () => setControlOpen(true) },
+        order && { id: 'traveler:docs', group: '电子流转卡', title: '查看工程图纸 / 3D', icon: Layers3, shortcut: 'd', run: () => setDocsOpen(true) },
+        { id: 'traveler:refresh', group: '电子流转卡', title: '刷新流转卡', icon: RefreshCw, shortcut: 'r', run: reload },
+    ]);
+
     return (
-        <PageTransition className="mes-stack mes-numeric">
-            <header className="mes-page-heading">
-                <div><Link to="/orders" className="mes-button mes-button--ghost"><ArrowLeft size={17} />生产工单</Link></div>
-                <h1>电子流转卡</h1>
-                {data?.order && <div className="mes-button-row">
-                    {canControl && <Button variant="secondary" onClick={() => setControlOpen(true)}>工单控制与变更</Button>}
-                    <Button variant="secondary" onClick={() => setDocsOpen(true)}>工程图纸 / 3D</Button>
-                </div>}
-            </header>
+        <Workbench
+            icon={FileText}
+            tone="indigo"
+            title="电子流转卡"
+            subtitle={order ? (
+                <>
+                    <span className="mes-mono">{order.order_no}</span>
+                    <OrderStatusBadge status={order.status} />
+                    <span>{orderProduct?.name ?? orderProduct?.code ?? '—'} · {order.line?.name ?? order.line?.code ?? '未分配产线'}</span>
+                </>
+            ) : '工单单台工序、物料、测试、质量与包装记录'}
+            back={{ to: '/orders', label: '生产工单', icon: ArrowLeft }}
+            live={data && (loading || switching) ? { state: 'busy', label: '正在读取…' } : data ? { state: 'ok', label: '已同步' } : undefined}
+            actions={order && <>
+                {canControl && <Button variant="secondary" title="工单控制与变更（C）" onClick={() => setControlOpen(true)}>
+                    <SlidersHorizontal size={14} aria-hidden="true" />工单控制与变更
+                </Button>}
+                <Button variant="secondary" title="工程图纸 / 3D（D）" onClick={() => setDocsOpen(true)}><Layers3 size={14} aria-hidden="true" />工程图纸 / 3D</Button>
+            </>}
+            bodyClassName="mes-numeric"
+        >
             <AnimatedDrawer open={docsOpen} title="工单冻结工程图纸与 3D 模型" onClose={() => setDocsOpen(false)}>
                 {docsOpen && <OrderEngineeringDocsCard workOrderId={Number(orderId)} mode="personal" />}
             </AnimatedDrawer>
@@ -218,7 +245,7 @@ function OrderTraveler({ orderId }) {
             <AnimatedModal open={Boolean(batchResult)} title="批量生成结果" onClose={() => setBatchResult(null)}>
                 {batchResult && <BatchLaunchResult orderId={orderId} result={batchResult} />}
             </AnimatedModal>
-        </PageTransition>
+        </Workbench>
     );
 }
 
@@ -556,13 +583,25 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
         });
     }
 
+    const orderClosed = ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase());
+    useWorkbenchCommands([
+        ...tabs.map((entry, index) => ({
+            id: `traveler:tab:${entry.value}`, group: '电子流转卡 · 页签', title: `切换到「${entry.label}」`, icon: entry.icon,
+            hint: entry.value === tab ? '当前页签' : undefined, keywords: `${entry.label} ${index + 1}`, run: () => onTab(entry.value),
+        })),
+        data.can_batch_launch && launchLimit > 0 && { id: 'traveler:batch-launch', group: '电子流转卡', title: '批量生成 SN', icon: ScanLine,
+            disabled: loading, run: openBatchLaunch },
+        data.can_print_labels && data.units?.length > 0 && { id: 'traveler:print', group: '电子流转卡', title: '批量打印标签', icon: Printer,
+            shortcut: 'p', disabled: loading, run: () => setPrintLabels(true) },
+    ]);
+
     return (
         <WorkstationMapContext.Provider value={wsMap}>
             <Card>
                 <div className="grid gap-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="grid gap-1">
-                            <h2 className="text-xl font-bold">{order.order_no}</h2>
+                            <h2 className="mes-mono text-lg font-bold">{order.order_no}</h2>
                             <ErpOrderBadges order={order} />
                             <p>{product?.name ?? product?.code ?? '—'} · {order.line?.name ?? order.line?.code ?? '未分配产线'}</p>
                         </div>
@@ -589,7 +628,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                                     {data.units.map((row) => {
                                         const selected = same(row.id, unit?.id);
                                         return <Button key={row.id} variant={selected ? 'primary' : 'secondary'} aria-pressed={selected} disabled={loading} onClick={() => selectUnit(row.id)}>
-                                            {serial(row) ?? `#${row.id}`}<UnitState unit={row} selected={selected} data={data} />
+                                            <span className="mes-mono">{serial(row) ?? `#${row.id}`}</span><UnitState unit={row} selected={selected} data={data} />
                                         </Button>;
                                     })}
                                 </div>
@@ -598,9 +637,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         </div>
                     )}
                     <div className="mes-button-row">
-                        {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}>批量生成 SN</Button>}
-                        {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} onClick={() => setPrintLabels(true)}>批量打印标签</Button>}
-                        {operate && <Button variant="secondary" disabled={loading || launchLimit === 0 || ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase())} onClick={() => setAction({
+                        {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}><ScanLine size={14} aria-hidden="true" />批量生成 SN</Button>}
+                        {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} title="批量打印标签（P）" onClick={() => setPrintLabels(true)}><Printer size={14} aria-hidden="true" />批量打印标签</Button>}
+                        {operate && <Button variant="secondary" disabled={loading || launchLimit === 0 || orderClosed} onClick={() => setAction({
                             title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
                             fields: <>
                                 <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
@@ -612,7 +651,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             </>,
                             body: (fields) => ({ station_id: fields.station_id, psn: optional(fields.psn), sn: optional(fields.sn) }),
                             onSuccess: (result) => selectUnit(result.id),
-                        })}><ScanLine size={17} />首站发号/建台</Button>}
+                        })}><ScanLine size={14} aria-hidden="true" />首站发号/建台</Button>}
                         {operate && launchLimit === 0 && <span className="mes-muted">工单已无可建台数量，请核对计划数量和已发号台数。</span>}
                         {label?.can_print && <a className="mes-button mes-button--secondary" href={`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
                         {label?.can_confirm && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
@@ -644,7 +683,8 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     </div>
                 </div>
             </Card>
-            <Card><OrderReadiness orderId={orderId} revision={materialRevision} collapsible /></Card>
+            <Card><div className="flex items-start gap-2"><ClipboardCheck className="mt-2 shrink-0 text-[var(--rd-ink-3)]" size={16} aria-hidden="true" />
+                <div className="min-w-0 flex-1"><OrderReadiness orderId={orderId} revision={materialRevision} collapsible /></div></div></Card>
             {data.preparations?.length > 0 && <Card title="贴码前工单准备">
                 <ul className="divide-y divide-slate-200">
                     {data.preparations.map((prep) => <li className="grid gap-2 py-3" key={prep.id}>
@@ -670,18 +710,16 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
             {loading && <p className="sr-only" role="status">正在读取选中的流转记录…</p>}
             {!loading && !unit && <EmptyState title="本工单尚无单台" description="在首站发号建台后查看单台工序和作业记录。" />}
             {unit && (
-                <AnimatePresence initial={false} mode="wait">
-                    <motion.div key={tab} className={`mes-stack ${loading ? 'opacity-60' : ''}`} role="tabpanel"
-                        id={`traveler-panel-${tab}`} aria-labelledby={`traveler-tab-${tab}`} aria-busy={loading} inert={loading}
-                        initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }}>
-                        {current && <div className="flex flex-wrap items-center gap-2"><h2 className="font-bold">工序 {current.number} · {current.name}</h2><Badge>第 {progress?.cycle ?? 1} 轮</Badge></div>}
-                        {tab === 'steps' && <ExecutionPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
-                        {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
-                        {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, progress, stationField, setAction, auth, orderId, reload }} />}
-                        {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction, reload, onTab }} />}
-                        {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
-                    </motion.div>
-                </AnimatePresence>
+                <motion.div key={tab} className={`mes-stack ${loading ? 'opacity-60' : ''}`} role="tabpanel"
+                    id={`traveler-panel-${tab}`} aria-labelledby={`traveler-tab-${tab}`} aria-busy={loading} inert={loading}
+                    initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}>
+                    {current && <div className="flex flex-wrap items-center gap-2"><h2 className="text-[14px] font-bold">工序 {current.number} · {current.name}</h2><Badge tone="indigo">第 {progress?.cycle ?? 1} 轮</Badge></div>}
+                    {tab === 'steps' && <ExecutionPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
+                    {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
+                    {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, progress, stationField, setAction, auth, orderId, reload }} />}
+                    {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction, reload, onTab }} />}
+                    {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
+                </motion.div>
             )}
             {!loading && action?.scope === scope && <ActionDialog key={`${scope}:${action.title}`} action={action} onClose={() => setAction(null)} onDone={finishAction} />}
             <AnimatedModal open={printLabels} title="批量打印标签" onClose={() => setPrintLabels(false)}>
