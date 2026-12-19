@@ -524,6 +524,43 @@ describe('质量工作台', () => {
         expect(field('选择隔离库位')).toBeUndefined();
     });
 
+    it('开箱坏件先显示补发入口，先报废仍可补发，撤销补发单并刷新后可再申请', async () => {
+        const path = `${quality}/bad-parts`;
+        const reissue = '发起紧急补发单（已处置待补料）';
+        let row = { id: 7, case_no: 'BP-007', serial_unit_id: null, status: 'quarantined',
+            quarantine_scanned_at: '2026-01-03T08:00:00Z', emergency_voucher_id: null };
+        mockApi(({ path: requested, method, body }) => {
+            if (requested === path && method === 'GET') return [row];
+            if (requested === `${path}/7/dispose`) {
+                return row = { ...row, status: 'closed', quarantine_disposition: body.disposition };
+            }
+            if (requested === `${path}/7/emergency-reissue`) {
+                row = { ...row, status: 'reissue_requested', emergency_voucher_id: 30 };
+                return { case: row, voucher: { id: 30, voucher_no: 'V-030' } };
+            }
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+        await mount(<BadPartClosedLoopTab />);
+        const actions = button('发起紧急补发单').compareDocumentPosition(button('确认隔离处置'));
+        expect(actions & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        await change(field('隔离处置方式'), 'scrapped');
+        await click(button('确认隔离处置'));
+        expect(button('确认隔离处置')).toBeUndefined();
+        expect(button(reissue).disabled).toBe(false);
+        await click(button(reissue));
+        expect(requests.filter(({ method }) => method === 'POST').map(({ path }) => path)).toEqual([
+            `${path}/7/dispose`, `${path}/7/emergency-reissue`,
+        ]);
+        expect(container.querySelector('a[href="/warehouse/issues?voucher=30"]').textContent).toContain('V-030');
+        expect(button(reissue)).toBeUndefined();
+        expect(button('作废坏件单')).toBeUndefined();
+
+        row = { ...row, status: 'closed', emergency_voucher_id: null };
+        await click(button('刷新'));
+        expect(container.querySelector('a[href="/warehouse/issues?voucher=30"]')).toBeNull();
+        expect(button(reissue).disabled).toBe(false);
+    });
+
     it('显示六步流程，隔离扫码成功后发起紧急补发', async () => {
         const path = `${quality}/bad-parts`;
         let row = { id: 7, case_no: 'BP-007', status: 'registered', serial_unit_id: 15, quantity: '2', defect_reason: '接口破损' };

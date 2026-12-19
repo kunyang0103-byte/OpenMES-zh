@@ -1,11 +1,18 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { multipart } from './terminalApi.js';
 
+function formatLocalDateTimeSeconds(date = new Date()) {
+    const pad = (value) => String(value).padStart(2, '0');
+    const day = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-');
+    return day + 'T' + [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(':');
+}
+
 export default function InlineTestPanel({ job, busy, action, request }) {
     const { test, mode, review_pending: reviewPending, measurement_definitions: definitions = [] } = job.next;
+    const defaultEndedAt = useMemo(() => formatLocalDateTimeSeconds(), [test?.task, test?.started]);
     const canRun = job.mine && test?.can_test;
     const reviews = reviewPending && job.presented
         ? test.reports.filter((report) => report.status === 'review' && report.task_id === test.task) : [];
@@ -32,11 +39,11 @@ export default function InlineTestPanel({ job, busy, action, request }) {
         {canRun && !test.task && <Button disabled={busy} onClick={() => action('test_open')}>登记测试任务</Button>}
         {canRun && test.mine && !test.started && <Button disabled={busy} onClick={() => action('test_start')}>登记仪器开测</Button>}
         {canRun && test.mine && test.started && <>
-            {mode === 'manual' ? <form className="mes-form st-subpanel" onSubmit={submitUpload('manual')}>
+            {mode === 'manual' ? <form key={test.task} className="mes-form st-subpanel" onSubmit={submitUpload('manual')}>
                 <h4>获准手录 · 实测数据</h4>
                 <div className="st-fields">
                     <label className="st-field">仪器运行号<input name="run_key" required maxLength={120} /></label>
-                    <label className="st-field">实测结束时间<input type="datetime-local" name="ended_at" required /></label>
+                    <label className="st-field">实测结束时间<input type="datetime-local" name="ended_at" step="1" defaultValue={defaultEndedAt} required /></label>
                     <label className="st-field">测试判定<select name="verdict"><option value="pass">合格</option>
                         <option value="fail">不合格</option><option value="rework">返工</option></select></label>
                 </div>

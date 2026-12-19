@@ -154,8 +154,11 @@ class MaterialVoucherService
                 'notes' => $notes,
             ]);
             // Replenishing a lineside swap must preserve its installation and retest progress.
-            $case->update(['emergency_voucher_id' => $voucher->id]
-                + ($case->status === BadPartCase::QUARANTINED ? ['status' => BadPartCase::REISSUE_REQUESTED] : []));
+            $changes = ['emergency_voucher_id' => $voucher->id];
+            if ($case->status === BadPartCase::QUARANTINED || ($cardless && $case->status === BadPartCase::CLOSED)) {
+                $changes += ['status' => BadPartCase::REISSUE_REQUESTED, 'closed_by' => null, 'closed_at' => null];
+            }
+            $case->update($changes);
 
             return $voucher;
         });
@@ -374,7 +377,17 @@ class MaterialVoucherService
                     } elseif ($case->status !== BadPartCase::CANCELLED) {
                         Execution::require($case->status === BadPartCase::REISSUE_REQUESTED, '坏件单状态已变更，请核对后再关闭补发单。');
                         Execution::require(! $this->hasNetIssuedMaterial($voucher), '该紧急补发单仍有净发料余量，请先办结退料后再关闭并作废坏件单。');
-                        $case->update(['status' => BadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
+                        $disposed = $case->serial_unit_id === null && $case->quarantine_disposition !== null;
+                        $case->update($disposed ? [
+                            'emergency_voucher_id' => null,
+                            'status' => BadPartCase::CLOSED,
+                            'closed_by' => $case->quarantine_disposed_by,
+                            'closed_at' => $case->quarantine_disposed_at,
+                        ] : [
+                            'status' => BadPartCase::CANCELLED,
+                            'closed_by' => $actor->id,
+                            'closed_at' => now(),
+                        ]);
                     }
                     $voucher->exception_reason = trim($exceptionReason);
                 }
@@ -404,7 +417,12 @@ class MaterialVoucherService
                 $case = $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('emergency_voucher_id', $voucher->id)
                     ->where('work_order_id', $voucher->work_order_id)->lockForUpdate()->first();
                 if ($case?->status === BadPartCase::REISSUE_REQUESTED) {
-                    $case->update(['status' => BadPartCase::QUARANTINED, 'emergency_voucher_id' => null]);
+                    $disposed = $case->serial_unit_id === null && $case->quarantine_disposition !== null;
+                    $case->update([
+                        'emergency_voucher_id' => null,
+                        'status' => $disposed ? BadPartCase::CLOSED : BadPartCase::QUARANTINED,
+                        ...($disposed ? ['closed_by' => $case->quarantine_disposed_by, 'closed_at' => $case->quarantine_disposed_at] : []),
+                    ]);
                 } elseif ($case?->isLinesideReplenishment()) {
                     $case->update(['emergency_voucher_id' => null]);
                 }

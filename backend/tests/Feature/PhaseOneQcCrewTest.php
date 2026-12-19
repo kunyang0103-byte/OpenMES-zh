@@ -260,11 +260,95 @@ class PhaseOneQcCrewTest extends TestCase
         $this->scanStation($headers)->assertOk()->assertJsonPath('status', 'started');
         $payload = ['unit' => $this->unit->id, ...$this->focus, 'method' => 'badge'];
         $this->postJson('/station-terminal/crew-checkin', [...$payload, 'badge_code' => $badge], $headers)->assertUnprocessable();
+        $this->postJson('/station-terminal/crew-checkin', [...$payload, 'badge_code' => $secondBadge,
+            'user_id' => $this->person('supervisor')->id], $headers)->assertForbidden();
         $this->postJson('/station-terminal/crew-checkin', [...$payload, 'badge_code' => $secondBadge], $headers)->assertOk()
             ->assertJsonPath('job.crew_checkins.0.user_id', $this->person('quality')->id)
             ->assertJsonPath('crew_checkins.0.method', 'badge')->assertJsonPath('job.next.kind', 'finish');
         $this->postJson('/station-terminal/crew-checkout', [...$payload, 'user_id' => $this->person('quality')->id], $headers)->assertOk()
             ->assertJsonCount(0, 'job.crew_checkins')->assertJsonPath('job.next.kind', 'wait');
+    }
+
+    public function test_station_lists_only_active_granted_line_colleagues_and_accepts_both_pin_identifiers(): void
+    {
+        $this->launch(safety: ['min_operators' => 2], timed: true);
+        $member = $this->person('quality');
+        $worker = Worker::factory()->create(['tenant_id' => $member->tenant_id, 'code' => 'QC-CREW-W01']);
+        $member->update(['name' => '02 质检员', 'worker_id' => $worker->id, 'pin' => Hash::make('0456')]);
+        $admin = User::factory()->admin()->create(['tenant_id' => $member->tenant_id, 'account_type' => 'user', 'name' => '01 管理员', 'username' => 'crew-admin']);
+        $admin->lines()->attach($this->fixture['line']->id);
+        $this->person('supervisor')->lines()->detach($this->fixture['line']->id);
+        $this->person('fqc')->update(['worker_id' => Worker::factory()->inactive()->create(['tenant_id' => $member->tenant_id])->id]);
+        $this->person('buyer')->givePermissionTo(Execution::MATERIAL_SIGN);
+        $this->assignBadge('operator', 'QC-CREW-LEAD');
+        $this->pairStation();
+        $headers = $this->enterStation('QC-CREW-LEAD');
+        $this->scanStation($headers)->assertOk()->assertJsonPath('job.min_operators', 2)
+            ->assertJsonPath('job.crew_candidates', [
+                ['id' => $admin->id, 'name' => $admin->name, 'username' => $admin->username, 'worker_code' => null],
+                ['id' => $member->id, 'name' => $member->name, 'username' => $member->username, 'worker_code' => $worker->code],
+            ]);
+
+        $pin = ['unit' => $this->unit->id, ...$this->focus, 'method' => 'pin', 'credential' => '0456', 'role' => 'guardian'];
+        $this->postJson('/station-terminal/crew-checkin', [...$pin, 'identifier' => $member->username, 'credential' => '0000'], $headers)
+            ->assertUnprocessable()->assertJsonValidationErrors('quality_credential');
+        foreach ([$member->username, $worker->code] as $identifier) {
+            $this->postJson('/station-terminal/crew-checkin', [...$pin, 'identifier' => $identifier], $headers)
+                ->assertOk()->assertJsonCount(1, 'crew_checkins')->assertJsonPath('crew_checkins.0.user_id', $member->id)
+                ->assertJsonPath('crew_checkins.0.role', 'guardian')->assertJsonPath('crew_checkins.0.method', 'pin');
+        }
+        $this->assertDatabaseCount(StepCrew::TABLE, 1);
+    }
+
+    public function test_privileged_crew_badges_require_personal_credentials_and_invalid_badges_stay_generic(): void
+    {
+        $this->launch(safety: ['min_operators' => 2], timed: true);
+        $this->assignBadge('operator', 'QC-CREW-LEAD');
+        // Newly privileged accounts may still have a badge issued before promotion.
+        $this->assignBadge('supervisor', 'QC-CREW-SUP');
+        $this->person('supervisor')->assignRole('Supervisor');
+        $this->assignBadge('quality', 'QC-CREW-ADMIN');
+        $this->person('quality')->assignRole('Admin');
+        $this->pairStation();
+        $headers = $this->enterStation('QC-CREW-LEAD');
+        $this->scanStation($headers)->assertOk();
+        $payload = ['unit' => $this->unit->id, ...$this->focus];
+        $scan = fn (string $code) => $this->postJson('/station-terminal/crew-checkin',
+            [...$payload, 'method' => 'badge', 'badge_code' => $code], $headers)->assertUnprocessable();
+        $hint = '管理员或主管账号不支持仅刷工牌核验，请切换为「个人 PIN」或「个人密码」签到。';
+        $scan('QC-CREW-SUP')->assertJsonPath('errors.badge_code.0', $hint);
+        $scan('QC-CREW-ADMIN')->assertJsonPath('errors.badge_code.0', $hint);
+        $scan('QC-CREW-UNKNOWN')->assertJsonPath('errors.badge_code.0', '工牌核验未通过。');
+        $this->person('quality')->worker()->update(['is_active' => false]);
+        $scan('QC-CREW-ADMIN')->assertJsonPath('errors.badge_code.0', '工牌核验未通过。');
+        $this->assertDatabaseCount(StepCrew::TABLE, 0);
+
+        $this->postJson('/station-terminal/crew-checkin', [...$payload, 'method' => 'password',
+            'identifier' => $this->person('supervisor')->username, 'credential' => ProcessInspectionFixture::PASSWORD], $headers)
+            ->assertOk()->assertJsonPath('crew_checkins.0.user_id', $this->person('supervisor')->id);
+    }
+
+    public function test_crew_identifier_rejects_ambiguous_foreign_and_unassigned_accounts(): void
+    {
+        $this->launch(safety: ['min_operators' => 2], timed: true);
+        $this->execute('start')->assertOk();
+        $member = $this->person('quality');
+        $foreign = Tenant::factory()->create();
+        $worker = Worker::factory()->create(['tenant_id' => $foreign->id, 'code' => 'QC-CREW-FOREIGN']);
+        $outsider = User::factory()->create(['tenant_id' => $foreign->id, 'account_type' => 'user', 'worker_id' => $worker->id, 'username' => 'crew-foreign']);
+        $this->person('fqc')->update(['worker_id' => Worker::factory()->create(['tenant_id' => $member->tenant_id, 'code' => $member->username])->id]);
+        $password = ['method' => 'password', 'credential' => ProcessInspectionFixture::PASSWORD];
+        $this->execute('crew-checkin', $password)->assertUnprocessable()->assertJsonValidationErrors(['user_id', 'identifier']);
+        $this->execute('crew-checkin', [...$password, 'identifier' => str_repeat('x', 121)])->assertUnprocessable()->assertJsonValidationErrors('identifier');
+        $this->execute('crew-checkin', [...$password, 'identifier' => $member->username, 'user_id' => $member->id])
+            ->assertUnprocessable()->assertJsonValidationErrors('identifier');
+        foreach ([$member->username, $outsider->username, $worker->code] as $identifier) {
+            $this->execute('crew-checkin', [...$password, 'identifier' => $identifier])->assertUnprocessable()
+                ->assertJsonPath('errors.identifier.0', '未找到匹配的协同人员账号，请核对工号或用户名。');
+        }
+        $this->person('supervisor')->lines()->detach($this->fixture['line']->id);
+        $this->execute('crew-checkin', [...$password, 'identifier' => $this->person('supervisor')->username])->assertNotFound();
+        $this->assertDatabaseCount(StepCrew::TABLE, 0);
     }
 
     public function test_terminal_accepts_ipqc_and_supervisor_signature_in_the_presented_session(): void
@@ -281,7 +365,7 @@ class PhaseOneQcCrewTest extends TestCase
         $this->assertFalse(Execution::can($this->person('supervisor'), Execution::QUALITY));
         $this->pairStation();
         $headers = $this->enterStation('QC-SELF');
-        $this->scanStation($headers)->assertOk();
+        $this->scanStation($headers)->assertOk()->assertJsonPath('job.crew_candidates', []);
         $payload = ['unit' => $this->unit->id, ...$this->focus, 'action_id' => self::SHEET];
         $action = fn (array $data, array $session) => $this->postJson('/station-terminal/action', [
             ...$payload, ...$data, 'operation' => (string) Str::uuid(),

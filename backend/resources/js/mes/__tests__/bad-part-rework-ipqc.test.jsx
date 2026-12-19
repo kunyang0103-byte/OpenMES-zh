@@ -215,6 +215,21 @@ describe('缺陷代码与隔离处置', () => {
         expect(button('确认隔离处置')).toBeUndefined();
     });
 
+    it.each([
+        ['开箱退回供应商', { quarantine_disposition: 'returned_to_supplier' }, true, true],
+        ['复检合格回库', { quarantine_disposition: 'reinspected_ok' }, true, false],
+        ['已有补发单', { emergency_voucher_id: 30 }, true, false],
+        ['整机拆件', { serial_unit_id: 15 }, true, false],
+        ['仅有质量权限', {}, false, false],
+    ])('已关闭坏件按处置结果、来源和作业权限显示补发入口（%s）', async (_, fields, canOperate, visible) => {
+        const row = { ...part, status: 'closed', serial_unit_id: null, emergency_voucher_id: null, quarantine_disposition: 'scrapped', ...fields };
+        await mount(<BadPartClosedLoopTab can={(permission) => permission === 'execution.quality' || (canOperate && permission === 'execution.operate')} />, {
+            'GET /quality/bad-parts': [row],
+        });
+        expect(button('发起紧急补发单')).toBeUndefined();
+        expect(Boolean(button('发起紧急补发单（已处置待补料）'))).toBe(visible);
+    });
+
     it.each(['reissue_requested', 'reinstalled'])('平板在 %s 状态仍可处置已隔离实物，处置后隐藏入口', async (status) => {
         const path = 'POST /quality/bad-parts/7/dispose';
         let row = { ...part, status, evidences_count: 0 };

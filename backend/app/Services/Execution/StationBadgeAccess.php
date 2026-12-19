@@ -607,6 +607,15 @@ class StationBadgeAccess
         return $user?->setRelation('stationBadge', $badge);
     }
 
+    public function isPrivilegedBadgeHolder(?int $tenantId, string $code): bool
+    {
+        // Secondary identification checks the badge binding without authorizing a signature.
+        $holder = $this->signingUser($tenantId, $code, secondary: true);
+
+        return $holder && $holder->isUserAccount() && ! $holder->force_password_change
+            && $holder->hasAnyRole(['Admin', 'Supervisor']) && $this->hasActiveWorker($holder);
+    }
+
     private function badgeUser(StationBadge $badge, ?int $tenantId, bool $forSigning = false): ?User
     {
         $actor = User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id);

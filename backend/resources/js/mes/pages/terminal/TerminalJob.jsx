@@ -21,24 +21,33 @@ function CrewPanel({ job, busy, crewCheckin, crewCheckout }) {
     const [role, setRole] = useState('assistant');
     const [badge, setBadge] = useState('');
     const [userId, setUserId] = useState('');
+    const [identifier, setIdentifier] = useState('');
     const [credential, setCredential] = useState('');
     const crew = job.crew_checkins ?? [];
     const minOps = job.min_operators ?? 1;
     if (!job.unit || (minOps <= 1 && crew.length === 0)) return null;
     const totalActive = crew.length + (job.mine ? 1 : 0);
+    const candidates = job.crew_candidates ?? [];
+    const selected = candidates.find((person) => String(person.id) === userId);
+    const target = candidates.length ? selected?.id : identifier.trim();
+    const disabled = busy || !job.mine || (method === 'badge' ? !badge.trim() : !target || !credential);
+
+    function close() {
+        setOpen(false);
+        setBadge('');
+        setUserId('');
+        setIdentifier('');
+        setCredential('');
+    }
 
     async function submit(event) {
         event.preventDefault();
+        if (disabled) return;
         const body = method === 'badge'
             ? { method, badge_code: badge.trim(), role }
-            : { method, user_id: Number(userId), credential, role };
+            : { method, ...(candidates.length ? { user_id: Number(selected.id) } : { identifier: target }), credential, role };
         const result = await crewCheckin?.(body);
-        if (result) {
-            setOpen(false);
-            setBadge('');
-            setUserId('');
-            setCredential('');
-        }
+        if (result) close();
     }
 
     return <section className="st-subpanel st-stack" aria-label="协同作业人员">
@@ -50,42 +59,56 @@ function CrewPanel({ job, busy, crewCheckin, crewCheckout }) {
         </div>
         {crew.length > 0 && <ul className="st-materials">
             {crew.map((member) => <li key={member.id ?? member.user_id}>
-                <span>{member.user_name ? `${member.user_name} (${member.username ?? ''})` : `员工 #${member.user_id}`} · {member.role === 'guardian' ? '安全监护人' : '协同操作员'}</span>
+                <span>{member.user_name ? `${member.user_name} (${member.username ?? ''})` : member.username || '协同人员'} · {member.role === 'guardian' ? '安全监护人' : '协同操作员'}</span>
                 {job.mine && <Button variant="secondary" disabled={busy} onClick={() => crewCheckout?.(member.user_id)}>签退</Button>}
             </li>)}
         </ul>}
         {job.mine && <div>
             <Button variant="secondary" disabled={busy} onClick={() => setOpen(true)}>协作者签到</Button>
         </div>}
-        <StationModal open={open} title="协同 / 监护人员签到" onClose={() => setOpen(false)}>
+        <StationModal open={open} title="协同 / 监护人员签到" onClose={close} busy={busy}>
             <form className="mes-form" onSubmit={submit}>
                 <label className="st-field">角色
-                    <select value={role} onChange={(event) => setRole(event.target.value)}>
+                    <select name="role" value={role} onChange={(event) => setRole(event.target.value)}>
                         <option value="assistant">协作者</option>
                         <option value="guardian">监护人</option>
                     </select>
                 </label>
                 <label className="st-field">核验方式
-                    <select value={method} onChange={(event) => setMethod(event.target.value)}>
+                    <select name="method" value={method} onChange={(event) => {
+                        setMethod(event.target.value);
+                        setBadge('');
+                        setCredential('');
+                    }}>
                         <option value="badge">刷员工卡</option>
                         <option value="pin">个人 PIN</option>
                         <option value="password">个人密码</option>
                     </select>
                 </label>
-                {method === 'badge' ? <label className="st-field">协同人员工牌码
-                    <input autoFocus required maxLength={100} type="password" autoComplete="off" value={badge}
-                        onChange={(event) => setBadge(event.target.value)} />
-                </label> : <>
-                    <label className="st-field">协同人员用户 ID
-                        <input autoFocus required type="number" min="1" value={userId}
-                            onChange={(event) => setUserId(event.target.value)} />
+                {method === 'badge' ? <>
+                    <label className="st-field">协同人员工牌码
+                        <input autoFocus required maxLength={100} type="password" autoComplete="off" value={badge}
+                            onChange={(event) => setBadge(event.target.value)} />
                     </label>
+                    <small className="mes-muted">注：主管/管理员账号请切至「个人 PIN」或「个人密码」签到。</small>
+                </> : <>
+                    {candidates.length > 0 ? <label className="st-field">协同人员
+                        <select name="user_id" autoFocus required value={selected?.id ?? ''} onChange={(event) => setUserId(event.target.value)}>
+                            <option value="">请选择协同人员</option>
+                            {candidates.map((person) => <option key={person.id} value={person.id}>
+                                {person.name} ({person.worker_code || person.username})
+                            </option>)}
+                        </select>
+                    </label> : <label className="st-field">协同人员工号 / 用户名
+                        <input name="identifier" autoFocus required type="text" autoComplete="off" maxLength={120} value={identifier}
+                            onChange={(event) => setIdentifier(event.target.value)} />
+                    </label>}
                     <label className="st-field">{method === 'pin' ? '个人 PIN' : '个人密码'}
-                        <input required type="password" maxLength={512} autoComplete="off" value={credential}
+                        <input name="credential" required type="password" maxLength={512} autoComplete="off" value={credential}
                             onChange={(event) => setCredential(event.target.value)} />
                     </label>
                 </>}
-                <Button type="submit" disabled={busy || (method === 'badge' ? !badge.trim() : (!userId || !credential))}>确认签到</Button>
+                <Button type="submit" disabled={disabled}>确认签到</Button>
             </form>
         </StationModal>
     </section>;

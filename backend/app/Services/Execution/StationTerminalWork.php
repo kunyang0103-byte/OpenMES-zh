@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionDefectCode;
+use App\Models\ExecutionUnitShortage;
 use App\Models\ProcessTemplatePhoto;
 use App\Models\SerialUnit;
 use App\Models\User;
@@ -655,6 +656,9 @@ class StationTerminalWork
     private function stepJob(SerialUnit $unit, object $card, array $plan, array $step, Workstation $station, User $actor, ?string $session): array
     {
         $job = $this->job($unit->workOrder, $step, $unit, $card);
+        if (($step['min_operators'] ?? 1) > 1 || $job['crew_checkins']->isNotEmpty()) {
+            $job['crew_candidates'] = app(StepCrew::class)->candidates($unit->workOrder, $step, $station, $actor);
+        }
         $actual = $this->assignments->actual($card, $step);
         $state = self::stepState($station, $card, $step)->first();
         $usesClock = self::usesLaborClock($step);
@@ -700,18 +704,24 @@ class StationTerminalWork
         $components = $unit->components()->where('tenant_id', $unit->tenant_id)->installed()
             ->whereRelation('batchStep', 'step_number', $step['number'])->orderBy('id')
             ->with(['material' => fn ($q) => $q->where('tenant_id', $unit->tenant_id)->select('id', 'code'),
-                'materialLot' => fn ($q) => $q->where('tenant_id', $unit->tenant_id)->select('id', 'lot_number')])
+                'materialLot' => fn ($q) => $q->where('tenant_id', $unit->tenant_id)->select('id', 'lot_number'),
+                'componentUnit' => fn ($q) => $q->where('tenant_id', $unit->tenant_id)
+                    ->whereNotIn('id', MaterialLotStopService::heldUnits())->select('id', 'status')])
             ->get(['id', 'identifier', 'quantity', 'material_id', 'material_lot_id', 'component_serial_unit_id']);
         $linked = ExecutionBadPartCase::withTrashed()->where('tenant_id', $unit->tenant_id)->where('serial_unit_id', $unit->id)
             ->get(['removed_component_id', 'replacement_binding_id', 'replacement_binding_ids'])
-            ->flatMap(fn ($case) => [$case->removed_component_id, ...$case->installedReplacementIds()])->filter()->flip();
+            ->flatMap(fn ($case) => [$case->removed_component_id, $case->replacement_binding_id, ...($case->replacement_binding_ids ?? [])])->filter()->flip();
+        $shortageCredited = $components->isEmpty() ? collect() : ExecutionUnitShortage::where('tenant_id', $unit->tenant_id)
+            ->where('card_id', $card->id)->where('status', '!=', ExecutionUnitShortage::STATUS_CANCELLED)
+            ->whereNotNull('resolution_binding_ids')->pluck('resolution_binding_ids')->flatten()->map(fn ($id) => (int) $id)->flip();
         $unfinished = $unit->status !== SerialUnit::STATUS_BLOCKED
             && ! StationActionSequence::pass($card, $step)->whereNotNull('finished_at')->exists();
         $job['installed_components'] = $components->map(fn ($component) => [
             ...$component->only(['id', 'identifier', 'quantity', 'material_id']),
             'material_code' => $component->material?->code, 'lot_number' => $component->materialLot?->lot_number,
             'can_undo_mistake' => $unfinished && $component->material_lot_id !== null
-                && $component->component_serial_unit_id === null && ! $linked->has($component->id),
+                && ! $linked->has($component->id) && ! $shortageCredited->has($component->id)
+                && ($component->component_serial_unit_id === null || $component->componentUnit?->status === SerialUnit::STATUS_COMPLETED),
         ]);
         $job['substitute_approvals'] = $this->substituteApprovals($unit, $card, $step);
         $record = $this->sequence->record($card, $step);
@@ -970,6 +980,7 @@ class StationTerminalWork
             'step' => $step['number'], 'step_name' => $step['name'], 'sop' => $step['instruction'] ?? null,
             'unit' => $unit?->id, 'serial' => $unit?->display_id, 'cycle' => $card ? Execution::stepCycle($card, $step['number']) : null,
             'crew_checkins' => $card ? app(StepCrew::class)->active($card->id, $step['number'], Execution::stepCycle($card, $step['number'])) : [],
+            'crew_candidates' => [],
             'waiting' => null, 'active' => false, 'mine' => false, 'finish_requested' => false,
             'time_clock' => null, 'active_exception' => null];
     }

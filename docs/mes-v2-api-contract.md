@@ -788,7 +788,7 @@ For FQC, open `GET /api/mes/v1/orders/{workOrder}/traveler?unit_id={unitId}`. Ma
 
 Each `materials.*.recovery` is the recovery record for that component binding or `null` before recovery starts. On a scrapped unit, only an installed binding with no recovery can start approval. Use `approved_at`, `removed_at` and `decided_at` to distinguish pending removal, pending inspection and a final decision.
 
-A step with `needs_resume:true` accepts a fresh physical scan through `start`. Use the same binding receipt key when retrying identical input. For a mistaken non-serial lot scan before step completion, `restore_quota:true` restores signed lot availability. Ordinary component removal retains consumption. A sealed carton without a pallet can still join an open pallet. Only empty open cartons can be discarded.
+A step with `needs_resume:true` accepts a fresh physical scan through `start`. Use the same binding receipt key when retrying identical input. Before step completion, `restore_quota:true` or the terminal action `unbind_mistake` restores signed lot availability and line-side stock for a mistaken batch or lot-issued part SN scan. The part SN must be completed and free of holds. The terminal exposes `installed_components[].can_undo_mistake` and excludes bindings linked to bad parts or credited to non-cancelled shortages. Ordinary component removal retains consumption. A sealed carton without a pallet can still join an open pallet. Only empty open cartons can be discarded.
 
 Submit `code` and the scanned PSN without `rescan` first. When the route requires a second scan, the server returns `pending_rescan:true` and stores `pending_final_sn` in the current, non-invalidated pass's `production_record`. Submit that reserved value as `code` and the physical scan as `rescan` to confirm. The existing operator command `POST /operator/execution/process-inspection/{unit}` accepts `{kind:"cancel_bind_final_sn",step,cycle,release,station_id}` to release the reservation.
 
@@ -1047,6 +1047,8 @@ Use one of the returned methods within 120 seconds. Execution rechecks the signe
 Mutual checking uses `POST /station-terminal/inline/inspection/sign/challenge` followed by `POST /station-terminal/inline/inspection/sign` with `role:"mutual"`, `badge_code`, `quality_challenge`, `quality_method` and `quality_credential`. Both calls include `unit_id`, `step`, `cycle`, `release`, `action_id`, `role` and `badge_code`. A badge-only worker with a configured signing PIN can choose `pin`. Password verification requires workbench login. Reissuing the badge invalidates the challenge.
 
 For steps with `min_operators >= 2`, the qualified crew must be present before manual work records, self-inspection entries and completion. Critical steps, special steps and inspections requiring supervisor sign-off also require a qualified second person checked in as `guardian`. [Crew checks](../backend/app/Services/Execution/StepCrew.php)
+
+The terminal job includes `crew_candidates` with `id`, `name`, `username` and nullable `worker_code` for eligible colleagues on the same line, excluding the current operator. It defaults to an empty list on single-operator steps without check-ins. For `POST /station-terminal/crew-checkin` and `POST /api/mes/v1/orders/execution/crew-checkin`, send `credential` and either `user_id` or `identifier` with method `pin` or `password`. An identifier must uniquely match a username or worker code in the current tenant (up to 120 characters). Administrators and supervisors must use PIN or password even if they have an active badge.
 
 ### Structured inspection, mobile capture and serial conversion
 
@@ -1314,7 +1316,7 @@ BadPartOptions = {work_orders:{id:Id,order_no:string,line_id:Id,status:OrderStat
                     material_id:Id|null,material_lot_id:Id|null,material_revision:string|null,quantity:Qty+}[],
                   signed_lots:SignedLot[],defect_codes:DefectCodeRef[],quarantine_bins:QuarantineBin[]}
 SignedLot = {id:Id,material_lot_id:Id,lot_number:string,material_id:Id,material_code:string,material_name:string,
-             material_revision:string|null,net_received:number,available_quantity:number}
+             material_revision:string|null,net_received:number,available_quantity:number,serial_deficit:Count|null}
 BadPartInput = {defect_reason:S(1500),defect_code_id?:Id,defective_identifier?:S(128),station_id?:Id,
                 material_revision?:S(80)|null} & (UnitBadPart | UnboxingBadPart)
 UnitBadPart = {unit_id:Id,step?:Id,cycle?:Id,release?:Id,component_id?:Id,material_id?:Id,material_lot_id?:Id,quantity?:Qty+,
@@ -1368,9 +1370,13 @@ Use the traveler material's `id` as `binding_id` for `POST /salvage`. Omit `part
 
 Load `/bad-parts/options` first, select a work order, then supply `work_order_id` and `unit_id` to narrow the installed components. An optional `step` further filters the selection. Register an installed component or the material and revision from the locked BOM. For an unboxing defect, select the signed lot and omit the unit, component and hold request. This creates a cardless record with `serial_unit_id = null`. It has no unit reinstallation or reinspection.
 
+Both the quality and terminal options report the lot-wide `serial_deficit` for serial-tracked materials and `null` for other materials. A zero deficit means the available registered part SNs cover the outstanding binding quantity.
+
 A case accepts JPEG, PNG and WebP photos up to 10 MB each, with 30 uploads per minute. Follow `download_url` for the protected image. The uploader, an administrator, a supervisor or a quality user can delete evidence for an accessible case.
 
 Scan the quarantine bin before replacement or disposal. An authorized quality user or supervisor can record one disposition for a quarantined, uncancelled part. `reinspected_ok` records the stock return. Disposition closes a cardless case unless replenishment is pending. An associated unit still requires its own repair and verification. Only `registered`, `quarantined` and `reissue_requested` cases without a disposition can be cancelled. Settle outstanding emergency material before cancellation.
+
+A closed unboxing case with `scrapped` or `returned_to_supplier` disposition can still request an emergency voucher. The case keeps its disposition and moves to `reissue_requested` until full line receipt closes it again. Cancelling the unissued voucher restores the original disposition actor and time as the case closure. An unboxing case with `reinspected_ok` cannot request a new voucher.
 
 The default `replacement_source_mode` is `emergency_voucher` and requires `reissued` after warehouse issue and line receipt. Choose `lineside_pool` to use signed line stock in `quarantined`, `reissue_requested` or `reissued`. A line-stock replacement can receive a follow-up emergency voucher even when `reinstalled` or `closed`. For either source, select distinct IDs from `candidate_replacement_bindings` or submit newly scanned lots, up to 50 entries in one group. The candidates are installed on the same unit and step after `replacement_binding_after_id`. The service checks signed quantities and prior use. Linking existing bindings avoids duplicate consumption.
 

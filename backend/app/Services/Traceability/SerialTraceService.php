@@ -22,6 +22,7 @@ use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Packaging\UnitPackingService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Support\UnitSerialisation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -1030,10 +1031,15 @@ class SerialTraceService
             $component = SerialUnitComponent::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->id);
             $component->setRelation('unit', $parent);
             if ($restoreQuota) {
-                Execution::require(! $approvedScrapRemoval && ! $qualityRegistration && $component->material_lot_id !== null
-                    && $component->component_serial_unit_id === null, '仅误扫的非序列号批次物料可恢复签收余量。');
+                Execution::require(! $approvedScrapRemoval && ! $qualityRegistration && $component->material_lot_id !== null,
+                    '仅已签收批次的误扫物料可撤销误绑并恢复余量。');
                 Execution::require(! in_array($parent->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)
                     && (! $component->unbound_at || $component->restores_lot_quota), '整机已冻结、已结束或物料已拆除，无法撤销误扫。');
+                if (! $component->unbound_at && $component->component_serial_unit_id !== null) {
+                    $child = $lockedUnits->get($component->component_serial_unit_id);
+                    Execution::require($child?->status === SerialUnit::STATUS_COMPLETED && ! MaterialLotStopService::holds($child),
+                        '该序列号零件已冻结或状态异常，无法撤销误绑，请联系质量人员处理。');
+                }
                 Execution::require(! ExecutionBadPartCase::withTrashed()->where('tenant_id', $operator->tenant_id)
                     ->where(fn ($query) => $query->where('removed_component_id', $component->id)
                         ->orWhere('replacement_binding_id', $component->id)->orWhereJsonContains('replacement_binding_ids', $component->id))

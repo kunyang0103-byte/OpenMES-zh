@@ -4,14 +4,18 @@ namespace Tests\Feature\Api;
 
 use App\Enums\ApiScope;
 use App\Models\ApiKey;
+use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
 use App\Models\LotSequence;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\Tenant;
 use App\Services\Erp\ErpInboundReceiptSyncService;
+use App\Services\Execution\Execution;
 use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\MaterialVoucherService;
 use App\Support\TenantContext;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -132,6 +136,134 @@ class CoreSnEscapeAndSupplementTest extends TestCase
                 $this->assertSame('供应商平台', $record->extra_data['external_source']);
             }
         }
+    }
+
+    private function bindIssuedSerial(): array
+    {
+        $this->fixture['material']->update(['tracking_type' => 'serial']);
+        $order = $this->createOrder($this->assemblyDesign(), 2);
+        $voucher = $this->releaseVoucher($order);
+        $lot = $this->stockLot('SIGNED-SERIAL', stockQuantity: 2);
+        $materials = app(MaterialVoucherService::class);
+        $input = ['lot' => $lot->lot_number, 'quantity' => 2];
+        $line = $materials->issueLine($voucher, $voucher->lines()->sole(), $input + [
+            'serials' => ['PART-A', 'PART-B'],
+        ], $this->fixture['users']['receiving']);
+        $materials->receiveLine($voucher, $line, $input, $this->operator);
+        $unit = $this->launchUnit($order);
+        $focus = $this->startUnit($unit);
+        $this->scan('PART-A', $focus)->assertOk()->assertJsonPath('job.installed_components.0.can_undo_mistake', true);
+        $binding = $unit->components()->installed()->sole();
+        $undo = $focus + ['kind' => 'unbind_mistake', 'component_id' => $binding->id, 'operation' => (string) Str::uuid()];
+
+        return [$unit, $binding, $undo];
+    }
+
+    public function test_serial_mistake_restores_one_debit_and_releases_the_part_for_another_unit(): void
+    {
+        [$unit, $binding, $undo] = $this->bindIssuedSerial();
+        $handoff = app(MaterialHandoffService::class);
+        $lot = $binding->materialLot;
+        $this->assertSame(1.0, $handoff->used($unit->work_order_id, $lot->id));
+        $this->assertDatabaseHas('lineside_balances', ['material_id' => $lot->material_id, 'on_hand_qty' => 1]);
+        $this->postJson('/station-terminal/action', $undo, $this->headers)->assertOk()
+            ->assertJsonPath('message', '已撤销误绑物料并恢复领料余量。')->assertJsonCount(0, 'job.installed_components');
+        $this->postJson('/station-terminal/action', $undo, $this->headers)->assertOk()->assertJsonPath('replayed', true);
+        $this->postJson('/station-terminal/action', $undo + ['reason' => '其他原因'], $this->headers)->assertConflict();
+        $this->assertNotNull($binding->refresh()->unbound_at);
+        $this->assertTrue($binding->restores_lot_quota);
+        $this->assertSame(0.0, $handoff->used($unit->work_order_id, $lot->id));
+        $this->assertSame(2, app(LotSerialRegistry::class)->listForLot($lot)['available_registered']);
+        $this->assertDatabaseHas('lineside_balances', ['material_id' => $lot->material_id, 'on_hand_qty' => 2]);
+        $this->assertSame(1, DB::table('lineside_movements')->where('movement_type', 'bind_restore')->where('quantity_delta', 1)->count());
+
+        $focus = array_intersect_key($undo, array_flip(['unit', 'cycle', 'step', 'release']));
+        $this->scan('PART-B', $focus)->assertOk()->assertJsonPath('job.next.kind', 'finish');
+        $this->travel(3)->seconds();
+        $this->scan($unit->serial_no)->assertOk()->assertJsonPath('status', 'completed');
+        $other = $this->launchUnit($unit->workOrder, 'SECOND-UNIT');
+        $this->scan('PART-A', $this->startUnit($other))->assertOk()->assertJsonPath('job.next.kind', 'finish');
+        $this->assertSame($binding->component_serial_unit_id, $other->components()->installed()->sole()->component_serial_unit_id);
+        $this->assertSame(2.0, $handoff->used($unit->work_order_id, $lot->id));
+        $this->assertDatabaseHas('lineside_balances', ['material_id' => $lot->material_id, 'on_hand_qty' => 0]);
+    }
+
+    #[TestWith(['scrapped'])]
+    #[TestWith(['shipped'])]
+    #[TestWith(['blocked'])]
+    #[TestWith(['held'])]
+    #[TestWith(['non_lot'])]
+    public function test_unavailable_and_non_lot_children_cannot_be_undone(string $state): void
+    {
+        [, $binding, $undo] = $this->bindIssuedSerial();
+        $error = '该序列号零件已冻结或状态异常，无法撤销误绑，请联系质量人员处理。';
+        if ($state === 'non_lot') {
+            $binding->update(['material_lot_id' => null]);
+            $error = '仅已签收批次的误扫物料可撤销误绑并恢复余量。';
+        } elseif ($state === 'held') {
+            $stop = DB::table('execution_lot_stops')->insertGetId([
+                'material_lot_id' => $binding->material_lot_id, 'previous_status' => $binding->materialLot->status,
+                'reason' => '隔离待复核', 'stopped_at' => now(), 'stopped_by' => $this->admin->id,
+            ]);
+            DB::table('execution_lot_stop_units')->insert(['stop_id' => $stop, 'serial_unit_id' => $binding->component_serial_unit_id,
+                'status_at_stop' => SerialUnit::STATUS_COMPLETED, 'held' => true]);
+        } else {
+            $binding->componentUnit->update(['status' => $state]);
+        }
+        $this->getJson('/station-terminal/work', $this->headers)->assertOk()->assertJsonPath('job.installed_components.0.can_undo_mistake', false);
+        $this->postJson('/station-terminal/action', $undo, $this->headers)->assertUnprocessable()->assertJsonPath('errors.execution.0', $error);
+        $this->assertNull($binding->refresh()->unbound_at);
+        $this->assertDatabaseMissing('lineside_movements', ['movement_type' => 'bind_restore']);
+    }
+
+    #[TestWith(['removed_component_id'])]
+    #[TestWith(['replacement_binding_id'])]
+    #[TestWith(['replacement_binding_ids'])]
+    #[TestWith(['resolution_binding_ids'])]
+    public function test_bad_part_and_shortage_credits_prevent_serial_undo(string $link): void
+    {
+        [$unit, $binding, $undo] = $this->bindIssuedSerial();
+        $context = ['work_order_id' => $unit->work_order_id, 'serial_unit_id' => $unit->id, 'card_id' => Execution::card($unit)->id,
+            'step_no' => 1, 'cycle' => 1, 'material_id' => $binding->material_id, 'material_code' => $binding->material->code];
+        if ($link === 'resolution_binding_ids') {
+            $shortage = ExecutionUnitShortage::create($context + [
+                'reason' => '已补料', 'kind' => ExecutionUnitShortage::KIND_MISSING_MATERIAL, 'status' => ExecutionUnitShortage::STATUS_RESOLVED,
+                'qty_short' => 1, 'qty_resolved' => 1, 'authorized_by' => $this->admin->id, 'authorized_at' => now(),
+                'resolved_by' => $this->operator->id, 'resolved_at' => now(), $link => [$binding->id],
+            ]);
+            $error = '已用于补齐欠料的物料不能撤销误扫。';
+        } else {
+            ExecutionBadPartCase::create($context + [
+                'case_no' => 'BAD-SERIAL', 'defect_reason' => '更换记录', 'reported_by' => $this->operator->id, 'reported_at' => now(),
+                'status' => ExecutionBadPartCase::CLOSED, $link => $link === 'replacement_binding_ids' ? [$binding->id] : $binding->id,
+            ]);
+            $error = '已登记坏件或复装的物料不能撤销误扫。';
+        }
+        $this->getJson('/station-terminal/work', $this->headers)->assertOk()->assertJsonPath('job.installed_components.0.can_undo_mistake', false);
+        $this->postJson('/station-terminal/action', $undo, $this->headers)->assertUnprocessable()->assertJsonPath('errors.execution.0', $error);
+        $this->assertNull($binding->refresh()->unbound_at);
+        if (isset($shortage)) {
+            $shortage->update(['status' => ExecutionUnitShortage::STATUS_CANCELLED]);
+            $this->getJson('/station-terminal/work', $this->headers)->assertOk()->assertJsonPath('job.installed_components.0.can_undo_mistake', true);
+        }
+    }
+
+    public function test_serial_undo_requires_the_same_tenant_and_an_unblocked_unfinished_step(): void
+    {
+        [$unit, $binding] = $this->bindIssuedSerial();
+        $url = '/api/mes/v1/orders/execution/remove';
+        $payload = ['unit_id' => $unit->id, 'component_id' => $binding->id, 'station_id' => $this->station->id,
+            'step' => 1, 'reason' => '误扫零件', 'restore_quota' => true];
+        $unit->update(['status' => SerialUnit::STATUS_BLOCKED]);
+        $this->useFixtureRole('operator')->postJson($url, $payload)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '整机已冻结、已结束或物料已拆除，无法撤销误扫。');
+        $unit->update(['status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        $this->postJson('/api/mes/v1/orders/execution/finish', [
+            'unit_id' => $unit->id, 'station_id' => $this->station->id, 'step' => 1, 'checks' => [],
+        ])->assertOk();
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonPath('errors.execution.0', '本轮工序已完工，无法撤销误扫。');
+        $this->asForeignUser(Execution::OPERATE)->postJson($url, $payload)->assertNotFound();
+        $this->assertNull($binding->refresh()->unbound_at);
     }
 
     private function startWithDeficit(): array

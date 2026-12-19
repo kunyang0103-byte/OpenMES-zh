@@ -443,6 +443,10 @@ class ExecutionRequest extends FormRequest
                 'unit_ids.*' => '请使用英文逗号分隔有效的设备 ID，最多 4000 字符。',
                 'scope.*' => '请选择全部非终态设备或待确认标签。',
             ],
+            'crew-checkin' => [
+                'user_id.*' => '请选择有效的协同人员。',
+                'identifier.*' => '请填写协同人员工号或用户名。',
+            ],
             'order-preparation' => [
                 'release_id.*' => '请选择有效的工单下达版本。',
                 'action_id.*' => '请选择需要完成的工单准备项。',
