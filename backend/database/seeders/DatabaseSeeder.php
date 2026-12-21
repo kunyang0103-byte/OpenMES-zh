@@ -21,6 +21,7 @@ class DatabaseSeeder extends Seeder
             ScrapReasonsSeeder::class,
             ExecutionDefectCodesSeeder::class,
             LabelTemplatesSeeder::class,
+            StandardActionsSeeder::class,
             UnitAliasSeeder::class,
         ]);
     }

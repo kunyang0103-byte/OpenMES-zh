@@ -383,7 +383,22 @@ class RouteVersionController extends Controller
         [$reference, $erpRows] = RouteCompiler::erpRows($revision);
         $lines = Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')
             ->get(['id', 'code', 'name', 'description', 'is_active', 'planning_efficiency_pct']);
-        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name', 'tracking_type']);
+        $materials = Material::where('tenant_id', $actor->tenant_id)
+            ->active()
+            ->with(['materialType' => fn ($q) => $q->availableTo($actor->tenant_id)->select('id', 'code', 'name')])
+            ->orderBy('code')
+            ->orderBy('id')
+            ->get(['id', 'code', 'name', 'tracking_type', 'material_type_id'])
+            ->map(fn (Material $material) => [
+                'id' => $material->id,
+                'code' => $material->code,
+                'name' => $material->name,
+                'tracking_type' => $material->tracking_type,
+                'material_type_id' => $material->material_type_id,
+                'material_type_code' => $material->materialType?->code,
+                'material_type_name' => $material->materialType?->name,
+            ])
+            ->values();
         $capabilities = WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get();
         $stations = Workstation::active()->whereIn('line_id', $lines->modelKeys())->with('executionCapabilities')
             ->orderBy('code')->orderBy('id')->get()->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name', 'is_active', 'execution_capacity') + [
