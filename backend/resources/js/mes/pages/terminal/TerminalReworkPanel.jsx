@@ -5,6 +5,14 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import MaterialBindChecklist, { remainingToBind } from './MaterialBindChecklist.jsx';
 import { useBadPartOptions } from './TerminalUI.jsx';
 
+export function TargetedReworkAlert({ job }) {
+    const labels = job.rework?.recheck_step_labels ?? job.recheck_step_labels;
+    if ((job.rework?.recheck_scope ?? job.recheck_scope) !== 'targeted' || !labels?.length) return null;
+    return <InlineAlert tone="info" title="定向重检">
+        {labels.join(' → ')}。请按顺序重做，未选的已完工工序自动跳过。
+    </InlineAlert>;
+}
+
 export default function TerminalReworkPanel({ job, busy, action, request, openBadPart, binding, FeederFields }) {
     const claimed = job.mode === 'rework_claimed';
     const handover = job.mode === 'rework_handover';
@@ -38,6 +46,7 @@ export default function TerminalReworkPanel({ job, busy, action, request, openBa
             <p>返工原因：{job.reason}</p>
             <p>当前签收人：{claimant}{handover && '，可直接在当前工位接手返工'}</p>
         </header>
+        <TargetedReworkAlert job={job} />
         {claimed && <>
             {options.error && <InlineAlert tone="warning" actions={<Button variant="secondary" onClick={options.refresh}>重新读取</Button>}>
                 无法读取在装件明细。{options.error.message}

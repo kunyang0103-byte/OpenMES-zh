@@ -1784,6 +1784,7 @@ export default function StepStudioDrawer({
                                             </div>
                                             <div className="rd2-field">
                                                 <label>联动失效重检工序</label>
+                                                <p className="mes-muted text-sm">配置后，质量发起返工默认走「定向重检」，仅作废返工工序、复检工序及此处勾选的必检工序（质量可额外加选，不可取消工艺必检项）；不勾时默认全下游重做。</p>
                                                 <div className="rd2-row" style={{ flexWrap: 'wrap', gap: 6 }}>
                                                     {cascadeSteps.map((other) => {
                                                         const list = failureRouting.cascade_recheck_step_ids ?? [];

@@ -198,7 +198,8 @@ class QualityController
         $unit = OrderTravelerController::unit($actor, $data['unit_id']);
 
         return ExecutionJson::success($this->quality->rejectFqc($unit, $data['target_step'], $data['reason'], $actor,
-            $data['retest_step'] ?? null, $data['max_rework_override_reason'] ?? null), 201);
+            $data['retest_step'] ?? null, $data['max_rework_override_reason'] ?? null,
+            recheckScope: $data['recheck_scope'] ?? null, recheckSteps: $data['recheck_steps'] ?? null), 201);
     }
 
     public function ipqcQueue(ExecutionRequest $request)
@@ -505,7 +506,7 @@ class QualityController
             ->orderBy('c.id')->get(['c.id', 'c.batch_id', 'c.work_order_id', 'c.serial_unit_id', 'c.release_id',
                 'c.cycle', 'c.operation_cycles', 'u.serial_no', 'u.psn', 'u.status as unit_status'])->keyBy('id');
         $reworks = DB::table('execution_reworks')->whereIntegerInRaw('card_id', $cards->keys())->whereNull('closed_at')
-            ->get(['id', 'card_id', 'inspection_hold_id', 'status', 'target_step', 'test_step', 'reason', 'claimed_by', 'claimed_at', 'repaired_at',
+            ->get(['id', 'card_id', 'inspection_hold_id', 'status', 'target_step', 'test_step', 'recheck_scope', 'recheck_steps', 'reason', 'claimed_by', 'claimed_at', 'repaired_at',
                 'handover_count', 'last_handover_from', 'last_handover_at', 'reassigned_by', 'reassigned_at', 'max_rework_override_by', 'max_rework_override_reason'])
             ->keyBy('card_id');
         $userIds = $reworks->flatMap(fn ($work) => [$work->claimed_by, $work->last_handover_from, $work->reassigned_by])->filter()->unique();
@@ -535,6 +536,7 @@ class QualityController
                 'defect_code' => $codes->get($hold->defect_code_id),
                 'rework' => $work ? [
                     'id' => $work->id, 'status' => $work->status, 'reason' => $work->reason,
+                    'recheck_scope' => $work->recheck_scope ?? UnitQualityService::RECHECK_SCOPE_FULL, 'recheck_steps' => Execution::reworkSteps($work),
                     'target_step' => $work->target_step, 'target_step_name' => $names[$work->target_step] ?? null,
                     'test_step' => $work->test_step, 'test_step_name' => $names[$work->test_step] ?? null,
                     'claimed_by' => $work->claimed_by, 'claimed_by_name' => $userNames->get($work->claimed_by),
@@ -638,7 +640,7 @@ class QualityController
             }
 
             return ExecutionJson::success(['unit' => OrderTravelerController::unitData($unit->refresh()),
-                'hold' => isset($data['hold_id']) ? $this->holdRows($actor)->find($data['hold_id']) : null, 'rework' => Execution::openRework($card)]);
+                'hold' => isset($data['hold_id']) ? $this->holdRows($actor)->find($data['hold_id']) : null, 'rework' => Execution::presentRework(Execution::openRework($card))]);
         }, 3);
     }
 
@@ -676,7 +678,8 @@ class QualityController
             $unit = OrderTravelerController::resolveUnit($actor, $data, shiftSupport: false);
             if ($command === 'rework') {
                 $this->quality->openRework($unit, $data['step'], $data['test_step'], $data['reason'], $actor,
-                    maxReworkOverrideReason: $data['max_rework_override_reason'] ?? null);
+                    maxReworkOverrideReason: $data['max_rework_override_reason'] ?? null,
+                    recheckScope: $data['recheck_scope'] ?? null, recheckSteps: $data['recheck_steps'] ?? null);
             } else {
                 self::reworkFocus($unit, Execution::card($unit), $data);
                 $station = $data['station_id'] ?? null;
@@ -690,7 +693,7 @@ class QualityController
                 };
             }
 
-            return ExecutionJson::success(Execution::openRework(Execution::card($unit)), $command === 'rework' ? 201 : 200);
+            return ExecutionJson::success(Execution::presentRework(Execution::openRework(Execution::card($unit))), $command === 'rework' ? 201 : 200);
         }, 3);
     }
 
@@ -874,6 +877,7 @@ class QualityController
             $actions = StationActionSequence::actions($step);
             $steps[] = ['number' => $number, 'name' => $step['name'] ?? null, 'cycle' => $cycle,
                 'state' => $completed->contains($number) ? 'completed' : 'waiting',
+                'completed' => $completed->contains($number), 'is_packing' => (bool) ($step['traveler']['pack_to_stock'] ?? false),
                 'station_choices' => isset($step['stations']) || isset($step['station']) ? StationAssignments::stationIds($step) : [],
                 'traveler' => ['pack_to_stock' => $step['traveler']['pack_to_stock'] ?? false],
                 'actions' => array_map(fn ($action) => ['kind' => $action['kind']], $actions)];
@@ -894,7 +898,7 @@ class QualityController
         return [
             'shortages' => $shortages, 'open_shortages_count' => $open, 'fqc_blocked_by_shortage' => $open > 0,
             'order' => $unit->workOrder->only('id', 'order_no'), 'steps' => $steps,
-            'route' => ['steps' => $steps, 'fqc' => $plan['fqc'] ?? []],
+            'route' => ['steps' => $steps, 'edges' => Execution::routeEdges($plan), 'fqc' => $plan['fqc'] ?? []],
             'workstations' => Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
                 ->whereIn('id', collect($steps)->pluck('station_choices')->flatten()->unique())->get(['id', 'code', 'name']),
             'inspections' => $inspections, 'ipqc_records' => $sheets->ipqcRecords($card, $actor),
@@ -909,7 +913,8 @@ class QualityController
                 ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))
                 ->get(['id', 'kind', 'step_no', 'reason', 'disposition_type', 'concession_ref', 'cleared_at', 'clear_reason']),
             'reworks' => DB::table('execution_reworks')->where('card_id', $card->id)
-                ->get(['id', 'target_step', 'test_step', 'status', 'reason', 'repair_notes']),
+                ->get(['id', 'target_step', 'test_step', 'recheck_scope', 'recheck_steps', 'status', 'reason', 'repair_notes'])
+                ->map(Execution::presentRework(...)),
             'bad_part_cases' => ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)
                 ->get(['id', 'case_no', 'status', 'defect_reason', 'quarantine_disposition']),
         ];

@@ -336,7 +336,7 @@ describe('冻结与返工', () => {
         await change('target_step', '2');
         await change('reason', '铭牌不符');
         await click('确认打回返工');
-        const original = { unit_id: 15, target_step: 2, reason: '铭牌不符' };
+        const original = { unit_id: 15, target_step: 2, reason: '铭牌不符', recheck_scope: 'full_downstream' };
         expect(calls(path)[0].body).toEqual(original);
         expect(find('.mes-alert--warning').textContent).toContain('已达到返工次数上限');
         expect(find('[name="max_rework_override_reason"]').required).toBe(true);
@@ -398,7 +398,7 @@ describe('冻结与返工', () => {
         await click('发起返工');
         await change('reason', '更换接头');
         await click(find('dialog button[type="submit"]'));
-        const original = { serial: 'SN-15', step: 1, test_step: 1, reason: '更换接头' };
+        const original = { serial: 'SN-15', step: 1, test_step: 1, reason: '更换接头', recheck_scope: 'full_downstream' };
         expect(calls(path)[0].body).toEqual(original);
         expect(container.textContent).toContain('已达到返工次数上限');
         expect(container.textContent).toContain('本台已达到 3 次返工上限');

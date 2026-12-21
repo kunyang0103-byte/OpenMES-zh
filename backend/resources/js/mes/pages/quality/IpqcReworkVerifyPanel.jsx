@@ -9,6 +9,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api } from '../../lib/api.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
+import { readRecheckFields, RecheckSignatureSummary, ReworkFields, ReworkScopeBadge } from './ReworkScopePicker.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
 
 const stages = {
@@ -131,6 +132,7 @@ function HoldCard({ row, disabled, start }) {
                     <Badge tone="teal">{reworkStatuses[rework.status] ?? '处理中'}</Badge>
                     {rework.target_step && rework.test_step && <span>返工工序 {rework.target_step} → 复测工序 {rework.test_step}</span>}
                 </div>
+                <ReworkScopeBadge work={rework} routeSteps={row.route_steps} />
                 <p>签收人 {rework.claimed_by_name || '待签收'} · 已交接 {rework.handover_count ?? 0} 次</p>
                 {rework.reason && rework.reason !== row.reason && <p>返工原因 · {rework.reason}</p>}
                 {rework.max_rework_override_reason && <InlineAlert tone="warning" title="超限返工原因">
@@ -170,15 +172,6 @@ function RecoveryCard({ row, disabled, start }) {
     </article>;
 }
 
-function StepField({ label, name, row }) {
-    const steps = row.route_steps ?? [];
-    if (!steps.length) return <Input name={name} label={label} type="number" min="1" inputMode="numeric" required defaultValue={row.step_no} />;
-    return <Select name={name} label={label} required defaultValue={row.step_no ?? ''} options={[
-        { value: '', label: '请选择工序' },
-        ...steps.map((step) => ({ value: step.number, label: describe(`工序 ${step.number}`, step.name) })),
-    ]} />;
-}
-
 function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
@@ -207,7 +200,7 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
         const note = form.get('reason').trim();
         const override = form.get('max_rework_override_reason')?.trim();
         if ((!managingClaim && !note) || (limit && !override)) return;
-        const body = {};
+        const body = readRecheckFields(form);
         if (!recovery) {
             if (row.unit_id) body.unit_id = row.unit_id;
             else body.serial = row.serial || form.get('serial').trim();
@@ -268,10 +261,8 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
                 <fieldset className="ipqc-stack" disabled={busy || Boolean(signing)}>
                     {!recovery && !row.unit_id && !row.serial && <Input label="扫描本批次整机 SN / PSN" name="serial" scanner
                         maxLength={UNIT_IDENTIFIER_MAX_LENGTH} autoComplete="off" required pattern=".*\S.*" />}
-                    {kind === 'open' && <>
-                        <StepField name="step" label="返工工序" row={row} />
-                        <StepField name="test_step" label="复测工序" row={row} />
-                    </>}
+                    {kind === 'open' && <ReworkFields row={row} />}
+                    {kind === 'retest' && <ReworkFields row={row} mode="authorize_retest" report={report} />}
                     {kind === 'reassign' && <Select name="target_user_id" label="接收操作员" required options={[
                         { value: '', label: candidates.length ? '请选择操作员' : '暂无其他可改派的操作员' },
                         ...candidates.map((operator) => ({ value: operator.id, label: describe(operator.name, operator.username) })),
@@ -303,6 +294,8 @@ function ActionDialog({ kind, row, operators, bins, onClose, onDone }) {
                 <strong>{subject}</strong>
                 {signing.serial && <p>整机 · {signing.serial}</p>}
                 {signing.report_id && <p>工序 {signing.step} · 失败报告 #{signing.report_id}</p>}
+                <RecheckSignatureSummary body={signing} target={row.route_steps?.find((s) => Number(s.number) === Number(report?.step))
+                    ?.quality_disposition?.target_step ?? row.quality_disposition?.target_step} />
                 {signing.location && <p>回库库位 · {signing.location}</p>}
                 {signing.concession_ref && <p>让步审批单号 · {signing.concession_ref}</p>}
                 <p>{reason} · {signing.reason}</p>

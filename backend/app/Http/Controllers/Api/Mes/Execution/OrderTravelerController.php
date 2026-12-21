@@ -22,6 +22,7 @@ use App\Services\Execution\MobilePhotoTokenService;
 use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
@@ -248,7 +249,7 @@ class OrderTravelerController
             'workstations' => $workstations->map(fn (Workstation $station) => [
                 ...$station->only('id', 'code', 'name', 'line_id'), 'line' => $station->line?->only('id', 'code', 'name'),
             ]),
-            'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
+            'graph' => ['nodes' => $plan['steps'], 'edges' => Execution::routeEdges($plan)],
             'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
             'ipqc_records' => $card ? $this->sheets->ipqcRecords($card, $actor)->all() : [],
             'materials' => $unit ? $this->travelerMaterials($unit, $card, $plan, $actor) : [],
@@ -259,9 +260,12 @@ class OrderTravelerController
             'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
             'test_tasks' => $card ? DB::table('execution_test_tasks')->where('card_id', $card->id)->orderBy('opened_at')->get() : [],
             'test_reports' => $testReports,
+            'quality_disposition_offers' => $card && Execution::can($actor, Execution::QUALITY)
+                ? QualityDispositionService::offers($card, $plan, $actor) : [],
             'tests' => $card ? DB::table('execution_tests')->where('card_id', $card->id)->orderBy('id')
                 ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'evidence_sha256', 'tested_at', 'reason']) : [],
-            'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get() : [],
+            'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')
+                ->get()->map(Execution::presentRework(...)) : [],
             ...((Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::QUALITY))
                 ? ['rework_operators' => QualityController::reworkOperators($actor)] : []),
             'bad_part_cases' => $unit ? ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)->orderBy('id')->get() : [],
@@ -297,24 +301,6 @@ class OrderTravelerController
                 'removal_station_id' => $this->production->removalStation($component, $card, $plan, $actor),
             ];
         });
-    }
-
-    private function edges(array $plan): array
-    {
-        $edges = [];
-        $numbers = array_column($plan['steps'], 'number', 'id');
-        $previous = null;
-        foreach ($plan['steps'] as $step) {
-            $from = Execution::hasGraph($plan)
-                ? array_values(array_intersect_key($numbers, array_flip($step['depends_on'] ?? [])))
-                : ($previous === null ? [] : [$previous]);
-            foreach ($from as $number) {
-                $edges[] = ['from' => $number, 'to' => $step['number']];
-            }
-            $previous = $step['number'];
-        }
-
-        return $edges;
     }
 
     public function reference(Request $request, int $workOrder)

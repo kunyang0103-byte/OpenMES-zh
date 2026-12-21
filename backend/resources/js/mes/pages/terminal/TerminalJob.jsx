@@ -7,7 +7,7 @@ import Badge from '../../components/ui/Badge.jsx';
 import Card from '../../components/ui/Card.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import InspectionSheetPanel, { NgHoldModal } from './InspectionSheetPanel.jsx';
-import TerminalReworkPanel from './TerminalReworkPanel.jsx';
+import TerminalReworkPanel, { TargetedReworkAlert } from './TerminalReworkPanel.jsx';
 import InlineTestPanel from './InlineTestPanel.jsx';
 import InlinePackagingPanel, { packagingScanMode } from './InlinePackagingPanel.jsx';
 import MaterialBindChecklist from './MaterialBindChecklist.jsx';
@@ -484,6 +484,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
             <SopDock job={job} sessionId={worker.session_id} />
             {rework ? <TerminalReworkPanel key={job.rework_id} {...{ job, busy, action, request, openBadPart, binding, FeederFields }} />
                 : <section className="st-work st-stack" aria-label="本站作业">
+                <TargetedReworkAlert job={job} />
                 {job.waiting && <InlineAlert tone="warning" title="作业等待">{job.waiting}</InlineAlert>}
                 {job.mode === 'start' && <InlineAlert tone="info" title="回扫整机 SN 开工"><Button onClick={focusScanner}>恢复扫码</Button></InlineAlert>}
                 {job.mode === 'fqc' && job.can_fqc !== false && <FqcPanel {...{ job, busy, action }} />}

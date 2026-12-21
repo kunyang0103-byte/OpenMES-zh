@@ -417,7 +417,7 @@ describe('质量工作台', () => {
         await change(field('打回原因'), '整机铭牌不符');
         await click(button('确认打回返工'));
         expect(requests.find(({ method }) => method === 'POST')).toMatchObject({
-            path: `${quality}/fqc/reject`, body: { unit_id: 12, target_step: 1, reason: '整机铭牌不符' },
+            path: `${quality}/fqc/reject`, body: { unit_id: 12, target_step: 1, reason: '整机铭牌不符', recheck_scope: 'full_downstream' },
         });
     });
 
@@ -444,7 +444,7 @@ describe('质量工作台', () => {
         await change(field('打回原因'), '铭牌不符');
         await click(button('确认打回返工'));
         expect(requests.filter(({ method }) => method === 'POST')).toMatchObject([
-            { path: `${quality}/fqc/reject`, body: { unit_id: 12, target_step: 1, reason: '铭牌不符' } },
+            { path: `${quality}/fqc/reject`, body: { unit_id: 12, target_step: 1, reason: '铭牌不符', recheck_scope: 'full_downstream' } },
         ]);
         expect(onChange).toHaveBeenCalledTimes(1);
         await waitFor(() => !container.querySelector('dialog[open]'));
@@ -854,7 +854,7 @@ describe('质量工作台', () => {
         await fillAndSubmit('个人PIN', '1234');
         const clear = { hold_id: 19, serial: 'SN-12', reason: '复检通过' };
         expect(requests.filter(({ method }) => method === 'POST')).toMatchObject([
-            { path: `${quality}/rework`, body: { serial: 'SN-12', step: 10, test_step: 10, reason: '更换密封件' } },
+            { path: `${quality}/rework`, body: { serial: 'SN-12', step: 10, test_step: 10, reason: '更换密封件', recheck_scope: 'full_downstream' } },
             { path: `${quality}/rework/claim`, body: { serial: 'SN-12', station_id: 18, scanned_unit: 'PSN-12' } },
             { path: `${quality}/rework/repair`, body: { serial: 'SN-12', station_id: 18, reason: '已更换密封圈' } },
             { path: `${quality}/holds/clear/signature`, body: clear },

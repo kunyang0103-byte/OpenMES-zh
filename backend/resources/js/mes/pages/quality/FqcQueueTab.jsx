@@ -18,6 +18,7 @@ import { formatNumericSpec } from '../terminal/InspectionInput.jsx';
 import { itemKey, itemValue, roleName } from '../terminal/inspectionState.js';
 import SopLightboxModal from '../terminal/SopLightboxModal.jsx';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
+import { isPackingStep, readRecheckFields, ReworkFields, ReworkScopeBadge } from './ReworkScopePicker.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
 import './ipqc.css';
 
@@ -358,6 +359,7 @@ function QualityOverview({ detail, routeSteps, workSteps, blocked }) {
             </div>)}
             {reworks.map((row) => <p key={row.id}>
                 <strong>工序 {row.target_step} → 复测 {row.test_step}</strong> <Badge>{reworkStatuses[row.status] ?? '状态未知'}</Badge>
+                {' '}<ReworkScopeBadge work={row} routeSteps={workSteps} />
                 {' '}{row.reason} {row.repair_notes}
             </p>)}
             {cases.map((row) => <p key={row.id}>
@@ -379,12 +381,10 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
     const workstations = row.detail.workstations ?? [];
     const stationMap = new Map(workstations.map((stationRow) => [stationRow.id, stationRow]));
     const routeSteps = new Map((row.detail.route?.steps ?? []).map((step) => [Number(step.number), step]));
-    const workSteps = (row.detail.steps ?? []).filter((step) => !routeSteps.get(Number(step.number))?.traveler?.pack_to_stock
-        && !step.traveler?.pack_to_stock && !step.actions?.some((action) => action.kind === 'pack_to_stock'));
+    const workSteps = (row.detail.steps ?? []).filter((step) => !isPackingStep(step) && !isPackingStep(routeSteps.get(Number(step.number))));
     const finalStep = workSteps.at(-1);
-    const targets = workSteps.filter((step) => step.state === 'completed').map((step) => ({
-        value: step.number, label: `工序 ${step.number} · ${routeSteps.get(Number(step.number))?.name ?? step.name ?? '已完工'}`,
-    }));
+    const targets = workSteps.filter((step) => step.state === 'completed' || step.completed)
+        .map((step) => ({ ...routeSteps.get(Number(step.number)), ...step, completed: true }));
     const stations = finalStep?.station_choices ?? [];
     const [station, setStation] = useState('');
     const [showReject, setShowReject] = useState(false);
@@ -406,6 +406,7 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
         try {
             await api(`${QUALITY_API}/fqc/reject`, { method: 'POST', body: {
                 unit_id: row.unit_id, target_step: Number(form.get('target_step')), reason: form.get('reason').trim(),
+                ...readRecheckFields(form),
                 ...(override && { max_rework_override_reason: override }),
             } });
             onVerified({ rejected: true });
@@ -456,7 +457,8 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
                 <Button variant="secondary" disabled={blocked} aria-expanded={showReject} onClick={() => setShowReject(!showReject)}>FQC 不合格 / 打回返工</Button>
                 <div hidden={!showReject}>
                 {targets.length ? <form className="mt-3 grid gap-3" onSubmit={reject}>
-                    <Select name="target_step" label="返工工序" options={[{ value: '', label: '请选择返工工序' }, ...targets]} required />
+                    <ReworkFields mode="fqc" disabled={blocked || rejecting || Boolean(signing)}
+                        row={{ route_steps: targets, route_edges: row.detail.route?.edges ?? row.detail.graph?.edges }} />
                     <Input name="reason" label="打回原因" required pattern=".*\S.*" maxLength={1500} />
                     {limitWarning && <>
                         <InlineAlert tone="warning" title="已达到返工次数上限">{limitWarning}</InlineAlert>
