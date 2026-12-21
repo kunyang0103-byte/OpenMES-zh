@@ -247,6 +247,39 @@ describe('MES layout markup', () => {
         await act(async () => vi.advanceTimersByTime(1));
         expect(stack.children).toHaveLength(0);
         expect(stack.hidePopover).toHaveBeenCalled();
+        stack.showPopover.mockClear();
+        dialog.removeAttribute('open');
+        dialog.setAttribute('open', '');
+        dialog.dispatchEvent(new Event('toggle'));
+        document.dispatchEvent(new Event('fullscreenchange'));
+        await Promise.resolve();
+        expect(stack.showPopover).not.toHaveBeenCalled();
+    });
+
+    it('弹窗打开时和打开期间再次收到通知时，都先隐藏再显示通知层', async () => {
+        function Notices() {
+            const { toast } = useToast();
+            return <button onClick={() => toast('已保存', { durationMs: 0 })}>通知</button>;
+        }
+        await act(async () => root.render(<ToastProvider><Notices /><dialog /></ToastProvider>));
+        const stack = container.querySelector('.mes-toasts');
+        const notify = container.querySelector('button');
+        const dialog = container.querySelector('dialog');
+        const calls = [];
+        stack.hidePopover = () => calls.push('hide');
+        stack.showPopover = () => calls.push('show');
+        await act(async () => notify.click());
+        expect(calls).toEqual(['hide', 'show']);
+
+        calls.length = 0;
+        dialog.setAttribute('open', '');
+        await Promise.resolve();
+        expect(calls).toEqual(['hide', 'show']);
+
+        calls.length = 0;
+        await act(async () => notify.click());
+        expect(stack.children).toHaveLength(2);
+        expect(calls).toEqual(['hide', 'show']);
     });
 
     it('resumes the polling schedule without a visibility fetch and only reloads on Reverb reconnection', async () => {

@@ -27,6 +27,7 @@ use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Traceability\BindingException;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\ChangeRequestService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -197,12 +198,13 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->invalid(fn () => $this->bind($unit, $lot));
     }
 
-    public function test_serialized_parts_are_single_use_and_require_physical_removal(): void
+    public function test_serialized_parts_reject_active_reuse_and_restore_quota_only_for_mistakes(): void
     {
-        [$order, $voucher] = $this->release(perUnit: 2);
+        [$order, $voucher] = $this->release(target: 2, perUnit: 2);
         $lot = $this->stockLot('SERIAL-SOURCE');
-        $this->supply($voucher, $lot, 2);
+        $this->supply($voucher, $lot, 4);
         $unit = $this->launch($order);
+        $other = $this->launch($order, 'UNIT-002');
         $part = SerialUnit::factory()->create([
             'tenant_id' => $order->tenant_id, 'serial_no' => 'PART-SN-1', 'material_id' => $lot->material_id,
             'status' => SerialUnit::STATUS_COMPLETED, 'extra_data' => ['received_lot_id' => $lot->id],
@@ -212,8 +214,22 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $context = ['step_number' => 1, 'workstation_id' => $station, 'reject_duplicate' => true];
         $binding = $this->trace->bindComponent($unit, $part->serial_no, $operator, $context);
         $this->invalid(fn () => $this->trace->bindComponent($unit, $part->serial_no, $operator, $context), '请勿重复扫描');
-        $this->invalid(fn () => $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true));
-        $this->assertNull($binding->fresh()->unbound_at);
+        $this->assertThrows(fn () => $this->trace->bindComponent($other, $part->serial_no, $operator, $context),
+            BindingException::class, $unit->display_id);
+        $this->assertSame(1.0, $this->handoff->used($order->id, $lot->id));
+
+        $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true);
+        $this->assertNotNull($binding->refresh()->unbound_at);
+        $this->assertTrue($binding->restores_lot_quota);
+        $this->assertDatabaseMissing('execution_component_recoveries', ['binding_id' => $binding->id]);
+        $this->assertSame(0.0, $this->handoff->used($order->id, $lot->id));
+
+        $physical = $this->trace->bindComponent($other, $part->serial_no, $operator, $context);
+        $this->trace->unbindComponent($physical, $operator, '实物拆除', $station);
+        $this->assertNotNull($physical->refresh()->unbound_at);
+        $this->assertFalse($physical->restores_lot_quota);
+        $this->assertDatabaseHas('execution_component_recoveries', ['binding_id' => $physical->id, 'removed_by' => $operator->id]);
+        $this->invalid(fn () => $this->trace->unbindComponent($physical, $operator, '误扫', $station, restoreQuota: true), '物料已拆除');
         $this->assertSame(1.0, $this->handoff->used($order->id, $lot->id));
     }
 

@@ -498,7 +498,10 @@ function StationCockpit({ model }) {
     }
 
     async function badgeScan(code, badgeIntent) {
-        const result = await write('/badge', { code, intent: badgeIntent, revision: session.revision }, 'POST', { recoverable: false });
+        const result = await write('/badge', { code, intent: badgeIntent, revision: session.revision }, 'POST', {
+            recoverable: false,
+            skipRefreshOn: (res) => res?.status === 'not_badge',
+        });
         if (!result) return;
         if (result.status === 'not_badge') {
             return materialSignOnly ? materialScanRef.current?.(code) : workScan(code);

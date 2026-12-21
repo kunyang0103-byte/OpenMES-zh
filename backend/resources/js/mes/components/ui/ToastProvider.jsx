@@ -42,23 +42,31 @@ export function ToastProvider({ children }) {
     useLayoutEffect(() => {
         const el = container.current;
         if (typeof el?.showPopover !== 'function') return;
-        const show = (event) => {
-            if (event?.type === 'toggle' && !event.target.matches('dialog[open]')) return;
-            try {
-                // A dialog opened after a toast takes the last slot in the browser's top layer.
-                if (event || !messages.length) el.hidePopover();
-                if (messages.length) el.showPopover();
-            } catch {
-                // CSS keeps the stack visible on browsers with partial popover support.
-            }
+        if (!messages.length) {
+            try { el.hidePopover(); } catch {}
+            return;
+        }
+        // Reopen even an already visible stack to move it above the latest modal.
+        const promote = () => {
+            try { el.hidePopover(); } catch {}
+            try { el.showPopover(); } catch {}
         };
-        show();
-        if (!messages.length) return;
-        document.addEventListener('toggle', show, true);
-        document.addEventListener('fullscreenchange', show);
+        promote();
+
+        const onToggle = (event) => {
+            if (event.target.matches?.('dialog[open]')) promote();
+        };
+        // Some browsers open modal dialogs without dispatching a toggle event.
+        const observer = new MutationObserver((records) => {
+            if (records.some(({ target }) => target.tagName === 'DIALOG' && target.hasAttribute('open'))) promote();
+        });
+        observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['open'] });
+        document.addEventListener('toggle', onToggle, true);
+        document.addEventListener('fullscreenchange', promote);
         return () => {
-            document.removeEventListener('toggle', show, true);
-            document.removeEventListener('fullscreenchange', show);
+            observer.disconnect();
+            document.removeEventListener('toggle', onToggle, true);
+            document.removeEventListener('fullscreenchange', promote);
         };
     }, [messages]);
 

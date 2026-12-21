@@ -1160,7 +1160,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $otherLine = \App\Models\Line::factory()->create(['tenant_id' => $tester->tenant_id]);
         $tester->lines()->sync([$otherLine->id]);
         \App\Models\Shift::create([
-            'line_id' => $bench->line_id, 'name' => '临时支援班次', 'start_time' => '06:00', 'end_time' => '18:00', 'is_active' => true,
+            'line_id' => $bench->line_id, 'name' => '临时支援班次', 'start_time' => '06:00', 'end_time' => '18:00',
+            'days_of_week' => range(1, 7), 'is_active' => true,
         ]);
         $support = app(ShiftSupport::class);
         $support->grant($this->fixture['users']['supervisor'], $bench->line_id, $tester->id, '测试班次临时支援');

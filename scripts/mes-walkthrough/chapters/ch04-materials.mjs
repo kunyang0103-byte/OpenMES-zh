@@ -49,6 +49,11 @@ export async function run(ctx, fixtures) {
         await field(page, '选择物料 ' + prefix + 'B').check();
         await frame('checked');
         await btn(page, '批量改为批次').click();
+        const review = dialog(page, '批量修改追溯方式');
+        await review.getByText(/本次将变更 2 种物料/).waitFor();
+        const impact = review.getByRole('checkbox', { name: /^已知晓上述影响并确认修改/ });
+        if (await impact.isVisible()) await impact.check();
+        await btn(review, '确认修改').click();
         await page.getByText(/已将 2 种物料/).waitFor();
     });
     await step('active', '停用与重新启用走查物料', async (page, frame) => {

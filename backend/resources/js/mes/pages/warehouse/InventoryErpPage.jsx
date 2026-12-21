@@ -70,7 +70,7 @@ function useInventoryList(path, filters = {}) {
 }
 
 function FilterForm({ resource, label, placeholder, children }) {
-    return <form className="ws-toolbar" role="search" aria-label={label} onSubmit={resource.search}>
+    return <form className="ws-toolbar" role="search" aria-label={`${label}表单`} onSubmit={resource.search}>
         <Input label={label} value={resource.input} placeholder={placeholder} type="search" maxLength={120} onChange={(event) => resource.setInput(event.target.value)} />
         {children}
         <Button variant="secondary" type="submit"><Search size={15} aria-hidden="true" />查询</Button>

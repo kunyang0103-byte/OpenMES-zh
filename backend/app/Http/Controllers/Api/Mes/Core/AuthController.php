@@ -48,14 +48,25 @@ class AuthController extends Controller
     {
         $this->requireGuest($request);
         $data = $request->validated();
+        $normalized = mb_strtolower(trim($data['username']));
+        $acctKey = 'mes-password:'.$request->ip().':'.sha1($normalized);
+        $ipKey = 'mes-password-ip:'.$request->ip();
+        if ($limited = $this->credentialLimit([$acctKey => 10, $ipKey => 60])) {
+            return $limited;
+        }
+
         $identifier = $data['username'];
         $user = User::where('username', $identifier)->first();
         if ($user === null && str_contains($identifier, '@')) {
             $user = User::where('email', $identifier)->first();
         }
         if (! $user?->canLoginWorkbench() || ! Hash::check($data['password'], $user->password)) {
+            RateLimiter::hit($acctKey, 60);
+            RateLimiter::hit($ipKey, 60);
+
             return $this->fail('UNAUTHENTICATED', '账号或密码错误。', 401);
         }
+        RateLimiter::clear($acctKey);
         if (Hash::needsRehash($user->password)) {
             $user->update(['password' => Hash::make($data['password'])]);
         }
@@ -69,10 +80,21 @@ class AuthController extends Controller
     {
         $this->requireGuest($request);
         $data = $request->validated();
+        $normalized = mb_strtolower(trim($data['username']));
+        $acctKey = 'mes-pin:'.$request->ip().':'.sha1($normalized);
+        $ipKey = 'mes-pin-ip:'.$request->ip();
+        if ($limited = $this->credentialLimit([$acctKey => 5, $ipKey => 30])) {
+            return $limited;
+        }
+
         $user = LoginPin::enabled() ? User::where('username', $data['username'])->first() : null;
         if (! $user?->canLoginWorkbench() || ! $user->pin || ! Hash::check($data['pin'], $user->pin)) {
+            RateLimiter::hit($acctKey, 60);
+            RateLimiter::hit($ipKey, 60);
+
             return $this->fail('UNAUTHENTICATED', 'PIN 码错误或未启用 PIN 登录。', 401);
         }
+        RateLimiter::clear($acctKey);
 
         $this->rememberIntended($request);
 
@@ -150,6 +172,24 @@ class AuthController extends Controller
     {
         abort_if($request->user(), 409);
         $request->session()->forget(self::CHALLENGE);
+    }
+
+    private function credentialLimit(array $limits): ?JsonResponse
+    {
+        $retryAfter = 0;
+        foreach ($limits as $key => $limit) {
+            if (RateLimiter::tooManyAttempts($key, $limit)) {
+                $retryAfter = max(1, $retryAfter, RateLimiter::availableIn($key));
+            }
+        }
+        if ($retryAfter === 0) {
+            return null;
+        }
+
+        return response()->json([
+            'ok' => false, 'code' => 'RATE_LIMITED', 'message' => __('Too many attempts. Try again later.'),
+            'retry_after' => $retryAfter,
+        ], 429, ['Retry-After' => $retryAfter]);
     }
 
     private function rememberIntended(AuthRequest $request): void

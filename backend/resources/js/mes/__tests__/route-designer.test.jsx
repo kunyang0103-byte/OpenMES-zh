@@ -938,6 +938,49 @@ describe('route graph', () => {
 });
 
 describe('inspection sheet builder', () => {
+    const torque = { id: 'torque', label: '扭矩', type: 'numeric', unit: 'N·m', min: '6', max: '7', precision: 1 };
+
+    it('数值检验项切换为合格判定时移除单位和数值配置', async () => {
+        const onChange = vi.fn();
+        await act(async () => root.render(<InspectionSheetBuilder value={{ items: [torque] }} onChange={onChange} />));
+        await selectControl(field('检验项类型'), 'boolean');
+        expect(onChange.mock.lastCall[0].items[0]).toStrictEqual({ id: 'torque', label: '扭矩', type: 'boolean' });
+    });
+
+    it('调整上下限不会自动清空标称值与公差，确认清除后保留上下限和单位', async () => {
+        const item = { ...torque, nominal: '30', tolerance: '2' };
+        let updated;
+        function Sheet() {
+            const [value, setValue] = useState({ items: [{ ...item, max: '32' }] });
+            return <InspectionSheetBuilder value={value} onChange={(next) => { updated = next; setValue(next); }} />;
+        }
+        await act(async () => root.render(<Sheet />));
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+        await enter(field('上限'), '7');
+        expect(updated.items[0]).toStrictEqual(item);
+        const alert = container.querySelector('[role="alert"]');
+        expect(alert.textContent).toContain('标称值超出当前上下限范围');
+        await act(async () => button('清除标称值与公差', alert).click());
+        expect(updated.items[0]).toStrictEqual(torque);
+        expect(field('标称值（可选）').value).toBe('');
+        expect(field('公差 ±（可选）').value).toBe('');
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it.each([
+        [{ nominal: '6.000000' }, false],
+        [{ nominal: '6', min_inclusive: false }, true],
+        [{ nominal: '7' }, false],
+        [{ nominal: '7', max_inclusive: false }, true],
+        [{ nominal: '7.000001' }, true],
+        [{ nominal: '' }, false],
+        [{ nominal: '30x' }, false],
+    ])('只读检验项按上下限判断标称值且不提供清除操作 %j', async (values, conflict) => {
+        await act(async () => root.render(<InspectionSheetBuilder readOnly value={{ items: [{ ...torque, ...values }] }} />));
+        expect(Boolean(container.querySelector('[role="alert"]'))).toBe(conflict);
+        expect(container.querySelector('[role="alert"] button')).toBeNull();
+    });
+
     it('加载经后端保存转为 null 的空枚举选项与合格值时不崩溃且可继续编辑', async () => {
         await act(async () => root.render(<InspectionSheetBuilder value={{ items: [
             { id: 'choice', label: '外观', type: 'enum', options: [null], ok_values: [null] },

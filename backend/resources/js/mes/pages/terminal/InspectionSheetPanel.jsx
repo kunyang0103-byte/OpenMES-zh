@@ -221,7 +221,7 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
                                     <span className="text-sm font-semibold">IPQC 专检复核</span>
                                     {ipqcRow?.verdict && ipqcRow.verdict !== 'pending'
                                         ? <Badge tone={ipqcRow.verdict === 'ok' ? 'ok' : 'danger'}>
-                                            {ipqcRow.verdict === 'invalid' ? '格式有误' : ipqcRow.verdict.toUpperCase()}
+                                            {ipqcRow.verdict === 'invalid' ? '格式有误' : ipqcRow.verdict === 'ok' ? '合格' : '不合格'}
                                         </Badge>
                                         : <Badge tone="neutral">待 IPQC 复核</Badge>}
                                 </div>

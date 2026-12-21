@@ -531,7 +531,7 @@ class RouteVersionController extends Controller
     private function publishedInspection(object $row, array $frozen): array
     {
         return [
-            'valid' => true, 'requires_quality' => $row->quality_by !== null || RouteCompiler::hasQualityControls($frozen),
+            'valid' => true, 'requires_quality' => $row->quality_by !== null,
             'fingerprint' => $row->quality_fingerprint, 'reviewed' => $row->quality_by !== null,
             'from_previous' => false, 'may_publish' => false, 'may_approve' => false, 'frozen' => $this->frozen($frozen),
         ];

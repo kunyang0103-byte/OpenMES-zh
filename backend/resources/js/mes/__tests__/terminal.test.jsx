@@ -327,6 +327,22 @@ describe('工位物料绑定与签收', () => {
 });
 
 describe('fixed station terminal', () => {
+    it('识别为非工牌后直接提交作业扫码，完成后只刷新一次会话和工位作业', async () => {
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) return Response.json({ status: 'started', message: '已开工' });
+        });
+        fetcher.mockClear();
+        await scan('SN-1234');
+        const requests = fetcher.mock.calls.map(([url, options]) => [options.method ?? 'GET', new URL(url, location.origin).pathname]);
+        expect(requests).toEqual([
+            ['POST', '/station-terminal/badge'],
+            ['POST', '/station-terminal/scan'],
+            ['GET', '/station-terminal/session'],
+            ['GET', '/station-terminal/work'],
+        ]);
+    });
+
     it('accepts a 128-character scan and uses a receipt UUID for work scans', async () => {
         await mountTerminal({ job: { ...jobBase, mine: false, mode: 'start', next: null } }, (path) => {
             if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
@@ -467,6 +483,8 @@ describe('fixed station terminal', () => {
         inspection.ipqc_items = [{ ...measurement('20.000000', 'ok'), recorded_by_name: '专检员甲' }];
         await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } });
         const selector = 'input[aria-label="螺钉 1 扭矩 IPQC复核"]';
+        await write(selector, '19..5');
+        expect(container.querySelector('.st-inspection-row .st-subpanel .mes-badge').textContent).toBe('格式有误');
         await write(selector, '19.5');
         expect((await button('保存 IPQC 复核')).disabled).toBe(false);
         await write(selector, '20.0');
@@ -882,6 +900,8 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             { numeric_value: '0.000000', verdict: 'ok' }, { numeric_value: null, verdict: 'ok' },
         ].map((row, index) => ({ ...row, action_id: 'sheet', item_id: items[index].id }));
         await mountTerminal({ job: { ...jobBase, inspection } });
+        const badges = container.querySelectorAll('.st-inspection-row .st-subpanel .mes-badge');
+        expect([...badges].map((entry) => entry.textContent)).toEqual(['合格', '不合格', '合格', '合格']);
         const values = container.querySelectorAll('.st-inspection-row .st-subpanel p');
         expect([...values].map((entry) => entry.textContent)).toEqual(['复核值：合格', '复核值：不合格', '复核值：0.00', '复核值：—']);
     });

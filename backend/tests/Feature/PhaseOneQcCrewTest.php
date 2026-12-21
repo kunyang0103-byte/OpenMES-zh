@@ -73,6 +73,7 @@ class PhaseOneQcCrewTest extends TestCase
             ->assertJsonCount(3, 'data.gate.ng_items')->assertJsonPath('data.gate.ready', false)
             ->assertJsonPath('data.sheets.0.parameters.items.2.min', '-0.190000')
             ->assertJsonPath('data.sheets.0.parameters.items.2.max', '-0.010000')
+            ->assertJsonPath('data.sheets.0.parameters.items.3.nominal', '0.100000')
             ->assertJsonPath('data.sheets.0.parameters.items.3.min', '0.090000')
             ->assertJsonPath('data.sheets.0.parameters.items.3.max', '0.120000');
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['item_id' => 'lower', 'verdict' => 'ng', 'spec_min_inclusive' => false]);
@@ -99,6 +100,34 @@ class PhaseOneQcCrewTest extends TestCase
     {
         $this->expectException(ValidationException::class);
         InspectionDefinition::freeze(['title' => 'Dimensions', 'items' => [$this->numeric('length', $limits)]]);
+    }
+
+    public function test_nominal_must_lie_inside_the_resolved_interval_including_single_sided_bounds(): void
+    {
+        $freeze = fn (array $limits) => InspectionDefinition::freeze([
+            'title' => '尺寸', 'items' => [$this->numeric('length', $limits)],
+        ]);
+        foreach ([
+            ['nominal' => 30, 'tolerance' => 2, 'min' => 6, 'max' => 7],
+            ['nominal' => 6, 'min' => 6, 'min_inclusive' => false],
+            ['nominal' => 7, 'max' => 7, 'max_inclusive' => false],
+            ['nominal' => 0, 'min' => '0.000001'],
+        ] as $limits) {
+            $this->assertThrows(fn () => $freeze($limits), ValidationException::class, '数值型检验项的标称值必须位于上下限范围内。');
+        }
+        $this->assertSame('0.000000', $freeze(['nominal' => 0, 'min' => 0, 'max' => 0])['items'][0]['nominal']);
+    }
+
+    public function test_boolean_inspections_accept_only_empty_units(): void
+    {
+        $freeze = fn (?string $unit) => InspectionDefinition::freeze([
+            'title' => '外观', 'items' => [['id' => 'surface', 'label' => '表面完好', 'type' => 'boolean', 'required' => true, 'unit' => $unit]],
+        ])['items'][0];
+        foreach (['', '   '] as $unit) {
+            $this->assertArrayNotHasKey('unit', $freeze($unit));
+        }
+        $this->assertNull($freeze(null)['unit'] ?? null);
+        $this->assertThrows(fn () => $freeze('N·m'), ValidationException::class, '布尔型检验项不可配置计量单位。');
     }
 
     public function test_legacy_fingerprint_and_explicit_default_fields_are_identical(): void

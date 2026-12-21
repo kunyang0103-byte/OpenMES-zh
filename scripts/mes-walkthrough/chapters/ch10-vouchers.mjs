@@ -91,12 +91,12 @@ export async function run(ctx, fixtures) {
         await action(page, frame);
     }, { role });
     await step('queue', '队列九种状态与物料搜索', async (page, frame) => {
-        const queue = page.getByRole('tablist', { name: '发料单队列状态' });
+        const queue = page.getByRole('group', { name: '发料单队列状态' });
         for (const [index, label] of ['全部', '紧急补发', '待备料', '拣料中', '待产线签收', '部分签收', '差异待核', '已签收', '已关闭'].entries()) {
-            await clickAndWait(page, tab(queue, new RegExp('^' + label)));
+            await clickAndWait(page, btn(queue, new RegExp('^' + label)));
             await frame('status-' + index);
         }
-        await tab(queue, /^全部/).click();
+        await btn(queue, /^全部/).click();
         await field(page, '搜索发料单').fill('MAT-TUBE');
         await btn(page, '查询').click();
     });
