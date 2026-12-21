@@ -263,6 +263,7 @@ describe('按台套发料与按工位备料', () => {
         }
         expect([...modal.querySelectorAll('a[download]')].map((link) => link.getAttribute('href'))).toEqual([
             path + '/export?format=xlsx&mode=by_workstation', path + '/export?format=csv&mode=by_workstation',
+            path + '/export?format=pdf&mode=by_workstation',
         ]);
         await click('打印备料单', modal);
         expect(paper.querySelector('h2').textContent).toBe('按工位分组备料与发料单');

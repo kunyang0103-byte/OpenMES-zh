@@ -276,13 +276,13 @@ function RouteReview({ row, revision, onApproved }) {
                     <p key={step.number}>工序 {step.number} · {step.name} {step.test_report && '· 测试报告'} {step.quality_disposition && '· 质量处置'}</p>
                 ))}
             </div>}
-            {info?.valid && !info.may_approve && <p className="text-sm mes-muted">需由具备权限的独立质检员签核。</p>}
+            {info?.valid && !info.may_approve && <p className="text-sm mes-muted">需具备质量签核权限的用户确认通过。</p>}
             <div className="mes-button-row">
                 <Link className="mes-button mes-button--secondary" to={`/engineering/routes/${row.id}`}><ExternalLink size={14} aria-hidden="true" />打开画布查看</Link>
-                <Button disabled={!info?.may_approve || !route.data?.draft_token || route.loading} onClick={() => { setError(''); setConfirm(true); }}><ShieldCheck size={14} aria-hidden="true" />独立签核通过</Button>
+                <Button disabled={!info?.may_approve || !route.data?.draft_token || route.loading} onClick={() => { setError(''); setConfirm(true); }}><ShieldCheck size={14} aria-hidden="true" />质量签核通过</Button>
             </div>
             <ConfirmDialog open={confirm} title="确认工艺路线签核" onCancel={() => setConfirm(false)} onConfirm={approve}
-                confirmLabel="独立签核通过" busy={busy}>
+                confirmLabel="质量签核通过" busy={busy}>
                 <p>{row.product.code} / {row.revision_code}</p>
                 <code className="break-all text-sm">{info?.fingerprint}</code>
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}

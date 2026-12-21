@@ -417,10 +417,12 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | POST | `/vouchers` | `Key`, `VoucherInput` | `Voucher` · 201 |
 | GET | `/vouchers/{id}` | — | `Voucher` |
 | GET | `/vouchers/{voucher}/prep-list` | `{mode?:"summary"\|"by_job"\|"by_workstation"}` | `PrepList` |
-| GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job"\|"by_workstation",format?:"xlsx"\|"csv"}` | XLSX file or UTF-8 CSV with BOM |
-| POST | `/vouchers/{voucher}/batch-issue` | `{reference:S(48),items:BatchIssueItem[]}` | Updated `Voucher` |
-| POST | `/vouchers/{voucher}/lines/{line}/issue` | `{lot:S(100),quantity:Qty+,reference?:S(100),substitute_approval_id?:Id,serials?:S(100)[]}` | `Voucher` |
+| GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job"\|"by_workstation",format?:"xlsx"\|"csv"\|"pdf"}` | XLSX file, UTF-8 CSV with BOM, or A4 PDF |
+| GET | `/vouchers/{voucher}/outbound-pdf` | `{transfer_ids?:Id[]\|string,disposition?:"inline"\|"attachment"}` | A4 warehouse outbound slip PDF |
+| POST | `/vouchers/{voucher}/batch-issue` | `{reference:S(48),items:BatchIssueItem[]}` | Updated `Voucher` + `last_issued_transfer_ids`, `outbound_pdf_url` |
+| POST | `/vouchers/{voucher}/lines/{line}/issue` | `{lot:S(100),quantity:Qty+,reference?:S(100),substitute_approval_id?:Id,serials?:S(100)[]}` | `Voucher` + `last_issued_transfer_ids`, `outbound_pdf_url` |
 | POST | `/vouchers/{voucher}/lines/{line}/receive` | `{transfer_id?:Id,lot:S(100),quantity:Qty,discrepancy_reason?:S(1500)}` | `Voucher` |
+| POST | `/vouchers/{voucher}/batch-receive` | `{mode?:"all",transfer_ids?:Id[],line_ids?:Id[],items?:{transfer_id:Id}[]}` | `Voucher` + `batch_result` |
 | POST | `/vouchers/{id}/cancel` | `{reason:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{voucher}/erp-voucher` | `{erp_voucher_no?:S(128)\|null,erp_sync_status?:"pending"\|"posted"\|"discrepancy"\|"not_required",erp_notes?:S(1500)\|null}` | `Voucher` |
 | GET | `/inventory/materials` | `List & {warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
@@ -2055,3 +2057,26 @@ Normalize one accepted key per field before validating. English aliases are case
 - `GET /api/mes/v1/quality/fqc-queue` 接受 `status?:"ready"|"shortage_blocked"|"all"`（默认 `"ready"`），返回 `meta.counts: {ready, shortage_blocked, all}` 与每行 `fqc_blocked_by_shortage`、`open_shortages_count`、`open_shortages_summary`、`historical_shortages_count`；详情模式（`?unit_id=`）返回 `shortages`、`open_shortages_count` 与 `fqc_blocked_by_shortage`，存在未关闭欠料时仍硬拦截 FQC 签署与打回。
 - `GET /api/mes/v1/quality/holds` 返回 `defect_code.severity` 并支持按严重度筛选；`POST /api/mes/v1/quality/rework` 支持对普通非测试工序上的活跃 `ipqc` 冻结发起返工，`completionBlockers` 在关联返工与冻结未关闭前禁止提前完工过站。
 - `LotPatternFormatter` 新增 `[project]` 动态变量解析 `WorkOrder.erp_project_no`（`material_serial` 禁用），并在递增流水号前校验项目号有效性及结果长度上限。
+
+### 5. 产线一键/批量签收、出库/备料/出厂测试报告 PDF、工艺协同权限、每日首件 IPQC、ERP 缺 SN 提醒与工单自动发号
+
+1. **产线领料一键 / 批量签收（任务 1）**：
+   - `POST /api/mes/v1/warehouse/vouchers/{voucher}/batch-receive`（需 `execution.material_sign` 及租户/产线范围）：支持空载荷或 `mode:"all"` 整单签收，或指定 `transfer_ids` / `line_ids` / `items:[{transfer_id}]`（最多 500 条）批量足量签收；返回 `Voucher` 详情及 `batch_result: {signed_count, signed_transfer_ids, skipped}`；发料单详情下 `execution_transfers[]` 新增 `can_sign`、`blocked_reason`。原单行 `POST .../lines/{line}/receive` 核量与短缺差异签收完整保留。
+   - `POST /station-terminal/material-sign/batch-sign`（`X-Station-Session` + 可选 `X-Material-Sign-Token`，必传 UUID `operation`）：支持按 `voucher_id` 整单一键签收或按同产线 `transfer_ids[]` 批量签收，按 `(worker_session, operation_id)` 记录幂等回执（同载荷返回 `replayed:true` + 最新队列，异载荷返回 409，PG17 使用事务级建议锁串行化）。扫描发料单号仍定位筛选该单。
+2. **工艺步骤协同权限细分与编辑人自签核（任务 2）**：
+   - 新增细粒度权限 `execution.route.edit_quality`（过程检验表与拍照必拍开关、抽检/每日首件频次、NG 返工流向）、`execution.route.edit_ehs`（PPE 与安全注意事项）、`execution.route.edit_tools`（工装工具清单）。持有任一权限可读取工艺路线与草稿并通过 `PUT /api/mes/v1/engineering/routes/{revision}/draft`（及 `.../revisions/{revision}/route/draft`）保存对应白名单字段；修改白名单外字段、增删改排工序或破坏含工程门禁的检验表动作返回 403，成功变更写入 `audit_logs`。
+   - `POST .../approve` 移除 `edited_by !== actor->id` 独立签核硬限制，允许具备 `execution.quality` 的草稿编辑人直接质量签核通过（仍强制校验 `execution.quality`、草稿 token 与质量指纹）。
+3. **按天首件检验 / 每日首台必检（任务 3）**：
+   - 工艺工序新增可选布尔字段 `steps[].ipqc_daily_first`（默认 `false`；关闭时不写入冻结快照键以保持旧路由质量指纹不变），支持独立开启或与 `ipqc_every`（每 N 台）组合；贴码前工序禁用。
+   - 按 `config('app.timezone')` 自然日与 `(work_order_id, step_no)` 统一判定过站拦截、工位终端动作、工单待办、IPQC 平板待检队列（`GET /api/mes/v1/quality/ipqc-queue` 与 `.../ipqc-units/{unit}` 补充可空 `ipqc_reason`：`"每日首件必检"` / `"本台必检巡检"`）及跨午夜安全 FQC 终检（按每道工序有效过站 `finished_at` 回查当日首检）。
+4. **ERP 只读发料同步接通与同步后缺 SN 码汇总（任务 4）**：
+   - `ErpReadSyncService::overview()` 增补 `configured_feeds` 与 `available_scopes`；配置支持 `MES_ERP_DISPATCH_READ_URL`、`MES_ERP_DISPATCH_READ_FILE` 及可选白名单 `MES_ERP_READ_ALLOWED_HTTP_HOSTS`（默认空，仅放行 HTTPS 或回环 HTTP），配套新增 `php artisan execution:push-erp-dispatches` 只读推送命令。
+   - `POST /api/v1/erp/material-dispatches/import` 每行结果增补 `material_lot_id` 与 `work_order_no`，响应 `data` 增补 `missing_serial_lots`；`POST /api/mes/v1/warehouse/erp/sync`、`GET /warehouse/erp/sync-runs/{run}`、`POST /settings/erp-sync/trigger` 与 `GET /settings/erp-sync/jobs/{run}` 实时计算并返回 `missing_serial_lots`（排除非序列号、已降级、停用或过期批次）与 `missing_serial_summary: {lot_count, total_missing}`，前端同步完成后自动弹出缺 SN 提醒并一键打开 `LotSerialSupplementModal`。
+5. **仓库出库单与备料单服务端 PDF（任务 5）**：
+   - 新增 `GET /api/mes/v1/warehouse/vouchers/{voucher}/outbound-pdf`（可选 `transfer_ids` 过滤本次出库与 `disposition=inline|attachment`，默认 `inline`），`POST .../lines/{line}/issue` 与 `POST .../batch-issue` 增补 `last_issued_transfer_ids` 和 `outbound_pdf_url` 供前端自动弹出打印引导；`GET .../prep-list/export` 扩展支持 `format=pdf`（支持 `summary` / `by_job` / `by_workstation` 三种模式）。
+6. **一页纸《出厂测试报告》PDF 导出（任务 6）**：
+   - 新增内部追溯 `GET /api/mes/v1/trace/factory-test-report?q=<SN>&disposition=inline|attachment`（同 `/trace/search` 权限与租户/产线隔离，支持 `q` 或 `serial` 及 PSN/别名）与售后追溯 `GET /api/mes/v1/after-sales/factory-test-report?serial=<SN>&disposition=inline|attachment`（同 `/after-sales/unit` 权限且仅限已发运成品），返回 A4 PDF 及 `X-Content-SHA256`、`X-Content-Type-Options: nosniff`；`/trace/search`（`type=serial`）与 `/after-sales/unit` 同步附带 `factory_test_report_url`。
+7. **MES 工单号按编码规则自动生成（任务 7）**：
+   - `LotSequence` 新增 `purpose = "work_order"`（长度上限 100 字符，禁止绑定 `material_id`，`GET /api/mes/v1/lot-sequences/options` 返回 5 类用途）。
+   - 新增 `GET /api/mes/v1/planning/order-no-preview?revision_id=&erp_project_no=` 只读预览接口（不递增计数器，返回 `configured`、`preview`、`rule_id`、`rule_name`、`scope`、`requires_project`、`project_error`）。
+   - `POST /api/mes/v1/planning/orders` 支持省略 `order_no`/`plan_ref` 或显式传 `auto_generate_order_no: true` 与幂等键 `request_key`（`execution_order_groups.request_key` 部分唯一索引）原子自动发号，事务内自动跳过已占用编号并保留跨线 `-01` / `-02` 拆分；手工覆盖 `order_no` 且 `auto_generate_order_no: false` 不消耗发号计数器，显式关闭自动编号且留空工单号返回 422。

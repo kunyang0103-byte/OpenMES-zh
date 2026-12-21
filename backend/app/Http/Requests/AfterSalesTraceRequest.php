@@ -16,6 +16,11 @@ class AfterSalesTraceRequest extends FormRequest
 
     public function rules(): array
     {
-        return ['serial' => [$this->routeIs('after-sales.index') ? 'nullable' : 'required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]];
+        $rules = ['serial' => [$this->routeIs('after-sales.index') ? 'nullable' : 'required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]];
+        if ($this->routeIs('after-sales.mes.factory-test-report')) {
+            $rules['disposition'] = 'sometimes|string|in:inline,attachment';
+        }
+
+        return $rules;
     }
 }

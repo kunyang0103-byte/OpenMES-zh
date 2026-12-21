@@ -12,7 +12,9 @@ use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Auth\WorkbenchSession;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\RouteSignOffRequired;
+use App\Services\Execution\RouteStepCollaborationPolicy;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\TabRegistry;
 use Closure;
@@ -59,10 +61,13 @@ class EngineeringEndpoint
                 $allowed = match ($grant) {
                     'documents' => EngineeringDocumentRequest::permitted($actor, $request->isMethodSafe()),
                     'read' => $engineer || $quality || $production,
+                    'route-snapshot' => $engineer || $quality,
+                    'route-media' => $engineer || $quality || $production || $actor->hasAnyPermission(Execution::ROUTE_EDIT_GRANTS),
                     'material-read' => $engineer || $quality || $materials,
                     'materials' => $engineer || $materials,
                     'product-engineering' => $engineer || $productEngineering,
-                    'route' => $engineer || $quality,
+                    'route' => $engineer || $quality || $actor->hasAnyPermission(Execution::ROUTE_EDIT_GRANTS),
+                    'route-save' => $engineer || $actor->hasAnyPermission(Execution::ROUTE_EDIT_GRANTS),
                     'quality' => $quality,
                     'production' => $production,
                     'configure' => $engineer || $production,
@@ -73,10 +78,13 @@ class EngineeringEndpoint
                     $required = match ($grant) {
                         'documents' => EngineeringDocumentRequest::permissions($request->isMethodSafe()),
                         'read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production'],
+                        'route-snapshot' => [Execution::ENGINEER, Execution::QUALITY],
+                        'route-media' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production', ...Execution::ROUTE_EDIT_GRANTS],
                         'material-read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:materials'],
                         'materials' => [Execution::ENGINEER, 'tab:materials'],
                         'product-engineering' => [Execution::ENGINEER, 'tab:product_engineering'],
-                        'route' => [Execution::ENGINEER, Execution::QUALITY],
+                        'route' => [Execution::ENGINEER, Execution::QUALITY, ...Execution::ROUTE_EDIT_GRANTS],
+                        'route-save' => [Execution::ENGINEER, ...Execution::ROUTE_EDIT_GRANTS],
                         'quality' => [Execution::QUALITY],
                         'production' => ['tab:production'],
                         'configure' => [Execution::ENGINEER, 'tab:production'],
@@ -87,8 +95,17 @@ class EngineeringEndpoint
                     return self::error(403, 'FORBIDDEN', 'Permission denied.', ['required_permissions' => $required]);
                 }
 
-                return app(ValidateCsrfToken::class)->handle($request, function (Request $request) use ($actor, $next) {
+                return app(ValidateCsrfToken::class)->handle($request, function (Request $request) use ($actor, $next, $grant, $engineer) {
                     $this->bind($request, $actor->tenant_id);
+                    if ($grant === 'route-save' && ! $engineer) {
+                        $draft = RouteDesignService::versions($request->route('revision')->id)->where('version', 0)->first();
+                        abort_unless($draft, 403, '请等待工艺工程师先创建草稿。');
+                        // Leave stale tokens to the existing 409 conflict response.
+                        if ($draft->edit_token === $request->input('token') && is_array($request->input('design'))) {
+                            RouteStepCollaborationPolicy::assertFields(RouteStepCollaborationPolicy::scopes($actor),
+                                RouteDesignService::definition($draft), $request->input('design'));
+                        }
+                    }
 
                     return $next($request);
                 });

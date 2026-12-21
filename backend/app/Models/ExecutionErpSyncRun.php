@@ -17,7 +17,7 @@ class ExecutionErpSyncRun extends Model
 
     protected $fillable = [
         'tenant_key', 'tenant_id', 'trigger', 'source_scope', 'status', 'triggered_by',
-        'snapshot_at', 'sha256', 'summary', 'error_samples', 'error_message',
+        'snapshot_at', 'sha256', 'summary', 'meta', 'error_samples', 'error_message',
         'started_at', 'finished_at', 'duration_ms',
     ];
 
@@ -28,6 +28,7 @@ class ExecutionErpSyncRun extends Model
             'tenant_id' => 'integer',
             'triggered_by' => 'integer',
             'summary' => 'array',
+            'meta' => 'array',
             'error_samples' => 'array',
             'snapshot_at' => 'datetime',
             'started_at' => 'datetime',

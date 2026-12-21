@@ -146,6 +146,30 @@ describe('质量工作台', () => {
         expect(container.textContent).toContain('待工艺路线签核 2');
     });
 
+    it('具备质量权限的草稿编制人可签核当前版本', async () => {
+        const routes = base + '/engineering/routes';
+        let approved = false;
+        mockApi(({ path }) => {
+            if (path === base + '/me') return { id: 9, roles: [], permissions: ['execution.quality'] };
+            if (path === quality + '/summary') return { route_approvals: approved ? 0 : 1 };
+            if (path === routes) return approved ? [] : [{ id: 7, quality_review_status: 'pending',
+                product: { code: 'A', name: '整机' }, revision_code: 'R1', draft_author_name: '质量员' }];
+            if (path === routes + '/7') return { draft_token: 'v0', draft: { edited_by: 9 },
+                inspection: { valid: true, fingerprint: 'current', may_approve: true } };
+            if (path === routes + '/7/approve') approved = true;
+            return {};
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=routes');
+        await waitFor(() => button('质量签核通过')?.disabled === false);
+        expect(container.textContent).not.toContain('独立质检员');
+        await click(button('质量签核通过'));
+        await click(await waitFor(() => [...document.querySelectorAll('dialog button')].find((b) => b.textContent.trim() === '质量签核通过')));
+        await waitFor(() => container.textContent.includes('本页暂无待签核草稿'));
+        expect(requests.find(({ path }) => path === routes + '/7/approve')).toMatchObject({
+            method: 'POST', body: { token: 'v0', fingerprint: 'current' },
+        });
+    });
+
     it('独立终检员可读欠料拦截证据和补齐历史，无法签署、打回或跳转工单', async () => {
         const queue = quality + '/fqc-queue';
         const row = { card_id: 9, unit_id: 8, sn: 'FG-8', order_no: 'WO-8', work_order_id: 8, total_steps: 1, completed_steps: 1,

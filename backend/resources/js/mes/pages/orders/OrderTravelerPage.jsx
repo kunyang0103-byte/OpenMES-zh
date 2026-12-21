@@ -639,6 +639,12 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     <div className="mes-button-row">
                         {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}><ScanLine size={14} aria-hidden="true" />批量生成 SN</Button>}
                         {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} title="批量打印标签（P）" onClick={() => setPrintLabels(true)}><Printer size={14} aria-hidden="true" />批量打印标签</Button>}
+                        {!loading && auth.can('view work orders') && (unit?.sn || unit?.serial_no) && (
+                            <a className="mes-button mes-button--secondary" target="_blank" rel="noopener"
+                                href={`${MES_API}/trace/factory-test-report?${new URLSearchParams({ q: serial(unit) })}`}>
+                                <Download size={14} aria-hidden="true" />出厂测试报告 PDF
+                            </a>
+                        )}
                         {operate && <Button variant="secondary" disabled={loading || launchLimit === 0 || orderClosed} onClick={() => setAction({
                             title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
                             fields: <>

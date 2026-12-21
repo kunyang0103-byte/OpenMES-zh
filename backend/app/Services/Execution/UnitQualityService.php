@@ -569,14 +569,7 @@ class UnitQualityService
 
     public static function ipqcAccepted(object $card, int $step, int $cycle): bool
     {
-        $last = DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle])->latest('id')->first();
-        if (! $last || $last->passed) {
-            return (bool) $last;
-        }
-        $hold = DB::table('execution_holds')->where(['batch_id' => $card->batch_id, 'step_no' => $step, 'kind' => 'ipqc', 'inspection_cycle' => $cycle])
-            ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->latest('id')->first();
-
-        return $hold?->disposition_type === 'concession' && $hold->cleared_at >= $last->created_at;
+        return IpqcRequirement::acceptedForCycle($card, $step, $cycle);
     }
 
     private function clearInspectionHold(SerialUnit $unit, object $card, object $hold, array $payload, User $actor, string $signatureId): void
@@ -1307,9 +1300,9 @@ class UnitQualityService
         foreach ($inspectionSteps as $step) {
             $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number']])->whereNull('invalidated_at')->whereNotNull('finished_at')->first();
             Execution::require((bool) $pass, '缺少有效的逐台完工记录。');
-            if ($step['ipqc_every'] > 0 && (($card->ordinal - 1) % $step['ipqc_every']) === 0) {
-                Execution::require(self::ipqcAccepted($card, $step['number'], $pass->cycle), '该工序最近的必检记录未通过。');
-            }
+            $reason = IpqcRequirement::check($card, $step, $pass->cycle, $pass->finished_at);
+            Execution::require($reason === null, $reason === IpqcRequirement::DAILY
+                ? '工序完工当日没有通过每日首件必检。' : '该工序最近的必检记录未通过。');
         }
         Execution::require(! array_diff($plan['fqc'], $checks) && ! array_diff($checks, $plan['fqc']), '须逐项确认本版本成品检验要求。');
         DB::table('execution_cards')->where('id', $card->id)->update(['fqc_at' => now(), 'fqc_by' => $actor->id, 'fqc_results' => Execution::json($checks), 'updated_at' => now()]);

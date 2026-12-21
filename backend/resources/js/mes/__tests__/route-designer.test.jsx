@@ -152,6 +152,36 @@ it('adds steps on v2 canvas, attaches categorized actions via picker modal, and 
     }
 });
 
+it('质量协同保存旧草稿时保留原始拓扑与物料字段，只提交已编辑的质量配置', async () => {
+    const raw = { title: '旧版路线', source: 'trial', steps: [{ id: 'fit', number: 10, name: '安装' }],
+        bom: [{ id: 7, qty: '2', step_id: 'fit', capture_mode: null }] };
+    const save = vi.fn((body) => receipt(body, newerToken));
+    await mountEditor(save, () => ({ ...draftView, design: raw, draft: { token: initialToken, design: raw } }),
+        undefined, ['execution.route.edit_quality']);
+    expect(container.textContent).toContain('协同维护模式：仅可编辑质量字段');
+    expect(container.textContent).not.toContain('发布 v1');
+    expect(container.textContent).not.toContain('新增工序');
+    await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+    await act(async () => button('基础与工位').click());
+    expect(container.querySelector('#rd2-f-name').disabled).toBe(true);
+    await act(async () => field('每日首件必检').click());
+    await act(async () => button('保存草稿').click());
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.calls[0][0].design).toEqual({ ...raw, steps: [{ ...raw.steps[0], ipqc_daily_first: true }] });
+    expect(save.mock.calls[0][0].sync_template_bom).toBeUndefined();
+});
+
+it('协同用户在正式版本只读且需要等待工艺工程师创建草稿', async () => {
+    await mountEditor(vi.fn(), () => ({ ...draftView, draft: null, draft_token: null, selected_version: 1, versions: [{ version: 1 }] }),
+        undefined, ['execution.route.edit_ehs', 'execution.route.edit_tools']);
+    expect(container.textContent).toContain('请等待工艺工程师先创建工艺草稿');
+    expect(container.textContent).not.toContain('保存草稿');
+    expect(container.textContent).not.toContain('新建草稿');
+    await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+    await act(async () => button('基础与工位').click());
+    expect(field('每日首件必检').disabled).toBe(true);
+});
+
 it('publishes directly without quality sign-off, auto-saving dirty changes and showing Chinese error on failure', async () => {
     const validDesign = {
         ...design,

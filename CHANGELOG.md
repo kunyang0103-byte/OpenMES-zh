@@ -9,6 +9,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- 产线领料支持一键整单签收与勾选多行/多批批量签收：新增仓库发料单批量签收接口（`POST /api/mes/v1/warehouse/vouchers/{voucher}/batch-receive`）与工位终端批量签收接口（`POST /station-terminal/material-sign/batch-sign`，含 `operation` UUID 幂等回执与 PG17 并发锁保护），在发料单网页端和工位终端签收台解除强制禁止整单签收限制，同时完整保留单行核量、短缺差异签收、职责分离与受阻批次拦截。
+- 工艺步骤协同权限细分与解除编辑人自签核限制：移除工艺草稿质量签核的「编辑人不能自签核（`edited_by !== actor->id`）」限制；新增质量（`execution.route.edit_quality`：检验表与拍照必拍开关、抽检/首检频次、NG 返工流向）、安环（`execution.route.edit_ehs`：PPE 与安全注意事项）与班长（`execution.route.edit_tools`：工装工具清单）三项细粒度协同权限，前端分区只读灰显、后端按锁内草稿白名单硬校验并写入精简差异审计日志。
+- 工序质检频次新增「按天首件检验（每日首台必检，`ipqc_daily_first`）」：支持独立开启或与「每 N 台」组合，按工厂自然日（`config('app.timezone')`）与工单工序自动触发每日首台 IPQC 必检并拦截过站，跨天生产同一工单时次日首台自动再次触发，同步接入工位终端、工单待办、IPQC 平板待检队列及跨午夜安全 FQC 终检校验。
+- ERP 只读发料同步接通增强与缺零件 SN 主动汇总弹窗：补齐 `.env.example` 与 `docker-compose.yml` 中 `MES_ERP_*` 只读同步变量透传，支持只读 URL / 白名单桥接主机 / 本地只读导出文件与 `execution:push-erp-dispatches` 定时推送命令；同步完成后接口实时汇总并返回本次新同步但缺少零件 SN 码的物料批次清单，仓库端与设置端自动弹出缺 SN 提醒弹窗并支持一键直达「补录零件 SN」及补录后实时刷新。
+- 仓库出库后自动弹出打印「出库单」PDF 并补齐备料单服务端 PDF 导出：新增独立 A4 仓库生产出库单 PDF 接口（`GET /api/mes/v1/warehouse/vouchers/{voucher}/outbound-pdf`，支持按本次出库或整单筛选、展示工序配送/批次/已录 SN/签名栏与二维码），单行/批量发料保存后自动弹出打印引导，同时扩展 `GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list/export` 支持 `format=pdf`。
+- 新增一页纸 A4《出厂测试报告》PDF 导出：新增内部追溯（`GET /api/mes/v1/trace/factory-test-report`）与售后追溯（`GET /api/mes/v1/after-sales/factory-test-report`）导出端点，按整机 SN 自动汇总有效测试实测值、过程检验项、判定标准、合格结论、检验时间及操作/质检/FQC 签核信息，并在单台追溯页、售后页、工单流转卡、FQC 队列与成品库存页提供一键导出入口。
+- MES 工单号支持按编码规则自动生成并允许手工修改：在「系统设置 → 发号规则」新增「生产工单号（`work_order`）」类型（支持 13 种动态变量与产品级/全局配置），新增只读预览接口（`GET /api/mes/v1/planning/order-no-preview`）；「下达生产工单」抽屉打开及切换版本/ERP 项目号时自动带出预览工单号并支持手工覆盖或恢复自动编号，服务端事务内原子发号防撞号、自动跳过已被占用的编号、通过 `request_key` 保障重试幂等并完整保留跨线 `-01` / `-02` 拆分规则。
 - 工艺路线支持跨工序「前序领料、后序绑码」：单条 BOM 行保留 `step_id` / `step` 锚定安装绑码工序，新增可选提前领料工序（`issue_step_id` / 快照 `issue_step` / 发料单行 `issue_step_no`），无需新建独立半成品产品或重复出库；在工艺路线设计器的「物料扫码安装」动作卡片中支持原地一键「选用前序已领物料」，发料单、按工位备料清单、ERP 分摊排序与产线签收队列均按有效领料工序投递并附注后续安装绑码工序，同时完整保留替代料、坏件补发、欠料、齐套与历史路线质量指纹兼容。
 - 物料与产品主数据的「计量单位」字段升级为可检索、支持自定义输入的下拉组合框（`UnitCombobox`）：内置常用标准单位与中文说明（如 `pcs` 个/件、`kg` 千克、`m` 米等），自动合并组织既有自定义单位（`known_units`），打开下拉时展示全部可选单位并高亮当前值，支持按代码或中文检索及直接输入新单位。
 - 物料主数据支持预览单项和批量追溯变更的影响。修改时须填写原因，有影响时还须确认。可按物料查看变更前后值、影响范围和操作记录。

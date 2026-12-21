@@ -316,6 +316,11 @@ class ExecutionRequest extends FormRequest
             'shipment-unload' => ['workstation_id' => $optionalId],
             'shipment-confirm' => ['short_reason' => 'nullable|string|max:1000'],
             'trace-search' => ['q' => 'required|string|max:255', 'type' => 'sometimes|in:serial,unit,component,component_sn,part_sn,lot,wo,order,work_order,pallet,preassembly'],
+            'trace-factory-report' => [
+                'q' => 'required_without:serial|nullable|'.$identifier,
+                'serial' => 'required_without:q|nullable|'.$identifier,
+                'disposition' => 'sometimes|string|in:inline,attachment',
+            ],
             'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|'.$identifier],
             'ipqc-queue' => [...$page, 'line_id' => $optionalId, 'status' => 'sometimes|in:actionable,ready,ng,waiting_self,held,all'],
             'ipqc-spot-units' => [...$page, 'line_id' => $optionalId],

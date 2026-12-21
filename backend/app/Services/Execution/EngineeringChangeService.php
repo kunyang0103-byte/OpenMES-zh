@@ -533,8 +533,8 @@ class EngineeringChangeService
         if (Execution::hasGraph($plan)) {
             return $this->graphQualityProfile($plan);
         }
-        $checks = collect($plan['steps'])->filter(fn ($step) => $step['test'] || $step['ipqc_every'] || ($step['traveler']['pack_to_stock'] ?? false))
-            ->map(fn ($step) => [$step['number'], $step['test'], $step['ipqc_every'], $step['station'], $step['checks'],
+        $checks = collect($plan['steps'])->filter(fn ($step) => $step['test'] || $step['ipqc_every'] || ! empty($step['ipqc_daily_first']) || ($step['traveler']['pack_to_stock'] ?? false))
+            ->map(fn ($step) => [$step['number'], $step['test'], $step['ipqc_every'], ! empty($step['ipqc_daily_first']), $step['station'], $step['checks'],
                 $step['test'] && $step['timed'], $step['test_report'] ?? null, $step['traveler']['pack_to_stock'] ?? false]);
 
         return [$checks->values()->all(), $plan['fqc'], $plan['inspection_profile'] ?? null];
@@ -545,7 +545,7 @@ class EngineeringChangeService
         $steps = $this->graphSteps($plan);
         $controls = [];
         foreach ($steps as $id => $step) {
-            $settings = ['test' => $step['test'], 'ipqc_every' => $step['ipqc_every'], 'checks' => $step['checks'],
+            $settings = ['test' => $step['test'], 'ipqc_every' => $step['ipqc_every'], 'ipqc_daily_first' => ! empty($step['ipqc_daily_first']), 'checks' => $step['checks'],
                 'test_report' => $step['test_report'] ?? null, 'quality_disposition' => $step['quality_disposition'] ?? null,
                 'critical' => $step['critical'] ?? false, 'pack_to_stock' => $step['traveler']['pack_to_stock'] ?? false,
                 'signers' => $step['traveler']['signers'] ?? [],

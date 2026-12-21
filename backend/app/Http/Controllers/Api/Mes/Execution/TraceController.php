@@ -18,6 +18,7 @@ use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Quality\MaterialLotStopService;
+use App\Services\Traceability\FactoryTestReportPdf;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\ShippedPackingList;
 use App\Services\Traceability\ShippedUnitTrace;
@@ -32,10 +33,50 @@ class TraceController
 {
     public function __construct(private ShippedUnitTrace $trace, private SerialTraceService $serials) {}
 
+    private function internalScope(User $actor): array
+    {
+        abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor);
+        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', (clone $orders)->select('id'));
+
+        return [$orders, $units];
+    }
+
+    private function findSerial(Builder $units, User $actor, ?string $normalized): ?SerialUnit
+    {
+        if ($normalized === null || $normalized === '') {
+            return null;
+        }
+        $claims = DB::table('execution_identifiers')->where('tenant_key', $actor->tenant_id ?? 0)
+            ->where('identifier', $normalized)->whereNull('reserved_step_no');
+
+        return (clone $units)->where(fn ($q) => $q->where('serial_no', $normalized)->orWhere('psn', $normalized)
+            ->orWhereIn('id', $claims->select('serial_unit_id')))->latest('id')->first();
+    }
+
+    public function factoryTestReport(ExecutionRequest $request, FactoryTestReportPdf $report)
+    {
+        $actor = $request->user();
+        [, $units] = $this->internalScope($actor);
+        $term = $request->validated('q') ?? $request->validated('serial');
+        $unit = $this->findSerial($units, $actor, app(UnitSerialisation::class)->normalize($term));
+        abort_unless($unit, 404);
+
+        return $report->download($unit, $request->validated('disposition', 'attachment'));
+    }
+
+    public function afterSalesFactoryTestReport(AfterSalesTraceRequest $request, FactoryTestReportPdf $report)
+    {
+        $unit = $this->trace->find($request->validated('serial'), $request->user());
+        abort_unless($unit, 404);
+
+        return $report->download($unit, $request->validated('disposition', 'attachment'));
+    }
+
     public function search(ExecutionRequest $request)
     {
         $actor = $request->user();
-        abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+        [$orders, $units] = $this->internalScope($actor);
         $term = $request->validated('q');
         $type = match ($request->validated('type')) {
             'wo', 'order' => 'work_order',
@@ -43,18 +84,12 @@ class TraceController
             'component', 'part_sn' => 'component_sn',
             default => $request->validated('type'),
         };
-        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor);
-        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', (clone $orders)->select('id'));
         $normalized = app(UnitSerialisation::class)->normalize($term);
-        $claims = DB::table('execution_identifiers')->where('tenant_key', $actor->tenant_id ?? 0)
-            ->where('identifier', $normalized)->whereNull('reserved_step_no');
         // A batch binding also stores the lot number as its component identifier.
         $types = $type ? [$type] : ['serial', 'lot', 'component_sn', 'work_order', 'pallet', 'preassembly'];
         foreach ($types as $candidate) {
             $found = match ($candidate) {
-                'serial' => $normalized ? $this->serial((clone $units)->where(fn ($q) => $q->where('serial_no', $normalized)->orWhere('psn', $normalized)
-                    ->orWhereIn('id', $claims->select('serial_unit_id')))
-                    ->latest('id')->first()) : null,
+                'serial' => $this->serial($this->findSerial($units, $actor, $normalized)),
                 'lot' => $this->lot($this->findLot($term, $actor), $orders, $units),
                 'component_sn' => $this->componentSn($term, $normalized, $actor, $orders, $units),
                 'work_order' => ($order = (clone $orders)->whereRaw('UPPER(order_no) = ?', [strtoupper(trim($term))])

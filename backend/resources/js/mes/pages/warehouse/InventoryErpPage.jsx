@@ -16,6 +16,7 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import ErpMissingSerialModal, { ErpMissingSerialList } from './ErpMissingSerialModal.jsx';
 import LotSerialSupplementModal from './LotSerialSupplementModal.jsx';
 
 const warehouseApi = `${MES_API}/warehouse`;
@@ -38,6 +39,9 @@ export const snapshotNames = {
     sales: '销售订单',
 };
 const syncScopes = { all: '全部域（仅只读拉取）', ...snapshotNames };
+const feedNames = { unified: '统一快照', inventory: '原材料库存', receiving: '来料入库', material_dispatch: 'ERP 发料单', finished_outbound: '成品出库' };
+const hasMissingSerials = (run) => Array.isArray(run?.missing_serial_lots) && run.missing_serial_lots.length > 0;
+const availableScope = (sync, scope) => !Array.isArray(sync.available_scopes) || sync.available_scopes.includes(scope);
 const syncTriggers = { schedule: '定时轮询', manual: '手动触发', cli: '命令行' };
 const runStatuses = {
     running: ['执行中', 'warning'], succeeded: ['同步成功', 'ok'],
@@ -157,6 +161,9 @@ function MaterialInventory({ canSupplement }) {
 }
 
 function FinishedGoods() {
+    const { role, can } = useAuth();
+    const canTrace = role !== 'after_sales' && can('view work orders');
+    const reportUrl = (serial) => `${MES_API}/trace/factory-test-report?${new URLSearchParams({ q: serial }).toString()}`;
     const resource = useInventoryList('inventory/finished-goods');
     const columns = [
         { key: 'serial', label: '整机 SN', render: (row) => <strong className="mes-numeric">{row.serial}</strong> },
@@ -165,6 +172,10 @@ function FinishedGoods() {
         { key: 'package_status', label: '包装状态', render: (row) => <Badge tone={row.package_status === 'packed' ? 'ok' : 'warning'}>{row.package_status === 'packed' ? '已包装' : '待包装'}</Badge> },
         { key: 'fqc_at', label: 'FQC 时间', render: (row) => <span className="mes-numeric">{dateTime(row.fqc_at)}</span> },
         { key: 'document_no', label: '入库单号', render: (row) => <span className="mes-numeric">{row.document_no ?? '—'}</span> },
+        ...(canTrace ? [{
+            key: 'report', label: '出厂测试报告', sortable: false,
+            render: (row) => row.serial ? <a className="mes-link whitespace-nowrap" href={reportUrl(row.serial)} download>导出 PDF</a> : '—',
+        }] : []),
     ];
     const navigate = useNavigate();
     return <section className="mes-card mes-form">
@@ -174,6 +185,7 @@ function FinishedGoods() {
             rowMenu={(row) => row.work_order_id ? [
                 { label: row.serial },
                 { t: `查看工单 ${row.order_no ?? ''}`.trim(), Icon: ExternalLink, r: '双击', onClick: () => navigate(`/orders/${row.work_order_id}`) },
+                ...(canTrace && row.serial ? [{ t: '导出出厂测试报告 (PDF)', Icon: Printer, onClick: () => { window.location.assign(reportUrl(row.serial)); } }] : []),
             ] : []}
             onRowOpen={(row) => { if (row.work_order_id) navigate(`/orders/${row.work_order_id}`); }}
             emptyTitle={resource.input ? '没有匹配的成品' : '暂无成品库存'}
@@ -296,7 +308,7 @@ const summaryColumns = [
     { key: 'skipped', label: '跳过', numeric: true }, { key: 'errors', label: '错误', numeric: true },
 ];
 
-function RunDetail({ run }) {
+function RunDetail({ run, serialProps }) {
     const rows = Object.entries(run.summary ?? {}).map(([domain, counts]) => ({ domain, ...counts }));
     return <div className="mes-form">
         <div className="mes-button-row">
@@ -306,6 +318,7 @@ function RunDetail({ run }) {
         </div>
         {run.error_message && <InlineAlert tone={run.status === 'failed' ? 'danger' : 'warning'}>{syncMessage(run.error_message)}</InlineAlert>}
         <DataTable label="各域同步统计" searchable={false} rows={rows} columns={summaryColumns} rowKey={(row) => row.domain} />
+        {serialProps && <ErpMissingSerialList {...serialProps} />}
         {Array.isArray(run.error_samples) && run.error_samples.length > 0 && <section className="grid gap-2">
             <h3>错误示例</h3>
             <ul className="grid gap-2 break-words">{run.error_samples.map(({ domain, row, ref, message }, index) => <li key={index}>
@@ -316,22 +329,35 @@ function RunDetail({ run }) {
     </div>;
 }
 
-export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVariant, onSynced, loadRun, detailTitle }) {
-    const [source, setSource] = useState('all');
+export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVariant, onSynced, loadRun, detailTitle, canSupplement }) {
+    const [selection, setSelection] = useState('');
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState(null);
     const [pendingRun, setPendingRun] = useState(null);
-    const [run, setRun] = useState(null);
+    const [dialog, setDialog] = useState(null);
     const [detailError, setDetailError] = useState('');
+    const scopes = Object.keys(snapshotNames).filter((value) => availableScope(sync, value));
+    const defaultScope = scopes.length === 1 || !availableScope(sync, 'all') ? scopes[0] : 'all';
+    const source = selection && availableScope(sync, selection) ? selection : defaultScope;
+    const blocked = disabled || !source || busy || pendingRun != null;
+
+    function updateRun(data) {
+        setDialog((active) => active?.run.id === data.id ? { ...active, run: data } : active);
+        setNotice((previous) => previous?.run?.id === data.id ? { ...previous, run: data } : previous);
+    }
+
+    const serialProps = dialog?.showSerials && { run: dialog.run, canSupplement, loadRun, onSynced, onRunChange: updateRun };
 
     async function triggerSync() {
-        if (!trigger || busy || disabled) return;
+        if (!trigger || blocked) return;
         setBusy(true);
         setNotice(null);
+        setDetailError('');
         try {
             const { data } = await trigger(source);
             const [label, tone] = runStatus(data.status);
-            setNotice({ tone, title: `${scopeLabel(source)} · ${label}`, message: data.error_message && syncMessage(data.error_message) });
+            setNotice({ tone, title: `${scopeLabel(source)} · ${label}`, message: data.error_message && syncMessage(data.error_message), run: data });
+            if (hasMissingSerials(data)) setDialog({ run: data, showSerials: true, mode: 'missing' });
             onSynced?.();
         } catch (failure) {
             setNotice({
@@ -343,13 +369,14 @@ export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVa
         }
     }
 
-    async function openRunDetail(runId) {
-        if (pendingRun != null) return;
+    async function openRunDetail(runId, mode = 'detail') {
+        if (pendingRun != null || busy) return;
         setPendingRun(runId);
         setDetailError('');
         try {
             const { data } = await loadRun(runId);
-            setRun(data);
+            setNotice((previous) => previous?.run?.id === data.id ? { ...previous, run: data } : previous);
+            setDialog({ run: data, showSerials: hasMissingSerials(data), mode });
         } catch (failure) {
             setDetailError(syncMessage(errorText(failure)));
         } finally {
@@ -363,33 +390,48 @@ export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVa
         { key: 'source_scope', label: '同步范围', value: (row) => scopeLabel(row.source_scope) },
         { key: 'status', label: '状态', render: (row) => <RunBadge status={row.status} /> },
         { key: 'duration_ms', label: '耗时', numeric: true, render: (row) => row.duration_ms != null ? `${row.duration_ms} ms` : '—' },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" disabled={pendingRun != null}
+        { key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" disabled={pendingRun != null || busy}
             onClick={() => openRunDetail(row.id)}>{pendingRun === row.id ? '读取中…' : '查看明细'}</Button> },
     ];
 
     return <>
+        {sync.configured_feeds && Object.values(sync.configured_feeds).some(Boolean) && <div className="mes-button-row" aria-label="ERP 只读通道">
+            {Object.entries(feedNames).map(([key, name]) => sync.configured_feeds[key]
+                ? <Badge key={key} tone="ok">{name}已接通</Badge> : null)}
+        </div>}
         {sync.last_error && <InlineAlert tone="warning" title="最近一次同步错误">{syncMessage(sync.last_error)}</InlineAlert>}
         {trigger && <div className="mes-button-row" style={{ alignItems: 'end' }}>
-            <Select label="同步范围" value={source} disabled={busy || disabled} onChange={(event) => setSource(event.target.value)}>
-                {Object.entries(syncScopes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            <Select label="同步范围" value={source ?? 'all'} disabled={blocked} onChange={(event) => setSelection(event.target.value)}>
+                {Object.entries(syncScopes).map(([value, label]) => <option key={value} value={value} disabled={!availableScope(sync, value)}>
+                    {value === 'all' && scopes.length < Object.keys(snapshotNames).length ? '全部已接通范围（只读）' : label}
+                    {!availableScope(sync, value) && '（未配置）'}
+                </option>)}
             </Select>
-            <Button variant={buttonVariant} disabled={busy || disabled} onClick={triggerSync}>{busy ? '同步中…' : buttonLabel}</Button>
+            <Button variant={buttonVariant} disabled={blocked} onClick={triggerSync}>{busy ? '同步中…' : buttonLabel}</Button>
         </div>}
-        {notice && <InlineAlert tone={notice.tone} title={notice.title}>{notice.message}</InlineAlert>}
+        {notice && <InlineAlert tone={notice.tone} title={notice.title} actions={hasMissingSerials(notice.run) &&
+            <Button variant="secondary" disabled={pendingRun != null} onClick={() => openRunDetail(notice.run.id, 'missing')}>
+                查看缺 SN 清单（{notice.run.missing_serial_lots.length} 批）
+            </Button>}>{notice.message}</InlineAlert>}
         {detailError && <InlineAlert tone="danger" title="无法读取同步明细">{detailError}</InlineAlert>}
         {Array.isArray(sync.recent_runs) && sync.recent_runs.length > 0 && <>
             <h3>最近 ERP 只读同步记录</h3>
             <DataTable label="最近 ERP 只读同步记录" searchable={false} rows={sync.recent_runs} columns={columns} />
         </>}
-        <AnimatedModal open={Boolean(run)} size="lg" title={detailTitle} onClose={() => setRun(null)}>
-            {run && <RunDetail run={run} />}
+        <AnimatedModal open={dialog?.mode === 'detail'} size={serialProps ? 'xl' : 'lg'} title={detailTitle} onClose={() => setDialog(null)}>
+            {dialog?.mode === 'detail' && <RunDetail run={dialog.run} serialProps={serialProps} />}
         </AnimatedModal>
+        {dialog?.mode === 'missing' && (serialProps
+            ? <ErpMissingSerialModal {...serialProps} onClose={() => setDialog(null)} />
+            : <AnimatedModal open title="ERP 同步缺 SN 提醒" onClose={() => setDialog(null)}>
+                <InlineAlert tone="ok">本次 ERP 同步已无待补录的零件 SN。</InlineAlert>
+            </AnimatedModal>)}
     </>;
 }
 
 export function ErpSnapshotStatus({ sync, canManage = false, onSynced }) {
     const sources = sync.sources ?? [];
-    const outdated = sources.some((source) => source.condition !== 'current');
+    const outdated = sources.some((source) => availableScope(sync, source.source) && source.condition !== 'current');
     const warning = outdated || sync.configured === false || Boolean(sync.last_error || sync.failed_at);
 
     function triggerSync(source) {
@@ -414,11 +456,13 @@ export function ErpSnapshotStatus({ sync, canManage = false, onSynced }) {
             <div className="mes-kpi-grid">
                 {sources.map((source) => <div key={source.source} className="mes-form" style={{ gap: '.35rem' }}>
                     <strong>{snapshotNames[source.source] ?? source.source}</strong>
-                    <Badge tone={source.condition === 'current' ? 'ok' : 'warning'}>{snapshotConditions[source.condition] ?? source.condition}</Badge>
+                    {availableScope(sync, source.source)
+                        ? <Badge tone={source.condition === 'current' ? 'ok' : 'warning'}>{snapshotConditions[source.condition] ?? source.condition}</Badge>
+                        : <Badge tone="neutral">未配置</Badge>}
                     <span className="mes-numeric">{dateTime(source.snapshot_at)}</span>
                 </div>)}
             </div>
-            <ErpSyncControls sync={sync} trigger={canManage ? triggerSync : undefined} disabled={sync.configured === false}
+            <ErpSyncControls sync={sync} trigger={canManage ? triggerSync : undefined} disabled={sync.configured === false} canSupplement={canManage || undefined}
                 buttonLabel="立即只读同步" buttonVariant="secondary" onSynced={onSynced} detailTitle="ERP 只读同步明细"
                 loadRun={(runId) => api(`${warehouseApi}/erp/sync-runs/${runId}`)} />
         </div>

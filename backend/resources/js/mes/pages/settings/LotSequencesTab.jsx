@@ -21,8 +21,9 @@ const purposeNames = {
     process_serial: '过程序列号（PSN）',
     material_serial: '原料核心件序列号（MSN）',
     lot: '生产批次号（LOT）',
+    work_order: '生产工单号（WO）',
 };
-const shortPurposes = { unit_serial: '成品 SN', process_serial: '过程码 PSN', material_serial: '核心件 MSN', lot: '批次号 LOT' };
+const shortPurposes = { unit_serial: '成品 SN', process_serial: '过程码 PSN', material_serial: '核心件 MSN', lot: '批次号 LOT', work_order: '工单号 WO' };
 const resetNames = { none: '不重置', yearly: '按年重置', monthly: '按月重置', daily: '按日重置', hourly: '按小时重置' };
 const shortResets = { ...resetNames, yearly: '按年', monthly: '按月', daily: '按日', hourly: '按小时' };
 const choices = (labels) => Object.entries(labels).map(([value, label]) => ({ value, label }));
@@ -71,7 +72,7 @@ function useSequencePreview(draft) {
                 year_prefix: mode === 'simple' && year_prefix,
                 pad_size: Number(pad_size),
                 next_number: Number(next_number),
-                ...(isMaterial ? { purpose } : {}),
+                ...(isMaterial || purpose === 'work_order' ? { purpose } : {}),
                 ...(!isMaterial && mode === 'pattern' && pattern.includes('[project]') ? { project_code: projectCode.trim() || null } : {}),
                 [scopeKey(purpose)]: scopeId ? Number(scopeId) : null,
             };
@@ -371,6 +372,7 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
 
     return <div className="mes-stack">
         <InlineAlert>
+            配置生产工单号（WO）后，下达工单时会自动带出预览号，计划员也可手工修改。
             配置成品序列号（SN）或过程序列号（PSN）后，操作员可在首站发号/建台和固定工位终端留空 SN 或 PSN，由系统发号。
             原料核心件序列号（MSN）可按物料配置。每个发号类型下，同一产品或物料只能配置一条规则，留空则作为全局默认。
         </InlineAlert>
@@ -403,7 +405,7 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
                 </InlineAlert>}
                 <DataTable label="发号规则" columns={columns} rows={rows} loading={list.loading || (!list.data && optionsResource.loading)} searchable={false}
                     rowMenu={rowMenu} onRowOpen={(row) => setEditor({ editing: row })}
-                    emptyDescription={query || purposeFilter || scopeFilter ? '调整筛选条件，或点击「查看全部」。' : '新建发号规则，让系统自动生成 SN、PSN 或 MSN。'} />
+                    emptyDescription={query || purposeFilter || scopeFilter ? '调整筛选条件，或点击「查看全部」。' : '新建发号规则，自动生成生产工单号（WO）、批次号（LOT）或序列号（SN、PSN、MSN）。'} />
                 <Pagination meta={list.data?.meta} onChange={setPage} />
             </div>
         </Card>

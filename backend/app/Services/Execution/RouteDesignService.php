@@ -157,30 +157,36 @@ class RouteDesignService
 
     public function save(ProductRevision $revision, array $design, string $token, User $actor): string
     {
-        Execution::authorize($actor, Execution::ENGINEER);
-        $design = RouteDesignInput::route($design, $actor->tenant_id);
+        $scopes = RouteStepCollaborationPolicy::scopes($actor);
+        abort_if($scopes === [], 403);
 
-        return DB::transaction(function () use ($revision, $design, $token, $actor): string {
+        return DB::transaction(function () use ($revision, $design, $token, $actor, $scopes): string {
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
             $original = self::definition($draft);
+            $compile = RouteStepCollaborationPolicy::authorize($actor, $scopes, $original, $design);
+            $design = RouteDesignInput::route($design, $actor->tenant_id);
+            $validatedFingerprint = $compile ? RouteCompiler::qualityFingerprint($this->compiler->compile($revision, $design, $actor)) : null;
             if ($original === $design) {
                 return $draft->edit_token;
             }
+            RouteStepCollaborationPolicy::audit($actor, $draft->id, $scopes, $original, $design);
             $line = isset($design['line_id']) ? Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
             $savedToken = (string) Str::ulid();
-            $authorship = $this->qualityAuthorship($revision, $draft, $original, $design, $actor);
+            $authorship = $this->qualityAuthorship($revision, $draft, $original, $design, $actor, $validatedFingerprint);
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
                 'edit_token' => $savedToken, 'updated_at' => now(), ...$authorship,
             ]);
-            RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id);
+            if (in_array('engineer', $scopes, true)) {
+                RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id);
+            }
 
             return $savedToken;
         });
     }
 
-    private function qualityAuthorship(ProductRevision $revision, object $draft, array $original, array $design, User $actor): array
+    private function qualityAuthorship(ProductRevision $revision, object $draft, array $original, array $design, User $actor, ?string $validatedFingerprint): array
     {
         $before = $original;
         $after = $design;
@@ -192,7 +198,7 @@ class RouteDesignService
         // Keep the last compilable fingerprint through intermediate invalid
         // edits so making and undoing an invalid change cannot change its author.
         $baseline = $this->authoredFingerprint($revision, $original, $actor) ?? $draft->authored_quality_fingerprint;
-        $fingerprint = $this->authoredFingerprint($revision, $design, $actor);
+        $fingerprint = $validatedFingerprint ?? $this->authoredFingerprint($revision, $design, $actor);
         $preserveAuthor = $baseline !== null && ($fingerprint === null || $baseline === $fingerprint);
 
         return [
@@ -231,16 +237,18 @@ class RouteDesignService
         }
 
         $previous = self::latest($revision->id);
-        $required = $this->requiresQuality($revision, $frozen, $previous);
+        $required = RouteCompiler::hasQualityControls($frozen);
+        $reviewer = Execution::can($actor, Execution::QUALITY);
+        $engineer = Execution::can($actor, Execution::ENGINEER);
         $approval = $required ? $this->approval($draft, $previous, $fingerprint) : null;
 
         return [
-            'requires_quality' => $required,
+            // Engineers can publish directly even when they also have permission to sign.
+            'requires_quality' => $required && $reviewer && ! $engineer,
             'fingerprint' => $fingerprint, 'reviewed' => $approval !== null,
             'from_previous' => $approval && $approval->id !== $draft->id,
-            'may_publish' => Execution::can($actor, Execution::ENGINEER) && $this->mayPublish($actor, $draft, $required, $approval),
-            'may_approve' => $required && $approval === null && (int) $draft->edited_by !== $actor->id
-                && Execution::can($actor, Execution::QUALITY),
+            'may_publish' => $engineer,
+            'may_approve' => $required && $approval === null && $reviewer,
             'frozen' => $frozen,
         ];
     }
@@ -251,10 +259,9 @@ class RouteDesignService
         DB::transaction(function () use ($revision, $token, $reviewed, $actor) {
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
-            Execution::require((int) $draft->edited_by !== $actor->id, '工艺编制和质量确认须由不同人员操作。');
             $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
             $previous = self::latest($revision->id);
-            Execution::require($this->requiresQuality($revision, $frozen, $previous), '该草稿可直接由工艺发布。');
+            Execution::require(RouteCompiler::hasQualityControls($frozen), '该草稿没有需要签核的质量控制项。');
             $fingerprint = RouteCompiler::qualityFingerprint($frozen);
             Execution::require(hash_equals($fingerprint, $reviewed), '待审核路线已变更，请重新核对。');
             if ($this->approval($draft, $previous, $fingerprint)) {
@@ -277,11 +284,7 @@ class RouteDesignService
             $previous = self::latest($revision->id);
             $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
             $fingerprint = RouteCompiler::qualityFingerprint($frozen);
-            $required = $this->requiresQuality($revision, $frozen, $previous);
-            $approval = $required ? $this->approval($draft, $previous, $fingerprint) : null;
-            if (! $this->mayPublish($actor, $draft, $required, $approval)) {
-                throw RouteSignOffRequired::withMessages(['execution' => '此版本须由独立质量人员确认后，再由工艺人员发布。']);
-            }
+            $approval = $this->approval($draft, $previous, $fingerprint);
             $version = ($previous->version ?? 0) + 1;
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'version' => $version, 'frozen' => Execution::json($frozen),
@@ -294,23 +297,12 @@ class RouteDesignService
         });
     }
 
-    private function mayPublish(User $actor, object $draft, bool $required, ?object $approval): bool
-    {
-        return ! $required || ($approval && ($approval->id !== $draft->id || (int) $approval->quality_by !== $actor->id));
-    }
-
-    private function requiresQuality(ProductRevision $revision, array $frozen, ?object $previous): bool
-    {
-        return false;
-    }
-
     private function approval(object $draft, ?object $previous, string $fingerprint): ?object
     {
         if ($previous?->quality_by && hash_equals($previous->quality_fingerprint, $fingerprint)) {
             return $previous;
         }
-        if ($draft->quality_by && $draft->quality_fingerprint && hash_equals($draft->quality_fingerprint, $fingerprint)
-            && (int) $draft->quality_by !== (int) $draft->edited_by) {
+        if ($draft->quality_by && $draft->quality_fingerprint && hash_equals($draft->quality_fingerprint, $fingerprint)) {
             return $draft;
         }
 

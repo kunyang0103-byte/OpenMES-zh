@@ -140,7 +140,7 @@ describe('fixed terminal material sign-off', () => {
                 if (body.code === 'ISS-202612-AAA') {
                     return Response.json({
                         status: 'voucher_selected', voucher_id: 11, voucher_no: 'ISS-202612-AAA', order_no: 'WO-1001',
-                        message: '已锁定发料单 ISS-202612-AAA（工单 WO-1001），请逐批扫描物料条码签收。',
+                        message: '已锁定发料单 ISS-202612-AAA，可一键整单签收、勾选批量签收，或继续逐批核量签收。',
                         queue: queuePayload,
                     });
                 }
@@ -183,6 +183,8 @@ describe('fixed terminal material sign-off', () => {
         await write(scanInput, 'ISS-202612-AAA');
         await act(async () => scanInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
         await until(() => container.textContent.includes('已锁定发料单'));
+        expect(container.textContent).toContain('勾选批量签收');
+        expect(calls('/station-terminal/material-sign/batch-sign')).toHaveLength(0);
 
         await write(scanInput, 'RCV-LOT-1');
         await act(async () => scanInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
@@ -267,6 +269,53 @@ describe('fixed terminal material sign-off', () => {
         await click('完成并退出签收');
         await until(() => container.querySelector('dialog[open]') === null);
         expect(container.textContent).toContain('王师傅');
+    });
+
+    it('跨单勾选排除冻结批次，重试沿用原操作编号，锁单后可整单签收', async () => {
+        const writes = [];
+        const blocked = { ...transferA, transfer_id: 103, lot_number: 'LOT-STOP', can_sign: false, blocked_reason: '该批次已停用' };
+        const last = { ...transferB, transfer_id: 104, lot_number: 'LOT-LAST' };
+        const queue = (a, b) => ({
+            vouchers: [
+                { id: 11, voucher_no: transferA.voucher_no, order_no: transferA.order_no, items: a },
+                { id: 12, voucher_no: transferB.voucher_no, order_no: transferB.order_no, items: b },
+            ].filter((voucher) => voucher.items.length),
+            pending_count: a.length + b.length, recent_signed: [],
+        });
+        let current = queue([transferA, blocked], [transferB, last]);
+        stub((path, options) => {
+            if (path === '/station-terminal/session') return Response.json({
+                station, worker: { id: 88, user_id: 8, name: '签收员', session_id: 'batch-session', expires_at: '2099-01-01T00:00:00Z',
+                    can_operate: false, can_material_sign: true },
+                revision: 5, personal_login: false, pending_material_sign_count: current.pending_count,
+            });
+            if (path === '/station-terminal/material-sign/queue') return Response.json(current);
+            if (path === '/station-terminal/material-sign/batch-sign') {
+                writes.push(JSON.parse(options.body));
+                if (writes.length === 1) return Response.json({ message: '未收到结果' }, { status: 503 });
+                const all = writes.length === 3;
+                current = queue([blocked], all ? [] : [last]);
+                return Response.json({ status: 'signed', message: all ? '已整单签收' : '已签收两批', queue: current,
+                    batch_result: { signed_count: all ? 1 : 2, skipped: [] } });
+            }
+        });
+        await act(async () => root.render(<MotionConfig reducedMotion="always"><MemoryRouter><AuthProvider enabled={false}><TerminalPage /></AuthProvider></MemoryRouter></MotionConfig>));
+        const boxes = await until(() => container.querySelectorAll('.st-sign-item input[type=checkbox]').length === 4 && container.querySelectorAll('.st-sign-item input[type=checkbox]'));
+        expect(boxes[1].disabled).toBe(true);
+        expect(container.textContent).toContain('该批次已停用');
+        await act(async () => boxes[0].click());
+        await act(async () => boxes[2].click());
+        await click('批量签收（2）');
+        await click('重试原请求');
+        expect(writes[0]).toEqual({ transfer_ids: [101, 102], operation: expect.stringMatching(/^[0-9a-f-]{36}$/i) });
+        expect(writes[1]).toEqual(writes[0]);
+        await click('ISS-202612-BBB');
+        const action = container.querySelector('.st-sign-grid > :last-child header button');
+        expect(action.textContent).toContain('一键整单签收');
+        await act(async () => action.click());
+        expect(writes[2]).toEqual({ voucher_id: 12, operation: expect.any(String) });
+        expect(writes[2].operation).not.toBe(writes[1].operation);
+        expect(container.textContent).toContain('已整单签收');
     });
 
     it('兼岗班组长免二次刷卡，签收超时后使用原操作编号重试', async () => {

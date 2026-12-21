@@ -57,6 +57,15 @@ class PlanningController extends Controller
         })]);
     }
 
+    public function orderNoPreview(PlanningRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $revision = isset($data['revision_id']) ? $this->tenantRevision($actor)->findOrFail($data['revision_id']) : null;
+
+        return Json::success($this->planning->orderNoPreview($actor, $revision, $data['erp_project_no'] ?? null));
+    }
+
     public function readinessPreview(PlanningRequest $request, WorkOrderReadinessPreviewService $preview): JsonResponse
     {
         $data = $request->validated();
@@ -122,7 +131,6 @@ class PlanningController extends Controller
     {
         $actor = $request->user();
         $input = $request->validated();
-        $input['order_no'] ??= $input['plan_ref'];
         $start = isset($input['planned_start_at']) ? Carbon::parse($input['planned_start_at'])->setTimezone(config('app.timezone')) : null;
         $revision = $this->tenantRevision($actor)->findOrFail($input['revision_id']);
         $lineIds = array_column($input['splits'] ?? [['line_id' => $input['line_id']]], 'line_id');
@@ -136,9 +144,8 @@ class PlanningController extends Controller
             try {
                 $result = $this->planning->create($input, $revision, $actor);
             } catch (ValidationException $error) {
-                if (DB::table('execution_order_groups')->where('tenant_key', $actor->tenant_id ?? 0)
-                    ->where('reference', $input['order_no'])->exists()) {
-                    return Json::error(409, 'IDEMPOTENCY_MISMATCH', 'The plan reference belongs to another work order plan.');
+                if ($error->status === 409) {
+                    return Json::error(409, 'IDEMPOTENCY_MISMATCH', $error->getMessage());
                 }
                 throw $error;
             }
@@ -151,8 +158,9 @@ class PlanningController extends Controller
                 foreach ($orders as $order) {
                     $order->forceFill(['planned_start_at' => $start])->save();
                 }
-            } elseif (! $created && $orders->contains(fn ($order) => $start?->format('Y-m-d H:i:s') !== $order->planned_start_at?->format('Y-m-d H:i:s'))) {
-                return Json::error(409, 'IDEMPOTENCY_MISMATCH', 'The plan reference has a different planned start time.');
+            } elseif (! $created && ! $result['replayed_by_key']
+                && $orders->contains(fn ($order) => $start?->format('Y-m-d H:i:s') !== $order->planned_start_at?->format('Y-m-d H:i:s'))) {
+                return Json::error(409, 'IDEMPOTENCY_MISMATCH', '该计划编号对应的计划开始时间与本次提交不一致。');
             }
 
             $vouchers = $this->releaseVouchers($actor, $orders->modelKeys());
@@ -170,7 +178,7 @@ class PlanningController extends Controller
                 'voucher_ids' => $vouchers->flatten(1)->pluck('id')->values(),
                 'vouchers' => $vouchers->flatten(1)->values(),
             ], $created ? 201 : 200);
-        });
+        }, 3);
     }
 
     public function updateErpBinding(PlanningRequest $request, string $workOrder): JsonResponse

@@ -42,9 +42,9 @@ class LotSerialRegistry
     /**
      * @param  Collection<int, MaterialLot>  $lots
      * @param  Collection<int, ExecutionMaterialVoucherLine>|null  $voucherLines
-     * @return array<int, array{available_registered: int, outstanding_binding: float, free_serials: int, serial_deficit: int}>
+     * @return array<int, array{available_registered: int, outstanding_binding: float, free_serials: int, serial_deficit: int, registered_count?: int, issued_quantity?: float}>
      */
-    public function poolsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null): array
+    public function poolsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null, bool $includeRegistrationDetails = false): array
     {
         // A voucher can still require a serial after the warehouse material was downgraded.
         $frozenSerials = $voucherLines?->filter(fn ($line) => $line->tenant_id === $tenantId && ! $line->is_consumable
@@ -58,10 +58,58 @@ class LotSerialRegistry
             return [];
         }
 
-        return $this->pools($lotsById, $this->availableRegistered($this->registered($tenantId, $lotsById)));
+        $registered = $this->registered($tenantId, $lotsById);
+        $counts = $includeRegistrationDetails
+            ? $registered->countBy(fn (SerialUnit $unit) => (int) $unit->extra_data['received_lot_id']) : null;
+
+        return $this->pools($lotsById, $this->availableRegistered($registered), $counts);
     }
 
-    private function pools(Collection $lotsById, Collection $availableUnits): array
+    /** Warehouse reminders follow the live material, never the frozen capture mode of a voucher. */
+    public function missingSerialSummaryForLots(?int $tenantId, array $lotIds, array $lotSources = []): array
+    {
+        $missing = [];
+        foreach (array_chunk(array_unique($lotIds), 500) as $ids) {
+            $lots = MaterialLot::where('tenant_id', $tenantId)->whereKey($ids)
+                ->with('material:id,tenant_id,code,name,tracking_type')->orderBy('id')->get()
+                ->filter(fn (MaterialLot $lot) => $lot->material?->tracking_type === 'serial'
+                    && $lot->material->tenant_id === $tenantId);
+            if ($lots->isEmpty()) {
+                continue;
+            }
+            $stopped = MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lots->modelKeys())
+                ->pluck('l.material_lot_id')->flip();
+            $lots = $lots->filter(fn (MaterialLot $lot) => $this->canSupplement($lot, $stopped));
+            $pools = $this->poolsForLots($tenantId, $lots, includeRegistrationDetails: true);
+            foreach ($lots as $lot) {
+                $pool = $pools[$lot->id];
+                $capacity = $this->capacity($lot, $pool, $pool['registered_count']);
+                $meta = $lotSources[$lot->id] ?? [];
+                $sources = $meta['sources'] ?? [];
+                // A dispatch alone only reserves issued pieces, not the entire stock of the lot.
+                $count = $pool['serial_deficit'];
+                if ($count === 0 && (! $sources || array_intersect($sources, ['receiving', 'inventory']))) {
+                    $count = $capacity;
+                }
+                if ($count > 0) {
+                    $missing[] = [
+                        'lot_id' => $lot->id, 'lot_number' => $lot->lot_number, 'material_id' => $lot->material_id,
+                        'material_code' => $lot->material->code, 'material_name' => $lot->material->name,
+                        'registered_count' => $pool['registered_count'], 'available_registered' => $pool['available_registered'],
+                        'outstanding_binding' => $pool['outstanding_binding'], 'quantity_received' => (float) $lot->quantity_received,
+                        'issued_quantity' => $pool['issued_quantity'],
+                        'serial_deficit' => $pool['serial_deficit'], 'supplementable_count' => $capacity,
+                        'missing_count' => $count, 'can_supplement' => $capacity > 0,
+                        'sources' => $sources, 'work_order_nos' => $meta['work_order_nos'] ?? [],
+                    ];
+                }
+            }
+        }
+
+        return $missing;
+    }
+
+    private function pools(Collection $lotsById, Collection $availableUnits, ?Collection $registeredCounts = null): array
     {
         $lotIds = $lotsById->keys();
         $tenant = $lotsById->first()->tenant_id;
@@ -115,6 +163,10 @@ class LotSerialRegistry
                 'free_serials' => max(0, $available - $ceilOutstanding),
                 'serial_deficit' => max(0, $ceilOutstanding - $available),
             ];
+            if ($registeredCounts !== null) {
+                $pools[$id]['registered_count'] = $registeredCounts->get($id, 0);
+                $pools[$id]['issued_quantity'] = ($netIssued[$id] ?? 0) / 10000;
+            }
         }
 
         return $pools;
@@ -235,10 +287,10 @@ class LotSerialRegistry
             '仅序列号跟踪物料可登记零件 SN。');
     }
 
-    private function canSupplement(MaterialLot $lot): bool
+    private function canSupplement(MaterialLot $lot, ?Collection $stopped = null): bool
     {
         return in_array($lot->status, [MaterialLot::STATUS_RECEIVED, MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
-            && ! $lot->isExpired() && ! MaterialLotStopService::isStopped($lot->id);
+            && ! $lot->isExpired() && ! ($stopped?->has($lot->id) ?? MaterialLotStopService::isStopped($lot->id));
     }
 
     private function capacity(MaterialLot $lot, array $pool, int $registered): int

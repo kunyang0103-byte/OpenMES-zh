@@ -12,11 +12,12 @@ import { playScanTone, prepareScanAudio } from './scanAudio.js';
 import { isUncertain, materialSignRead, materialSignWrite, sessionKey } from './terminalApi.js';
 
 const SIGN_SCOPE_HINT = '物料签收仅确认「仓库 → 产线」整单收料入线边；装机时仍需在工位「物料绑定」中逐台扫码绑定到具体整机 SN。';
+const SIGN_OPTIONS = '核对实物后可一键整单签收、勾选批量签收，或继续逐批核量签收。';
 
 function formatQty(value) {
     const num = Number(value);
     if (!Number.isFinite(num)) return String(value ?? '0');
-    return String(Number(num.toFixed(3)));
+    return String(Number(num.toFixed(4)));
 }
 
 function Issuer({ item }) {
@@ -163,6 +164,7 @@ function SignQueue({
     const sending = useRef(false);
     const [mode, setMode] = useState('quick');
     const [lockedVoucher, setLockedVoucher] = useState(null);
+    const [checkedIds, setCheckedIds] = useState([]);
     const [banner, setBanner] = useState(() => delegation && ({
         tone: 'info',
         title: `签收授权已开启（${delegation.signer.name}）`,
@@ -260,11 +262,12 @@ function SignQueue({
         setPendingVerify(null);
 
         if (result.status === 'voucher_selected') {
+            setCheckedIds([]);
             setLockedVoucher({ id: result.voucher_id, voucher_no: result.voucher_no, order_no: result.order_no });
             setBanner({
                 tone: 'info',
                 title: result.message,
-                detail: '请逐批扫描该单实物批次条码；系统不允许未见实物整单盲签。',
+                detail: '整单和批量签收按实发数量入账，有短缺请先逐批核量。',
             });
             return;
         }
@@ -290,10 +293,13 @@ function SignQueue({
         }
         if (result.status === 'signed') {
             const signed = result.signed;
+            const skipped = result.batch_result?.skipped ?? [];
+            setCheckedIds([]);
             setBanner({
-                tone: result.discrepancy ? 'warning' : 'ok',
+                tone: result.discrepancy || skipped.length ? 'warning' : 'ok',
                 title: result.message,
-                detail: signed ? `发料单 ${signed.voucher_no} · 工单 ${signed.order_no} · 批次 ${signed.lot_number} · 签收人 ${signed.signer_name}` : '',
+                detail: signed ? `发料单 ${signed.voucher_no} · 工单 ${signed.order_no} · 批次 ${signed.lot_number} · 签收人 ${signed.signer_name}`
+                    : skipped.slice(0, 3).map((row) => `${row.lot ?? '批次'} · ${row.reason}`).join('、'),
             });
             if (variant === 'fullscreen') onRefreshSession?.(true);
         }
@@ -314,7 +320,7 @@ function SignQueue({
             const result = await operation.send();
             if (!current()) return;
             setUncertain(null);
-            playScanTone(result.discrepancy || result.status === 'already_signed' ? 'warn' : 'ok');
+            playScanTone(result.discrepancy || result.batch_result?.skipped?.length || result.status === 'already_signed' ? 'warn' : 'ok');
             applyScanResult(result);
         } catch (error) {
             if (!current()) return;
@@ -328,13 +334,14 @@ function SignQueue({
             if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && token) {
                 switchSigner(true, errorMessageOf(error));
             } else {
-                setBanner({ tone: 'danger', title: '扫码签收未通过', detail: errorMessageOf(error) });
+                setBanner({ tone: 'danger', title: operation.batch ? '批量签收未通过' : '扫码签收未通过', detail: errorMessageOf(error) });
+                if (operation.batch) loadQueue();
             }
         } finally {
             sending.current = false;
             setScanBusy(false);
         }
-    }, [applyScanResult, token, switchSigner]);
+    }, [applyScanResult, token, switchSigner, loadQueue]);
 
     const performMaterialScan = useCallback((code, extra = {}) => {
         const trimmed = String(code ?? '').trim();
@@ -385,6 +392,7 @@ function SignQueue({
     }
 
     function clearVoucherFilter() {
+        setCheckedIds([]);
         setLockedVoucher(null);
         loadQueue(null);
         scanInput.current?.focus({ preventScroll: true });
@@ -395,11 +403,12 @@ function SignQueue({
             clearVoucherFilter();
             return;
         }
+        setCheckedIds([]);
         setLockedVoucher({ id: voucher.id, voucher_no: voucher.voucher_no, order_no: voucher.order_no });
         setBanner({
             tone: 'info',
             title: `已筛选发料单 ${voucher.voucher_no}（工单 ${voucher.order_no}）`,
-            detail: '请逐批扫描实物批次条码完成签收。',
+            detail: SIGN_OPTIONS,
         });
         scanInput.current?.focus({ preventScroll: true });
     }
@@ -407,6 +416,29 @@ function SignQueue({
     const vouchers = queueData?.vouchers ?? [];
     const visibleVouchers = lockedVoucher ? vouchers.filter((row) => row.id === lockedVoucher.id) : vouchers;
     const visibleItems = visibleVouchers.flatMap((voucher) => voucher.items ?? []);
+    const selected = visibleItems.filter((item) => item.can_sign && checkedIds.includes(item.transfer_id)).map((item) => item.transfer_id);
+    const batchDisabled = busy || loadingQueue || Boolean(pendingChoice || pendingVerify);
+    const activeVoucher = visibleVouchers.length === 1 ? visibleVouchers[0] : null;
+
+    function signBatch(voucher) {
+        if (batchDisabled || (!voucher && !selected.length)) return;
+        const payload = voucher ? { voucher_id: voucher.id } : {
+            ...(lockedVoucher ? { voucher_id: lockedVoucher.id } : {}),
+            transfer_ids: selected,
+        };
+        const send = materialSignWrite(session, '/batch-sign', payload, token);
+        return sendScan({ send, session: sessionKey(session), token, batch: true });
+    }
+
+    function wholeVoucherButton(voucher) {
+        const available = voucher?.items?.some((item) => item.can_sign);
+        const outsideFilter = lockedVoucher && lockedVoucher.id !== voucher?.id;
+        const hint = !voucher ? '请先选择一张发料单' : outsideFilter ? '请先切换发料单筛选'
+            : !available ? '暂无可签收批次' : `足量签收 ${voucher.voucher_no} 的全部可签批次`;
+        return <Button variant="secondary" disabled={batchDisabled || !available || outsideFilter}
+            onClick={() => signBatch(voucher)} title={hint}>一键整单签收</Button>;
+    }
+
     const recentSigned = queueData?.recent_signed ?? [];
     const verifyShortage = pendingVerify && verifyQty !== '' && Number(verifyQty) < Number(pendingVerify.transfer.quantity);
 
@@ -494,7 +526,7 @@ function SignQueue({
                 <span>
                     已锁定发料单 <strong className="mes-numeric">{lockedVoucher.voucher_no}</strong>
                     {lockedVoucher.order_no ? `（工单 ${lockedVoucher.order_no}）` : ''}
-                    · 请逐批扫描实物批次条码签收
+                    · {SIGN_OPTIONS}
                 </span>
                 <Button variant="ghost" onClick={clearVoucherFilter}><FilterX size={16} />清除筛选</Button>
             </div>
@@ -574,7 +606,7 @@ function SignQueue({
                         autoFocus
                         min="0"
                         max={pendingVerify.transfer.quantity}
-                        step=".001"
+                        step=".0001"
                         value={verifyQty}
                         onChange={(event) => setVerifyQty(event.target.value)}
                     />
@@ -611,35 +643,37 @@ function SignQueue({
                     {vouchers.map((voucher) => {
                         const pendingCount = voucher.pending_count ?? voucher.items?.length ?? 0;
                         return (
-                            <Button
-                                key={voucher.id}
-                                variant={lockedVoucher?.id === voucher.id ? 'primary' : 'secondary'}
-                                className="st-sign-voucher-trigger"
-                                onClick={() => selectVoucherFilter(voucher)}
-                            >
-                                <span className="st-sign-voucher-btn">
-                                    <span className="st-sign-voucher-btn__head">
-                                        <strong
-                                            className="st-sign-code font-mono mes-numeric truncate"
-                                            title={voucher.voucher_no}
-                                        >
-                                            {voucher.voucher_no}
-                                        </strong>
-                                        {voucher.priority === 'urgent' && (
-                                            <Badge tone="danger" className="whitespace-nowrap shrink-0">紧急</Badge>
-                                        )}
-                                    </span>
-                                    <span className="st-sign-voucher-btn__meta">
-                                        <span className="st-sign-kv min-w-0" title={voucher.order_no ? `工单 ${voucher.order_no}` : undefined}>
-                                            <span className="st-sign-kv__label whitespace-nowrap shrink-0">工单</span>{' '}
-                                            <span className="st-sign-kv__value font-mono mes-numeric truncate">{voucher.order_no || '—'}</span>
+                            <div key={voucher.id} className="st-stack">
+                                <Button
+                                    variant={lockedVoucher?.id === voucher.id ? 'primary' : 'secondary'}
+                                    className="st-sign-voucher-trigger"
+                                    onClick={() => selectVoucherFilter(voucher)}
+                                >
+                                    <span className="st-sign-voucher-btn">
+                                        <span className="st-sign-voucher-btn__head">
+                                            <strong
+                                                className="st-sign-code font-mono mes-numeric truncate"
+                                                title={voucher.voucher_no}
+                                            >
+                                                {voucher.voucher_no}
+                                            </strong>
+                                            {voucher.priority === 'urgent' && (
+                                                <Badge tone="danger" className="whitespace-nowrap shrink-0">紧急</Badge>
+                                            )}
                                         </span>
-                                        <span className="st-sign-voucher-count whitespace-nowrap shrink-0 mes-numeric">
-                                            待签 {pendingCount} 笔
+                                        <span className="st-sign-voucher-btn__meta">
+                                            <span className="st-sign-kv min-w-0" title={voucher.order_no ? `工单 ${voucher.order_no}` : undefined}>
+                                                <span className="st-sign-kv__label whitespace-nowrap shrink-0">工单</span>{' '}
+                                                <span className="st-sign-kv__value font-mono mes-numeric truncate">{voucher.order_no || '—'}</span>
+                                            </span>
+                                            <span className="st-sign-voucher-count whitespace-nowrap shrink-0 mes-numeric">
+                                                待签 {pendingCount} 笔
+                                            </span>
                                         </span>
                                     </span>
-                                </span>
-                            </Button>
+                                </Button>
+                                {wholeVoucherButton(voucher)}
+                            </div>
                         );
                     })}
                     {loadingQueue && !queueData && <p role="status">正在读取待签发料队列…</p>}
@@ -647,7 +681,16 @@ function SignQueue({
                 </div>
             </Card>
 
-            <Card title={`待签批次明细 (${visibleItems.length})`}>
+            <Card title={`待签批次明细 (${visibleItems.length})`} actions={<div className="mes-button-row">
+                {wholeVoucherButton(activeVoucher)}
+                <Button disabled={batchDisabled || !selected.length || selected.length > 500} onClick={() => signBatch(null)}>
+                    批量签收（{selected.length}）
+                </Button>
+            </div>}>
+                {visibleItems.length > 0 && <p className="mes-muted">
+                    {visibleVouchers.length > 1 && '选定发料单后可整单签收。'}整单和批量签收按实发数量入账，有短缺请先核量。
+                    {selected.length > 500 && '每次最多勾选 500 个批次。'}
+                </p>}
                 {visibleItems.length > 0 ? <ul className="st-materials">
                     {visibleItems.map((item) => {
                         const deliveryStep = item.delivery_step_no ?? item.step_no ?? '—';
@@ -657,6 +700,11 @@ function SignQueue({
                             <li key={item.transfer_id} className="st-sign-item">
                                 <div className="st-sign-item__body">
                                     <div className="st-sign-item__head">
+                                        <input type="checkbox" aria-label={`勾选批次 ${item.lot_number}（${item.voucher_no}，记录 ${item.transfer_id}）`}
+                                            disabled={!item.can_sign || batchDisabled} checked={selected.includes(item.transfer_id)}
+                                            onChange={(event) => {
+                                                setCheckedIds(event.target.checked ? [...selected, item.transfer_id] : selected.filter((id) => id !== item.transfer_id));
+                                            }} />
                                         <strong className="st-sign-item__title">{item.material_code} {item.material_name}</strong>
                                         {item.is_consumable || item.supply_mode === 'factory_consumable'
                                             ? <Badge tone="neutral" className="whitespace-nowrap shrink-0">一般件 · 免绑码</Badge>

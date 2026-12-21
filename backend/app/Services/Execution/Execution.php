@@ -17,6 +17,14 @@ class Execution
 
     public const ENGINEER = 'execution.engineer';
 
+    public const ROUTE_EDIT_QUALITY = 'execution.route.edit_quality';
+
+    public const ROUTE_EDIT_EHS = 'execution.route.edit_ehs';
+
+    public const ROUTE_EDIT_TOOLS = 'execution.route.edit_tools';
+
+    public const ROUTE_EDIT_GRANTS = [self::ROUTE_EDIT_QUALITY, self::ROUTE_EDIT_EHS, self::ROUTE_EDIT_TOOLS];
+
     public const QUALITY = 'execution.quality';
 
     public const FINAL = 'execution.fqc';
@@ -27,10 +35,13 @@ class Execution
 
     public const DEVICE = 'execution.device';
 
-    public const GRANTS = [self::OPERATE, self::MATERIAL_SIGN, self::ENGINEER, self::QUALITY, self::FINAL, self::SUPERVISE, self::SHIP, self::DEVICE];
+    public const GRANTS = [self::OPERATE, self::MATERIAL_SIGN, self::ENGINEER, ...self::ROUTE_EDIT_GRANTS, self::QUALITY, self::FINAL, self::SUPERVISE, self::SHIP, self::DEVICE];
 
     public const LABELS = [
         self::OPERATE => '逐台生产作业', self::MATERIAL_SIGN => '产线物料签收', self::ENGINEER => '工艺路线与工程审批',
+        self::ROUTE_EDIT_QUALITY => '工艺步骤协同：质量维护（检验项/拍照/抽检频次/NG流向）',
+        self::ROUTE_EDIT_EHS => '工艺步骤协同：安环维护（PPE/安全注意事项）',
+        self::ROUTE_EDIT_TOOLS => '工艺步骤协同：班长维护（工装工具清单）',
         self::QUALITY => '巡检、返工与质量审批', self::FINAL => '成品逐台签放行',
         self::SUPERVISE => '工位人员授权', self::SHIP => '按销售单发运', self::DEVICE => '测试设备上报',
     ];

@@ -18,6 +18,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialPrepListService;
+use App\Services\Execution\MaterialVoucherPdfService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
@@ -41,6 +42,7 @@ class MaterialVoucherController extends Controller
         private MaterialHandoffService $handoff,
         private SubstituteApprovals $approvals,
         private MaterialPrepListService $prepLists,
+        private MaterialVoucherPdfService $pdf,
     ) {}
 
     public function index(VoucherRequest $request): JsonResponse
@@ -101,6 +103,9 @@ class MaterialVoucherController extends Controller
     {
         $actor = $request->user();
         $list = $this->prepLists->build($this->query($actor)->findOrFail($voucher), $actor, $request->validated('mode', 'summary'));
+        if ($request->validated('format') === 'pdf') {
+            return $this->pdf->prepList($list);
+        }
         $export = new ErpMaterialPrepListExport($list);
         $filename = 'erp-prep-list-'.((int) $list['voucher']['id']);
         if ($request->validated('format', 'xlsx') === 'csv') {
@@ -116,6 +121,17 @@ class MaterialVoucherController extends Controller
         }
 
         return Excel::download($export, $filename.'.xlsx', null, ['Cache-Control' => 'private, no-store']);
+    }
+
+    public function outboundPdf(VoucherRequest $request, string $voucher): Response
+    {
+        $actor = $request->user();
+        $voucher = $this->query($actor)->findOrFail($voucher);
+        if ($voucher->status === Voucher::CANCELLED) {
+            return Json::error(409, 'STATE_CONFLICT', '已取消的发料单不可打印出库单。');
+        }
+
+        return $this->pdf->outbound($voucher, $actor, $request->validated('transfer_ids'), $request->validated('disposition', 'inline'));
     }
 
     public function store(VoucherRequest $request): JsonResponse
@@ -165,9 +181,10 @@ class MaterialVoucherController extends Controller
             abort_unless(DB::table('execution_substitute_approvals')->where('tenant_id', $actor->tenant_id)
                 ->whereIn('id', $approvalIds)->count() === $approvalIds->count(), 404);
         }
-        $voucher = $this->vouchers->batchIssue($voucher, $input['items'], $input['reference'] ?? (string) Str::ulid(), $actor);
+        $issuedIds = collect();
+        $voucher = $this->vouchers->batchIssue($voucher, $input['items'], $input['reference'] ?? (string) Str::ulid(), $actor, $issuedIds);
 
-        return Json::success($this->detail($voucher->refresh(), $actor));
+        return $this->issueResponse($voucher, $actor, $issuedIds);
     }
 
     public function issue(VoucherRequest $request, string $voucher, string $line): JsonResponse
@@ -180,9 +197,29 @@ class MaterialVoucherController extends Controller
             DB::table('execution_substitute_approvals')->where('tenant_id', $actor->tenant_id)
                 ->where('id', $input['substitute_approval_id'])->firstOrFail();
         }
-        $this->vouchers->issueLine($voucher, $line, $input, $actor);
+        $issuedIds = collect();
+        $this->vouchers->issueLine($voucher, $line, $input, $actor, $issuedIds);
 
-        return Json::success($this->detail($voucher->refresh(), $actor));
+        return $this->issueResponse($voucher, $actor, $issuedIds);
+    }
+
+    private function issueResponse(Voucher $voucher, User $actor, Collection $issuedIds): JsonResponse
+    {
+        return Json::success([
+            ...$this->detail($voucher->refresh(), $actor),
+            'last_issued_transfer_ids' => $issuedIds->all(),
+            'outbound_pdf_url' => '/api/mes/v1/warehouse/vouchers/'.$voucher->id.'/outbound-pdf'
+                .($issuedIds->isEmpty() ? '' : '?transfer_ids='.$issuedIds->implode(',')),
+        ]);
+    }
+
+    public function batchReceive(VoucherRequest $request, string $voucher): JsonResponse
+    {
+        $actor = $request->user();
+        $voucher = $this->query($actor)->findOrFail($voucher);
+        $result = $this->vouchers->batchReceive($voucher, $request->validated(), $actor);
+
+        return Json::success([...$this->detail($voucher->refresh(), $actor), 'batch_result' => $result]);
     }
 
     public function receive(VoucherRequest $request, string $voucher, string $line): JsonResponse
@@ -493,15 +530,21 @@ class MaterialVoucherController extends Controller
         $unknownLocation = ['step_name' => null, 'step_stage' => null, 'step_responsible' => null, 'workstations' => [], 'step_location' => null];
         $lots = $this->availableLots($voucher, $lines, $approvals, $actor);
         $writtenOff = $this->vouchers->writtenOffQuantities($voucher);
-        $posted = $documents->where('status', StockDocument::STATUS_POSTED)->keyBy('id');
-        $signedLots = MaterialLot::where('tenant_id', $actor->tenant_id)
-            ->whereIn('id', $transfers->whereNotNull('signed_at')->pluck('material_lot_id'))->get()->keyBy('id');
+        $posted = $documents->where('type', StockDocument::TYPE_MATERIAL_ISSUE)->where('status', StockDocument::STATUS_POSTED)->keyBy('id');
+        $transferLots = MaterialLot::where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $transfers->pluck('material_lot_id'))->get()->keyBy('id');
+        $signedLots = $transferLots->toBase()->only($transfers->whereNotNull('signed_at')->pluck('material_lot_id')->all());
+        $blocked = $this->vouchers->receiptBlocks($transfers, $lines->keyBy('id'), $transferLots,
+            $posted->map(fn () => $voucher->work_order_id), $actor);
+        $maySign = Execution::can($actor, Execution::MATERIAL_SIGN) && ! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true);
         $inventory = $signedLots->isEmpty() ? null : app(StepMaterials::class)->forOrder($voucher->workOrder);
         $consumables = $lines->pluck('is_consumable', 'id');
         foreach ($transfers as $row) {
             $row->issued_by_name = $names->get($row->issued_by);
             $row->signed_by_name = $names->get($row->signed_by);
             $row->auto_signed = (bool) ($row->auto_signed ?? false);
+            $row->blocked_reason = $blocked[$row->id];
+            $row->can_sign = $maySign && $row->blocked_reason === null;
             $lot = $signedLots->get($row->material_lot_id);
             $row->is_consumable = $consumables->get($row->voucher_line_id);
             $row->returnable_qty = $row->signed_at && $lot && $posted->has($row->stock_document_id)

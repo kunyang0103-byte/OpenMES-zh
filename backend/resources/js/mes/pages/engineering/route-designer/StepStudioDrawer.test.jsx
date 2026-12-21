@@ -155,6 +155,20 @@ afterEach(async () => {
 });
 
 describe('StepStudioDrawer — 工位绑定方式与 patchClean 重置行为', () => {
+    it('每日首件独立启用，切换每 N 台时保持选中，只读时禁用', async () => {
+        let step;
+        await act(async () => root.render(<Harness initialStep={{}} onStepSnapshot={(value) => { step = value; }} />));
+        const daily = () => [...container.querySelectorAll('label')].find((label) => label.textContent.trim() === '每日首件必检').control;
+        expect(daily().checked).toBe(false);
+        await act(async () => daily().click());
+        expect(step.ipqc_daily_first).toBe(true);
+        expect(step.ipqc_every ?? 0).toBe(0);
+        await act(async () => findButton('每 5 台').click());
+        expect(step).toMatchObject({ ipqc_every: 5, ipqc_daily_first: true });
+        await act(async () => root.render(<Harness initialStep={{}} readOnly />));
+        expect(daily().disabled).toBe(true);
+    });
+
     it('supports bidirectional switching of 工位绑定方式 when neither, capability, or station is set and filters picker by mode', async () => {
         let latestStep;
         await act(async () => {

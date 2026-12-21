@@ -12,6 +12,11 @@ export function roleLabel(role) {
 
 const groups = [
     ['工艺与主数据', [['execution.engineer', '工艺路线与工程审批']]],
+    ['工艺步骤协同', [
+        ['execution.route.edit_quality', '质量维护（检验项、拍照、抽检频次、NG 流向）'],
+        ['execution.route.edit_ehs', '安环维护（PPE、安全注意事项）'],
+        ['execution.route.edit_tools', '班长维护（工装工具清单）'],
+    ]],
     ['计划与工单', [['create work orders', '创建工单'], ['edit work orders', '编辑工单'], ['view work orders', '查看工单']]],
     ['仓库与物料', [
         ['receiving.receive', '收货登记'], ['receiving.close', '收货结单'], ['tab:warehouse', '仓库工作台'],
@@ -27,6 +32,9 @@ const groups = [
 
 const presets = [
     ['工艺工程师', 'Operator', ['execution.engineer', 'view work orders']],
+    ['工艺协同 · 质量', 'Operator', ['execution.route.edit_quality']],
+    ['工艺协同 · 安环', 'Operator', ['execution.route.edit_ehs']],
+    ['工艺协同 · 班长', 'Operator', ['execution.route.edit_tools']],
     ['PMC 计划员', 'Operator', ['create work orders', 'edit work orders', 'view work orders']],
     ['仓库 / 收货员', 'Operator', ['receiving.receive', 'receiving.close', 'tab:warehouse', 'warehouse.issue', 'warehouse.inventory']],
     ['过程质量 / IQC', 'Operator', ['execution.quality', 'inspections.perform', 'inspections.disposition']],
