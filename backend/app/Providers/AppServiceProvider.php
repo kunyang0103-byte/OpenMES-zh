@@ -193,6 +193,7 @@ class AppServiceProvider extends ServiceProvider
         });
 
         RateLimiter::for('station-badge-ingress', fn (Request $request) => Limit::perMinute(180)->by($request->ip()));
+        RateLimiter::for('mes-auth-flood', fn (Request $request) => Limit::perMinute(120)->by('mes-auth-flood:'.$request->ip()));
 
         // Scramble API docs — only logged-in users can view /docs/api and /docs/api.json.
         Gate::define('viewApiDocs', fn ($user) => $user !== null);

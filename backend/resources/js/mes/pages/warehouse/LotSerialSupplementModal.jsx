@@ -101,7 +101,7 @@ function LotSerialDialog({ lotId, onClose, onSaved }) {
             setCreated({ manual, serials: data.created_serials ?? [] });
             setText('');
             setCount('1');
-            onSaved?.();
+            onSaved?.(data);
         } catch (failure) {
             setError(errorText(failure));
         } finally {

@@ -39,7 +39,7 @@ class ErpMaterialDispatchService
         private LotSerialRegistry $registry,
     ) {}
 
-    public function import(array $dispatches): array
+    public function import(array $dispatches, bool $includeMissingSerials = true): array
     {
         abort_unless($this->tenant->isEstablished(), 403);
         $report = ['imported' => 0, 'skipped' => 0, 'errors' => [], 'results' => []];
@@ -70,6 +70,12 @@ class ErpMaterialDispatchService
                 $report['errors'][] = $key + ['message' => $message];
                 $report['results'][] = $key + ['status' => 'error', 'message' => $message];
             }
+        }
+
+        if ($includeMissingSerials) {
+            $lots = [];
+            ErpReadSyncService::trackImportedLots($lots, 'material_dispatch', $report['results']);
+            $report['missing_serial_lots'] = $this->registry->missingSerialSummaryForLots($this->tenant->id(), array_keys($lots), $lots);
         }
 
         return $report;
@@ -111,6 +117,7 @@ class ErpMaterialDispatchService
             $this->registry->assertErpReplayMatches($lot, 'dispatch:'.$first->id, $row['serials'] ?? []);
 
             return ['status' => 'skipped', 'idempotent_replay' => true, 'work_order_id' => $order->id,
+                'work_order_no' => $order->order_no, 'material_lot_id' => $lot->id,
                 'transfer_ids' => $existing->pluck('id')->all()];
         }
 
@@ -190,6 +197,7 @@ class ErpMaterialDispatchService
         }
 
         return ['status' => 'imported', 'idempotent_replay' => false, 'work_order_id' => $order->id,
+            'work_order_no' => $order->order_no, 'material_lot_id' => $lot->id,
             'transfer_ids' => $ids, 'voucher_ids' => array_keys($touched)];
     }
 

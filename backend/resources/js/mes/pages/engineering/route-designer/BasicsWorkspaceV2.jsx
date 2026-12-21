@@ -186,7 +186,12 @@ export default function BasicsWorkspaceV2({
                     <div className="rd2-stack">
                         <div className="rd2-card">
                             <div className="rd2-card-h">
-                                <div className="rd2-grow"><h3>FQC 终检清单</h3><p>出厂前在终检工位逐项确认 · 拖动行首手柄可排序</p></div>
+                                <div className="rd2-grow">
+                                    <h3>FQC 终检清单</h3>
+                                    <p>{design.end_mode === 'semi_finished'
+                                        ? '清单为空时，半成品完工后可直接入库。添加终检项后，须通过终检才能入库。含包装入库工序的路线必须设置终检项。'
+                                        : '出厂前在终检工位逐项确认 · 拖动行首手柄可排序'}</p>
+                                </div>
                                 <span className="rd2-count brand">{fqcList.length}</span>
                             </div>
                             <div className="rd2-card-b">

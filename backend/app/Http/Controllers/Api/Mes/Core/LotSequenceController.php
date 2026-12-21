@@ -70,6 +70,7 @@ class LotSequenceController
                 'process_serial' => '过程序列号（PSN）',
                 'material_serial' => '原料核心件序列号（MSN）',
                 'lot' => '生产批次号（LOT）',
+                'work_order' => '生产工单号（WO）',
             ],
             'reset_periods' => [
                 'none' => '不重置',

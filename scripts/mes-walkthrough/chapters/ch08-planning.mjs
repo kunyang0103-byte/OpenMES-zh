@@ -54,7 +54,7 @@ export async function run(ctx, fixtures) {
     const single = 'WT-' + unique + '-SINGLE';
     await step('orders', '工单统计、状态和产线查询', async (page, frame) => {
         await tab(page, '工单下达').click();
-        await page.locator('.mes-kpi').first().waitFor();
+        await page.getByRole('region', { name: '本页工单统计' }).locator('.ws-stat .mes-numeric').first().waitFor();
         await frame('kpi');
         await field(page, '搜索工单').fill('WO-WT');
         await field(page, '工单状态').selectOption('ACCEPTED');
@@ -173,6 +173,13 @@ export async function run(ctx, fixtures) {
         await btn(item, '排入排程').click();
         const edit = dialog(page, order + ' · 调整排程');
         await edit.waitFor();
+        // The pool defaults to Monday 08:00 in the displayed week, which can overlap seeded orders.
+        const start = field(edit, '开始时间');
+        const date = new Date((await start.inputValue()).slice(0, 10) + 'T00:00:00Z');
+        date.setUTCDate(date.getUTCDate() + 14);
+        const day = date.toISOString().slice(0, 10);
+        await start.fill(day + 'T09:00');
+        await field(edit, '结束时间').fill(day + 'T11:00');
         await frame('edit');
         await clickAndWait(page, btn(edit, '保存排程'));
         await edit.waitFor({ state: 'hidden' });

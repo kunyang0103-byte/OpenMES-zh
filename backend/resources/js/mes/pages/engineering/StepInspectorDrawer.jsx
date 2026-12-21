@@ -331,8 +331,14 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
                         onChange={(event) => patchClean('join_mode', event.target.value === 'all' ? null : event.target.value)} />
                 </div>
                 <ConditionEditor step={step} graph={graph} condition={condition} onCondition={onCondition} />
-                <IntegerInput label="IPQC 巡检频率" hint="每生产 N 台巡检一次，0 表示关闭。" min={0} max={999999}
+                <IntegerInput label="IPQC 巡检频率" hint="每生产 N 台巡检一次，0 表示关闭按台数抽检。" min={0} max={999999}
                     value={step.ipqc_every ?? 0} onChange={(ipqc_every) => patch({ ipqc_every })} />
+                <label className="mes-field">
+                    <input type="checkbox" disabled={readOnly} checked={Boolean(step.ipqc_daily_first)}
+                        onChange={(event) => patch({ ipqc_daily_first: event.target.checked })} />
+                    每日首件必检
+                </label>
+                <p className="mes-muted">按工厂自然日判断，同一工单在该工序每天首台须通过 IPQC 才能过站。可单独开启，也可与每 N 台抽检组合。</p>
 
                 <details className="rd-box rd-fields">
                     <summary><strong>富图文 SOP、工具与辅料</strong></summary>

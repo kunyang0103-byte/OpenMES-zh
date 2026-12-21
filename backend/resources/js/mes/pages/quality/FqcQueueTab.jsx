@@ -33,6 +33,14 @@ const badPartStatuses = {
 
 const dispositions = { scrapped: '报废', returned_to_supplier: '退回供应商', reinspected_ok: '复检合格回库' };
 
+function ReportPreview({ sn }) {
+    if (!sn) return null;
+    return <a className="mes-button mes-button--secondary" target="_blank" rel="noopener"
+        href={`${MES_API}/trace/factory-test-report?${new URLSearchParams({ q: sn, disposition: 'inline' })}`}>
+        出厂测试报告 PDF
+    </a>;
+}
+
 export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
     const canViewOrders = can('view work orders');
     const [status, setStatus] = useState('all');
@@ -52,10 +60,10 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
     const queue = useQualityQuery(`${QUALITY_API}/fqc-queue?${params}`, revision);
     const rows = (queue.data ?? []).filter((row) => !queue.loading || row.unit_id !== receipt?.unitId);
 
-    function record(result) {
+    function record(result, semiFinished) {
         const orderId = selected.work_order_id ?? selected.order_id ?? result?.unit?.order_id ?? result?.work_order_id ?? result?.order_id ?? selected.detail?.order?.id;
         const unitId = selected.unit_id ?? result?.unit?.id ?? result?.unit_id;
-        setReceipt({ ...result, sn: selected.sn, unitId, orderId });
+        setReceipt({ ...result, sn: selected.sn, unitId, orderId, semiFinished });
         setSelected(null);
         setRevision((value) => value + 1);
         onChange();
@@ -64,7 +72,7 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
     const menu = useContextMenu();
     const refresh = () => setRevision((value) => value + 1);
     useWorkbenchCommands([
-        { id: 'fqc:refresh', group: 'FQC 终检放行', title: '刷新待放行整机', icon: RefreshCw, disabled: queue.loading, run: refresh },
+        { id: 'fqc:refresh', group: 'FQC 终检放行', title: '刷新待放行产品', icon: RefreshCw, disabled: queue.loading, run: refresh },
         ...[['all', '全部'], ['ready', '可放行'], ['shortage_blocked', '欠料拦截中']].map(([value, label]) => ({
             id: `fqc:status:${value}`, group: 'FQC 终检放行', title: `筛选：${label}`, icon: BadgeCheck,
             hint: value === status ? '当前筛选' : undefined, run: () => { setPage(1); setStatus(value); },
@@ -84,27 +92,30 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
 
     return (
         <div className="grid gap-4">
-            {receipt?.rejected && <InlineAlert tone="ok">整机 {receipt.sn} 已打回返工。</InlineAlert>}
+            {receipt?.rejected && <InlineAlert tone="ok">{receipt.semiFinished ? '半成品' : '整机'} {receipt.sn} 已打回返工。</InlineAlert>}
             {receipt?.receipt?.verified && <Card title="FQC 放行签名回执" actions={<Badge tone="ok">签名已验证</Badge>}>
                 <div className="grid gap-3">
                     <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm mes-numeric">
-                        <dt>成品 SN</dt><dd>{receipt.sn}</dd>
+                        <dt>{receipt.semiFinished ? '半成品' : '成品'} SN</dt><dd>{receipt.sn}</dd>
                         <dt>签名编号</dt><dd className="break-all">{receipt.receipt.id}</dd>
                         <dt>核验方式</dt><dd>{receipt.signature?.method === 'pin' ? 'PIN' : '密码'}</dd>
                         <dt>核验时间</dt><dd>{formatDateTime(receipt.receipt.verified_at)}</dd>
                     </dl>
                     <InlineAlert tone="info" title="后续流程指引">
-                        FQC 已放行，下一步请前往工单流转卡「包装与入库」完成装箱入库，再至「发运管理」扫码装车。
+                        {receipt.semiFinished
+                            ? '半成品已通过终检。完成剩余工序后，请扫描半成品仓库位码办理半成品入库。'
+                            : 'FQC 已放行，下一步请前往工单流转卡「包装与入库」完成装箱入库，再至「发运管理」扫码装车。'}
                     </InlineAlert>
                     <div className="mes-button-row">
                         {packingPath && (
                             <Link className="mes-button mes-button--primary" to={packingPath}>
-                                <PackageCheck size={14} aria-hidden="true" />前往流转卡「包装与入库」
+                                <PackageCheck size={14} aria-hidden="true" />{receipt.semiFinished ? '前往流转卡办理半成品入库' : '前往流转卡「包装与入库」'}
                             </Link>
                         )}
-                        {can('execution.ship') && <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
+                        {!receipt.semiFinished && can('execution.ship') && <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
                             <Truck size={14} aria-hidden="true" />前往发运管理
                         </Link>}
+                        {canViewOrders && <ReportPreview sn={receipt.sn} />}
                     </div>
                 </div>
             </Card>}
@@ -120,18 +131,18 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
                             </button>)}
                     </div>
                     <div className="min-w-60 flex-1">
-                        <Input type="search" label="搜索成品 SN / PSN / 工单号" maxLength={120} value={term} onChange={(event) => setTerm(event.target.value)} />
+                        <Input type="search" label="搜索 SN / PSN / 工单号" maxLength={120} value={term} onChange={(event) => setTerm(event.target.value)} />
                     </div>
                 </div>
-                {queue.loading && <p role="status">正在读取待放行整机…</p>}
+                {queue.loading && <p role="status">正在读取待放行产品…</p>}
                 {queue.error && <InlineAlert tone="danger">{qualityError(queue.error)}</InlineAlert>}
-                {!queue.loading && !queue.error && !rows.length && <EmptyState icon={Search} title="暂无待放行整机"
-                    description={search || status !== 'all' ? '调整状态筛选或搜索条件后再试。' : '整机完成全部工序后会进入 FQC 终检队列。'}
+                {!queue.loading && !queue.error && !rows.length && <EmptyState icon={Search} title="暂无待放行整机或半成品"
+                    description={search || status !== 'all' ? '调整状态筛选或搜索条件后再试。' : '需要终检的产品完成生产工序后会进入 FQC 终检队列。'}
                     actions={search || status !== 'all' ? <Button variant="secondary" onClick={() => { setTerm(''); setSearch(''); setStatus('all'); setPage(1); }}>清空筛选</Button> : undefined} />}
                 {rows.length > 0 && <div className="mes-table">
                     <div className="mes-table__scroll">
                         <table aria-label="待 FQC 放行">
-                            <thead><tr>{['工单', '成品 SN', '产品 / 版本', '已通过工序', '操作'].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
+                            <thead><tr>{['工单', '产品 SN', '产品 / 版本', '已通过工序', '操作'].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
                             <tbody>{rows.map((row) => <QueueRow key={row.card_id} row={row} canViewOrders={canViewOrders} onSelect={setSelected}
                                 selected={selected?.unit_id === row.unit_id} menu={menu} items={rowMenu(row)} />)}</tbody>
                         </table>
@@ -167,6 +178,7 @@ function QueueRow({ row, onSelect, canViewOrders, selected, menu, items }) {
             <td>{canViewOrders ? <Link className="underline text-mes-teal-hover mes-mono" to={travelerPath(row)}>{row.order_no ?? '查看工单'}</Link> : <span className="mes-mono">{row.order_no}</span>}</td>
             <td>
                 <span className="mes-mono">{row.sn}</span>
+                {row.end_mode === 'semi_finished' && <Badge tone="info">半成品</Badge>}
                 {row.fqc_blocked_by_shortage && <div>
                     <Badge tone="danger">欠料拦截中（{row.open_shortages_count} 项）</Badge>
                     {Array.isArray(row.open_shortages_summary) && row.open_shortages_summary.map((item) =>
@@ -176,7 +188,10 @@ function QueueRow({ row, onSelect, canViewOrders, selected, menu, items }) {
             </td>
             <td>{row.product_name ?? row.product_code ?? '—'} / {row.revision ?? '—'}</td>
             <td>{row.completed_steps ?? '—'} / {row.total_steps ?? '—'}</td>
-            <td><Button variant="secondary" onClick={() => onSelect(row)}>{row.fqc_blocked_by_shortage ? '查看欠料与证据' : '签署 FQC 放行'}</Button></td>
+            <td><div className="mes-button-row">
+                <Button variant="secondary" onClick={() => onSelect(row)}>{row.fqc_blocked_by_shortage ? '查看欠料与证据' : '签署 FQC 放行'}</Button>
+                {canViewOrders && <ReportPreview sn={row.sn} />}
+            </div></td>
         </tr>
     );
 }
@@ -378,6 +393,8 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
     const [signing, setSigning] = useState(null);
     const selectId = useId();
     const checks = row.detail.route?.fqc ?? [];
+    const semiFinished = (row.detail.route?.end_mode ?? row.end_mode) === 'semi_finished';
+    const product = semiFinished ? '半成品' : '成品';
     const workstations = row.detail.workstations ?? [];
     const stationMap = new Map(workstations.map((stationRow) => [stationRow.id, stationRow]));
     const routeSteps = new Map((row.detail.route?.steps ?? []).map((step) => [Number(step.number), step]));
@@ -409,7 +426,7 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
                 ...readRecheckFields(form),
                 ...(override && { max_rework_override_reason: override }),
             } });
-            onVerified({ rejected: true });
+            onVerified({ rejected: true }, semiFinished);
         } catch (failure) {
             if (failure.status === 422 && (failure.code ?? failure.details?.code) === 'MAX_REWORK_LIMIT_REACHED') {
                 setLimitWarning(failure.details?.errors?.max_rework_override_reason?.[0] || '请填写超限返工原因后重新提交。');
@@ -433,10 +450,10 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
                 本台仍有未关闭的欠料记录。请先在工位扫码补齐，再刷新终检队列。补齐前无法签署放行或打回返工。
             </InlineAlert>}
             <p className="mes-numeric">工单 {row.detail.order?.order_no ?? row.work_order_id} · SN {row.sn}</p>
-            {canViewOrders && <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>查看整机流转卡</Link>}
+            {canViewOrders && <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>查看{semiFinished ? product : '整机'}流转卡</Link>}
             <QualityOverview detail={row.detail} routeSteps={routeSteps} workSteps={workSteps} blocked={blocked} />
             <fieldset className="grid gap-2" disabled={blocked}>
-                <legend className="mb-2 font-semibold">逐项确认成品检验要求</legend>
+                <legend className="mb-2 font-semibold">逐项确认{product}检验要求</legend>
                 {!checks.length && <p className="text-sm mes-muted">此版本没有额外的终检勾选项。</p>}
                 {checks.map((item) => (
                     <label key={item} className="flex min-h-11 items-center gap-3 rounded-lg border border-mes-border p-2">
@@ -470,8 +487,8 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
                 </div>
             </div>
             <SecondaryAuthModal open={Boolean(signing)} title="签署 FQC 放行" endpoint={`${QUALITY_API}/fqc`} payload={signing}
-                summary={<div><p className="mes-numeric">成品 SN <strong>{row.sn}</strong></p><p>已确认 {checked.length} 项终检要求</p></div>}
-                onClose={() => setSigning(null)} onVerified={onVerified} />
+                summary={<div><p className="mes-numeric">{product} SN <strong>{row.sn}</strong></p><p>已确认 {checked.length} 项终检要求</p></div>}
+                onClose={() => setSigning(null)} onVerified={(result) => onVerified(result, semiFinished)} />
         </div>
     );
 }

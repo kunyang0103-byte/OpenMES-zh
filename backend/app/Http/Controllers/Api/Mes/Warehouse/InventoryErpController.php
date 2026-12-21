@@ -15,6 +15,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Services\Erp\ErpReadSyncService;
 use App\Services\Execution\LotSerialRegistry;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Quality\MaterialLotStopService;
 use DomainException;
 use Illuminate\Database\Eloquent\Builder;
@@ -34,12 +35,23 @@ class InventoryErpController extends Controller
         $actor = $request->user();
         $tenant = $actor->tenant_id;
         $filters = $request->validated();
+        $scope = $filters['scope'] ?? 'raw';
         $receiptBins = $this->receivingBins($actor);
         $stopped = MaterialLotStopService::stoppedLots();
         $query = MaterialLot::where('tenant_id', $tenant)
             ->with(['material' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name', 'tracking_type'),
                 'warehouse' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name'),
                 'warehouseStocks' => fn ($q) => $q->where('tenant_id', $tenant)->orderBy('warehouse_id')->orderBy('id')]);
+        if ($scope === 'raw') {
+            // Older semi-finished receipts may still reference a raw warehouse.
+            $query->where(fn ($q) => $q->whereNull('warehouse_id')
+                ->orWhereHas('warehouse', fn ($w) => $w->where('tenant_id', $tenant)->forMaterials()))
+                ->where(fn ($q) => $q->whereNull('extra_data->source')
+                    ->orWhere('extra_data->source', '!=', SemiFinishedStockService::SOURCE));
+        } elseif ($scope === 'semi_finished') {
+            $query->where(fn ($q) => $q->whereHas('warehouse', fn ($w) => $w->where('tenant_id', $tenant)->forSemiFinished())
+                ->orWhere('extra_data->source', SemiFinishedStockService::SOURCE));
+        }
         foreach (['warehouse_id', 'material_id'] as $field) {
             $query->when(isset($filters[$field]), fn ($q) => $q->where($field, $filters[$field]));
         }
@@ -60,16 +72,23 @@ class InventoryErpController extends Controller
 
         $page = $query->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
         $lots = $page->getCollection();
-        $pools = app(LotSerialRegistry::class)->poolsForLots($tenant, $lots);
+        ['pools' => $pools, 'units' => $units] = app(LotSerialRegistry::class)->poolsWithUnitsForLots($tenant, $lots);
+        $semiFinished = $scope === 'semi_finished' ? $this->semiFinishedUnits($actor, $units) : null;
         $stockedBins = $receiptBins->whereIn('l.material_lot_id', $lots->modelKeys())->pluck('r.receiving_location_id', 'l.material_lot_id');
         $bins = $this->binQuery($actor)->whereKey($stockedBins->merge($lots->map(fn ($lot) => $lot->extra_data['receiving_location_id'] ?? null))
             ->filter()->values()->all())->get(['id', 'code', 'name', 'warehouse_id', 'is_active', 'is_quarantine'])->keyBy('id');
         $held = $stopped->whereIn('l.material_lot_id', $lots->modelKeys())->pluck('l.material_lot_id')->flip();
 
-        return Json::page($page, function (MaterialLot $lot) use ($stockedBins, $bins, $held, $pools) {
+        return Json::page($page, function (MaterialLot $lot) use ($stockedBins, $bins, $held, $pools, $semiFinished) {
             $binId = $lot->extra_data['receiving_location_id'] ?? $stockedBins->get($lot->id);
             $isHeld = $held->has($lot->id);
             $stocked = $lot->warehouseStocks->firstWhere('warehouse_id', $lot->warehouse_id);
+            $serials = [];
+            if ($semiFinished !== null && ! $isHeld && $lot->status === MaterialLot::STATUS_RELEASED
+                && $lot->quantity_available > 0 && ! $lot->isExpired() && ($pools[$lot->id]['free_serials'] ?? 0) > 0) {
+                // A partial issue reserves quantity. No individual SN is assigned until installation.
+                $serials = $semiFinished->get($lot->id, []);
+            }
 
             return [
                 ...$lot->only('id', 'lot_number', 'status', 'material_id', 'warehouse_id', 'quantity_received',
@@ -80,8 +99,31 @@ class InventoryErpController extends Controller
                 'revision' => $lot->extra_data['revision'] ?? null, 'bin_id' => $binId, 'bin' => $bins->get($binId),
                 'is_held' => $isHeld, 'on_hand_qty' => $stocked?->quantity,
                 'serial_pool' => $pools[$lot->id] ?? null,
+                ...($semiFinished !== null ? ['semi_finished_units' => $serials] : []),
             ];
         });
+    }
+
+    private function semiFinishedUnits(User $actor, Collection $units): Collection
+    {
+        $units = $units->reject(fn (SerialUnit $unit) => ! empty($unit->extra_data['hold']));
+        if ($units->isEmpty()) {
+            return collect();
+        }
+
+        return DB::table(SemiFinishedStockService::RECEIPTS.' as r')
+            ->join('work_orders as o', 'o.id', '=', 'r.work_order_id')
+            ->join('stock_documents as d', 'd.id', '=', 'r.stock_document_id')
+            ->where('r.tenant_key', $actor->tenant_id ?? 0)
+            ->where('o.tenant_id', $actor->tenant_id)->whereNull('o.deleted_at')
+            ->where('d.tenant_id', $actor->tenant_id)->whereNull('d.deleted_at')->where('d.status', StockDocument::STATUS_POSTED)
+            ->whereIntegerInRaw('r.serial_unit_id', $units->keys())->orderBy('r.id')
+            ->get(['r.material_lot_id', 'r.serial_unit_id', 'r.work_order_id', 'o.order_no'])
+            ->filter(fn ($row) => (int) $units[$row->serial_unit_id]->extra_data['received_lot_id'] === $row->material_lot_id)
+            ->groupBy('material_lot_id')->map(fn ($rows) => $rows->map(fn ($row) => [
+                'id' => $row->serial_unit_id, 'serial_no' => $units[$row->serial_unit_id]->serial_no,
+                'work_order_id' => $row->work_order_id, 'order_no' => $row->order_no,
+            ]));
     }
 
     public function finishedGoods(InventoryRequest $request): JsonResponse
@@ -127,10 +169,36 @@ class InventoryErpController extends Controller
                 ->whereLike('code', '%'.$term.'%')->orWhereLike('name', '%'.$term.'%')));
 
         $warehouses = Warehouse::where('tenant_id', $actor->tenant_id)->orderBy('code')->orderBy('id')
-            ->get(['id', 'code', 'name']);
+            ->get(['id', 'code', 'name', 'kind', 'is_default']);
 
         return Json::page($query->orderBy('code')->orderBy('id')->paginate($request->perPage(), page: $request->pageNumber()),
             $this->presentBin(...), meta: ['warehouses' => $warehouses]);
+    }
+
+    public function storeWarehouse(InventoryRequest $request): JsonResponse
+    {
+        $tenant = $request->user()->tenant_id;
+        $input = $request->validated();
+        try {
+            $warehouse = DB::transaction(function () use ($tenant, $input) {
+                $warehouse = Warehouse::create([
+                    ...$input, 'tenant_id' => $tenant, 'is_active' => true, 'is_default' => false,
+                ]);
+                if ($input['is_default'] ?? false) {
+                    $warehouse->makeDefault();
+                }
+
+                return $warehouse;
+            });
+        } catch (UniqueConstraintViolationException) {
+            if (Warehouse::where('tenant_id', $tenant)->where('code', $input['code'])->exists()) {
+                throw ValidationException::withMessages(['code' => '该仓库编码已被占用。']);
+            }
+
+            throw ValidationException::withMessages(['is_default' => '同类仓库的默认设置已变更，请刷新后重试。']);
+        }
+
+        return Json::success($warehouse->only('id', 'code', 'name', 'kind', 'description', 'is_default', 'is_active'), 201);
     }
 
     public function storeBin(InventoryRequest $request): JsonResponse

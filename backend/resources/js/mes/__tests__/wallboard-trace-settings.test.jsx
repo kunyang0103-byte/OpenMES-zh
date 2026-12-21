@@ -611,6 +611,14 @@ describe('整机追溯', () => {
     };
     const component = { identifier: 'PUMP-7', material_code: 'PUMP', material_name: '循环泵', lot_number: 'LOT-07', supplier_lot: 'SUP-07' };
     const table = (name) => container.querySelector(`table[aria-label="${name}"]`);
+    const tab = (label) => [...container.querySelectorAll('[role="tab"]')].find((el) => el.textContent.startsWith(label));
+    const factsOf = (scope) => Object.fromEntries([...scope.querySelectorAll('dt')].map((term) => [term.textContent, term.nextElementSibling.textContent]));
+
+    async function openTab(label) {
+        expect(tab(label), label).toBeDefined();
+        await act(async () => tab(label).click());
+        expect(tab(label).getAttribute('aria-selected')).toBe('true');
+    }
 
     it.each([true, false])('工单签收批次独立于实际用料，内部视图才提供批次链接、发料单与签收人，内部视图为 %s', async (internal) => {
         const common = {
@@ -629,9 +637,20 @@ describe('整机追溯', () => {
         } : {
             path: '/trace?view=after-sales&serial=SN-041', roles: ['After Sales'], permissions: ['trace.after-sales'],
         });
-        const batches = table('本工单已签收一般物料批次（工单级参考）');
+        const title = '本工单已签收一般物料批次（工单级参考）';
+        await openTab('平铺明细表');
         expect(table('用料清单').textContent).toContain('PUMP-7');
         expect(table('用料清单').textContent).not.toContain('密封胶');
+        if (internal) {
+            expect(table(title)).toBeNull();
+            expect(container.textContent).not.toContain('密封胶');
+            expect(tab('工单级一般料参考').querySelector('.mes-count').textContent).toBe('1');
+            await openTab('工单级一般料参考');
+            expect(table('用料清单')).toBeNull();
+        } else {
+            expect(tab('工单级一般料参考')).toBeUndefined();
+        }
+        const batches = table(title);
         expect(container.textContent).toContain('不在工位逐台绑码');
         for (const text of ['GLUE', '密封胶', 'LOT/08', 'SUP-08', '9 / 8.5 千克', '签收时间']) {
             expect(batches.textContent).toContain(text);
@@ -640,6 +659,12 @@ describe('整机追溯', () => {
             expect(batches.querySelector('a').getAttribute('href')).toBe('/trace?view=internal&q=LOT%2F08&type=lot');
             expect(batches.textContent).toContain('V-091');
             expect(batches.textContent).toContain('产线签收员');
+            await change(field('搜索' + title), '其他物料');
+            expect(batches.textContent).not.toContain('密封胶');
+            await change(field('搜索' + title), 'LOT/08');
+            expect(batches.textContent).toContain('密封胶');
+            await openTab('核心件与半成品树');
+            expect(table(title)).toBeNull();
         } else {
             expect(batches.querySelector('a')).toBeNull();
             for (const text of ['发料单号', '签收人', 'V-091', '仓库发料员', '产线签收员']) expect(container.textContent).not.toContain(text);
@@ -697,7 +722,8 @@ describe('整机追溯', () => {
         await act(async () => serial.click());
         expect(field('标识类型').value).toBe('serial');
         expect(field('追溯标识').value).toBe(unit.sn);
-        expect(container.textContent).toContain('实际用料与预装追溯');
+        expect(tab('物料追溯').getAttribute('aria-selected')).toBe('true');
+        expect(tab('工单级一般料参考')).toBeUndefined();
         expect(container.textContent).not.toContain('工单级参考');
     });
 
@@ -757,6 +783,18 @@ describe('整机追溯', () => {
         expect(container.querySelector('a[href^="/orders/"]')).toBeNull();
     });
 
+    it('无生产工单的外购件可从内部序列号查询切换到关键件反查', async () => {
+        const requests = await mount(<TracePage />, (url) => {
+            if (url === `${apiRoot}/trace/search?q=PUMP-7&type=serial`) return Response.json({ code: 'NOT_FOUND' }, { status: 404 });
+            expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7&type=component_sn`);
+            return ok({ type: 'component_sn', component: { ...component, status: 'received_unbound', tracking_type: 'serial' }, bindings: [] });
+        }, { path: '/trace?type=serial&q=PUMP-7', permissions: ['view work orders'] });
+        await act(async () => container.querySelector('a[href="/trace?type=component_sn&q=PUMP-7"]').click());
+        expect(field('标识类型').value).toBe('component_sn');
+        expect(container.textContent).toContain('已来料未绑定');
+        expect(requests.mock.calls.some(([url]) => url.includes('/after-sales/'))).toBe(false);
+    });
+
     it('同一关键件再次查询返回 404 时清除上次拆下记录，不转查售后接口', async () => {
         let visible = true;
         const requests = await mount(<TracePage />, (url) => {
@@ -796,13 +834,16 @@ describe('整机追溯', () => {
                 : { serial: 'SN-88', shipped_at: stamp, shipment });
         }, { path, roles: internal ? ['Supervisor'] : ['After Sales'], permissions: internal ? ['view work orders'] : ['trace.after-sales'] });
         const card = [...container.querySelectorAll('h2')].find((node) => node.textContent === title).closest('section');
-        const facts = Object.fromEntries([...card.querySelectorAll('dt')].map((term) => [term.textContent, term.nextElementSibling.textContent]));
+        const facts = factsOf(card);
         expect(facts).toMatchObject({
             发运单号: 'SHIP-88', 'ERP 出库单号': 'ERP-88', 运输方式: '专车', 承运商: '示例物流', 车牌号: '鲁Y 12345',
             司机姓名: '张师傅', 司机联系方式: '000-1234567', 发运备注: '到货前联系', 'MES 出库单号': 'PI-88',
             销售行号: '20', 客户: '示例客户',
         });
-        if (internal) expect(facts).toMatchObject({ 发运状态: '已发运', 'ERP 销售单号': 'SO-88' });
+        if (internal) {
+            expect(facts).toMatchObject({ 发运状态: '已发运', 'ERP 销售单号': 'SO-88' });
+            expect(facts).not.toHaveProperty('目的地');
+        }
     });
 
     it('keeps an after-sales user on SN lookup even with an internal URL and permission', async () => {
@@ -838,14 +879,17 @@ describe('整机追溯', () => {
         await click('查询');
         expect(container.textContent).toContain('已发运');
         expect(container.textContent).toContain('1.2 Nm');
+        expect(container.textContent).toContain('连接器');
+        expect(container.textContent).toContain('已解绑');
+        expect(container.querySelector('a[href^="/trace?"]')).toBeNull();
+        expect(button('预装模组').getAttribute('aria-expanded')).toBe('true');
+        await click('预装模组');
         expect(container.textContent).not.toContain('连接器');
         await click('预装模组');
         expect(container.textContent).toContain('连接器');
-        expect(container.textContent).toContain('已解绑');
-        await click('预装模组');
-        expect(container.textContent).not.toContain('连接器');
-        await click('平铺清单');
+        await openTab('平铺明细表');
         expect(container.textContent).toContain('S-55');
+        expect(container.querySelector('a[href^="/trace?"]')).toBeNull();
         await click('查看原图 扭矩原图.jpg');
         const lightbox = container.querySelector('dialog[open]');
         expect(lightbox.querySelector('img').getAttribute('src')).toBe('blob:inspection-7');
@@ -884,34 +928,157 @@ describe('整机追溯', () => {
 
     it('内部追溯展示箱托、测试、IPQC 次数和隔离实物处置，未终检时不显示放行', async () => {
         await mount(<TracePage />, () => ok({
-            type: 'serial', unit: { id: 7, sn: 'SN-21', order_id: 12, order_no: 'WO-12' },
+            type: 'serial', unit: { id: 7, sn: 'SN-21', psn: 'PSN-21', order_id: 12, order_no: 'WO-12', product_kind: 'finished' },
+            aliases: ['SN-21', 'PSN-21', 'OLD-21'],
             packing: { pallet: 'PL-21', carton: 'CT-21', packed_at: stamp, fg_bin_code: 'BIN-21', receipt_document_no: 'RCPT-21' },
             process_inspections: { ipqc_items: [{ id: 1, step_no: 1, cycle: 1 }], ipqc: [{ id: 2, step_no: 1, cycle: 1, passed: true }] },
             tests: [{ id: 9, source: 'device', verdict: 'pass', tested_at: stamp, evidence: '/after-sales/test' }],
             reworks: [{ id: 8, target_step: 3, reason: '修复压痕' }],
             bad_part_cases: [{ id: 2, case_no: 'BP-12', quarantine_disposition: 'returned_to_supplier', disposition: '待处置' }],
         }), { path: '/trace?q=SN-21&type=serial', permissions: ['view work orders'] });
-        for (const label of ['WO-12', 'CT-21', 'BIN-21', 'RCPT-21', '设备自动上报', 'IPQC 1 项 / 1 次', '修复压痕', '退回供应商']) {
-            expect(container.textContent).toContain(label);
+        expect(container.textContent).toContain('成品整机');
+        expect(factsOf(container)).toMatchObject({
+            过程序列号: 'PSN-21', 序列号别名: 'OLD-21', 生产工单: 'WO-12', 箱码: 'CT-21', 成品库位: 'BIN-21', 'MES 入库单号': 'RCPT-21',
+        });
+        for (const [label, count] of [['物料追溯', 0], ['过程检验与原图', 1], ['测试报告', 1], ['返工与坏件', 2], ['生产履历', 0]]) {
+            expect(tab(label).querySelector('.mes-count').textContent).toBe(String(count));
         }
         expect(container.querySelector('a[href*="type=pallet"]').textContent).toBe('PL-21');
+        expect(tab('物料追溯').getAttribute('aria-selected')).toBe('true');
+        expect(container.textContent).not.toContain('设备自动上报');
+        await openTab('过程检验与原图');
+        expect(container.textContent).toContain('IPQC 1 项 / 1 次');
         expect(container.textContent).not.toContain('FQC 放行');
+        await openTab('测试报告');
+        expect(container.textContent).toContain('设备自动上报');
         expect(container.textContent).not.toContain('下载原件');
+        await openTab('返工与坏件');
+        expect(container.textContent).toContain('修复压痕');
+        expect(container.textContent).toContain('退回供应商');
         expect(container.textContent).not.toContain('待处置');
     });
 
-    it('内部序列号查询默认展开嵌套用料视图并保留平铺清单', async () => {
+    it('半成品单件档案显示入库和装机去向，可跳回整机并隐藏未发生的物流字段', async () => {
+        await mount(<TracePage />, (url) => {
+            if (url === `${apiRoot}/trace/search?q=SN-041&type=serial`) return ok({ type: 'serial', unit });
+            expect(url).toBe(`${apiRoot}/trace/search?q=BOX-17&type=serial`);
+            return ok({
+                type: 'serial', aliases: ['BOX-17'],
+                unit: { id: 17, sn: 'BOX-17', psn: 'BOX-17', status: 'completed', order_id: 9, order_no: 'WO-BOX',
+                    product_kind: 'semi_finished', product_code: 'P-BOX', product_name: '电控箱', revision_code: 'R2' },
+                semi_finished_stock: { warehouse_code: 'SF-WH', warehouse_name: '预装仓', bin_code: 'SF-B01', bin_name: '缓存区',
+                    lot_number: 'LOT/17', document_no: 'RCPT-17', received_at: `${date} 17:26:00` },
+                installed_in: { unit_id: unit.id, serial_no: unit.sn, work_order_id: unit.order_id, order_no: 'WO-12', step_no: 50, bound_at: stamp },
+                packing: { carton: null, pallet: null, packed_at: null, fg_bin_code: null, receipt_document_no: null, shipped_at: null },
+            });
+        }, { path: '/trace?q=BOX-17&type=serial', permissions: ['view work orders'] });
+        expect(container.textContent).toContain('半成品总成');
+        const facts = factsOf(container);
+        expect(facts).toMatchObject({
+            序列号: 'BOX-17', 产品: 'P-BOX · 电控箱 · R2', 状态: '已完工', 生产工单: 'WO-BOX',
+            半成品仓: '预装仓', 半成品库位: 'SF-B01', 入库批次: 'LOT/17', 入库单号: 'RCPT-17', 入库时间: expect.stringContaining(date),
+            已装入整机: expect.stringMatching(/SN-041.*WO-12.*工序 50/),
+        });
+        for (const key of ['过程序列号', '序列号别名', '箱码', '托盘码', '装箱时间', '成品库位', 'MES 入库单号', '发运时间']) {
+            expect(facts).not.toHaveProperty(key);
+        }
+        expect(container.querySelector('dd a[href="/orders/9"]').textContent).toBe('WO-BOX');
+        expect(container.querySelector('dd a[href="/orders/12"]').textContent).toBe('WO-12');
+        expect(container.querySelector('a[href="/trace?view=internal&q=LOT%2F17&type=lot"]').textContent).toBe('LOT/17');
+        await act(async () => container.querySelector('a[href="/trace?view=internal&q=SN-041&type=serial"]').click());
+        expect(field('追溯标识').value).toBe(unit.sn);
+        expect(container.textContent).toContain('成品整机');
+        expect(container.textContent).not.toContain('已装入整机');
+    });
+
+    it('用料树与平铺表区分自制半成品和外购件的 SN 链接，支持沿原始 SN 下钻', async () => {
+        const serial = 'BOX/A+1#2';
+        const child = { id: 4, parent: serial, name: '接触器', material: 'K-4', identifier: 'K-4-001', component_sn: 'K-4-001',
+            is_subassembly: false, quantity: '2.5000', uom: '米', lot_number: 'LOT/08', bound_at: stamp };
+        const box = { id: 3, parent: 'MAIN-1', name: '控制箱', material: 'BOX', identifier: serial, component_sn: serial,
+            is_subassembly: true, step_no: 50, step_name: '电控安装', child_order_no: 'WO-CTRL', quantity: '1.0000', uom: '件' };
+        const link = `/trace?type=serial&q=${encodeURIComponent(serial)}`;
+        const componentLink = '/trace?type=component_sn&q=K-4-001';
+        const requests = await mount(<TracePage />, (url) => {
+            if (url === `${apiRoot}/trace/search?q=MAIN-1&type=serial`) {
+                return ok({ type: 'serial', unit: { id: 1, sn: 'MAIN-1' }, material_tree: [{ ...box, children: [child] }], materials: [box, child] });
+            }
+            if (url === `${apiRoot}/trace/search?q=K-4-001&type=component_sn`) {
+                return ok({ type: 'component_sn', component: { identifier: child.component_sn, status: 'bound' }, bindings: [] });
+            }
+            expect(url).toBe(`${apiRoot}/trace/search?q=${encodeURIComponent(serial)}&type=serial`);
+            return ok({ type: 'serial', unit: { id: 2, sn: serial, order_id: 9, order_no: 'WO-BOX' }, material_tree: [child] });
+        }, { path: '/trace?type=serial&q=MAIN-1', permissions: ['view work orders'] });
+        expect(tab('核心件与半成品树').getAttribute('aria-selected')).toBe('true');
+        expect(container.textContent).toMatch(/自制半成品 1 件.*外购核心件 1 件.*工单级一般料 0 批/);
+        expect(container.querySelector(`a[href="${link}"]`)?.textContent).toBe(serial);
+        expect(container.querySelector(`a[href="${componentLink}"]`)?.textContent).toBe(child.component_sn);
+        expect(container.querySelector('a[href*="type=lot"]').textContent).toBe('LOT/08');
+        expect(container.textContent).toContain('WO-CTRL');
+        expect(container.textContent).toContain('半成品总成');
+        expect(container.textContent).toMatch(/2\.5\s*米/);
+        expect(container.textContent).not.toMatch(/1\.0000|2\.5000|上级 SN|部件 SN/);
+        await openTab('平铺明细表');
+        const flat = table('用料清单');
+        expect(flat.querySelector(`a[href="${componentLink}"]`).textContent).toBe(child.component_sn);
+        expect(flat.textContent).toContain('电控安装');
+        expect(flat.textContent).toContain('接触器');
+        expect(flat.textContent).toContain('2.5');
+        expect(flat.textContent).not.toMatch(/1\.0000|2\.5000/);
+        const flatLink = flat.querySelector(`a[href="${link}"]`);
+        expect(flatLink?.textContent).toBe(serial);
+        await act(async () => flatLink.click());
+        expect(field('追溯标识').value).toBe(serial);
+        expect(container.textContent).toContain('WO-BOX');
+        expect(container.textContent).not.toContain('MAIN-1');
+        await act(async () => container.querySelector(`a[href="${componentLink}"]`).click());
+        expect(field('标识类型').value).toBe('component_sn');
+        expect(container.textContent).toContain('关键件 SN 反查');
+        expect(requests.mock.calls.some(([url]) => url.includes('K-4-001&type=serial'))).toBe(false);
+        expect(requests.mock.calls.some(([url]) => url.includes('/after-sales/'))).toBe(false);
+    });
+
+    it('保留无权下钻的总成 SN 文本，显式标为外购的嵌套件始终走部件反查', async () => {
+        const restricted = { id: 10, name: '预装柜', component_sn: 'SUB-10', is_subassembly: true, child_order_no: null };
+        const purchased = { id: 11, name: '泵', component_sn: 'EXT-11', is_subassembly: false, children: [{ id: 12, name: '密封圈' }] };
+        await mount(<TracePage />, () => ok({ type: 'serial', unit: { id: 8, sn: 'MAIN-8' }, material_tree: [restricted, purchased] }),
+            { path: '/trace?q=MAIN-8&type=serial', permissions: ['view work orders'] });
+        for (const label of ['核心件与半成品树', '平铺明细表']) {
+            await openTab(label);
+            expect(container.textContent).toContain('SUB-10');
+            expect(container.querySelector('a[href*="SUB-10"]')).toBeNull();
+            expect(container.querySelector('a[href="/trace?type=component_sn&q=EXT-11"]')).not.toBeNull();
+        }
+    });
+
+    it('按安装工序排序，默认展开旧式嵌套用料，搜索时保留匹配子件的上级总成', async () => {
         const child = { id: 21, identifier: 'LOT-21', name: '密封件', quantity: '0.1234' };
+        const module = { id: 20, name: '装配模组', identifier: 'PART-20', step_no: 20, step_name: '装配准备', children: [child] };
+        const pipe = { id: 22, name: '管路总成', material: 'PIPE', component_sn: 'PIPE-22', step_no: 3, step_name: '安装管路',
+            is_subassembly: true, child_consumable_count: 2, children: [] };
+        const cable = { id: 23, name: '电缆', identifier: 'LOT-23', removed: true };
         await mount(<TracePage />, (url) => {
             expect(url).toBe(`${apiRoot}/trace/search?q=SN-21&type=serial`);
-            return ok({ type: 'serial', unit: { id: 7, sn: 'SN-21' }, materials: [child],
-                material_tree: [{ id: 20, name: '装配模组', identifier: 'PART-20', children: [child] }] });
+            return ok({ type: 'serial', unit: { id: 7, sn: 'SN-21' }, materials: [module, pipe, cable, child],
+                material_tree: [module, cable, pipe] });
         }, { path: '/trace?q=SN-21&type=serial', permissions: ['view work orders'] });
-        expect(container.textContent).not.toContain('密封件');
-        await click('装配模组');
+        const groups = table('核心件与半成品树').querySelectorAll('th[scope="rowgroup"]');
+        expect([...groups].map((heading) => heading.textContent)).toEqual(['工序 3 · 安装管路', '工序 20 · 装配准备', '未分工序']);
         expect(container.textContent).toContain('密封件');
-        await click('平铺清单');
-        expect(container.querySelector('table[aria-label="用料清单"]').textContent).toContain('LOT-21');
+        expect(container.textContent).toContain('已拆下');
+        expect(container.textContent).toContain('含 2 批工单级耗材');
+        expect(container.querySelector('a[href="/trace?type=serial&q=PIPE-22"]').textContent).toBe('PIPE-22');
+        await click('折叠全部');
+        expect(container.textContent).not.toContain('密封件');
+        await click('展开全部');
+        expect(container.textContent).toContain('密封件');
+        await change(field('搜索物料树'), 'lot-21');
+        expect(container.textContent).toContain('装配模组');
+        expect(container.textContent).toContain('密封件');
+        expect(container.textContent).not.toContain('管路总成');
+        await openTab('平铺明细表');
+        expect(table('用料清单').textContent).toContain('LOT-21');
+        expect(table('用料清单').textContent).toContain('0.1234');
     });
 
     it('searches with internal query parameters and links the result to its order', async () => {
@@ -946,6 +1113,33 @@ describe('整机追溯', () => {
         expect(container.textContent).toContain('主管');
         expect(container.textContent).toContain('受控让步放行记录');
         expect(container.textContent).toContain('让步 CON-99');
+    });
+
+    it('生产履历默认仅看关键节点，支持分类查看绑料、检验工时和全部事件的中文摘要', async () => {
+        const history = [
+            ['step_finished', '工序 20 · 电控安装'],
+            ['component_bound', 'SW · 开关（SW-9）'],
+            ['semi_finished_stock_received', '入库单 RCPT-17 · 库位 SF-B01'],
+            ['process_inspection_recorded', '过程检验合格'],
+            ['production_time_finish', '完成本班作业'],
+            ['component_unbound', '撤销 SW-9'],
+        ].map(([event, summary], id) => ({ id, summary, processed_at: stamp, parameters: { event, restore_quota: event === 'component_unbound' } }));
+        await mount(<TracePage />, () => ok({ type: 'serial', unit, history }), {
+            path: '/trace?q=SN-041&type=serial', permissions: ['view work orders'],
+        });
+        expect(table('生产过程')).toBeNull();
+        await openTab('生产履历');
+        expect(tab('生产履历').querySelector('.mes-count').textContent).toBe('6');
+        const summaries = () => [...table('生产过程').querySelectorAll('tbody tr')].map((row) => row.cells[2].textContent);
+        expect(button('关键节点').getAttribute('aria-pressed')).toBe('true');
+        expect(summaries()).toEqual([history[0].summary, history[2].summary]);
+        await click('绑料记录');
+        expect(summaries()).toEqual([history[1].summary, history[5].summary]);
+        expect(table('生产过程').textContent).toContain('撤销误绑');
+        await click('检验与工时');
+        expect(summaries()).toEqual([history[3].summary, history[4].summary]);
+        await click('全部事件');
+        expect(summaries()).toEqual(history.map((row) => row.summary));
     });
 
     it('内部序列号追溯时间线将全部高频与扩展事件键渲染为规范中文', async () => {
@@ -1009,6 +1203,8 @@ describe('整机追溯', () => {
             ['replacement_authorized', '批准补投替代'],
             ['replacement_launched', '补投单台上线'],
             ['finished_receipt_reversed', '成品入库冲销'],
+            ['semi_finished_stock_received', '半成品入库'],
+            ['semi_finished_receipt_reversed', '半成品入库冲销'],
             ['completed_record_corrected', '完工记录更正'],
             ['issue_routed', '异常分派处理'],
             ['issue_escalated', '异常升级处理'],
@@ -1031,6 +1227,8 @@ describe('整机追溯', () => {
             return ok({ type: 'serial', unit: { id: 99, sn: 'SN-EVENTS', status: 'in_production' }, history });
         }, { path: '/trace?q=SN-EVENTS&type=serial', permissions: ['view work orders'] });
 
+        await openTab('生产履历');
+        await click('全部事件');
         const rows = [...table('生产过程').querySelectorAll('tbody tr')];
         expect(rows).toHaveLength(eventCases.length);
         eventCases.forEach(([eventKey, expectedLabel], index) => {
@@ -1559,10 +1757,13 @@ describe('系统设置与总览', () => {
         for (const { name } of roles) expect(editor.textContent).not.toContain(name);
         const modules = '[aria-label="工作台模块权限"]';
         expect([...editor.querySelectorAll(`${modules} legend`)].map((element) => element.textContent)).toEqual([
-            '工艺与主数据', '计划与工单', '仓库与物料', '质量与检验', '生产监督与发运', '现场刷卡兼职',
+            '工艺与主数据', '工艺步骤协同', '计划与工单', '仓库与物料', '质量与检验', '生产监督与发运', '现场刷卡兼职',
         ]);
         for (const [preset, role, permissions] of [
             ['工艺工程师', '现场操作员', ['工艺路线与工程审批', '查看工单']],
+            ['工艺协同 · 质量', '现场操作员', ['质量维护（检验项、拍照、抽检频次、NG 流向）']],
+            ['工艺协同 · 安环', '现场操作员', ['安环维护（PPE、安全注意事项）']],
+            ['工艺协同 · 班长', '现场操作员', ['班长维护（工装工具清单）']],
             ['PMC 计划员', '现场操作员', ['创建工单', '编辑工单', '查看工单']],
             ['仓库 / 收货员', '现场操作员', ['收货登记', '收货结单', '仓库工作台', '物料发放', '库存管理']],
             ['过程质量 / IQC', '现场操作员', ['过程质量审批', '执行检验', '检验处置']],

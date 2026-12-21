@@ -274,7 +274,7 @@ export async function run(ctx, fixtures) {
     await quality('08-reject', '终检不合格打回返工', 'fqc', async (p, shot) => {
         await click(row(p, 'CDU200-FQC-002'), '签署 FQC 放行');
         const d = dialog(p);
-        await d.locator('summary').filter({ hasText: 'FQC 不合格 / 打回返工' }).click();
+        await click(d, 'FQC 不合格 / 打回返工');
         await choose(field(d, '返工工序'), /工序 20|整机装配/);
         await fill(d, { 打回原因: '走查终检发现外观损伤，需复测' });
         await shot('reason');
@@ -320,15 +320,12 @@ export async function run(ctx, fixtures) {
         await click(d, '确认删除');
         await seen(p.getByText('缺陷代码已删除'));
     });
-    await quality('13-route', '独立复核并签核 CDU-200 工艺路线草稿', 'routes', async (p, shot) => {
-        const revision = fixtures.products.cdu.draftRevisionId;
-        const article = p.locator('article').filter({ hasText: 'CDU-200', has: p.locator('a[href$="/routes/' + revision + '"]') });
-        await seen(article);
-        await shot('controlled');
-        await click(article, '独立签核通过');
-        await shot('confirmation');
-        await click(dialog(p), '独立签核通过');
-        await dialog(p).waitFor({ state: 'hidden' });
+    await quality('13-route', '核对工艺路线队列无待签核草稿', 'routes', async p => {
+        const queue = card(p, '待签核工艺路线');
+        const empty = queue.getByRole('heading', { name: '本页暂无待签核草稿' });
+        await seen(empty);
+        await click(queue, '刷新');
+        await seen(empty);
     });
     await quality('14-analytics', '对比日期范围与异常、报废原因帕累托', 'analytics', async (p, shot) => {
         for (const [preset, name] of [['近 7 天', 'week'], ['近 30 天', 'month'], ['本月', 'current']]) {

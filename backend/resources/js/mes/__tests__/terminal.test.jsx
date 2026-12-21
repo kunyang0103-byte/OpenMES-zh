@@ -326,7 +326,101 @@ describe('工位物料绑定与签收', () => {
     });
 });
 
+describe('半成品原码流转', () => {
+    const material = { id: 17, code: 'BOX', name: '控制箱' };
+    const receipt = { id: 2, material, warehouse: { name: '预装仓' }, location: { code: 'MAT-A' }, lot: { lot_number: 'SF-20' },
+        document: { document_no: 'MR-20' }, unit: { id: 7, serial_no: jobBase.serial } };
+    const pending = { ...jobBase, mode: 'store_semi_finished', end_mode: 'semi_finished',
+        next: { kind: 'store_semi_finished', name: '扫描半成品入库库位', material } };
+
+    it('完工后直接扫描半成品库位，显示回执，复扫已入库单件不重复计数', async () => {
+        const state = { job: { ...jobBase, end_mode: 'semi_finished', next: { kind: 'finish' } } };
+        await mountTerminal(state, (path, options) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) {
+                const { code } = JSON.parse(options.body);
+                if (state.job?.next?.kind === 'finish') {
+                    state.job = pending;
+                    return Response.json({ status: 'pending', job: pending });
+                }
+                if (code === 'BAD-BIN') return Response.json({ message: '请扫描已启用的半成品仓非隔离库位。' }, { status: 422 });
+                state.job = null;
+                return Response.json({ status: 'completed', job: null, already_stored: code === jobBase.serial, semi_finished_stock: receipt });
+            }
+        });
+        await scan(jobBase.serial);
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描半成品入库库位码');
+        expect(container.textContent).toContain('BOX · 控制箱');
+        expect(container.textContent).not.toContain('误扫撤销');
+        await click('恢复扫码');
+        expect(document.activeElement).toBe(container.querySelector('#st-scan'));
+        await scan('BAD-BIN');
+        expect(container.textContent).toContain('请扫描已启用的半成品仓非隔离库位。');
+        await scan('MAT-A');
+        expect(JSON.parse(calls('/station-terminal/scan').at(-1)[1].body)).toMatchObject({
+            code: 'MAT-A', unit: 7, step: 4, cycle: 2, release: 41, operation: expect.any(String),
+        });
+        expect(calls('/station-terminal/inline/bins')).toHaveLength(0);
+        expect(calls('/station-terminal/inline/packaging/put-away')).toHaveLength(0);
+        expect(container.textContent).toContain('本班次已完工 1 台');
+        for (const label of ['半成品已入库', '批次 SF-20', '半成品库位 预装仓 / MAT-A', '入库单 MR-20']) {
+            expect(container.textContent).toContain(label);
+        }
+        await scan(jobBase.serial);
+        expect(container.textContent).toContain('本班次已完工 1 台');
+    });
+
+    it('配置终检时保留半成品检验入口并等待放行', async () => {
+        await mountTerminal({ job: { ...jobBase, mode: 'fqc', end_mode: 'semi_finished', next: null,
+            can_fqc: true, needs_fqc: true, checks: ['控制箱外观完好'] } });
+        expect(container.textContent).toContain('半成品检验（FQC）');
+        expect(container.textContent).toContain('控制箱外观完好');
+        expect(await button('发起放行签字核验')).toBeTruthy();
+        expect(container.textContent).not.toContain('扫描半成品入库库位');
+    });
+
+    it('其他入口入库后工位显示已入库回执并提示扫描下一台', async () => {
+        await mountTerminal({ job: { ...pending, mode: 'stored', next: null, mine: false, semi_finished_stock: receipt } });
+        expect(container.textContent).toContain('入库单 MR-20');
+        expect(container.textContent).toContain('请扫描下一台设备 SN');
+        expect(container.textContent).not.toContain('扫描半成品入库库位');
+        expect(container.textContent).not.toContain('接手作业');
+    });
+
+    it('主线扫描已签收半成品原 SN 时保留主工单焦点', async () => {
+        const row = { ...material, revision: 'A1', tracking_type: 'serial', required: 1, installed: 0 };
+        const state = { job: { ...jobBase, serial: 'MAIN-08', unit: 8, next: { kind: 'material', materials: [row] } } };
+        await mountTerminal(state, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) {
+                state.job = { ...state.job, next: { kind: 'finish' }, materials: [{ ...row, installed: 1, bound_identifiers: [jobBase.serial] }] };
+                return Response.json({ status: 'material_saved', job: state.job });
+            }
+        });
+        await scan(jobBase.serial);
+        expect(JSON.parse(calls('/station-terminal/scan')[0][1].body)).toMatchObject({ code: jobBase.serial, unit: 8, step: 4 });
+        expect(container.textContent).toContain('MAIN-08');
+        expect(container.textContent).toContain('已绑 SN · SN-1234');
+    });
+});
+
 describe('fixed station terminal', () => {
+    it('识别为非工牌后直接提交作业扫码，完成后只刷新一次会话和工位作业', async () => {
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) return Response.json({ status: 'started', message: '已开工' });
+        });
+        fetcher.mockClear();
+        await scan('SN-1234');
+        const requests = fetcher.mock.calls.map(([url, options]) => [options.method ?? 'GET', new URL(url, location.origin).pathname]);
+        expect(requests).toEqual([
+            ['POST', '/station-terminal/badge'],
+            ['POST', '/station-terminal/scan'],
+            ['GET', '/station-terminal/session'],
+            ['GET', '/station-terminal/work'],
+        ]);
+    });
+
     it('accepts a 128-character scan and uses a receipt UUID for work scans', async () => {
         await mountTerminal({ job: { ...jobBase, mine: false, mode: 'start', next: null } }, (path) => {
             if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
@@ -467,6 +561,8 @@ describe('fixed station terminal', () => {
         inspection.ipqc_items = [{ ...measurement('20.000000', 'ok'), recorded_by_name: '专检员甲' }];
         await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } });
         const selector = 'input[aria-label="螺钉 1 扭矩 IPQC复核"]';
+        await write(selector, '19..5');
+        expect(container.querySelector('.st-inspection-row .st-subpanel .mes-badge').textContent).toBe('格式有误');
         await write(selector, '19.5');
         expect((await button('保存 IPQC 复核')).disabled).toBe(false);
         await write(selector, '20.0');
@@ -882,6 +978,8 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             { numeric_value: '0.000000', verdict: 'ok' }, { numeric_value: null, verdict: 'ok' },
         ].map((row, index) => ({ ...row, action_id: 'sheet', item_id: items[index].id }));
         await mountTerminal({ job: { ...jobBase, inspection } });
+        const badges = container.querySelectorAll('.st-inspection-row .st-subpanel .mes-badge');
+        expect([...badges].map((entry) => entry.textContent)).toEqual(['合格', '不合格', '合格', '合格']);
         const values = container.querySelectorAll('.st-inspection-row .st-subpanel p');
         expect([...values].map((entry) => entry.textContent)).toEqual(['复核值：合格', '复核值：不合格', '复核值：0.00', '复核值：—']);
     });

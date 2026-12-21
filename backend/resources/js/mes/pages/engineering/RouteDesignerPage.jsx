@@ -47,6 +47,10 @@ const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
 const routeEndpoint = MES_API + routesPath;
 
+function trialRevision(material, revision) {
+    return revision ?? (material?.is_manufactured ? material.producing_revision : null) ?? undefined;
+}
+
 function RouteTrackingUpgradeModal({ target, onClose, onUpgraded }) {
     const mutation = useEngineeringMutation();
     const review = useTrackingReview({
@@ -263,12 +267,37 @@ function RoutesIndex() {
     );
 }
 
+// The canvas synthesizes a graph, BOM defaults and empty actions for older drafts.
+// Only send edits over the original payload, so viewing those defaults never changes structure.
+function collaborationDesign(original, design, quality, ehs, tools) {
+    const fields = [
+        ...(quality ? ['ipqc_every', 'ipqc_daily_first', 'failure_routing', 'quality_disposition', 'actions'] : []),
+        ...(ehs ? ['ppe', 'safety_notes'] : []),
+        ...(tools ? ['tools'] : []),
+    ];
+    const initial = normalizeDesign(original);
+    return {
+        ...original,
+        steps: original.steps.map((step, i) => {
+            const result = { ...step };
+            for (const key of fields) {
+                const value = design.steps[i][key];
+                if (JSON.stringify(initial.steps[i][key]) === JSON.stringify(value)) continue;
+                if (value === undefined) delete result[key];
+                else result[key] = value;
+            }
+            return result;
+        }),
+    };
+}
+
 function RouteEditor({ revisionId }) {
     const endpoint = routeEndpoint + '/' + encodeURIComponent(revisionId);
     const navigate = useNavigate();
     const { role, can } = useAuth();
     const engineer = can('execution.engineer');
     const canManageDocuments = role === 'admin' || role === 'supervisor' || engineer || can('manage engineering documents');
+    const canViewDocuments = canManageDocuments || can('execution.quality') || can('view engineering documents') || can('view work orders');
 
     const [data, setData] = useState(null);
     const [pendingView, setPendingView] = useState(false);
@@ -326,11 +355,33 @@ function RouteEditor({ revisionId }) {
     const toastTimersRef = useRef(new Map());
 
     const { design, pendingTemplateSync } = history.present;
-    const requestDesign = useMemo(() => sanitizeDesignForSave(design), [design]);
+    const bomRows = useMemo(() => resolvedBomRows(design, data), [design, data]);
     const serialized = JSON.stringify(design);
     const dirty = Boolean(design && (serialized !== baseline || pendingTemplateSync));
     const draft = data?.selected_version === 0 && Boolean(data.draft);
-    const readOnly = !engineer || !draft;
+    const canEditStructure = engineer && draft;
+    const quality = can('execution.route.edit_quality');
+    const ehs = can('execution.route.edit_ehs');
+    const tools = can('execution.route.edit_tools');
+    const canEditQuality = (engineer || quality) && draft;
+    const canEditEhs = (engineer || ehs) && draft;
+    const canEditTools = (engineer || tools) && draft;
+    const canSaveDraft = draft && (canEditStructure || canEditQuality || canEditEhs || canEditTools);
+    const readOnly = !canEditStructure;
+    const scopes = [quality && '质量字段', ehs && '安环字段', tools && '工装工具'].filter(Boolean);
+    const original = data?.draft?.design ?? data?.design;
+    const requestDesign = useMemo(() => {
+        if (!engineer && canSaveDraft && original?.steps && design) {
+            return collaborationDesign(original, design, quality, ehs, tools);
+        }
+        const snapshot = sanitizeDesignForSave(design);
+        // 旧草稿可能保留免签标记。ERP 指派顺序与 BOM 显示顺序可能不同，按原指派对象匹配。
+        const exempt = new Set(bomRows.filter((row) => row.signRequired && row.entry.requires_line_sign === false).map((row) => row.entry));
+        if (exempt.size && design?.bom) design.bom.forEach((entry, index) => {
+            if (exempt.has(entry) && snapshot?.bom?.[index]) delete snapshot.bom[index].requires_line_sign;
+        });
+        return snapshot;
+    }, [design, bomRows, original, engineer, canSaveDraft, quality, ehs, tools]);
     const token = data?.draft_token ?? data?.draft?.token;
     const busy = Boolean(command || pendingView);
 
@@ -452,7 +503,7 @@ function RouteEditor({ revisionId }) {
     }, [canRefresh, refreshDraft]);
 
     const update = useCallback((transform, meta) => {
-        if (readOnly || busy) return;
+        if (busy || !canSaveDraft || (readOnly && !meta?.stepEdit)) return;
         editRevisionRef.current++;
         setHistory(({ past, present, future }) => {
             const nextDesign = transform(present.design);
@@ -464,10 +515,10 @@ function RouteEditor({ revisionId }) {
             return { past: [...past.slice(-59), present], present: next, future: [] };
         });
         setErrors([]);
-    }, [readOnly, busy]);
+    }, [readOnly, busy, canSaveDraft]);
 
     const travel = useCallback((forward) => {
-        if (readOnly || busy) return;
+        if (!canSaveDraft || busy) return;
         const canMove = forward ? history.future.length > 0 : history.past.length > 0;
         if (!canMove) return;
         editRevisionRef.current++;
@@ -479,7 +530,7 @@ function RouteEditor({ revisionId }) {
         setSelectedEdge(null);
         setErrors([]);
         pushToast(forward ? '已重做上一步' : '已撤销上一步', 'ok');
-    }, [readOnly, busy, history.future.length, history.past.length, pushToast]);
+    }, [canSaveDraft, busy, history.future.length, history.past.length, pushToast]);
 
     useEffect(() => {
         if (!dirty) return;
@@ -513,8 +564,8 @@ function RouteEditor({ revisionId }) {
 
     const save = useCallback(() => {
         const previous = savingPromiseRef.current;
-        if (readOnly || busy || conflict || !dirty || !token || previous?.serialized === serialized) return;
-        const syncTemplateBom = pendingTemplateSync && !previous?.syncQueued;
+        if (!canSaveDraft || busy || conflict || !dirty || !token || previous?.serialized === serialized) return;
+        const syncTemplateBom = canEditStructure && pendingTemplateSync && !previous?.syncQueued;
         const pending = { serialized, syncQueued: syncTemplateBom || previous?.syncQueued };
         savingPromiseRef.current = pending;
         setSaving(serialized);
@@ -526,7 +577,7 @@ function RouteEditor({ revisionId }) {
                     setSaving(null);
                 }
             });
-    }, [readOnly, busy, conflict, dirty, token, serialized, pendingTemplateSync, requestDesign]);
+    }, [canSaveDraft, canEditStructure, busy, conflict, dirty, token, serialized, pendingTemplateSync, requestDesign]);
 
     async function persistDraft(draftToken, syncTemplateBom, { silent = false, openIssuesOnError = true } = {}) {
         const requestId = newOperationId();
@@ -1022,6 +1073,9 @@ function RouteEditor({ revisionId }) {
             const original = curr.steps.find((s) => s.id === selectedStepId);
             if (!original) return curr;
             const entry = typeof next === 'function' ? next(original) : next;
+            if (!canEditStructure) {
+                return { ...curr, steps: curr.steps.map((step) => step.id === original.id ? entry : step) };
+            }
             const retained = new Set((entry.actions ?? []).map((a) => a.id));
             const removed = new Set((original.actions ?? []).filter((a) => !retained.has(a.id)).map((a) => a.id));
             return {
@@ -1037,7 +1091,7 @@ function RouteEditor({ revisionId }) {
                     } : updated;
                 }),
             };
-        });
+        }, { stepEdit: true });
     }
 
     function renameSelectedStep(nextId) {
@@ -1142,36 +1196,35 @@ function RouteEditor({ revisionId }) {
         }
         if (actionType === 'batchSign') {
             const uidSet = new Set(payload.uids);
-            mapAllEntries((row) => (uidSet.has(row.uid) && row.mode !== 'supplier_provided'
+            mapAllEntries((row) => (uidSet.has(row.uid) && row.mode !== 'supplier_provided' && !row.signRequired
                 ? { ...row.entry, requires_line_sign: payload.on ? undefined : false } : row.entry));
             return;
         }
-        if (actionType === 'addTrial' && design.source === 'trial') {
+        if (design.source === 'trial' && (actionType === 'addTrial' || actionType === 'changeMaterial')) {
             const mat = payload.material;
-            const tpl = templateById.get(Number(mat.id));
+            const id = Number(mat.id);
+            const tpl = templateById.get(id);
             const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type ?? 'none');
-            update((curr) => ({
-                ...curr,
-                bom: [{
-                    id: Number(mat.id),
-                    qty: '1',
-                    step_id: payload.stepId ?? null,
-                    supply_mode: mode,
-                }, ...curr.bom],
-            }));
-            return;
-        }
-        if (actionType === 'changeMaterial' && design.source === 'trial') {
-            const mat = payload.material;
-            const tpl = templateById.get(Number(mat.id));
+            const revision = trialRevision(mat, payload.revision);
+            if (actionType === 'addTrial') {
+                update((curr) => ({
+                    ...curr,
+                    bom: [{ id, revision, qty: '1', step_id: payload.stepId ?? null, supply_mode: mode }, ...curr.bom],
+                }));
+                return;
+            }
             mapAllEntries((row) => {
                 if (row.uid !== payload.uid) return row.entry;
+                if (row.materialId === id) {
+                    return { ...row.entry, revision: payload.revision ?? (row.revision || revision) };
+                }
                 const keepSupplier = !tpl?.supply_mode && row.entry.supply_mode === 'supplier_provided';
-                const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type ?? 'none');
                 return {
                     ...row.entry,
-                    id: Number(mat.id),
+                    id,
+                    revision,
                     capture_mode: undefined,
+                    ...(mat.is_manufactured && mat.tracking_type === 'serial' ? { requires_line_sign: undefined } : {}),
                     supply_mode: keepSupplier ? 'supplier_provided' : mode,
                     ...(keepSupplier ? {} : { supplier_qty: undefined }),
                 };
@@ -1257,10 +1310,12 @@ function RouteEditor({ revisionId }) {
     function handleImportTemplateBom() {
         if (readOnly || !design || !(data?.template_bom?.length)) return;
         const stepsByNumber = new Map(design.steps.filter((s) => s.number).map((s) => [Number(s.number), s.id]));
+        const materials = new Map((data.materials ?? []).map((mat) => [Number(mat.id), mat]));
         update((curr) => ({
             ...curr,
             bom: data.template_bom.map((item) => ({
                 id: item.material_id,
+                revision: trialRevision(materials.get(Number(item.material_id)), item.revision),
                 qty: String(item.quantity_per_unit),
                 step_id: stepsByNumber.get(Number(item.step_number)) ?? null,
                 ...(item.effective_supply_mode ? { supply_mode: item.effective_supply_mode } : {}),
@@ -1332,7 +1387,6 @@ function RouteEditor({ revisionId }) {
     /* ---------- Derived Issues & Governance Reasons ---------- */
     const allIssues = useMemo(() => computeRouteIssues(design, data, errors, readOnly), [design, data, errors, readOnly]);
     const blockingCount = allIssues.filter((i) => i.lv === 'err').length;
-    const bomRows = useMemo(() => resolvedBomRows(design, data), [design, data]);
     const unassignedBomCount = bomRows.filter((b) => !b.stepId).length;
     const selectedStep = design?.steps?.find((s) => s.id === selectedStepId) ?? null;
 
@@ -1440,8 +1494,8 @@ function RouteEditor({ revisionId }) {
             { t: '套用工艺蓝图…', Icon: Layers, disabled: Boolean(lockReason) || !token, onClick: openBlueprintModal },
             { t: '从 Excel 导入', Icon: FileSpreadsheet, disabled: Boolean(lockReason), onClick: () => setExcelOpen(true) },
         ] : []),
-        { t: '标准动作库', Icon: Library, disabled: busy, onClick: () => setShowActions(true) },
-        { t: '工程图纸 / 3D', Icon: FolderKanban, disabled: busy, onClick: () => setShowDocs(true) },
+        ...(engineer ? [{ t: '标准动作库', Icon: Library, disabled: busy, onClick: () => setShowActions(true) }] : []),
+        ...(canViewDocuments ? [{ t: '工程图纸 / 3D', Icon: FolderKanban, disabled: busy, onClick: () => setShowDocs(true) }] : []),
         ...(design ? [{ t: '校验 / 试运行', Icon: Zap, disabled: busy, onClick: () => setSimulate(true) }] : []),
         '-',
         { t: '键盘快捷键', Icon: Command, onClick: () => setShortcutsOpen(true) },
@@ -1527,7 +1581,7 @@ function RouteEditor({ revisionId }) {
                         {design && (
                             <span className={`rd2-save-state ${dirty ? 'dirty' : ''}`} role="status">
                                 <span className="d" />
-                                {saving ? '保存中…' : dirty ? '有未保存的更改' : readOnly ? '只读快照' : savedAt ? `已保存 · ${savedAt}` : '已同步'}
+                                {saving ? '保存中…' : dirty ? '有未保存的更改' : !canSaveDraft ? '只读快照' : savedAt ? `已保存 · ${savedAt}` : '已同步'}
                             </span>
                         )}
                         {design && (
@@ -1571,7 +1625,7 @@ function RouteEditor({ revisionId }) {
                                 <Plus size={15} />新建草稿
                             </button>
                         )}
-                        {data && engineer && draft && (
+                        {data && canSaveDraft && (
                             <>
                                 <div className="rd2-divider-v" />
                                 <button
@@ -1583,7 +1637,7 @@ function RouteEditor({ revisionId }) {
                                 >
                                     <Save size={15} />{saving === serialized ? '保存中…' : '保存草稿'}
                                 </button>
-                                <button
+                                {canEditStructure && <button
                                     type="button"
                                     className="rd2-btn rd2-btn-primary"
                                     disabled={busy || Boolean(saving) || conflict}
@@ -1591,7 +1645,7 @@ function RouteEditor({ revisionId }) {
                                     onClick={() => setPublishOpen(true)}
                                 >
                                     <Send size={15} />发布 v{nextVersion}
-                                </button>
+                                </button>}
                             </>
                         )}
                         {data && (
@@ -1608,7 +1662,14 @@ function RouteEditor({ revisionId }) {
                     </div>
                 </header>
 
-                {/* Fatal Load / Conflict Banners ONLY (routine notices & errors use auto-dismissing toasts) */}
+                {data && !engineer && scopes.length > 0 && (
+                    <div className="rd2-banners">
+                        <span className="rd2-badge rd2-b-teal" role="status">
+                            {draft ? '协同维护模式：仅可编辑' + scopes.join('、')
+                                : data.draft ? '当前版本只读，请切换至 v0 草稿进行协同维护。' : '请等待工艺工程师先创建工艺草稿。'}
+                        </span>
+                    </div>
+                )}
                 {((!data && (pendingView || loadError)) || conflict) && (
                     <div className="rd2-banners">
                         {pendingView && !data && <div className="rd2-callout info" role="status" style={{ margin: 0 }}>正在读取路线…</div>}
@@ -1685,6 +1746,9 @@ function RouteEditor({ revisionId }) {
                                 serverProblems={serverProblemsByStep[selectedStep?.id] ?? []}
                                 tab={drawerTab}
                                 readOnly={readOnly || busy}
+                                canEditQuality={canEditQuality && !busy}
+                                canEditEhs={canEditEhs && !busy}
+                                canEditTools={canEditTools && !busy}
                                 busy={busy}
                                 onTabChange={setDrawerTab}
                                 onClose={() => { if (!busy) setSelectedStepId(null); }}

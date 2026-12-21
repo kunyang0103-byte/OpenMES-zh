@@ -5,6 +5,7 @@ namespace App\Services\Lot;
 use App\Models\Batch;
 use App\Models\LotSequence;
 use App\Models\ProductType;
+use App\Support\TenantContext;
 
 class LotService
 {
@@ -49,6 +50,7 @@ class LotService
         return match ($purpose) {
             LotSequence::PURPOSE_PROCESS_SERIAL => 'process serial',
             LotSequence::PURPOSE_UNIT_SERIAL => 'unit serial',
+            LotSequence::PURPOSE_WORK_ORDER => '生产工单号（WO）',
             default => 'LOT',
         };
     }
@@ -92,14 +94,25 @@ class LotService
      */
     private function findSequence(?ProductType $productType, string $purpose = LotSequence::PURPOSE_LOT): ?LotSequence
     {
-        if ($productType) {
-            $seq = LotSequence::where('product_type_id', $productType->id)->where('purpose', $purpose)->first();
-            if ($seq) {
-                return $seq;
-            }
+        $context = app(TenantContext::class);
+        $tenantId = $context->isEstablished() ? $context->id() : ($productType?->tenant_id ?? auth()->user()?->tenant_id);
+
+        return $this->findSequenceForTenant($tenantId, $productType, $purpose);
+    }
+
+    public function findSequenceForTenant(?int $tenantId, ?ProductType $productType, string $purpose, bool $lock = false): ?LotSequence
+    {
+        $query = LotSequence::where('tenant_id', $tenantId)->whereNull('material_id')->where('purpose', $purpose)
+            ->when($lock, fn ($query) => $query->lockForUpdate());
+        if ($productType && ($sequence = (clone $query)->where('product_type_id', $productType->id)->first())) {
+            return $sequence;
         }
 
-        // Fall back to the global sequence for this purpose (null product_type_id)
-        return LotSequence::whereNull('product_type_id')->where('purpose', $purpose)->first();
+        $sequence = $query->whereNull('product_type_id')->first();
+        if ($sequence && $purpose === LotSequence::PURPOSE_WORK_ORDER && $productType && $productType->tenant_id === $tenantId) {
+            $sequence->setRelation('productType', $productType);
+        }
+
+        return $sequence;
     }
 }

@@ -241,7 +241,7 @@ describe('发料与签收', () => {
                 request.path === prepPath + '?mode=summary' ? json(prep) : warehouse(request), '/warehouse/issues?voucher=21');
             await click('导出 ERP 备料清单');
             expect(requests.at(-1)).toMatchObject({ method: 'GET', path: prepPath + '?mode=summary' });
-            expect(container.querySelectorAll('dialog[open] a[download]')).toHaveLength(2);
+            expect(container.querySelectorAll('dialog[open] a[download]')).toHaveLength(3);
         },
     );
 
@@ -291,14 +291,20 @@ describe('发料与签收', () => {
             expect(requests.at(-1)).toMatchObject({ method: 'GET', path: prepPath + '?mode=' + mode });
             expect([...modal.querySelectorAll('a[download]')].map((a) => a.getAttribute('href'))).toEqual([
                 prepPath + '/export?format=xlsx&mode=' + mode, prepPath + '/export?format=csv&mode=' + mode,
+                prepPath + '/export?format=pdf&mode=' + mode,
             ]);
         };
         checkMode('summary');
         expect(modal.querySelectorAll('tbody tr')).toHaveLength(1);
         for (const text of ['物料项数 1', '应备总数 6', '已发数量 4', '待备数量 2',
-            jobs.join('、'), 'RAW-01', '主材扫码绑定', 'LOT-DEMO-01 / WH-DEMO / BIN-DEMO', '10、20']) {
+            jobs.join('、'), 'RAW-01', '主材扫码绑定', '批次', 'LOT-DEMO-01', '库位', 'WH-DEMO', 'BIN-DEMO', '× 8', '10、20']) {
             expect(modal.textContent).toContain(text);
         }
+        const lotBlock = modal.querySelector('.mes-prep-lot');
+        expect(lotBlock?.querySelector('.mes-prep-lot__val')?.textContent).toBe('LOT-DEMO-01');
+        expect(lotBlock?.querySelector('.mes-prep-lot__wh')?.textContent).toBe('WH-DEMO');
+        expect(lotBlock?.querySelector('.mes-prep-lot__bin')?.textContent).toBe('BIN-DEMO');
+        expect(lotBlock?.querySelector('.mes-prep-lot__qty')?.textContent).toBe('× 8');
         await click('按 ERP 任务号展开', modal);
         checkMode('by_job');
         expect([...modal.querySelectorAll('tbody tr')].map((row) => row.cells[1].textContent)).toEqual(jobs);
@@ -326,7 +332,7 @@ describe('发料与签收', () => {
         expect(modal.textContent).toContain('当前无法读取备料明细');
         expect(modal.querySelector('a[download]')).toBeNull();
         await click('重试', modal);
-        expect(modal.querySelectorAll('a[download]')).toHaveLength(2);
+        expect(modal.querySelectorAll('a[download]')).toHaveLength(3);
     });
 
     it('切换模式后忽略迟到的响应，无法均分时保留汇总与原因', async () => {

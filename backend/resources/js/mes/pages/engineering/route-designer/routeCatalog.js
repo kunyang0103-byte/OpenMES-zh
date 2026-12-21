@@ -210,6 +210,11 @@ export function canAddAction(kind, step, design, actions = []) {
     return '';
 }
 
+export function materialOptionLabel(material) {
+    if (!material.is_manufactured) return material.code;
+    return [material.code, '自制半成品', material.producing_revision].filter(Boolean).join(' · ');
+}
+
 export function resolvedBomRows(design, data) {
     // 已发布版本使用冻结的物料行和安装工序，不能按当前 ERP 快照重新分配。
     const published = data?.selected_version > 0 ? data.published ?? data.inspection?.frozen : null;
@@ -241,6 +246,7 @@ export function resolvedBomRows(design, data) {
         const effectiveCaptureMode = captureMode ?? materialTrackingType;
         // 冻结行省略供料方式表示逐台绑定，即使主数据后来发生了变化。
         const mode = entry.supply_mode ?? row.supply_mode ?? (frozen ? 'factory_bind' : defaultSupplyMode(effectiveCaptureMode));
+        const signRequired = !frozen && Boolean(mat?.is_manufactured) && mode === 'factory_bind' && effectiveCaptureMode === 'serial';
         const resolvedStepId = entry.step_id ?? stepIds?.get(Number(row.step)) ?? null;
         const rawIssueStepId = entry.issue_step_id
             ?? (row.issue_step != null ? stepIds?.get(Number(row.issue_step)) ?? null : null);
@@ -251,6 +257,7 @@ export function resolvedBomRows(design, data) {
             source,
             key: row.key ?? null,
             materialId,
+            manufactured: Boolean(mat?.is_manufactured),
             code: row.code ?? mat?.code ?? reference?.code ?? '',
             name: row.name ?? mat?.name ?? reference?.name ?? row.code ?? (row.id ? `物料 #${row.id}` : '未选择物料'),
             revision: row.revision ?? '',
@@ -264,7 +271,8 @@ export function resolvedBomRows(design, data) {
             published: Boolean(frozen),
             preset,
             mode,
-            sign: entry.requires_line_sign !== false,
+            signRequired,
+            sign: signRequired || entry.requires_line_sign !== false,
             stepId: resolvedStepId,
             issueStepId,
             entry,
@@ -329,6 +337,9 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
         }
         let hasLabelOrFinalSn = false;
         let hasPackToStock = false;
+        let labelStep = null;
+        let finalSnStep = null;
+        let prepStep = null;
         for (const s of steps) {
             const label = `工序 ${s.number ?? '—'}`;
             const stepName = s.name?.trim() || s.id;
@@ -346,6 +357,9 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
             }
             const binds = bomRows.filter((b) => b.stepId === s.id && b.mode === 'factory_bind');
             const kinds = (s.actions ?? []).map((a) => resolveActionKind(a, catalogMap));
+            if (kinds.includes('unit_label_confirm')) labelStep ??= s;
+            if (kinds.includes('bind_final_sn')) finalSnStep ??= s;
+            if (kinds.includes('order_preparation')) prepStep ??= s;
             if (kinds.includes('unit_label_confirm') || kinds.includes('bind_final_sn')) hasLabelOrFinalSn = true;
             if (kinds.includes('pack_to_stock')) hasPackToStock = true;
             if (binds.length && !kinds.includes('material_bind')) {
@@ -378,6 +392,22 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
             if (kinds.includes('instruction') && !(s.sop_media_ids?.length)) {
                 out.push({ lv: 'warn', t: `${label} 作业指导缺少 SOP 图片`, d: '工位将只显示文字要点', go: { step: s.id, tab: 'sop' } });
             }
+        }
+        if (finalSnStep && labelStep) {
+            out.push({
+                lv: 'err',
+                t: '「贴最终 SN」与「首次贴码并回扫」不能同时使用',
+                d: `工序 ${finalSnStep.number ?? '—'} 与工序 ${labelStep.number ?? '—'} 请择一保留`,
+                go: { step: finalSnStep.id, tab: 'actions' },
+            });
+        }
+        if (finalSnStep && prepStep) {
+            out.push({
+                lv: 'err',
+                t: '使用「贴最终 SN」时不能同时配置「工单级准备」',
+                d: `请移除工序 ${prepStep.number ?? '—'} 的工单级准备，或改用首次贴码并回扫`,
+                go: { step: prepStep.id, tab: 'actions' },
+            });
         }
         if (steps.length > 0 && !hasLabelOrFinalSn) {
             out.push({

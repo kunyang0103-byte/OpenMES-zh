@@ -60,7 +60,6 @@ class StockDocumentService
         }
 
         $type = $attributes['type'];
-        $warehouse = $this->resolveWarehouse($attributes['warehouse_id'] ?? null, $type);
 
         // Advance on each collision even if the transaction still sees the same
         // maximum. Explicit numbers belong to the caller and are never retried.
@@ -68,7 +67,8 @@ class StockDocumentService
 
         for ($attempt = 1; ; $attempt++) {
             try {
-                return DB::transaction(function () use ($attributes, $lines, $type, $warehouse, $user, $sourceKey, $attempt) {
+                return DB::transaction(function () use ($attributes, $lines, $type, $user, $sourceKey, $attempt) {
+                    $warehouse = $this->resolveWarehouse($attributes['warehouse_id'] ?? null, $type);
                     $document = StockDocument::create([
                         ...$attributes,
                         'warehouse_id' => $warehouse->id,
@@ -76,6 +76,7 @@ class StockDocumentService
                         'status' => StockDocument::STATUS_DRAFT,
                         'created_by_id' => $attributes['created_by_id'] ?? $user?->id,
                     ]);
+                    $this->assertSemiFinishedMaterials($warehouse, $document, $lines);
 
                     if ($sourceKey !== null) {
                         $document->forceFill(['source_key' => $sourceKey])->save();
@@ -143,6 +144,8 @@ class StockDocumentService
                 ]);
             }
 
+            $warehouse = $this->resolveWarehouse($document->warehouse_id, $document->type);
+            $this->assertSemiFinishedMaterials($warehouse, $document, $document->lines);
             $this->lockEntitiesForDocument($document);
 
             app(\App\Services\Execution\FinishedGoodsService::class)->validateDocument($document);
@@ -189,7 +192,7 @@ class StockDocumentService
 
             if ($document->isPosted()) {
                 $document->load('lines');
-                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document);
+                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document, $user);
                 $this->lockEntitiesForDocument($document);
 
                 foreach ($document->lines as $line) {
@@ -630,6 +633,21 @@ class StockDocumentService
         ];
     }
 
+    /** Recheck every line on posting, including lines booked at source. */
+    private function assertSemiFinishedMaterials(Warehouse $warehouse, StockDocument $document, iterable $lines): void
+    {
+        if (! $warehouse->acceptsSemiFinished()) {
+            return;
+        }
+
+        $ids = collect($lines)->pluck('material_id')->unique();
+        $manufactured = Material::where('tenant_id', $document->tenant_id)->whereIn('id', $ids)
+            ->manufactured()->orderBy('id')->lockForUpdate()->pluck('id');
+        if ($warehouse->tenant_id !== $document->tenant_id || $manufactured->count() !== $ids->count()) {
+            throw ValidationException::withMessages(['lines' => '半成品仓的出入库单只能包含自制物料。']);
+        }
+    }
+
     /**
      * Resolve the warehouse to post against, falling back to the default for the
      * document's kind. Fails loudly rather than silently posting to the wrong
@@ -640,7 +658,7 @@ class StockDocumentService
         $kind = StockDocument::warehouseKindFor($type);
 
         $warehouse = $warehouseId
-            ? Warehouse::find($warehouseId)
+            ? Warehouse::sharedLock()->find($warehouseId)
             : Warehouse::resolveDefault($kind);
 
         if (! $warehouse) {
@@ -651,7 +669,7 @@ class StockDocumentService
 
         $accepts = $kind === Warehouse::KIND_FINISHED_GOODS
             ? $warehouse->acceptsProducts()
-            : $warehouse->acceptsMaterials();
+            : $warehouse->acceptsIssuableMaterials();
 
         if (! $accepts) {
             throw ValidationException::withMessages([

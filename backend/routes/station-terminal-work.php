@@ -39,6 +39,7 @@ Route::prefix('station-terminal')->name('station-terminal.')->controller(Station
             Route::get('queue', 'queue')->name('queue');
             Route::post('authorize', 'authorizeSigner')->middleware('throttle:station-badge-ingress')->name('authorize');
             Route::post('scan', 'scan')->name('scan');
+            Route::post('batch-sign', 'batchSign')->name('batch-sign');
         });
         Route::get('label/{unit}', 'label')->whereNumber('unit')->name('label');
         Route::get('inspection-photos/{evidence}', 'inspectionPhoto')->whereNumber('evidence')->name('inspection-photo');

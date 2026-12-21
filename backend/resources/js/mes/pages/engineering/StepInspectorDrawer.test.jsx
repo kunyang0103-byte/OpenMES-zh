@@ -110,6 +110,15 @@ afterEach(async () => {
 });
 
 describe('StepInspectorDrawer — patchClean, role_headcount, and binding symmetry', () => {
+    it('独立切换每日首件必检并保留每 N 台频次', async () => {
+        let step;
+        await act(async () => root.render(<Harness initialStep={{ ipqc_every: 3 }} onStepSnapshot={(value) => { step = value; }} />));
+        await act(async () => fieldByLabel('每日首件必检').click());
+        expect(step).toMatchObject({ ipqc_every: 3, ipqc_daily_first: true });
+        await act(async () => fieldByLabel('每日首件必检').click());
+        expect(step).toMatchObject({ ipqc_every: 3, ipqc_daily_first: false });
+    });
+
     it('deletes empty keys via patchClean and normalizes role_headcount <= 0 to deleted', async () => {
         let latestStep;
         await act(async () => {

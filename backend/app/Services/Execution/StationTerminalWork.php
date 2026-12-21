@@ -245,7 +245,11 @@ class StationTerminalWork
             return $this->reworkJob($unit, $card, $plan, $target, $rework, $station, $actor, $session);
         }
         $reinspection = $rework?->status === 'awaiting_retest';
-        if ($unit->status === SerialUnit::STATUS_COMPLETED) {
+        $semiFinished = ($plan['end_mode'] ?? null) === 'semi_finished' && $card->completed_at && ! $rework;
+        if ($semiFinished && (! UnitQualityService::requiresFqc($plan) || $card->fqc_at)) {
+            return $this->semiFinishedStock($unit, $card, $plan, $station, $actor, $preferred);
+        }
+        if ($unit->status === SerialUnit::STATUS_COMPLETED && ! $semiFinished) {
             // FQC can mark the unit complete while the route still requires packing.
             $pack = RouteRequirements::packStep($plan);
             if (! $pack || ! $card->fqc_at || ! Execution::readyStep($card, $plan, $pack['number'])) {
@@ -443,12 +447,18 @@ class StationTerminalWork
         $ready = Execution::readyAfter($plan, $passes);
         if ($ready === []) {
             if (! $card->fqc_at && ($fqc = RouteRequirements::inspectionStep($plan))
-                && (! empty($plan['fqc']) || ($plan['end_mode'] ?? null) !== 'semi_finished')
-                && ! PreassemblyInventory::isBranchOrder($order->id)) {
+                && UnitQualityService::requiresFqc($plan) && ! PreassemblyInventory::isBranchOrder($order->id)) {
                 $actual = $this->assignments->actual($card, $fqc);
                 $fqcWsName = $this->stationNames($actual === null ? StationAssignments::stationIds($fqc) : [$actual], $actor);
 
-                return "设备「{$sn}」全部生产工序已完成，正在等待 FQC 成品终检放行（{$fqcWsName}）。";
+                $kind = ($plan['end_mode'] ?? null) === 'semi_finished' ? '半成品' : '成品';
+
+                return "设备「{$sn}」全部生产工序已完成，正在等待 FQC {$kind}终检放行（{$fqcWsName}）。";
+            }
+            if (($plan['end_mode'] ?? null) === 'semi_finished' && $card->completed_at && ! PreassemblyInventory::isBranchOrder($order->id)) {
+                $stock = app(SemiFinishedStockService::class)->canStore($unit, $card, $plan, $order);
+
+                return $stock['reason'] ?? "半成品「{$sn}」已完工，请在末道工位或半成品与预装工作台办理入库。";
             }
 
             return "设备「{$sn}」在本工单的全部工序均已完成。";
@@ -640,10 +650,37 @@ class StationTerminalWork
             : in_array($stationId, StationAssignments::stationIds($pack), true);
     }
 
+    private function semiFinishedStock(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?int $preferred): ?array
+    {
+        $last = RouteRequirements::packStep($plan) ?? RouteRequirements::inspectionStep($plan);
+        if (! $last || $unit->status === SerialUnit::STATUS_BLOCKED || ($preferred !== null && $preferred !== $last['number'])
+            || $this->assignments->actual($card, $last) !== $station->id || ! SemiFinishedStockService::authorized($actor)
+            || ! $this->qualified($unit->workOrder, $last, $station, $actor) || PreassemblyInventory::isBranchOrder($card->work_order_id)) {
+            return null;
+        }
+        $stock = app(SemiFinishedStockService::class)->canStore($unit, $card, $plan, $unit->workOrder);
+        if (! $stock['stored'] && ! $stock['eligible']) {
+            return null;
+        }
+
+        // The last pass and its labor clock are already closed. A focused SN
+        // accepts a bin scan without claiming the completed operation again.
+        $job = $this->job($unit->workOrder, $last, $unit, $card);
+        $job['end_mode'] = 'semi_finished';
+        if ($stock['stored']) {
+            return $job + ['mode' => 'stored', 'next' => null, 'semi_finished_stock' => $stock['receipt']];
+        }
+        $job['mine'] = true;
+
+        return $job + ['mode' => 'store_semi_finished', 'next' => [
+            'kind' => 'store_semi_finished', 'name' => '扫描半成品入库库位', 'material' => $stock['material'],
+        ]];
+    }
+
     private function finalQuality(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?string $session): ?array
     {
         if (! $unit->serial_no || $card->fqc_at || (! Execution::can($actor, Execution::FINAL) && ! Execution::can($actor, Execution::OPERATE))
-            || ($plan['route_type'] ?? 'main') === 'semi_finished' || ($plan['end_mode'] ?? null) === 'semi_finished'
+            || ! UnitQualityService::requiresFqc($plan)
             || ! $this->permanent($unit->workOrder, $actor) || PreassemblyInventory::isBranchOrder($unit->work_order_id)) {
             return null;
         }
@@ -672,6 +709,7 @@ class StationTerminalWork
 
         return $this->job($unit->workOrder, $target, $unit, $card) + [
             'mode' => 'fqc',
+            'end_mode' => $plan['end_mode'] ?? 'standard',
             'checks' => $plan['fqc'] ?? [],
             'can_fqc' => Execution::can($actor, Execution::FINAL),
             'needs_fqc' => true,
@@ -688,6 +726,7 @@ class StationTerminalWork
     private function stepJob(SerialUnit $unit, object $card, array $plan, array $step, Workstation $station, User $actor, ?string $session): array
     {
         $job = $this->job($unit->workOrder, $step, $unit, $card);
+        $job['end_mode'] = $plan['end_mode'] ?? 'standard';
         if (($step['min_operators'] ?? 1) > 1 || $job['crew_checkins']->isNotEmpty()) {
             $job['crew_candidates'] = app(StepCrew::class)->candidates($unit->workOrder, $step, $station, $actor);
         }
@@ -708,14 +747,13 @@ class StationTerminalWork
         $job['active_exception'] = collect(app(StationExceptionService::class)->openForStation($station, $unit->tenant_id))
             ->first(fn ($exc) => (int) ($exc['serial_unit_id'] ?? 0) === $unit->id && (int) ($exc['step_no'] ?? 0) === $step['number']);
         $job['waiting'] = $job['active'] ? null : $this->initialBlocker($unit, $card, $plan, $step, $station, $job['shortage_diagnosis']);
-        $job['needs_fqc'] = ! $card->fqc_at && ($step['traveler']['pack_to_stock'] ?? false);
+        $job['needs_fqc'] = ! $card->fqc_at && ($step['traveler']['pack_to_stock'] ?? false) && UnitQualityService::requiresFqc($plan);
         $job['checks'] = $job['needs_fqc'] ? ($plan['fqc'] ?? []) : [];
         $last = $job['needs_fqc'] ? RouteRequirements::inspectionStep($plan) : null;
         $fqcStationStep = $last !== null && $this->assignments->actual($card, $last) === $station->id
             ? $last
             : ($last !== null && $this->packStationMatches($card, $step, $station->id) ? $step : null);
         $job['can_fqc'] = $fqcStationStep !== null && $unit->serial_no && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
-            && ($plan['route_type'] ?? 'main') !== 'semi_finished' && ($plan['end_mode'] ?? null) !== 'semi_finished'
             && Execution::can($actor, Execution::FINAL)
             && $this->qualityPermit($station, $actor, $fqcStationStep['capability_id'] ?? null)
             && $this->permanent($unit->workOrder, $actor)
@@ -871,12 +909,11 @@ class StationTerminalWork
                 'mode' => $policy['mode'] ?? null,
                 'measurement_definitions' => $canEnterManually ? $policy['measurements'] : []];
         }
-        if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
-            && ! UnitQualityService::ipqcAccepted($card, $step['number'], Execution::stepCycle($card, $step['number']))) {
+        if ($reason = IpqcRequirement::check($card, $step, Execution::stepCycle($card, $step['number']))) {
             $canInspect = Execution::can($actor, Execution::QUALITY) && $this->permanent($unit->workOrder, $actor)
                 && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null);
 
-            return ['kind' => $canInspect ? 'ipqc' : 'wait', 'name' => '等待质量员完成本台必检巡检'];
+            return ['kind' => $canInspect ? 'ipqc' : 'wait', 'name' => '等待质量员完成'.$reason];
         }
         if ($rows === []) {
             $pending = array_diff(array_column($step['traveler']['signers'] ?? [], 'key'), $tasks->where('kind', 'signer')->pluck('task_key')->all());
@@ -896,7 +933,7 @@ class StationTerminalWork
             $packed = app(FinishedGoodsService::class)->packageStatus($unit)['state'] === 'sealed';
 
             return $packed && $card->fqc_at
-                ? ($job['finish_requested'] ? ['kind' => 'store', 'name' => '扫描成品库位']
+                ? ($job['finish_requested'] && $job['end_mode'] !== 'semi_finished' ? ['kind' => 'store', 'name' => '扫描成品库位']
                     : ['kind' => 'finish', 'name' => '请回扫本台实物 SN 确认包装完工。'])
                 : ['kind' => 'wait', 'name' => $card->fqc_at ? '等待本台完成包装封装' : '等待本台 FQC 放行'];
         }

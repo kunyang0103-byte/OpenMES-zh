@@ -987,6 +987,146 @@ describe('生产计划与仓库', () => {
         expect(container.textContent).toContain('扫码上架已完成');
     });
 
+    it('库存各页签的搜索表单与搜索框使用不同的无障碍名称', async () => {
+        await mount(InventoryErpPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/reconciliation')) return json({ stock_documents: [] }, listMeta(0));
+            return json([], listMeta(0));
+        }, { path: '/warehouse/inventory' });
+        for (const [tab, label] of [
+            ['原料批次库存', '搜索原料批次'], ['半成品库存', '搜索半成品批次'], ['成品整机库存', '搜索成品'],
+            ['库位管理', '搜索库位'], ['ERP 同步与凭证对账', '搜索库存凭证'],
+        ]) {
+            await click(tab);
+            const form = container.querySelector('form[role="search"]');
+            expect(form.getAttribute('aria-label')).toBe(`${label}表单`);
+            expect(form.querySelector('input[type="search"]').labels[0].textContent).toBe(label);
+        }
+    });
+
+    it('仅有库存查询权限时显示候选 SN 和待装数量，不提供无权限的追溯链接', async () => {
+        await mount(InventoryErpPage, ['warehouse.inventory'], () => json([{
+            id: 1, lot_number: 'SF-WO-2', quantity_available: '1', serial_pool: { outstanding_binding: 1 },
+            semi_finished_units: [{ id: 8, serial_no: 'BOX-8' }, { id: 9, serial_no: 'BOX-9' }],
+        }], listMeta(1)), { path: '/warehouse/inventory?tab=semi_finished' });
+        const table = container.querySelector('table[aria-label="半成品库存"]');
+        expect(table.textContent).toContain('已发待装 1 件');
+        expect(table.textContent).toContain('BOX-8');
+        expect(table.textContent).toContain('BOX-9');
+        expect(table.querySelector('a')).toBeNull();
+    });
+
+    it('半成品库存独立查询并直达在库 SN 追溯，不提供原料补录入口', async () => {
+        await mount(InventoryErpPage, ['receiving.receive', 'view work orders'], (url) => {
+            if (!url.pathname.endsWith('/inventory/materials')) return;
+            if (url.searchParams.get('scope') !== 'semi_finished') return json([{ id: 1, lot_number: 'LOT-RM' }], listMeta(1));
+            return json([{
+                id: 2, lot_number: 'SF-WO-1', material: { code: 'CTRL', name: '控制柜', tracking_type: 'serial' }, revision: 'V2',
+                warehouse: { code: 'SF-WH' }, bin: { code: 'SF-01' }, quantity_available: '2.0000', unit_of_measure: '件',
+                status: 'released', semi_finished_units: [{ id: 31, serial_no: 'CTRL/A+1' }, { id: 32, serial_no: 'CTRL#2' }],
+            }], listMeta(1));
+        }, { path: '/warehouse/inventory' });
+        expect([...container.querySelectorAll('[role="tab"]')].slice(0, 3).map((tab) => tab.textContent))
+            .toEqual(['原料批次库存', '半成品库存', '成品整机库存']);
+        expect(container.textContent).toContain('LOT-RM');
+        await click('半成品库存');
+        const table = container.querySelector('table[aria-label="半成品库存"]');
+        expect(table.textContent).not.toMatch(/LOT-RM|补录|供应商批号/);
+        for (const value of ['SF-WO-1', 'CTRL', '控制柜', 'V2', 'SF-WH', 'SF-01', '2.000 件', '可用']) {
+            expect(table.textContent).toContain(value);
+        }
+        expect([...table.querySelectorAll('a')].map((link) => link.getAttribute('href')))
+            .toEqual(['/trace?type=serial&q=CTRL%2FA%2B1', '/trace?type=serial&q=CTRL%232']);
+        await change('批次状态', 'released');
+        expect(fetcher.mock.calls.at(-1)[0]).toContain('scope=semi_finished');
+        expect(fetcher.mock.calls.at(-1)[0]).toContain('status=released');
+        await click('原料批次库存');
+        expect(fetcher.mock.calls.at(-1)[0]).not.toContain('semi_finished');
+        expect(field('批次状态').value).toBe('');
+        expect(container.textContent).toContain('LOT-RM');
+        expect(container.textContent).not.toContain('CTRL/A+1');
+    });
+
+    it('仓库主管从库位管理新建默认半成品仓，再创建非隔离库位', async () => {
+        const warehouses = [
+            { id: 1, code: 'RM', name: '原料仓', kind: 'raw_material' },
+            { id: 2, code: 'FG', name: '成品仓', kind: 'finished_goods' },
+        ];
+        const bins = [];
+        await mount(InventoryErpPage, [], (url, options) => {
+            if (url.pathname.endsWith('/warehouse/warehouses') && options.method === 'POST') {
+                const created = { id: 3, ...JSON.parse(options.body) };
+                warehouses.push(created);
+                return json(created);
+            }
+            if (url.pathname.endsWith('/bins')) {
+                if (options.method === 'POST') {
+                    const bin = { id: 14, ...JSON.parse(options.body), warehouse: warehouses[2], type: warehouses[2].kind };
+                    bins.push(bin);
+                    return json(bin);
+                }
+                return json(bins, { ...listMeta(bins.length), warehouses });
+            }
+        }, { path: '/warehouse/inventory?tab=bins', roles: ['Warehouse Manager'] });
+        await click('新建仓库');
+        const warehouse = container.querySelector('dialog[open]');
+        expect(field('仓库类型', warehouse).value).toBe('semi_finished');
+        expect([...field('仓库类型', warehouse).options].map((option) => option.textContent))
+            .toEqual(['半成品仓', '原料仓', '成品仓', '混合仓']);
+        expect(button('保存仓库', warehouse).disabled).toBe(true);
+        await change('仓库编码', ' SF-WH ', warehouse);
+        await change('仓库名称', '半成品仓', warehouse);
+        await act(async () => field('设为该类型默认仓库', warehouse).click());
+        await click('保存仓库', warehouse);
+        expect(warehouses[2]).toEqual({ id: 3, code: 'SF-WH', name: '半成品仓', kind: 'semi_finished', is_default: true });
+        expect(field('筛选仓库').value).toBe('3');
+        await click('新建库位');
+        const bin = container.querySelector('dialog[open]');
+        expect(field('所属仓库', bin).value).toBe('3');
+        expect(bin.textContent).not.toContain('待处理隔离区');
+        await change('所属仓库', '1', bin);
+        await act(async () => field('待处理隔离区', bin).click());
+        await change('所属仓库', '2', bin);
+        expect(bin.textContent).not.toContain('待处理隔离区');
+        await change('所属仓库', '1', bin);
+        expect(field('待处理隔离区', bin).checked).toBe(false);
+        await act(async () => field('待处理隔离区', bin).click());
+        await change('所属仓库', '3', bin);
+        await change('库位编码', 'SF-01', bin);
+        await change('库位名称', '暂存区', bin);
+        await click('保存库位', bin);
+        expect(bins[0]).toMatchObject({ code: 'SF-01', name: '暂存区', warehouse_id: 3, is_active: true, is_quarantine: false });
+        expect(container.querySelector('table[aria-label="库位"]').textContent).toContain('半成品库位');
+    });
+
+    it('只读库存账号通过入库引导进入库位管理时不能新建仓库或库位', async () => {
+        await mount(InventoryErpPage, ['warehouse.inventory'], (url) => {
+            if (url.pathname.endsWith('/bins')) return json([], { ...listMeta(0), warehouses: [] });
+        }, { path: '/warehouse/inventory?tab=bins' });
+        expect(container.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('库位管理');
+        expect(container.textContent).not.toMatch(/新建仓库|新建库位/);
+    });
+
+    it('新建仓库提示同类型默认仓变更，编码重复时保留输入并显示服务端校验信息', async () => {
+        await mount(InventoryErpPage, [], (url) => {
+            if (url.pathname.endsWith('/bins')) return json([], { ...listMeta(0), warehouses: [
+                { id: 3, code: 'SF-WH', name: '预装仓', kind: 'semi_finished', is_default: true },
+            ] });
+            if (url.pathname.endsWith('/warehouse/warehouses')) return Response.json({
+                ok: false, errors: { code: ['该仓库编码已被占用。'] },
+            }, { status: 422 });
+        }, { path: '/warehouse/inventory?tab=bins', roles: ['Admin'] });
+        await click('新建仓库');
+        const drawer = container.querySelector('dialog[open]');
+        await act(async () => field('设为该类型默认仓库', drawer).click());
+        expect(drawer.textContent).toContain('SF-WH · 预装仓');
+        await change('仓库编码', 'SF-WH', drawer);
+        await change('仓库名称', '新预装仓', drawer);
+        await click('保存仓库', drawer);
+        expect(drawer.textContent).toContain('该仓库编码已被占用。');
+        expect(field('仓库名称', drawer).value).toBe('新预装仓');
+        expect(button('保存仓库', drawer).disabled).toBe(false);
+    });
+
     it('只读库存账号可查已耗用、过期和拒收批次，不能补录或打印 SN', async () => {
         await mount(InventoryErpPage, ['warehouse.inventory'], (url) => {
             if (url.pathname.endsWith('/inventory/materials')) return json([{

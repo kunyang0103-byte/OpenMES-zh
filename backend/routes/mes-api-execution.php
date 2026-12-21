@@ -50,6 +50,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
 
         Route::controller(OrderTravelerController::class)->group(function () {
             Route::get('execution/station-exceptions', 'stationExceptions')->name('station-exceptions');
+            Route::post('execution/units/{serialUnit}/semi-finished-store', 'semiFinishedStore')->name('semi-finished-store');
             Route::get('orders', 'index')->name('orders');
             Route::get('orders/{workOrder}/traveler', 'traveler')->name('traveler');
             Route::get('orders/{workOrder}/traveler/reference', 'reference')->name('reference');
@@ -103,6 +104,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
         });
 
         Route::controller(PreassemblyApiController::class)->group(function () {
+            Route::get('execution/preassembly/semi-finished', 'semiFinished')->name('semi-finished');
             Route::get('preassembly', 'index')->name('preassembly');
             Route::get('preassembly/batches', 'index')->name('batches');
             Route::get('preassembly/batches/{batch}', 'show')->name('batch');
@@ -190,6 +192,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
 
         Route::controller(TraceController::class)->group(function () {
             Route::get('trace/search', 'search')->name('trace-search');
+            Route::get('trace/factory-test-report', 'factoryTestReport')->name('trace-factory-report');
             Route::get('trace/inspection-evidence/{evidence}', 'internalEvidence')->name('trace-evidence');
         });
     });
@@ -201,6 +204,7 @@ Route::prefix('api/mes/v1/after-sales')->where($executionIds)->withoutMiddleware
             Route::get('evidence/{test}', 'test')->name('mes.trace-test');
             Route::get('inspection-evidence/{id}', 'photo')->name('inspection-evidence');
             Route::get('packing-list', 'packingList')->name('mes.packing-list');
+            Route::get('factory-test-report', 'afterSalesFactoryTestReport')->name('mes.factory-test-report');
         });
     });
 

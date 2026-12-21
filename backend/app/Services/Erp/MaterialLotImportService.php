@@ -9,6 +9,7 @@ use App\Models\Warehouse;
 use App\Models\WarehouseStock;
 use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\Warehouse\MaterialStockReconciler;
 use App\Support\Units\UnitNormalizer;
@@ -76,6 +77,9 @@ class MaterialLotImportService
                 if (! $warehouse) {
                     return $this->error('warehouse_code', __("Warehouse ':code' not found", ['code' => $warehouseCode]));
                 }
+                if (! $warehouse->acceptsMaterials()) {
+                    return $this->error('warehouse_code', "仓库 '{$warehouse->code}' 不能接收原料批次。");
+                }
             }
 
             $locationCode = trim((string) ($row['location_code'] ?? $row['bin_code'] ?? ''));
@@ -85,7 +89,7 @@ class MaterialLotImportService
                 if (! $location || $location->is_active === false) {
                     return $this->error('location_code', "库位 '{$locationCode}' 不存在或未启用。");
                 }
-                if ($warehouse && ($location->warehouse_id !== $warehouse->id || ! $warehouse->acceptsMaterials())) {
+                if ($warehouse && $location->warehouse_id !== $warehouse->id) {
                     return $this->error('location_code', "库位 '{$locationCode}' 不属于仓库 '{$warehouse->code}'。");
                 }
                 $warehouse ??= $location->warehouse;
@@ -112,7 +116,9 @@ class MaterialLotImportService
                 return $unit['error'];
             }
 
-            $existing = MaterialLot::where('lot_number', $lotNumber)->lockForUpdate()->first();
+            $existing = MaterialLot::where('lot_number', $lotNumber)
+                ->withExists(['warehouse as in_semi_finished_warehouse' => fn ($q) => $q->withTrashed()->forSemiFinished()])
+                ->lockForUpdate()->first();
 
             // material_lots is unique on (lot_number, tenant), so the same number
             // cannot be reused across materials. Say that plainly rather than
@@ -130,6 +136,11 @@ class MaterialLotImportService
 
             if ($existing && $strategy === 'error_on_duplicate') {
                 return $this->error('lot_number', __("Lot ':lot' already exists", ['lot' => $lotNumber]));
+            }
+
+            if ($existing && ($existing->in_semi_finished_warehouse
+                || ($existing->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE)) {
+                return $this->error('lot_number', '半成品批次不能通过原料库存同步覆盖。');
             }
 
             $attributes = [

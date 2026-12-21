@@ -143,8 +143,41 @@ function ReadinessPreview({ revisionId, quantity, lineId }) {
     </InlineAlert>;
 }
 
-function ReleaseForm({ options, onReleased }) {
-    const [reference, setReference] = useState('');
+function useOrderNoPreview(revisionId, project, retry) {
+    const [result, setResult] = useState(null);
+    useEffect(() => {
+        setResult(null);
+        const controller = new AbortController();
+        const timer = setTimeout(async () => {
+            const params = new URLSearchParams();
+            if (revisionId) params.set('revision_id', revisionId);
+            if (project) params.set('erp_project_no', project);
+            try {
+                const path = `${planning}/order-no-preview`;
+                const { data } = await api(params.size ? `${path}?${params}` : path, { signal: controller.signal });
+                if (!controller.signal.aborted) setResult(data);
+            } catch (failure) {
+                if (!controller.signal.aborted) {
+                    setResult({ failed: true, message: failure.status === 422 ? errorText(failure) : '暂时无法预览工单号，可手工填写或重试。' });
+                }
+            }
+        }, revisionId || project ? 250 : 0);
+        return () => { clearTimeout(timer); controller.abort(); };
+    }, [revisionId, project, retry]);
+    return result;
+}
+
+function orderNumberHint(preview, automatic) {
+    if (!preview) return '正在读取工单发号规则…';
+    if (preview.failed) return preview.message;
+    if (!preview.configured) return '未配置工单发号规则，可手工输入或在系统设置中配置。';
+    if (!automatic) return '网络中断后可用相同编号和内容重试。';
+    return `${preview.rule_name} · 工单号以实际下达为准。`;
+}
+
+function ReleaseForm({ options, requestKey, onReleased }) {
+    const [manualReference, setManualReference] = useState(null);
+    const [previewRetry, setPreviewRetry] = useState(0);
     const [revisionId, setRevisionId] = useState('');
     const [lineId, setLineId] = useState('');
     const [quantity, setQuantity] = useState('');
@@ -160,12 +193,17 @@ function ReleaseForm({ options, onReleased }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
 
+    const preview = useOrderNoPreview(revisionId, project.trim(), previewRetry);
+    const automatic = manualReference === null && preview?.configured;
+    const reference = manualReference ?? preview?.preview ?? '';
     const revisions = (options.data?.data?.revisions ?? []).filter((item) => item.bom_status === 'published' && item.line_ids?.length);
     const revision = revisions.find((item) => String(item.id) === revisionId);
     const compatible = (options.data?.data?.lines ?? []).filter((line) => revision?.line_ids.includes(line.id));
     const splits = compatible.map((line) => ({
         line_id: line.id, quantity: Number(allocations[line.id] || 0), ...optionalJobs(lineJobs[line.id]),
     })).filter((entry) => allocations[entry.line_id] || entry.erp_job_nos);
+    const suffixWidth = Math.max(2, String(splits.length).length);
+    const maxReferenceLength = split ? 100 - suffixWidth - 1 : 100;
     const total = split ? splits.reduce((sum, entry) => sum + entry.quantity, 0) : Number(quantity);
     const salesLines = lookup?.order === salesOrder.trim() && lookup?.revisionId === revisionId ? lookup.rows : null;
     const selectedSale = salesLines?.find((entry) => String(entry.id) === salesId);
@@ -205,9 +243,13 @@ function ReleaseForm({ options, onReleased }) {
         if (busy || !canRelease) return;
         setBusy(true);
         setError('');
+        // Keep the legacy manual payload if the preview endpoint is unavailable.
+        const numbering = automatic
+            ? { auto_generate_order_no: true, request_key: requestKey }
+            : { plan_ref: reference.trim(), ...(preview && !preview.failed && { auto_generate_order_no: false }) };
         try {
             const { data } = await api(`${planning}/orders`, { method: 'POST', body: {
-                plan_ref: reference.trim(),
+                ...numbering,
                 revision_id: Number(revisionId),
                 ...(project.trim() && { erp_project_no: project.trim() }),
                 ...(split ? { splits } : { line_id: Number(lineId), quantity: total, ...optionalJobs(jobs) }),
@@ -222,18 +264,38 @@ function ReleaseForm({ options, onReleased }) {
         }
     }
 
-    const releaseHint = !reference.trim() ? '请填写工单号或计划编号。'
-        : !revision ? '请选择已发布的产品版本。'
-            : split && (splits.length < 2 || splits.some((entry) => !(entry.quantity > 0))) ? '拆分工单至少需要两条产线，请分别填写计划数量。'
-                : !split && (!lineId || !(total > 0)) ? '请选择生产线并填写计划数量。'
-                    : salesOrder.trim() && !selectedSale ? '请查询销售行并选择匹配项，或清空销售单号。' : '';
+    function validateRelease() {
+        if (!preview && manualReference === null) return '正在预览工单号…';
+        if (automatic && preview.project_error) return preview.project_error;
+        if (!reference.trim()) return '请填写工单号或计划编号。';
+        if ([...reference.trim()].length > maxReferenceLength) return `工单号或计划编号最多可用 ${maxReferenceLength} 个字符。`;
+        if (!revision) return '请选择已发布的产品版本。';
+        if (split && (splits.length < 2 || splits.some((entry) => !(entry.quantity > 0)))) return '拆分工单至少需要两条产线，请分别填写计划数量。';
+        if (!split && (!lineId || !(total > 0))) return '请选择生产线并填写计划数量。';
+        if (salesOrder.trim() && !selectedSale) return '请查询销售行并选择匹配项，或清空销售单号。';
+        return '';
+    }
+
+    const releaseHint = validateRelease();
     const canRelease = !releaseHint;
 
     return <form className="mes-form" onSubmit={release}>
         {options.error && <InlineAlert tone="danger" title="无法读取下达选项">{errorText(options.error)}</InlineAlert>}
         <fieldset className="mes-form" disabled={busy}>
-            <Input label="工单号 / 计划编号" value={reference} required maxLength={split ? 96 : 100}
-                hint="网络中断后可用相同编号和内容重试。" onChange={(event) => setReference(event.target.value)} />
+            <div className="grid gap-2" aria-live="polite">
+                <Input label="工单号 / 计划编号" value={reference} required maxLength={maxReferenceLength}
+                    hint={orderNumberHint(preview, automatic)} onChange={(event) => setManualReference(event.target.value)} />
+                <div className="mes-button-row">
+                    {automatic && <Badge tone="teal">按规则自动生成，可手工修改</Badge>}
+                    {manualReference !== null && <Badge>手工指定</Badge>}
+                    {manualReference !== null && preview?.configured &&
+                        <Button variant="secondary" onClick={() => setManualReference(null)}>恢复自动编号</Button>}
+                    {preview?.failed && <Button variant="secondary" onClick={() => setPreviewRetry((value) => value + 1)}>重试预览</Button>}
+                </div>
+                {split && splits.length > 1 && reference.trim() && <p className="mes-muted max-h-24 overflow-auto break-all">
+                    拆分工单号预览　{splits.map((_, index) => `${reference.trim()}-${String(index + 1).padStart(suffixWidth, '0')}`).join('、')}
+                </p>}
+            </div>
             <Select label="已发布产品版本" value={revisionId} required onChange={(event) => selectRevision(event.target.value)}>
                 <option value="">{options.loading ? '正在读取版本…' : '选择产品版本'}</option>
                 {revisions.map((item) => <option key={item.id} value={item.id}>{item.label} · {item.product?.name}</option>)}
@@ -262,8 +324,9 @@ function ReleaseForm({ options, onReleased }) {
             </>}
             <ReadinessPreview revisionId={revision?.id} quantity={total} lineId={split ? null : lineId} />
             <Input label="计划开始时间（选填）" hint="请按工厂当地时间填写。" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} />
-            <Card title="ERP 协同关联（可选）" className="mes-form">
-                <Input label="ERP 项目号" placeholder="如：PRJ-2026-001" maxLength={100} value={project} onChange={(event) => setProject(event.target.value)} />
+            <Card title={automatic && preview.requires_project ? 'ERP 协同关联（项目号必填）' : 'ERP 协同关联（可选）'} className="mes-form">
+                <Input label="ERP 项目号" placeholder="如：PRJ-2026-001" maxLength={100} value={project}
+                    required={automatic && preview.requires_project} onChange={(event) => setProject(event.target.value)} />
                 {split ? <p className="mes-muted">请在各产线的计划数量下填写对应的 ERP 任务号。</p>
                     : <ErpJobField value={jobs} quantity={total} onChange={setJobs} />}
             </Card>
@@ -423,7 +486,8 @@ function OrderLabelModal({ order, onClose, refresh }) {
 export default function PlanningPage() {
     const { can } = useAuth();
     const [tab, setTab] = useState('orders');
-    const [drawer, setDrawer] = useState(false);
+    const [releaseKey, setReleaseKey] = useState(null);
+    const openRelease = () => setReleaseKey(newOperationId());
     const id = useId();
 
     return <Workbench
@@ -437,16 +501,16 @@ export default function PlanningPage() {
         viewsId={id}
         viewsLabel="生产计划"
         actions={tab === 'orders' && can('create work orders') && (
-            <Button title="下达生产工单（N）" onClick={() => setDrawer(true)}><Plus size={15} aria-hidden="true" />下达生产工单</Button>
+            <Button title="下达生产工单（N）" onClick={openRelease}><Plus size={15} aria-hidden="true" />下达生产工单</Button>
         )}
     >
-        {tab === 'orders' && <OrdersTab drawer={drawer} setDrawer={setDrawer} />}
+        {tab === 'orders' && <OrdersTab releaseKey={releaseKey} openRelease={openRelease} closeRelease={() => setReleaseKey(null)} />}
         {tab === 'schedule' && <ScheduleGanttTab />}
         {tab === 'capacity' && <CapacityLoadTab />}
     </Workbench>;
 }
 
-function OrdersTab({ drawer, setDrawer }) {
+function OrdersTab({ releaseKey, openRelease, closeRelease }) {
     const { can } = useAuth();
     const navigate = useNavigate();
     const canPlan = can('create work orders');
@@ -485,7 +549,7 @@ function OrdersTab({ drawer, setDrawer }) {
     const canAdjust = (row) => canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0;
 
     useWorkbenchCommands([
-        canPlan && { id: 'planning:release', group: '生产计划', title: '下达生产工单', icon: Plus, shortcut: 'n', run: () => setDrawer(true) },
+        canPlan && { id: 'planning:release', group: '生产计划', title: '下达生产工单', icon: Plus, shortcut: 'n', run: openRelease },
         { id: 'planning:refresh', group: '生产计划', title: '刷新工单列表', icon: RefreshCw, shortcut: 'r', run: orders.refresh },
     ]);
 
@@ -580,16 +644,16 @@ function OrdersTab({ drawer, setDrawer }) {
                 rowMenu={rowMenu} onRowOpen={(row) => navigate(orderLink(row.id))}
                 emptyTitle={filtered ? '没有符合条件的工单' : '暂无生产工单'}
                 emptyDescription={filtered ? '调整搜索词、状态或产线筛选后再试。' : canPlan ? '点击「下达生产工单」按销售行或产品版本下达。' : '等待计划员下达生产工单。'}
-                emptyActions={!filtered && canPlan ? <Button onClick={() => setDrawer(true)}><Plus size={14} aria-hidden="true" />下达工单</Button> : undefined} />
+                emptyActions={!filtered && canPlan ? <Button onClick={openRelease}><Plus size={14} aria-hidden="true" />下达工单</Button> : undefined} />
             {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric justify-end" style={{ marginTop: '.75rem' }}>
                 <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
                 <span>{page} / {meta?.last_page ?? '—'} 页{meta && ` · 共 ${meta.total} 张`}</span>
                 <Button variant="secondary" disabled={page >= (meta?.last_page ?? page)} onClick={() => setPage(page + 1)}>下一页</Button>
             </div>}
         </Card>
-        <AnimatedDrawer open={drawer} title="下达生产工单" onClose={() => setDrawer(false)}>
-            {drawer && <ReleaseForm options={options} onReleased={(data) => {
-                setDrawer(false);
+        <AnimatedDrawer open={Boolean(releaseKey)} title="下达生产工单" onClose={closeRelease}>
+            {releaseKey && <ReleaseForm key={releaseKey} requestKey={releaseKey} options={options} onReleased={(data) => {
+                closeRelease();
                 setResult(data);
                 setNotice('');
                 if (page === 1) orders.refresh();

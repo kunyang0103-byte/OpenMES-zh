@@ -117,30 +117,85 @@ function HoldCard({ row, disabled, start }) {
     const canClear = row.can_standard_clear ?? row.can_clear ?? (stage === 'ready_to_clear' || manual);
     const canRetest = stage === 'authorize_retest' && report?.id && report.step && !report.reviewed_at;
     const code = typeof defect === 'string' ? defect : describe(defect?.code, defect?.name);
+    const stepText = describe(row.step_no != null && `工序 ${row.step_no}`, row.step_name);
+    const claimedLabel = rework?.claimed_by_name || (rework?.claimed_by ? `用户 #${rework.claimed_by}` : '待签收');
+    const targetStepLabel = rework?.target_step != null ? describe(`工序 ${rework.target_step}`, rework.target_step_name) : '';
+    const testStepLabel = rework?.test_step != null ? describe(`工序 ${rework.test_step}`, rework.test_step_name) : '';
 
     return <article className="mes-card ipqc-stack" aria-label={`冻结 #${row.id}`}>
         <header className="ipqc-between">
-            <h4>{unitLabel(row)}</h4>
+            <h4 className="ipqc-serial">{unitLabel(row)}</h4>
             <Badge tone={canClear ? 'ok' : 'warning'}>{canClear ? stages.ready_to_clear : stages[stage] ?? '冻结中'}</Badge>
         </header>
-        <div className="ipqc-reference">
-            <p>{describe(row.order_no, `冻结 #${row.id}`, holdKinds[row.kind], row.step_no && `工序 ${row.step_no}`, row.step_name)}</p>
-            <p>{(code || row.defect_code_id) && <Badge tone="danger">{code || `缺陷 #${row.defect_code_id}`}</Badge>} {row.reason}</p>
-            {rework && <>
-                <div className="mes-button-row">
-                    <strong>返工单 #{rework.id}</strong>
+        <div className="ipqc-hold-sections">
+            <section className="ipqc-hold-section" aria-label="冻结信息">
+                <header className="ipqc-hold-section__head">
+                    <span className="ipqc-hold-section__title">冻结信息</span>
+                    <div className="mes-button-row">
+                        <Badge tone="neutral" className="mes-mono">冻结 #{row.id}</Badge>
+                        {holdKinds[row.kind] && <Badge tone="danger">{holdKinds[row.kind]}</Badge>}
+                    </div>
+                </header>
+                <dl className="ipqc-kv">
+                    {(row.order_no || stepText) && <div className="ipqc-kv__row">
+                        <dt>冻结来源</dt>
+                        <dd className="ipqc-kv__inline">
+                            {row.order_no && <strong className="mes-mono">{row.order_no}</strong>}
+                            {row.order_no && stepText && <span className="ipqc-kv__sep" aria-hidden="true">·</span>}
+                            {stepText && <span>{stepText}</span>}
+                        </dd>
+                    </div>}
+                    {(code || row.defect_code_id || row.reason) && <div className="ipqc-kv__row">
+                        <dt>不合格原因</dt>
+                        <dd className="ipqc-kv__reason">
+                            {(code || row.defect_code_id) && <Badge tone="danger">{code || `缺陷 #${row.defect_code_id}`}</Badge>}
+                            {row.reason && <span>{row.reason}</span>}
+                        </dd>
+                    </div>}
+                </dl>
+            </section>
+            {rework && <section className="ipqc-hold-section ipqc-hold-section--rework" aria-label={`返工单 #${rework.id}`}>
+                <header className="ipqc-hold-section__head">
+                    <div className="mes-button-row">
+                        <span className="ipqc-hold-section__title">返工单</span>
+                        <strong className="ipqc-hold-section__id mes-mono">#{rework.id}</strong>
+                    </div>
                     <Badge tone="teal">{reworkStatuses[rework.status] ?? '处理中'}</Badge>
-                    {rework.target_step && rework.test_step && <span>返工工序 {rework.target_step} → 复测工序 {rework.test_step}</span>}
-                </div>
-                <ReworkScopeBadge work={rework} routeSteps={row.route_steps} />
-                <p>签收人 {rework.claimed_by_name || '待签收'} · 已交接 {rework.handover_count ?? 0} 次</p>
-                {rework.reason && rework.reason !== row.reason && <p>返工原因 · {rework.reason}</p>}
+                </header>
+                <dl className="ipqc-kv">
+                    {targetStepLabel && testStepLabel && <div className="ipqc-kv__row">
+                        <dt>返工路径</dt>
+                        <dd>
+                            <span className="ipqc-route-pill">
+                                <span>返工 {targetStepLabel}</span>
+                                <span className="ipqc-route-pill__arrow" aria-hidden="true">→</span>
+                                <span>复测 {testStepLabel}</span>
+                            </span>
+                        </dd>
+                    </div>}
+                    {rework.recheck_scope && <div className="ipqc-kv__row">
+                        <dt>重检范围</dt>
+                        <dd><ReworkScopeBadge work={rework} routeSteps={row.route_steps} /></dd>
+                    </div>}
+                    <div className="ipqc-kv__row">
+                        <dt>交接状态</dt>
+                        <dd className="ipqc-kv__inline">
+                            <span className="ipqc-kv__sublabel">签收人</span>
+                            <strong>{claimedLabel}</strong>
+                            <Badge tone="neutral" className="mes-numeric">已交接 {rework.handover_count ?? 0} 次</Badge>
+                        </dd>
+                    </div>
+                    {rework.reason && rework.reason !== row.reason && <div className="ipqc-kv__row">
+                        <dt>返工原因</dt>
+                        <dd>{rework.reason}</dd>
+                    </div>}
+                </dl>
                 {rework.max_rework_override_reason && <InlineAlert tone="warning" title="超限返工原因">
                     {rework.max_rework_override_reason}
                 </InlineAlert>}
-            </>}
+            </section>}
         </div>
-        {row.guidance_text && <p className="mes-muted">{row.guidance_text}</p>}
+        {row.guidance_text && <p className="ipqc-guidance">{row.guidance_text}</p>}
         {stage === 'authorize_retest' && !canRetest && <InlineAlert tone="warning">缺少可授权的失败报告，请刷新后核对。</InlineAlert>}
         <div className="ipqc-controls">
             {(stage === 'open_rework' || (stage === 'ready_to_clear' && row.can_open_rework)) && <Button disabled={disabled} onClick={() => start('open', row)}>发起返工</Button>}

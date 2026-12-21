@@ -22,7 +22,7 @@ class UnitWorklist
             ->leftJoin('pallets as direct', 'direct.id', '=', 'u.pallet_id')
             ->leftJoin('pallets as stacked', 'stacked.id', '=', 'box.pallet_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
-            ->get(['c.id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles', 'c.fqc_at', 'c.completed_at',
+            ->get(['c.id', 'c.work_order_id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles', 'c.fqc_at', 'c.completed_at',
                 'u.serial_no', 'u.psn', 'u.packed_at', 'u.status', 'box.status as box_state', 'direct.status as direct_state', 'stacked.status as stacked_state']);
         $ids = $cards->pluck('id');
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
@@ -37,10 +37,12 @@ class UnitWorklist
         $holds = DB::table('execution_holds')->whereIn('batch_id', $cards->pluck('batch_id')->unique())->whereNull('cleared_at')->get(['card_id', 'batch_id', 'kind'])->groupBy('batch_id');
         $repairs = DB::table('execution_reworks')->whereIn('card_id', $ids)->whereNull('closed_at')->get()->keyBy('card_id');
         $tests = DB::table('execution_tests')->whereIn('card_id', $ids)->orderByDesc('tested_at')->orderByDesc('id')->get(['card_id', 'cycle', 'step_no', 'verdict'])->groupBy('card_id');
-        $ipqc = DB::table('execution_ipqc')->whereIn('card_id', $ids)->latest('id')->get(['card_id', 'cycle', 'step_no', 'passed'])->groupBy('card_id');
+        $ipqc = IpqcRequirement::load($cards, $plans->flatMap(fn ($plan) => $plan['steps']));
         $recallHolds = \App\Services\Quality\MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
             ->pluck('u.serial_unit_id')->flip();
-        $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')->flip();
+        $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')
+            ->concat(DB::table(SemiFinishedStockService::RECEIPTS)->whereIn('card_id', $ids)->pluck('card_id'))->flip();
+        $branch = PreassemblyInventory::isBranchOrder($order->id);
         $stations = Workstation::active()->where('line_id', $order->line_id)
             ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
             ->get(['id', 'workstation_type_id', 'tenant_id', 'line_id']);
@@ -174,20 +176,26 @@ class UnitWorklist
                     });
                     $upNext = collect($rows)->firstWhere('state', 'ready');
                 }
-                if (($beforePacking || ! $step) && (! $isGraph || ! PreassemblyInventory::isBranchOrder($order->id))) {
+                if (($beforePacking || ! $step) && ! $branch) {
+                    $semi = ($frozenPlan['end_mode'] ?? null) === 'semi_finished';
                     $inspection = RouteRequirements::inspectionStep($frozenPlan);
                     if ($beforePacking && isset($last['stations']) && $actual($last) === null && ($ordered || $card->fqc_at || ! $card->serial_no)
                         && $operator && ($stations = $operatorCandidates($last))) {
                         $add('扫描认领包装工位', $last['name'], 'm-'.$last['number'], '工艺流程', $stations);
                     } elseif (! $card->serial_no && $operator && $operatorAt($last)) {
                         $add('绑定成品 SN', $last['name'], 'm-'.$last['number'], at: $actual($last));
-                    } elseif ($card->serial_no && ! $card->fqc_at && $final && $qualifiedAt($inspection, true)) {
+                    } elseif ($card->serial_no && ! $card->fqc_at && UnitQualityService::requiresFqc($frozenPlan) && $final && $qualifiedAt($inspection, true)) {
                         $add('签署 FQC 放行', $inspection['name'], 'm-'.$last['number'], at: $actual($inspection));
+                    } elseif ($semi && ! $step) {
+                        if (($warehouse || $operator) && ! $stored->has($card->id) && $card->serial_no && $card->completed_at
+                            && (! UnitQualityService::requiresFqc($frozenPlan) || $card->fqc_at)) {
+                            $add('半成品入库', $last['name'], 'm-'.$last['number']);
+                        }
                     } elseif ($card->fqc_at && $packing && (! $ordered || (in_array($upNext['kind'] ?? null, [null, 'pack_to_stock', 'finish_step'], true)
                             && (! $sealed || ($upNext['pending_signers'] ?? []) === [])))
                         && $operator && $operatorAt($last)) {
                         if (! $sealed || ! $stored->has($card->id)) {
-                            $add($sealed ? '确认包装入库' : ($stored->has($card->id) ? '补齐封装' : '包装整机'), $last['name'], 'm-'.$last['number'], at: $actual($last));
+                            $add($sealed ? ($semi ? '确认包装完工' : '确认包装入库') : ($stored->has($card->id) ? '补齐封装' : '包装整机'), $last['name'], 'm-'.$last['number'], at: $actual($last));
                         }
                     } elseif ($card->fqc_at && ! $packing && ! $stored->has($card->id) && $warehouse) {
                         $add('确认入库', $last['name'], 'm-'.$last['number']);
@@ -218,10 +226,9 @@ class UnitWorklist
                         ->whereIn('t.workstation_id', $candidates($step, true))->exists()) {
                     $add('复核测试报告', $step['name'], $node, at: $actual($step));
                 }
-                if ($quality && $step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
-                    && ! $ipqc->get($card->id, collect())->first(fn ($q) => $q->step_no === $number && $q->cycle === $cycle)?->passed
-                    && $qualifiedAt($step, true)) {
-                    $add('登记必检 IPQC', $step['name'], $node, '质量与返工', at: $actual($step));
+                if ($quality && ($reason = $ipqc->reason($card, $step, $cycle)) && $qualifiedAt($step, true)) {
+                    $add($reason === IpqcRequirement::DAILY ? '登记每日首件必检 IPQC' : '登记必检 IPQC',
+                        $step['name'], $node, '质量与返工', at: $actual($step));
                 }
                 $prerequisites = true;
                 $feedersReady = true;

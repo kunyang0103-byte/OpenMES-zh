@@ -307,6 +307,33 @@ class ErpMasterDataImportTest extends TestCase
             ->assertJsonPath('data.errors.1.field', 'warehouse_code');
     }
 
+    public function test_raw_lot_import_cannot_target_a_semi_finished_warehouse_or_move_and_overwrite_its_receipts(): void
+    {
+        $material = Material::factory()->manufactured()->create(['code' => 'BOX']);
+        $warehouse = Warehouse::factory()->create(['code' => 'SF-WH', 'kind' => Warehouse::KIND_SEMI_FINISHED]);
+        $raw = Warehouse::factory()->rawMaterial()->create(['code' => 'RAW-1']);
+        $lot = MaterialLot::factory()->create(['material_id' => $material->id, 'warehouse_id' => $warehouse->id,
+            'quantity_available' => 2, 'lot_number' => 'SF-BOX']);
+        $legacy = MaterialLot::factory()->create(['material_id' => $material->id, 'warehouse_id' => $raw->id,
+            'quantity_available' => 1, 'lot_number' => 'OLD-BOX', 'extra_data' => ['source' => 'semi_finished_receipt']]);
+        $row = ['material_code' => $material->code, 'quantity_available' => 42];
+        $this->importAs('/api/v1/erp/material-lots/import', [
+            'warehouse_code' => 'SF-WH',
+            'lots' => [
+                $row + ['lot_number' => 'NEW-BOX'],
+                $row + ['lot_number' => 'NEW-BOX-2', 'warehouse_code' => 'SF-WH'],
+                $row + ['lot_number' => 'SF-BOX', 'warehouse_code' => 'RAW-1'],
+                $row + ['lot_number' => 'OLD-BOX', 'warehouse_code' => 'RAW-1'],
+            ],
+        ])->assertStatus(207)->assertJsonCount(4, 'data.errors')->assertJsonPath('data.imported', 0)
+            ->assertJsonPath('data.updated', 0)->assertJsonPath('data.errors.0.field', 'warehouse_code')
+            ->assertJsonPath('data.errors.2.field', 'lot_number');
+        $this->assertEquals(2, $lot->refresh()->quantity_available);
+        $this->assertSame($warehouse->id, $lot->warehouse_id);
+        $this->assertEquals(1, $legacy->refresh()->quantity_available);
+        $this->assertDatabaseCount('warehouse_stocks', 0);
+    }
+
     // ── Recipes (BOM) ────────────────────────────────────────────────────────
 
     public function test_boms_import_creates_components_per_unit(): void

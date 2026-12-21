@@ -824,6 +824,7 @@ class QualityController
             $steps = array_column(Execution::unitSteps($plan), 'number');
 
             return [...(array) $row, 'revision' => $plan['revision'] ?? null, 'total_steps' => count($steps),
+                'end_mode' => $plan['end_mode'] ?? 'standard',
                 'fqc_blocked_by_shortage' => $open->isNotEmpty(), 'open_shortages_count' => $open->count(),
                 'open_shortages_summary' => $open->map(fn ($item) => [
                     ...$item->only('id', 'step_no', 'material_code', 'kind'), 'remaining_qty' => UnitShortageService::remaining($item),
@@ -898,7 +899,7 @@ class QualityController
         return [
             'shortages' => $shortages, 'open_shortages_count' => $open, 'fqc_blocked_by_shortage' => $open > 0,
             'order' => $unit->workOrder->only('id', 'order_no'), 'steps' => $steps,
-            'route' => ['steps' => $steps, 'edges' => Execution::routeEdges($plan), 'fqc' => $plan['fqc'] ?? []],
+            'route' => ['steps' => $steps, 'edges' => Execution::routeEdges($plan), 'fqc' => $plan['fqc'] ?? [], 'end_mode' => $plan['end_mode'] ?? 'standard'],
             'workstations' => Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
                 ->whereIn('id', collect($steps)->pluck('station_choices')->flatten()->unique())->get(['id', 'code', 'name']),
             'inspections' => $inspections, 'ipqc_records' => $sheets->ipqcRecords($card, $actor),

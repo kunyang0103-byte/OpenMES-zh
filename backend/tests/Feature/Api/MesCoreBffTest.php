@@ -20,6 +20,7 @@ use App\Services\Auth\MesLoginDestination;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\LoginPin;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -78,6 +79,85 @@ class MesCoreBffTest extends TestCase
         $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])
             ->assertStatus(429)->assertJsonPath('code', 'RATE_LIMITED')->assertJsonStructure(['retry_after'])
             ->assertHeader('Retry-After')->assertHeaderMissing('Location');
+    }
+
+    public function test_shift_change_allows_many_distinct_password_and_pin_logins_from_one_ip(): void
+    {
+        $this->freezeTime();
+        LoginPin::setEnabled(true);
+        $users = User::factory()->count(25)->create(['pin' => Hash::make('012345')]);
+
+        foreach ($users as $index => $user) {
+            [$path, $credentials] = $index < 15 ? ['login', ['password' => 'password']] : ['pin', ['pin' => '012345']];
+            $this->postJson(self::API.'/auth/'.$path, ['username' => $user->username, ...$credentials])
+                ->assertOk()->assertJsonPath('data.user.id', $user->id)
+                ->assertHeader('X-RateLimit-Limit', '120')->assertHeader('X-RateLimit-Remaining', (string) (119 - $index));
+            $this->postJson(self::API.'/auth/logout')->assertOk();
+        }
+    }
+
+    public function test_pin_failures_limit_only_the_normalized_account_on_that_ip(): void
+    {
+        $this->freezeTime();
+        LoginPin::setEnabled(true);
+        $first = User::factory()->create(['username' => 'shift-one', 'pin' => Hash::make('012345')]);
+        $second = User::factory()->create(['pin' => Hash::make('012345')]);
+        $path = self::API.'/auth/pin';
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->postJson($path, ['username' => $first->username, 'pin' => '123456'])->assertUnauthorized();
+        }
+
+        $this->travel(15)->seconds();
+        $this->postJson($path, ['username' => ' SHIFT-ONE ', 'pin' => '012345'])
+            ->assertStatus(429)->assertJsonPath('ok', false)->assertJsonPath('code', 'RATE_LIMITED')
+            ->assertJsonPath('retry_after', 45)->assertHeader('Retry-After', '45');
+        $this->postJson($path, ['username' => $second->username, 'pin' => '012345'])
+            ->assertOk()->assertJsonPath('data.user.id', $second->id);
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.10'])
+            ->postJson($path, ['username' => $first->username, 'pin' => '012345'])
+            ->assertOk()->assertJsonPath('data.user.id', $first->id);
+    }
+
+    public function test_success_resets_account_failures_for_password_and_pin(): void
+    {
+        $this->freezeTime();
+        LoginPin::setEnabled(true);
+        $user = User::factory()->create(['pin' => Hash::make('012345')]);
+        foreach ([['login', 'password', 'password', 10], ['pin', 'pin', '012345', 5]] as [$method, $field, $valid, $limit]) {
+            $path = self::API.'/auth/'.$method;
+            $invalid = ['username' => $user->username, $field => '999999'];
+            for ($attempt = 1; $attempt < $limit; $attempt++) {
+                $this->postJson($path, $invalid)->assertUnauthorized();
+            }
+            $this->postJson($path, ['username' => $user->username, $field => $valid])->assertOk();
+            $this->postJson(self::API.'/auth/logout')->assertOk();
+
+            for ($attempt = 0; $attempt < $limit; $attempt++) {
+                $this->postJson($path, $invalid)->assertUnauthorized();
+            }
+            $this->postJson($path, $invalid)->assertStatus(429)->assertJsonPath('code', 'RATE_LIMITED');
+        }
+    }
+
+    public function test_ip_spray_limits_count_only_failed_credentials_across_distinct_accounts(): void
+    {
+        $this->freezeTime();
+        LoginPin::setEnabled(true);
+        $user = User::factory()->create(['pin' => Hash::make('012345')]);
+        foreach ([['login', 'password', 'password', 60], ['pin', 'pin', '012345', 30]] as [$method, $field, $valid, $limit]) {
+            $path = self::API.'/auth/'.$method;
+            $credentials = ['username' => $user->username, $field => $valid];
+            for ($attempt = 1; $attempt < $limit; $attempt++) {
+                $this->postJson($path, ['username' => 'unknown-'.$attempt, $field => '999999'])->assertUnauthorized();
+            }
+            $this->postJson($path, ['username' => $user->username])->assertUnprocessable();
+            $this->postJson($path, $credentials)->assertOk();
+            $this->postJson(self::API.'/auth/logout')->assertOk();
+            $this->postJson($path, ['username' => 'unknown-last', $field => '999999'])->assertUnauthorized();
+            $this->postJson($path, $credentials)->assertStatus(429)->assertJsonPath('code', 'RATE_LIMITED')
+                ->assertJsonPath('retry_after', 60)->assertHeader('Retry-After', '60');
+        }
     }
 
     public function test_password_login_prefers_an_exact_username_and_only_falls_back_to_email_addresses(): void

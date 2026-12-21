@@ -13,12 +13,14 @@ use App\Models\Pallet;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\UnitCarton;
+use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Quality\MaterialLotStopService;
-use App\Services\Traceability\SerialTraceService;
+use App\Services\Traceability\FactoryTestReportPdf;
 use App\Services\Traceability\ShippedPackingList;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
@@ -30,12 +32,52 @@ use Symfony\Component\HttpFoundation\HeaderUtils;
 
 class TraceController
 {
-    public function __construct(private ShippedUnitTrace $trace, private SerialTraceService $serials) {}
+    public function __construct(private ShippedUnitTrace $trace) {}
+
+    private function internalScope(User $actor): array
+    {
+        abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor);
+        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', (clone $orders)->select('id'));
+
+        return [$orders, $units];
+    }
+
+    private function findSerial(Builder $units, User $actor, ?string $normalized): ?SerialUnit
+    {
+        if ($normalized === null || $normalized === '') {
+            return null;
+        }
+        $claims = DB::table('execution_identifiers')->where('tenant_key', $actor->tenant_id ?? 0)
+            ->where('identifier', $normalized)->whereNull('reserved_step_no');
+
+        return (clone $units)->where(fn ($q) => $q->where('serial_no', $normalized)->orWhere('psn', $normalized)
+            ->orWhereIn('id', $claims->select('serial_unit_id')))->latest('id')->first();
+    }
+
+    public function factoryTestReport(ExecutionRequest $request, FactoryTestReportPdf $report)
+    {
+        $actor = $request->user();
+        [, $units] = $this->internalScope($actor);
+        $term = $request->validated('q') ?? $request->validated('serial');
+        $unit = $this->findSerial($units, $actor, app(UnitSerialisation::class)->normalize($term));
+        abort_unless($unit, 404);
+
+        return $report->download($unit, $request->validated('disposition', 'attachment'));
+    }
+
+    public function afterSalesFactoryTestReport(AfterSalesTraceRequest $request, FactoryTestReportPdf $report)
+    {
+        $unit = $this->trace->find($request->validated('serial'), $request->user());
+        abort_unless($unit, 404);
+
+        return $report->download($unit, $request->validated('disposition', 'attachment'));
+    }
 
     public function search(ExecutionRequest $request)
     {
         $actor = $request->user();
-        abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+        [$orders, $units] = $this->internalScope($actor);
         $term = $request->validated('q');
         $type = match ($request->validated('type')) {
             'wo', 'order' => 'work_order',
@@ -43,18 +85,12 @@ class TraceController
             'component', 'part_sn' => 'component_sn',
             default => $request->validated('type'),
         };
-        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor);
-        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', (clone $orders)->select('id'));
         $normalized = app(UnitSerialisation::class)->normalize($term);
-        $claims = DB::table('execution_identifiers')->where('tenant_key', $actor->tenant_id ?? 0)
-            ->where('identifier', $normalized)->whereNull('reserved_step_no');
         // A batch binding also stores the lot number as its component identifier.
         $types = $type ? [$type] : ['serial', 'lot', 'component_sn', 'work_order', 'pallet', 'preassembly'];
         foreach ($types as $candidate) {
             $found = match ($candidate) {
-                'serial' => $normalized ? $this->serial((clone $units)->where(fn ($q) => $q->where('serial_no', $normalized)->orWhere('psn', $normalized)
-                    ->orWhereIn('id', $claims->select('serial_unit_id')))
-                    ->latest('id')->first()) : null,
+                'serial' => $this->serial($this->findSerial($units, $actor, $normalized), $actor, $orders),
                 'lot' => $this->lot($this->findLot($term, $actor), $orders, $units),
                 'component_sn' => $this->componentSn($term, $normalized, $actor, $orders, $units),
                 'work_order' => ($order = (clone $orders)->whereRaw('UPPER(order_no) = ?', [strtoupper(trim($term))])
@@ -86,35 +122,116 @@ class TraceController
         return OrderTravelerController::unitData($unit) + ['order_no' => $unit->workOrder?->order_no];
     }
 
-    private function serial(?SerialUnit $unit): ?array
+    private function serial(?SerialUnit $unit, User $actor, Builder $orders): ?array
     {
         if (! $unit) {
             return null;
         }
-        $history = $this->serials->getHistory($unit);
         $unit->load([
+            'workOrder' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
+            'workOrder.productType' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
+            'workOrder.productRevision' => fn ($q) => $q->withTrashed()->whereHas('productType', fn ($product) => $product->withTrashed()
+                ->where('tenant_id', $unit->tenant_id)),
+            'history.workstation:id,name,code,line_id',
+            'history.workstation.line:id,name,code',
+            'history.operator:id,name',
+            'history.batchStep:id,name,step_number',
             'carton' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
             'carton.pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
             'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
         ]);
+        $product = $unit->workOrder?->productType;
         $pallet = $unit->pallet ?? $unit->carton?->pallet;
-        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->where('work_order_id', $unit->work_order_id)->first(['id']);
+        [$card, $plan] = $this->trace->cardAndPlan($unit);
         $stock = $card ? OrderTravelerController::putawayState($unit, $card) : null;
-        [$material, $tree] = $this->trace->materialsAndTree($unit);
+        [$material, $tree] = $this->trace->materialsAndTree($unit, $orders, $plan);
+        $bindings = array_column($material, null, 'id');
+        $steps = array_column($plan['steps'] ?? [], 'name', 'number');
+        foreach ($unit->history as $entry) {
+            $entry->summary = $this->historySummary($entry, $bindings, $steps);
+        }
         $aliases = DB::table('execution_identifiers')->where(['tenant_key' => $unit->tenant_id ?? 0, 'serial_unit_id' => $unit->id])
             ->whereNull('reserved_step_no')->orderBy('identifier')->pluck('identifier');
 
-        return ['unit' => $this->unitSummary($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
-            'materials' => $material, 'material_tree' => $tree, 'history' => $history->history,
+        return [
+            'unit' => $this->unitSummary($unit) + [
+                'product_code' => $product?->code, 'product_name' => $product?->name, 'product_kind' => $product?->product_kind,
+                'revision_code' => $plan['revision'] ?? $unit->workOrder?->productRevision?->revision_code
+                    ?? $unit->workOrder?->process_snapshot['revision']['revision_code'] ?? null,
+            ],
+            'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter(fn ($alias) => filled($alias))->unique()->values(),
+            'semi_finished_stock' => $card ? $this->semiFinishedStock($unit, $card->id) : null,
+            'installed_in' => $this->installedIn($unit, $actor, $orders),
+            'materials' => $material, 'material_tree' => $tree, 'history' => $unit->history,
             'order_consumable_batches' => $this->trace->orderConsumableBatches($unit, internal: true),
-            'process_inspections' => $this->trace->inspectionsForInternal($unit),
-            'shipment' => $this->trace->shipmentForInternal($unit),
-            ...$this->trace->qualityHistoryForInternal($unit),
+            'process_inspections' => $this->trace->inspectionsForInternal($unit, $card, $plan),
+            'shipment' => $this->trace->shipmentForInternal($unit, $card),
+            ...$this->trace->qualityHistoryForInternal($unit, $card),
             'packing' => [
                 'carton_id' => $unit->carton?->id, 'pallet_id' => $pallet?->id, 'packed_at' => $unit->packed_at,
                 'carton' => $unit->carton?->carton_no, 'pallet' => $pallet?->pallet_no, 'shipped_at' => $unit->shipped_at,
                 'receipt_document_no' => $stock?->document_no, 'fg_bin_code' => $stock?->bin_code, 'posted_at' => $stock?->posted_at,
             ]];
+    }
+
+    private function semiFinishedStock(SerialUnit $unit, int $cardId): ?object
+    {
+        return DB::table(SemiFinishedStockService::RECEIPTS.' as r')
+            ->join('stock_documents as d', 'd.id', '=', 'r.stock_document_id')
+            ->join('material_lots as l', 'l.id', '=', 'r.material_lot_id')
+            ->join('receiving_locations as b', 'b.id', '=', 'r.location_id')
+            ->join('warehouses as w', 'w.id', '=', 'd.warehouse_id')
+            ->where('r.tenant_key', $unit->tenant_id ?? 0)->where('r.card_id', $cardId)
+            ->where('r.serial_unit_id', $unit->id)->where('r.work_order_id', $unit->work_order_id)
+            ->where('d.tenant_id', $unit->tenant_id)->where('l.tenant_id', $unit->tenant_id)
+            ->where('b.tenant_id', $unit->tenant_id)->where('w.tenant_id', $unit->tenant_id)
+            ->first(['w.code as warehouse_code', 'w.name as warehouse_name', 'b.code as bin_code', 'b.name as bin_name',
+                'l.lot_number', 'd.document_no', 'r.received_at']);
+    }
+
+    private function installedIn(SerialUnit $unit, User $actor, Builder $orders): ?object
+    {
+        return $unit->installedIn()->installed()->where('serial_unit_components.tenant_id', $actor->tenant_id)
+            ->join('serial_units as parent', 'parent.id', '=', 'serial_unit_components.serial_unit_id')
+            ->joinSub((clone $orders)->select('id', 'order_no'), 'o', 'o.id', '=', 'parent.work_order_id')
+            ->leftJoin('batch_steps as s', 's.id', '=', 'serial_unit_components.batch_step_id')
+            ->where('parent.tenant_id', $actor->tenant_id)->toBase()
+            ->first(['parent.id as unit_id', DB::raw('COALESCE(parent.serial_no, parent.psn) as serial_no'),
+                'parent.work_order_id', 'o.order_no', 's.step_number as step_no', 'serial_unit_components.bound_at']);
+    }
+
+    private function historySummary(UnitStepHistory $entry, array $bindings, array $steps): string
+    {
+        $data = array_filter((array) $entry->parameters, 'is_scalar');
+        $event = $data['event'] ?? '';
+        $binding = $bindings[$data['binding_id'] ?? ''] ?? [];
+        $number = $data['step'] ?? $data['step_no'] ?? $entry->batchStep?->step_number ?? $binding['step_no'] ?? null;
+        $name = $steps[$number] ?? $data['step_name'] ?? $entry->batchStep?->name ?? $binding['step_name'] ?? null;
+        $step = $number !== null ? "工序 {$number}" : null;
+        $parts = match ($event) {
+            'component_bound', 'material_bound', 'component_unbound', 'material_unbound' => [
+                $data['material_code'] ?? $data['material'] ?? $binding['material'] ?? null,
+                $data['material_name'] ?? $binding['name'] ?? null,
+                $data['identifier'] ?? $data['sn'] ?? $data['lot'] ?? $binding['identifier'] ?? null,
+            ],
+            'semi_finished_stock_received', 'semi_finished_receipt_reversed', 'finished_stock_received' => [
+                $data['document'] ?? $data['document_no'] ?? null, $data['lot'] ?? $data['lot_number'] ?? null,
+                $data['location'] ?? $data['bin_code'] ?? null,
+            ],
+            'step_finished', 'unit_step_completed' => [$step, $name, '已完工'],
+            'unit_started', 'started' => ['单件上线', $data['psn'] ?? null],
+            'unit_label_prepared', 'unit_label_confirmed', 'final_sn_bound' => [$step, $data['sn'] ?? null],
+            'ipqc' => [$step, $name, match ($data['pass'] ?? null) {
+                true => '巡检合格', false => '巡检不合格', default => '巡检记录',
+            }],
+            'fqc_signed' => ['终检放行'],
+            'test' => [$data['run_id'] ?? null, match ($entry->result) {
+                'pass' => '测试通过', 'fail' => '测试未通过', default => '测试记录',
+            }],
+            default => [$step, $name, $data['reference'] ?? $data['reason'] ?? $data['notes'] ?? $entry->notes],
+        };
+
+        return mb_substr(implode(' · ', array_filter($parts, 'filled')) ?: '生产记录', 0, 160);
     }
 
     public function internalEvidence(Request $request, int $evidence)
@@ -217,7 +334,7 @@ class TraceController
 
     private function componentSn(string $term, ?string $normalized, User $actor, Builder $orders, Builder $units): ?array
     {
-        $candidates = array_values(array_unique(array_filter([trim($term), $normalized, strtoupper(trim($term))])));
+        $candidates = array_values(array_unique(array_filter([trim($term), $normalized, strtoupper(trim($term))], 'filled')));
         if ($candidates === []) {
             return null;
         }

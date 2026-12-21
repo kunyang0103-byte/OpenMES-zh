@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import SopDock from './SopDock.jsx';
 import SecondarySignModal from './SecondarySignModal.jsx';
+import SemiFinishedReceipt from '../../components/SemiFinishedReceipt.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -140,7 +141,9 @@ function ManualFields({ next, busy, action }) {
 function FqcPanel({ job, busy, action }) {
     const [challenge, setChallenge] = useState(null);
     const [checks, setChecks] = useState([]);
-    if (!job.presented) return <InlineAlert tone="info">请回扫整机 SN，核对成品检验对象。</InlineAlert>;
+    const semiFinished = job.end_mode === 'semi_finished';
+    const product = semiFinished ? '半成品' : '成品';
+    if (!job.presented) return <InlineAlert tone="info">请回扫{semiFinished ? product : '整机'} SN，核对{product}检验对象。</InlineAlert>;
     return <section className="st-stack">
         <form className="mes-form" onSubmit={async (event) => {
             event.preventDefault();
@@ -148,11 +151,11 @@ function FqcPanel({ job, busy, action }) {
             const result = await action('fqc_prepare', { checks: nextChecks });
             if (result) { setChecks(nextChecks); setChallenge(result.signature); }
         }}>
-            <h3>成品检验（FQC）</h3>
+            <h3>{product}检验（FQC）</h3>
             {(job.checks ?? []).map((check) => <label className="st-check" key={check}><input required type="checkbox" name="checks" value={check} />{check}</label>)}
             <Button type="submit" disabled={busy}>发起放行签字核验</Button>
         </form>
-        <StationModal title="成品检验放行签字" open={Boolean(challenge)} onClose={() => setChallenge(null)}>
+        <StationModal title={product + '检验放行签字'} open={Boolean(challenge)} onClose={() => setChallenge(null)}>
             {challenge && <CredentialForm challenge={challenge} busy={busy} onReset={() => setChallenge(null)}
                 onSign={async (credentials) => { if (await action('fqc', { checks, ...credentials })) setChallenge(null); }} />}
         </StationModal>
@@ -474,7 +477,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
             </div>
             <div className="st-unit"><span>{job.unit ? '当前设备' : '当前工单'}</span><strong>{job.serial ?? job.order_no}</strong></div>
             <div className="mes-button-row st-job-utilities">
-                {job.mode === 'work' && job.mine && !job.finish_requested && !job.installed_components?.length &&
+                {job.mode === 'work' && job.mine && next?.kind !== 'store_semi_finished' && !job.finish_requested && !job.installed_components?.length &&
                     <CancelMisscan {...{ job, action, busy }} />}
                 {Boolean(job.unit && job.serial) && <Button variant="secondary" disabled={busy} onClick={openReprint}>补打整机标签</Button>}
             </div>
@@ -495,6 +498,12 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 {job.mode === 'confirm_label' && <InlineAlert tone="info" actions={previewUnit &&
                     <Button variant="secondary" disabled={!job.can_print || busy} onClick={() => previewUnit(job)}>打印整机标签</Button>}>
                     打印并贴好整机标签，再使用扫码枪回扫标签。
+                </InlineAlert>}
+                {job.semi_finished_stock && <SemiFinishedReceipt receipt={job.semi_finished_stock} />}
+                {job.mine && next?.kind === 'store_semi_finished' && <InlineAlert tone="info"
+                    title={[next.material?.code, next.material?.name].filter(Boolean).join(' · ') || '半成品入库'}
+                    actions={<Button disabled={busy} onClick={focusScanner}>恢复扫码</Button>}>
+                    请扫描半成品仓库位码，完成半成品入库。
                 </InlineAlert>}
                 {next?.kind === 'bind_final_sn' && <div className="st-subpanel st-stack">
                     <h3>绑定最终 SN</h3>
@@ -524,9 +533,10 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                         请解除异常或回扫本台实物 SN 恢复作业计时后继续办理。
                     </InlineAlert>
                     : <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>)}
-                <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
+                {!job.semi_finished_stock && next?.kind !== 'store_semi_finished' &&
+                    <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />}
                 {job.mine && bindingNow && <MaterialBindChecklist {...binding} />}
-                {job.mine && !bindingNow && (materials.length > 0 || binding.installedComponents.length > 0) &&
+                {job.mine && !bindingNow && next?.kind !== 'store_semi_finished' && (materials.length > 0 || binding.installedComponents.length > 0) &&
                     <details className="st-fold" open={hasShortage}>
                         <summary>本台已装物料（{binding.installedComponents.length || materials.length} 项）· 查看 / 撤销误绑
                             {hasShortage && <Badge tone="warning">有待闭环欠料</Badge>}

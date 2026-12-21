@@ -147,7 +147,7 @@ class RouteDesignInput
     private static function stepRules(string $path, ?int $tenantId): array
     {
         return [
-            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions,quality_disposition,craft_id,stage,safety_notes,ppe,tools,consumables,sop_media_ids,join_mode,min_operators,required_certifications,role_headcount,cross_role_stations,failure_routing',
+            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,ipqc_daily_first,actions,quality_disposition,craft_id,stage,safety_notes,ppe,tools,consumables,sop_media_ids,join_mode,min_operators,required_certifications,role_headcount,cross_role_stations,failure_routing',
             $path.'.id' => ['required', self::KEY],
             $path.'.name' => 'nullable|string|max:120',
             $path.'.number' => 'nullable|integer|min:1|max:9999',
@@ -159,6 +159,7 @@ class RouteDesignInput
             $path.'.responsible' => 'nullable|string|max:100',
             $path.'.class' => 'nullable|in:general,important,key,special',
             $path.'.ipqc_every' => 'nullable|integer|min:0|max:999999',
+            $path.'.ipqc_daily_first' => 'sometimes|boolean',
             $path.'.stage' => 'nullable|in:online,offline',
             $path.'.safety_notes' => 'nullable|string|max:2000',
             $path.'.ppe' => 'nullable|array|max:20',

@@ -11,6 +11,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitLabelService;
 use App\Support\UnitSerialisation;
@@ -21,6 +22,9 @@ class ExecutionRequest extends FormRequest
     public function authorize(): bool
     {
         $route = $this->route();
+        if ($this->command() === 'semi-finished-store') {
+            return SemiFinishedStockService::authorized($this->user());
+        }
         if (in_array($this->command(), ['claim', 'repair', 'handover', 'rework-claim', 'rework-handover', 'rework-repair'], true)) {
             return Execution::can($this->user(), Execution::OPERATE);
         }
@@ -237,6 +241,8 @@ class ExecutionRequest extends FormRequest
             'station-actions' => [...$serial, ...$station, ...$focus, ...$checks,
                 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],
             'return-station' => [...$work, 'reason' => $reason],
+            'semi-finished' => [...$page, 'q' => 'sometimes|nullable|'.$identifier, 'pending_page' => $page['page'], 'stocked_page' => $page['page']],
+            'semi-finished-store' => ['location_code' => 'required|string|max:128'],
             'store-product' => [...$serial, 'station_id' => $optionalId, 'bin' => $text, ...$entries,
                 'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200'],
             'inspection' => ['step' => $requiredId, 'cycle' => $optionalId, 'action_id' => 'sometimes|string|max:40'],
@@ -321,6 +327,11 @@ class ExecutionRequest extends FormRequest
             'shipment-unload' => ['workstation_id' => $optionalId],
             'shipment-confirm' => ['short_reason' => 'nullable|string|max:1000'],
             'trace-search' => ['q' => 'required|string|max:255', 'type' => 'sometimes|in:serial,unit,component,component_sn,part_sn,lot,wo,order,work_order,pallet,preassembly'],
+            'trace-factory-report' => [
+                'q' => 'required_without:serial|nullable|'.$identifier,
+                'serial' => 'required_without:q|nullable|'.$identifier,
+                'disposition' => 'sometimes|string|in:inline,attachment',
+            ],
             'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|'.$identifier],
             'ipqc-queue' => [...$page, 'line_id' => $optionalId, 'status' => 'sometimes|in:actionable,ready,ng,waiting_self,held,all'],
             'ipqc-spot-units' => [...$page, 'line_id' => $optionalId],
@@ -411,6 +422,14 @@ class ExecutionRequest extends FormRequest
                 'max_rework_override_reason.*' => '超限返工原因最多 1500 个字符。',
             ],
             'trace-search' => ['type.in' => '请选择有效的追溯类型。'],
+            'semi-finished-store' => ['location_code.*' => '请扫描或输入半成品库位码，最多 128 个字符。'],
+            'semi-finished' => [
+                'pending_page.*' => '待入库列表页码须为正整数。',
+                'stocked_page.*' => '半成品台账页码须为正整数。',
+                'page.*' => '页码须为正整数。',
+                'per_page.*' => '每页条数须为 1 至 100 之间的整数。',
+                'q.*' => '查询内容最多 '.UnitSerialisation::IDENTIFIER_MAX_LENGTH.' 个字符。',
+            ],
             'station-exceptions' => [
                 'status.*' => '请选择有效的异常状态。',
                 'category.*' => '请选择有效的异常停工类型。',

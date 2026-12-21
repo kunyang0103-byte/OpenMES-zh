@@ -423,7 +423,7 @@ class UnitProductionService
                 $blocker = $sequence->blocker($unit, $card, $step, 'timed_operation', $record);
             }
             if (! $terminal && $actions !== []) {
-                if ($mapped && ! $step['timed']) {
+                if (! $step['timed'] && ($mapped || ($step['traveler']['pack_to_stock'] ?? false))) {
                     if ($assignments->actual($card, $step) === null) {
                         $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
                     }
@@ -503,14 +503,15 @@ class UnitProductionService
         }, 3);
     }
 
-    private function passRecord(object $card, int $n, User $actor): object
+    private function passRecord(object $card, int $n, User $actor, ?string $startedAt = null): object
     {
         $key = ['card_id' => $card->id, 'step_no' => $n, 'cycle' => Execution::stepCycle($card, $n)];
         $q = DB::table('execution_passes')->where($key);
+        $startedAt ??= now()->toDateTimeString();
         if (! $q->exists()) {
-            DB::table('execution_passes')->insert([...$key, 'started_by' => $actor->id, 'started_at' => now()]);
+            DB::table('execution_passes')->insert([...$key, 'started_by' => $actor->id, 'started_at' => $startedAt]);
         } else {
-            (clone $q)->whereNull('started_at')->update(['started_by' => $actor->id, 'started_at' => now()]);
+            (clone $q)->whereNull('started_at')->update(['started_by' => $actor->id, 'started_at' => $startedAt]);
         }
 
         return $q->firstOrFail();
@@ -542,9 +543,14 @@ class UnitProductionService
         [$card,$plan,$step] = $this->station($unit, $number, $station, $actor, true, shiftSupport: $shiftSupport);
         app(StepCrew::class)->assertStepCrewReady($unit, $card, $step, $actor, $shiftSupport);
         if ($step['traveler']['pack_to_stock'] ?? false) {
-            app(UnitShortageService::class)->assertNoOpenShortages($unit);
+            UnitShortageService::assertNoOpenShortages($unit);
+            // Serialized subassemblies finish packing before the separate material receipt.
+            $semi = ($plan['end_mode'] ?? null) === 'semi_finished';
+            if ($semi) {
+                app(FinishedGoodsService::class)->requireSealedPackage($unit);
+            }
+            Execution::require(($puttingAway || $semi) && $unit->packed_at && $card->fqc_at, '请先完成成品质检和包装，再扫描库位完成包装入库。');
         }
-        Execution::require(! ($step['traveler']['pack_to_stock'] ?? false) || ($puttingAway && $unit->packed_at && $card->fqc_at), '请先完成成品质检和包装，再扫描库位完成包装入库。');
         $rw = Execution::openRework($card);
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
         $inspection = app(ProcessInspectionService::class)->evaluateGate($card, $number, Execution::stepCycle($card, $number), StationActionSequence::actions($step));
@@ -580,10 +586,12 @@ class UnitProductionService
             $required[] = '已阅读作业指导';
         }
         Execution::require(! array_diff($required, $checks) && ! array_diff($checks, $required), '尚未逐项确认锁定的工序要求。');
-        $blockers = $this->completionBlockers($unit, $card, $plan, $step, actor: $actor, shiftSupport: $shiftSupport);
-        Execution::require($blockers === [], $blockers[0] ?? '');
-        $pass = $this->passRecord($card, $number, $actor);
+        // lockUnit holds the order lock. Use the very same instant for the gate and the pass.
         $finishedAt = now();
+        $blockers = $this->completionBlockers($unit, $card, $plan, $step, actor: $actor, shiftSupport: $shiftSupport,
+            finishedAt: $finishedAt->toDateTimeString());
+        Execution::require($blockers === [], $blockers[0] ?? '');
+        $pass = $this->passRecord($card, $number, $actor, $finishedAt->toDateTimeString());
         app(ProductionTimeService::class)->finish($unit, $card, $pass, $station, $actor, $finishedAt);
         DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => $finishedAt, 'finished_by' => $actor->id, 'checks' => Execution::json($checks), 'production_record' => Execution::json($record)]);
         if (ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []) {
@@ -609,7 +617,7 @@ class UnitProductionService
         return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forOrder($unit->workOrder), $includeIdentifiers);
     }
 
-    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null, ?User $actor = null, bool $shiftSupport = false): array
+    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null, ?User $actor = null, bool $shiftSupport = false, ?string $finishedAt = null): array
     {
         $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])];
         $blockers = [];
@@ -686,9 +694,8 @@ class UnitProductionService
                 $blockers[] = '等待本工位的合格测试结果。';
             }
         }
-        if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0 &&
-            ! UnitQualityService::ipqcAccepted($card, $step['number'], $key['cycle'])) {
-            $blockers[] = '等待质量员完成本台必检巡检。';
+        if ($reason = IpqcRequirement::check($card, $step, $key['cycle'], $finishedAt)) {
+            $blockers[] = '等待质量员完成'.$reason.'。';
         }
 
         return $blockers;

@@ -8,12 +8,15 @@ use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionMaterialVoucher;
 use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
+use App\Models\LotSequence;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderErpJob;
+use App\Services\Lot\LotPatternFormatter;
+use App\Services\Lot\LotService;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\WorkOrderService;
@@ -27,6 +30,10 @@ use Illuminate\Validation\ValidationException;
 
 class WorkOrderPlanService
 {
+    private const NUMBER_ATTEMPTS = 100;
+
+    private const PROJECT_REQUIRED = '该工单编码规则包含项目号变量 [project]，请先填写 ERP 项目号。';
+
     public function queueReleaseMaterials(WorkOrder $order, ?User $actor): void
     {
         app(MaterialVoucherService::class)->ensureReleaseVoucher($order, $actor);
@@ -79,6 +86,38 @@ class WorkOrderPlanService
             })->values()->all();
     }
 
+    public function orderNoPreview(User $actor, ?ProductRevision $revision, ?string $projectNo): array
+    {
+        abort_unless(self::canPlan($actor), 403);
+
+        $sequence = app(LotService::class)->findSequenceForTenant($actor->tenant_id, $revision?->productType, LotSequence::PURPOSE_WORK_ORDER);
+        if (! $sequence) {
+            return ['configured' => false, 'preview' => null];
+        }
+
+        $requiresProject = LotPatternFormatter::usesToken((string) $sequence->pattern, 'project');
+        $missingProject = $requiresProject && LotPatternFormatter::sanitizeProjectCode($projectNo) === null;
+        $result = [
+            'configured' => true, 'preview' => null, 'rule_id' => $sequence->id, 'rule_name' => $sequence->name,
+            'scope' => $sequence->product_type_id === null ? 'global' : 'product',
+            'requires_project' => $requiresProject, 'project_error' => $missingProject ? self::PROJECT_REQUIRED : null,
+        ];
+        if ($missingProject) {
+            return $result;
+        }
+
+        for ($offset = 0; $offset < self::NUMBER_ATTEMPTS; $offset++) {
+            $candidate = $sequence->previewNext($projectNo, $offset);
+            if (! $this->referenceTaken($actor->tenant_id ?? 0, $candidate) && ! $this->numbersTaken([$candidate])) {
+                $result['preview'] = $candidate;
+
+                return $result;
+            }
+        }
+
+        throw $this->numbersExhausted();
+    }
+
     public function create(array $input, ProductRevision $revision, User $actor): array
     {
         abort_unless(self::canPlan($actor), 403);
@@ -90,10 +129,16 @@ class WorkOrderPlanService
                 'erp_job_nos' => $this->normalizeErpJobNos($row['erp_job_nos'] ?? null),
             ])
             ->sortBy('line_id')->values();
-        $reference = trim($input['order_no']);
+        $reference = trim(filled($input['order_no'] ?? null) ? $input['order_no'] : ($input['plan_ref'] ?? ''));
+        if (array_key_exists('auto_generate_order_no', $input) && ! $input['auto_generate_order_no'] && $reference === '') {
+            throw ValidationException::withMessages(['order_no' => '请填写工单号或开启自动编号。']);
+        }
+        if ($reference === '' || ($input['auto_generate_order_no'] ?? false)) {
+            $reference = null;
+        }
+        $requestKey = $reference === null && filled($input['request_key'] ?? null) ? trim($input['request_key']) : null;
         $salesId = isset($input['sales_line_id']) ? (int) $input['sales_line_id'] : null;
         $legacySalesOrder = $input['sales_order'] ?? null;
-        $key = ['tenant_key' => $actor->tenant_id ?? 0, 'reference' => $reference];
         // Preserve existing plan fingerprints when no ERP binding was supplied.
         $payload = [$revision->id, $salesId, $legacySalesOrder, $splits->map(fn ($row) => [
             'line_id' => $row['line_id'], 'quantity' => $row['quantity'],
@@ -102,25 +147,31 @@ class WorkOrderPlanService
         if ($projectNo !== null || $jobs->flatten()->isNotEmpty()) {
             $payload[] = [$projectNo, $jobs->all()];
         }
+        // A keyed retry compares the original request even if scheduling has since moved the order.
+        if ($requestKey !== null && isset($input['planned_start_at'])) {
+            $payload[] = ['planned_start_at' => Carbon::parse($input['planned_start_at'])->getTimestamp()];
+        }
         $fingerprint = hash('sha256', Execution::json($payload));
 
-        return DB::transaction(function () use ($actor, $splits, $reference, $revision, $salesId, $legacySalesOrder, $key, $fingerprint, $projectNo, $jobs) {
+        return DB::transaction(function () use ($actor, $splits, $reference, $revision, $salesId, $legacySalesOrder, $requestKey, $fingerprint, $projectNo, $jobs) {
             $lineIds = $this->availableLines($actor)->whereIn('id', $splits->pluck('line_id'))->pluck('id');
             Execution::require($lineIds->count() === $splits->count(), '请选择不同的、已启用且有权限的生产线。');
 
-            $inserted = DB::table('execution_order_groups')->insertOrIgnore([...$key, 'fingerprint' => $fingerprint,
-                'created_by' => $actor->id, 'created_at' => now()]);
-            $group = DB::table('execution_order_groups')->where($key)->lockForUpdate()->firstOrFail();
-            Execution::require(hash_equals($group->fingerprint, $fingerprint), '计划编号已用于另一份工单计划。');
-            if (! $inserted) {
-                $order = WorkOrder::where('execution_order_group_id', $group->id)->forUser($actor)->orderBy('id')->firstOrFail();
+            [$group, $numbers] = $this->reserveGroup($actor, $revision, $splits->count(), $reference, $requestKey, $projectNo, $fingerprint);
+            if ($numbers === []) {
+                if (! hash_equals($group->fingerprint, $fingerprint)) {
+                    throw ValidationException::withMessages(['execution' => $requestKey === null
+                        ? '计划编号已用于另一份工单计划。' : '本次请求的内容与已下达的工单计划不一致。'])->status(409);
+                }
+                $order = WorkOrder::where('tenant_id', $actor->tenant_id)->where('execution_order_group_id', $group->id)
+                    ->forUser($actor)->orderBy('id')->firstOrFail();
 
-                return ['order' => $order, 'warning' => $group->warning];
+                return ['order' => $order, 'warning' => $group->warning, 'replayed_by_key' => $requestKey !== null];
             }
 
             $allJobs = $jobs->flatten()->all();
             Execution::require(count($allJobs) === count(array_unique($allJobs)), '同一 ERP 任务号不可绑定到多个拆分工单。');
-            $this->assertUniqueErpJobs($allJobs, $key['tenant_key']);
+            $this->assertUniqueErpJobs($allJobs, $actor->tenant_id ?? 0);
 
             $sales = null;
             $warning = null;
@@ -142,17 +193,13 @@ class WorkOrderPlanService
             }
 
             $firstOrder = null;
-            $suffixWidth = max(2, strlen((string) $splits->count()));
             foreach ($splits as $index => $split) {
-                $number = $splits->count() === 1 ? $reference : $reference.'-'.str_pad((string) ($index + 1), $suffixWidth, '0', STR_PAD_LEFT);
-                Execution::require(mb_strlen($number) <= 100, '计划编号加分线序号后最多 100 个字符。');
-                Execution::require(! WorkOrder::withTrashed()->withoutGlobalScopes()->where('order_no', $number)->exists(), '工单号已存在。');
                 try {
-                    $order = app(WorkOrderService::class)->createWorkOrder(['order_no' => $number,
+                    $order = app(WorkOrderService::class)->createWorkOrder(['order_no' => $numbers[$index],
                         'customer_order_no' => $sales?->order_no ?? $legacySalesOrder, 'product_type_id' => $revision->product_type_id,
                         'product_revision_id' => $revision->id, 'line_id' => $split['line_id'], 'planned_qty' => $split['quantity']]);
                 } catch (UniqueConstraintViolationException) {
-                    throw \Illuminate\Validation\ValidationException::withMessages(['order_no' => '工单号已存在。']);
+                    throw ValidationException::withMessages(['order_no' => '工单号已存在。']);
                 }
                 $order->forceFill(['execution_order_group_id' => $group->id, 'execution_sales_line_id' => $sales?->id,
                     'erp_project_no' => $projectNo])->save();
@@ -162,8 +209,104 @@ class WorkOrderPlanService
                 $firstOrder ??= $order;
             }
 
-            return ['order' => $firstOrder, 'warning' => $warning];
+            return ['order' => $firstOrder, 'warning' => $warning, 'replayed_by_key' => false];
         });
+    }
+
+    /** Reserve the group and all line numbers in the caller's transaction. An empty list denotes a replay. */
+    private function reserveGroup(
+        User $actor,
+        ProductRevision $revision,
+        int $count,
+        ?string $reference,
+        ?string $requestKey,
+        ?string $projectNo,
+        string $fingerprint,
+    ): array {
+        $tenantKey = $actor->tenant_id ?? 0;
+        $groups = DB::table('execution_order_groups')->where('tenant_key', $tenantKey);
+        if ($requestKey !== null) {
+            // The same key may arrive concurrently against different product rules, before a group exists.
+            if (DB::getDriverName() === 'pgsql') {
+                DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ["work-order-request:$tenantKey:$requestKey"]);
+            }
+            $existing = (clone $groups)->where('request_key', $requestKey)->lockForUpdate()->first();
+            if ($existing) {
+                return [$existing, []];
+            }
+        }
+
+        $sequence = null;
+        if ($reference === null) {
+            $sequence = app(LotService::class)->findSequenceForTenant($actor->tenant_id, $revision->productType, LotSequence::PURPOSE_WORK_ORDER, lock: true);
+            if (! $sequence) {
+                throw ValidationException::withMessages(['order_no' => '未配置生产工单发号规则，请手工填写工单号或前往「系统设置 → 发号规则」配置。']);
+            }
+            if (LotPatternFormatter::usesToken((string) $sequence->pattern, 'project') && LotPatternFormatter::sanitizeProjectCode($projectNo) === null) {
+                throw ValidationException::withMessages(['erp_project_no' => self::PROJECT_REQUIRED]);
+            }
+        }
+
+        for ($attempt = 0; $attempt < self::NUMBER_ATTEMPTS; $attempt++) {
+            $candidate = $sequence ? $sequence->generateNext($projectNo) : $reference;
+            $numbers = $this->orderNumbers($candidate, $count);
+            $reserved = $count === 1 ? $numbers : [$candidate, ...$numbers];
+            // Actual order numbers are global. A manual single order can claim a split's child number.
+            if (DB::getDriverName() === 'pgsql') {
+                // Avoid holding up to 100 x 101 locks while skipping existing split groups.
+                if ($sequence && $count > 1 && ($this->referenceTaken($tenantKey, $candidate) || $this->numbersTaken($reserved))) {
+                    continue;
+                }
+                foreach ($reserved as $number) {
+                    DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ['work-order-number:'.$number]);
+                }
+            }
+            if ($sequence && $this->numbersTaken($reserved)) {
+                continue;
+            }
+
+            $inserted = DB::table('execution_order_groups')->insertOrIgnore([
+                'tenant_key' => $tenantKey, 'reference' => $candidate, 'request_key' => $requestKey,
+                'fingerprint' => $fingerprint, 'created_by' => $actor->id, 'created_at' => now(),
+            ]);
+            if (! $inserted && $sequence) {
+                continue;
+            }
+            if ($inserted && ! $sequence) {
+                Execution::require(! $this->numbersTaken($numbers), '工单号已存在。');
+            }
+            $group = $groups->where('reference', $candidate)->lockForUpdate()->firstOrFail();
+
+            return [$group, $inserted ? $numbers : []];
+        }
+
+        throw $this->numbersExhausted();
+    }
+
+    private function orderNumbers(string $reference, int $count): array
+    {
+        $width = max(2, strlen((string) $count));
+        Execution::require(mb_strlen($reference) + ($count > 1 ? $width + 1 : 0) <= 100, '计划编号加分线序号后最多 100 个字符。');
+
+        return $count === 1 ? [$reference] : array_map(
+            fn ($index) => $reference.'-'.str_pad((string) $index, $width, '0', STR_PAD_LEFT),
+            range(1, $count),
+        );
+    }
+
+    private function referenceTaken(int $tenantKey, string $reference): bool
+    {
+        return DB::table('execution_order_groups')->where('tenant_key', $tenantKey)->where('reference', $reference)->exists();
+    }
+
+    private function numbersTaken(array $numbers): bool
+    {
+        return WorkOrder::withTrashed()->withoutGlobalScopes()->whereIn('order_no', $numbers)->exists();
+    }
+
+    private function numbersExhausted(): ValidationException
+    {
+        return ValidationException::withMessages(['order_no' => '连续 100 个候选工单号已被占用，请调整发号规则或手工填写工单号。']);
     }
 
     private function normalizeProject(?string $projectNo): ?string
@@ -360,7 +503,7 @@ class WorkOrderPlanService
             $activeReceipt = DB::table('execution_stock_units as s')->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')
                 ->where('s.card_id', $card->id)->where('d.status', '!=', StockDocument::STATUS_CANCELLED)->exists();
             Execution::require(! $unit->packed_at && $unit->status !== SerialUnit::STATUS_SHIPPED
-                && ! $activeReceipt
+                && ! $activeReceipt && ! SemiFinishedStockService::stored($card->id)
                 && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '整机已有包装、入库或发运记录，须先按企业流程完成撤回。');
             DB::table('execution_scrap_decisions')->insert(['original_card_id' => $card->id, ...$data,
                 'recorded_by' => $actor->id, 'created_at' => now()]);

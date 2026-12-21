@@ -2,7 +2,9 @@
 
 namespace App\Http\Requests\Api\Mes\Engineering;
 
+use App\Http\Controllers\Api\Mes\Engineering\ProductController;
 use App\Http\Controllers\Api\Mes\Engineering\RouteVersionController;
+use App\Models\ProductType;
 use App\Services\Execution\StandardActions;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -22,6 +24,8 @@ class ListRequest extends EngineeringRequest
         return [
             ...($this->route()?->getControllerClass() === RouteVersionController::class
                 ? ['quality_review_status' => 'sometimes|in:pending'] : []),
+            ...($this->route()?->getControllerClass() === ProductController::class && $this->route()->getActionMethod() === 'index'
+                ? ['product_kind' => ['sometimes', 'string', Rule::in(ProductType::KINDS)]] : []),
             'page' => 'sometimes|integer|min:1|max:2147483647',
             'per_page' => 'sometimes|integer|between:1,100',
             'q' => 'sometimes|nullable|string|max:120',
@@ -46,6 +50,7 @@ class ListRequest extends EngineeringRequest
             'default_intake_mode' => '默认来料质检',
             'template_step_id' => '模板工序', 'line_id' => '产线', 'capability_id' => '工位能力',
             'segment_id' => '标准动作', 'kind' => '动作类型', 'quality_review_status' => '质量签核状态',
+            'product_kind' => '产品属性',
         ];
     }
 

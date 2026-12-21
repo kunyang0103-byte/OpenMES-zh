@@ -12,6 +12,8 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Quality\MaterialLotStopService;
 use App\Support\InspectionPermissions;
 use Brick\Math\BigDecimal;
 use Brick\Math\BigRational;
@@ -164,17 +166,17 @@ class MaterialVoucherService
         });
     }
 
-    public function batchIssue(Voucher $voucher, array $items, string $baseReference, User $issuer): Voucher
+    public function batchIssue(Voucher $voucher, array $items, string $baseReference, User $issuer, ?Collection $issuedIds = null): Voucher
     {
         Execution::authorize($issuer, InspectionPermissions::RECEIVE);
         Execution::require($items !== [] && count($items) <= 100, '请提供 1 至 100 条待发料明细。');
         $baseReference = trim($baseReference);
         Execution::require($baseReference !== '' && mb_strlen($baseReference) <= 48, '请提供有效的批量发料凭据前缀（不超过 48 位）。');
 
-        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $items, $baseReference, $issuer) {
+        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $items, $baseReference, $issuer, $issuedIds) {
             [, $voucher] = $this->lockVoucher($voucher, $issuer);
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), '该发料单已关闭或取消，无法发料。');
-            $lines = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->get()->keyBy('id');
+            $lines = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->reorder('id')->lockForUpdate()->get()->keyBy('id');
             foreach (array_values($items) as $index => $item) {
                 $seq = $index + 1;
                 $line = $lines->get((int) ($item['line_id'] ?? 0));
@@ -184,7 +186,7 @@ class MaterialVoucherService
                         'lot' => $item['lot'] ?? null, 'quantity' => $item['quantity'] ?? null,
                         'reference' => $baseReference.'-'.$seq, 'substitute_approval_id' => $item['substitute_approval_id'] ?? null,
                         'serials' => $item['serials'] ?? [],
-                    ], $issuer);
+                    ], $issuer, $issuedIds);
                 } catch (ValidationException $exception) {
                     $message = collect($exception->errors())->flatten()->first();
                     $message = match ($message) {
@@ -202,7 +204,7 @@ class MaterialVoucherService
         });
     }
 
-    public function issueLine(Voucher $voucher, VoucherLine $line, array $payload, User $issuer): VoucherLine
+    public function issueLine(Voucher $voucher, VoucherLine $line, array $payload, User $issuer, ?Collection $issuedIds = null): VoucherLine
     {
         Execution::authorize($issuer, InspectionPermissions::RECEIVE);
         $quantity = $this->quantity($payload['quantity'] ?? null);
@@ -213,7 +215,7 @@ class MaterialVoucherService
         $serials = $payload['serials'] ?? [];
         Execution::require(is_array($serials), '请按列表录入零件序列号。');
 
-        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $serials, $issuer) {
+        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $serials, $issuer, $issuedIds) {
             [$order, $voucher] = $this->lockVoucher($voucher, $issuer);
             $line = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->findOrFail($line->id);
             $reference = $voucher->voucher_no.'/'.$line->line_no.'/'.$reference;
@@ -230,11 +232,10 @@ class MaterialVoucherService
                 return $line;
             }
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), 'This voucher is closed for issue.');
-            $lot = MaterialLot::where('tenant_id', $issuer->tenant_id)->where('lot_number', $lotCode)->lockForUpdate()->first();
-            Execution::require((bool) $lot, '未找到扫描的物料批次。');
+            $lot = $this->handoff->lockStockLot($order, $lotCode);
             $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $issuer->tenant_id)
-                ->active()->forMaterials()->find($lot->warehouse_id);
-            Execution::require($lotWarehouse !== null, '该批次所在仓库不存在、已停用或不可存放原料。');
+                ->active()->forIssuableMaterials()->find($lot->warehouse_id);
+            Execution::require($lotWarehouse !== null, '该批次所在仓库不存在、已停用或不可发料。');
             $revision = $this->handoff->revision($lot);
             $approval = $approvalId === null ? null : $this->substitutes->match(
                 $order, $voucher->execution_release_id, $approvalId, $lot->material_id, $revision, $line->step_no
@@ -251,6 +252,10 @@ class MaterialVoucherService
 
             $lot->loadMissing('material');
             $toRegister = $this->registry->prepareForIssue($lot, $line, $quantity, $serials);
+            // Existing vouchers and substitutes may predate the serialized subassembly rule.
+            if (($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE && ! $line->requires_line_sign) {
+                $line->update(['requires_line_sign' => true]);
+            }
             $transfer = $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId,
                 $voucher->execution_release_id, $line->setRelation('voucher', $voucher),
                 requiresSerial: $this->registry->requiresSerialRegistration($line, $lot));
@@ -270,9 +275,116 @@ class MaterialVoucherService
                 $voucher->fill(['erp_sync_status' => 'pending', 'erp_synced_at' => null]);
             }
             $this->refreshStatus($voucher);
+            $issuedIds?->push($transfer->id);
 
             return $line->refresh();
         });
+    }
+
+    /**
+     * Explicit selections are atomic. A whole voucher skips blocked lots, including
+     * earlier receipts, without overwriting a shortage or a previous signer.
+     */
+    public function batchReceive(Voucher|Collection $selection, array $input, User $actor, ?Workstation $station = null): array
+    {
+        Execution::authorize($actor, Execution::MATERIAL_SIGN);
+        $transferIds = isset($input['items']) ? array_column($input['items'], 'transfer_id') : ($input['transfer_ids'] ?? null);
+        $lineIds = $input['line_ids'] ?? null;
+        $targets = $selection instanceof Voucher ? collect([$selection]) : $selection;
+        Execution::require($targets->isNotEmpty() && $transferIds !== [] && $lineIds !== [], '请选择有效的待签发料单或批次。');
+
+        $warehouse = app(LinesideWarehouseService::class);
+
+        return $warehouse->transaction(function () use ($targets, $actor, $station, $transferIds, $lineIds, $warehouse) {
+            // A terminal selection may span orders. Acquire each lock class in ID order.
+            $orders = $targets->pluck('work_order_id')->unique()->sort()->mapWithKeys(function ($id) use ($actor, $station) {
+                $order = Execution::order($id, $actor);
+                abort_if($station && (! $station->line_id || $order->line_id !== $station->line_id), 404);
+
+                return [$id => $order];
+            });
+            $vouchers = Voucher::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $orders->keys())
+                ->whereKey($targets->pluck('id')->all())->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            abort_unless($vouchers->count() === $targets->count(), 404);
+            abort_if($vouchers->whereIn('status', [Voucher::CANCELLED, Voucher::CLOSED])->isNotEmpty(), 409, '发料单已取消或关闭，无法签收。');
+            $lines = VoucherLine::where('tenant_id', $actor->tenant_id)->whereIn('voucher_id', $vouchers->keys())
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            Execution::require(! array_diff($lineIds ?? [], $lines->keys()->all()), '所选发料行不属于当前发料单。');
+            $transfers = DB::table('execution_transfers')->whereIn('work_order_id', $orders->keys())
+                ->whereIn('voucher_line_id', $lineIds ?? $lines->keys())
+                ->when($transferIds !== null, fn ($q) => $q->whereIn('id', $transferIds))
+                ->orderBy('id')->lockForUpdate()->get();
+            Execution::require($transferIds === null || count($transferIds) === $transfers->count(), '所选批次不存在或不属于当前发料单。');
+            $lots = MaterialLot::where('tenant_id', $actor->tenant_id)->whereIn('id', $transfers->pluck('material_lot_id')->unique())
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $posted = StockDocument::where('tenant_id', $actor->tenant_id)->where('type', StockDocument::TYPE_MATERIAL_ISSUE)
+                ->where('status', StockDocument::STATUS_POSTED)
+                ->whereIn('id', $transfers->pluck('stock_document_id'))->pluck('work_order_id', 'id');
+            $reasons = $this->receiptBlocks($transfers, $lines, $lots, $posted, $actor);
+            $skipped = [];
+            $signed = collect();
+            foreach ($transfers as $row) {
+                $line = $lines[$row->voucher_line_id];
+                abort_unless($vouchers[$line->voucher_id]->work_order_id === $row->work_order_id, 404);
+                $reason = $reasons[$row->id];
+                if ($reason === null) {
+                    $signed->push($row);
+
+                    continue;
+                }
+                $lot = $lots->get($row->material_lot_id)?->lot_number;
+                if ($transferIds !== null || ($lineIds !== null && ! $row->signed_at)) {
+                    Execution::require(false, "第 {$line->line_no} 行批次 {$lot} 无法签收：{$reason}。");
+                }
+                $skipped[] = ['transfer_id' => $row->id, 'line_id' => $line->id, 'lot' => $lot, 'reason' => $reason];
+            }
+            Execution::require($signed->isNotEmpty(), '没有可签收的待签批次。'.implode('。', array_unique(array_column($skipped, 'reason'))));
+            Execution::require(! array_diff($lineIds ?? [], $signed->pluck('voucher_line_id')->all()), '部分所选发料行没有可签收的待签批次，请刷新后重选。');
+
+            // Copy the database decimal exactly and refresh each affected voucher only once.
+            $ids = $signed->pluck('id')->all();
+            $updated = DB::table('execution_transfers')->whereIn('id', $ids)->whereNull('signed_at')
+                ->update(['received_qty' => DB::raw('quantity'), 'signed_by' => $actor->id, 'signed_at' => now()]);
+            Execution::require($updated === count($ids), '部分批次已被签收，请刷新后重试。');
+            foreach ($signed as $row) {
+                $warehouse->transfer($orders[$row->work_order_id], $row->id, (string) $row->quantity, $actor);
+            }
+            foreach ($signed->unique(fn ($row) => $lines[$row->voucher_line_id]->voucher_id) as $row) {
+                $this->syncTransfer($orders[$row->work_order_id], $row, $actor);
+            }
+
+            return ['signed_count' => count($ids), 'signed_transfer_ids' => $ids, 'skipped' => $skipped];
+        });
+    }
+
+    /** The detail view previews the same checks that the batch applies under lock. */
+    public function receiptBlocks(Collection $transfers, Collection $lines, Collection $lots, Collection $posted, User $actor): Collection
+    {
+        $stopped = MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lots->keys())
+            ->pluck('l.material_lot_id')->flip();
+
+        return $transfers->mapWithKeys(function ($row) use ($lines, $lots, $posted, $stopped, $actor) {
+            $lot = $lots->get($row->material_lot_id);
+            $reason = match (true) {
+                (bool) $row->auto_signed, $lines[$row->voucher_line_id]->requires_line_sign === false => '免签物料已自动签收',
+                $row->signed_at !== null => '该批次已签收',
+                $posted->get($row->stock_document_id) !== $row->work_order_id => '发料库存单据未过账或无效',
+                default => $this->pendingReceiptBlock($row, $lot, $actor, $stopped->has($row->material_lot_id)),
+            };
+
+            return [$row->id => $reason];
+        });
+    }
+
+    public function pendingReceiptBlock(object $row, ?MaterialLot $lot, User $actor, bool $stopped): ?string
+    {
+        return match (true) {
+            $row->issued_by !== null && (int) $row->issued_by === $actor->id => '发料人与签收人不能为同一账号',
+            ! $lot, ! in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true),
+            $stopped, $lot->isExpired() => '批次已冻结、停用、过期或未放行',
+            $row->substitute_approval_id !== null && $row->actual_revision !== $this->handoff->revision($lot) => '实收物料版本与替代发料记录不符',
+            default => null,
+        };
     }
 
     public function receiveLine(Voucher $voucher, VoucherLine $line, array $payload, User $receiver): VoucherLine
@@ -587,7 +699,8 @@ class MaterialVoucherService
             'tracking_type' => $tracking,
             'capture_mode' => $row['capture_mode'] ?? $tracking,
             'is_consumable' => $mode === 'factory_consumable',
-            'requires_line_sign' => ($row['requires_line_sign'] ?? true) !== false,
+            'requires_line_sign' => ($row['requires_line_sign'] ?? true) !== false
+                || ($material?->is_manufactured && $mode === 'factory_bind' && ($row['capture_mode'] ?? $tracking) === 'serial'),
         ];
     }
 

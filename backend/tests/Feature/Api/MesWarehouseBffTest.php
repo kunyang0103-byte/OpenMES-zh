@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Console\Commands\ImportPurchaseReceivingSnapshot;
 use App\Enums\ApiScope;
 use App\Models\ApiKey;
 use App\Models\AuditLog;
@@ -17,6 +18,7 @@ use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
@@ -37,8 +39,10 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
 use Tests\Support\MaterialVoucherFixture;
 use Tests\Support\ProcessInspectionFixture;
+use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
 class MesWarehouseBffTest extends TestCase
@@ -675,8 +679,78 @@ class MesWarehouseBffTest extends TestCase
             $this->getJson(self::WAREHOUSE.'/inventory/materials?status=unknown')->assertUnprocessable();
             $this->getJson(self::WAREHOUSE."/lots/$lot->id/serials")->assertForbidden();
             $this->postJson(self::WAREHOUSE.'/bins', [])->assertForbidden();
+            $this->postJson(self::WAREHOUSE.'/warehouses', [])->assertForbidden();
             $this->getJson(self::WAREHOUSE.'/erp/reconciliation')->assertForbidden();
         }
+    }
+
+    public function test_only_managers_can_create_tenant_scoped_warehouses_and_replace_the_same_kind_default(): void
+    {
+        $url = self::WAREHOUSE.'/warehouses';
+        $payload = ['code' => 'SF-WH', 'name' => '半成品仓', 'description' => '预装暂存',
+            'kind' => Warehouse::KIND_SEMI_FINISHED, 'is_default' => true];
+        $this->postJson($url, $payload)->assertUnauthorized();
+        $this->useFixtureRole('receiving')->postJson($url, $payload)->assertForbidden();
+
+        $tenant = $this->fixture['line']->tenant_id;
+        $foreign = Warehouse::factory()->create([...$payload, 'tenant_id' => Tenant::factory()->create()->id]);
+        $previous = Warehouse::factory()->isDefault()->create(['kind' => Warehouse::KIND_SEMI_FINISHED]);
+        $raw = Warehouse::findOrFail($this->fixture['line']->warehouse_id);
+        $raw->makeDefault();
+        $this->fixture['users']['manager'] = User::factory()->create(['tenant_id' => $tenant])
+            ->assignRole(Role::findOrCreate('Warehouse Manager', 'web'));
+        $this->useFixtureRole('manager')->postJson($url, ['code' => '', 'name' => '', 'kind' => 'unknown', 'is_default' => 'yes'])
+            ->assertUnprocessable()->assertJsonValidationErrors(['code', 'name', 'kind', 'is_default']);
+        $this->postJson($url, $payload + ['tenant_id' => $foreign->tenant_id])->assertUnprocessable()->assertJsonValidationErrors('tenant_id');
+        $id = $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.kind', 'semi_finished')
+            ->assertJsonPath('data.is_default', true)->assertJsonPath('data.description', '预装暂存')->json('data.id');
+        $this->assertSame($tenant, Warehouse::findOrFail($id)->tenant_id);
+        $this->assertFalse($previous->refresh()->is_default);
+        $this->assertTrue($raw->refresh()->is_default);
+        $this->assertDatabaseHas('warehouses', ['id' => $foreign->id, 'is_default' => true]);
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->assertSame($id, Warehouse::resolveDefault(Warehouse::KIND_SEMI_FINISHED)->id);
+        $this->postJson($url, ['code' => 'SF-ALT', 'name' => '半成品二仓', 'kind' => 'semi_finished'])
+            ->assertCreated()->assertJsonPath('data.is_default', false);
+        $warehouses = $this->getJson(self::WAREHOUSE.'/bins')->assertOk()
+            ->assertJsonFragment(['id' => $id, 'code' => 'SF-WH', 'kind' => 'semi_finished', 'is_default' => true])
+            ->json('meta.warehouses');
+        $this->assertNotContains($foreign->id, array_column($warehouses, 'id'));
+        $bin = ['code' => 'SF-01', 'name' => '半成品一号位', 'warehouse_id' => $id];
+        $this->postJson(self::WAREHOUSE.'/bins', $bin + ['is_quarantine' => true])
+            ->assertUnprocessable()->assertJsonValidationErrors('is_quarantine');
+        $this->postJson(self::WAREHOUSE.'/bins', $bin)->assertCreated()->assertJsonPath('data.type', 'semi_finished');
+        $snapshot = SerialExecutionFixture::snapshot();
+        $this->assertThrows(fn () => app(ImportPurchaseReceivingSnapshot::class)->importData([
+            'snapshot_at' => now()->toIso8601String(), 'lines' => $snapshot['lines'],
+            'locations' => [['warehouse_code' => 'SF-WH', 'code' => 'SF-01', 'name' => '隔离区', 'is_quarantine' => true]],
+        ], $tenant), \DomainException::class, '隔离区须设置在可存放原料的仓库。');
+        $this->assertDatabaseHas('receiving_locations', ['warehouse_id' => $id, 'code' => 'SF-01', 'is_quarantine' => false]);
+    }
+
+    public function test_inventory_scope_includes_legacy_lots_without_leaking_foreign_or_finished_stock(): void
+    {
+        $url = self::WAREHOUSE.'/inventory/materials';
+        $mixed = Warehouse::factory()->create();
+        $semi = Warehouse::factory()->create(['kind' => Warehouse::KIND_SEMI_FINISHED]);
+        $finished = Warehouse::factory()->finishedGoods()->create();
+        foreach (['MIXED' => $mixed->id, 'LEGACY' => null, 'SEMI' => $semi->id, 'FG' => $finished->id] as $code => $warehouse) {
+            MaterialLot::factory()->create(['lot_number' => 'SCOPE-'.$code, 'warehouse_id' => $warehouse]);
+        }
+        MaterialLot::factory()->create(['lot_number' => 'SCOPE-OLD-SF', 'warehouse_id' => $mixed->id,
+            'extra_data' => ['source' => 'semi_finished_receipt']]);
+        MaterialLot::factory()->create(['lot_number' => 'SCOPE-FOREIGN', 'tenant_id' => Tenant::factory()->create()->id,
+            'extra_data' => ['source' => 'semi_finished_receipt']]);
+
+        $this->useFixtureRole('receiving')->getJson($url.'?scope=invalid')->assertUnprocessable()->assertJsonValidationErrors('scope');
+        $this->getJson($url.'?q=SCOPE-')->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonFragment(['lot_number' => 'SCOPE-MIXED'])->assertJsonFragment(['lot_number' => 'SCOPE-LEGACY'])
+            ->assertJsonMissingPath('data.0.semi_finished_units');
+        $this->getJson($url.'?scope=semi_finished&q=SCOPE-')->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonFragment(['lot_number' => 'SCOPE-SEMI'])->assertJsonFragment(['lot_number' => 'SCOPE-OLD-SF'])
+            ->assertJsonPath('data.0.semi_finished_units', []);
+        $this->getJson($url.'?scope=all&q=SCOPE-')->assertOk()->assertJsonCount(5, 'data')
+            ->assertJsonFragment(['lot_number' => 'SCOPE-FG'])->assertJsonMissing(['lot_number' => 'SCOPE-FOREIGN']);
     }
 
     public function test_delivery_rolls_back_earlier_rows_and_returns_labels_for_recorded_receipts(): void

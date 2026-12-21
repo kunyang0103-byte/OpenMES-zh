@@ -129,7 +129,7 @@ class RouteGraph
                     Execution::require($labelConfirmed, $name.'的每条进入路径都须先完成首次贴码回扫。');
                 }
                 if ($kind === UnitProductionService::BIND_FINAL_SN) {
-                    Execution::require(! isset($conditions[$id]), 'The final serial binding operation must apply to every product option.');
+                    Execution::require(! isset($conditions[$id]), $name.'的「贴最终 SN」必须对全部产品选配生效。');
                 }
                 foreach ($action['depends_on'] as $dependency) {
                     $owner = $actionSteps[$dependency];
@@ -146,7 +146,7 @@ class RouteGraph
             if ($labelConfirmed) {
                 $dominated[$id] = true;
             }
-            Execution::require($step['ipqc_every'] === 0 || $labelConfirmed, $name.'的逐台巡检须安排在首次贴码回扫后。');
+            Execution::require(($step['ipqc_every'] === 0 && empty($step['ipqc_daily_first'])) || $labelConfirmed, $name.'的逐台巡检须安排在首次贴码回扫后。');
             if ($step['traveler']['pack_to_stock'] ?? false) {
                 Execution::require(! $labelHere && ! isset($conditions[$id]) && count($this->ancestors[$id]) === count($steps) - 1,
                     $name.'的包装入库须放在全部路线汇合后的独立必作末站。');

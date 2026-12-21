@@ -77,7 +77,9 @@ export default function useStationDesk() {
         };
     }, [refresh]);
 
-    async function run(perform, { message, recoverable = true, expected = displayed.current.session, replay = false, apply = true } = {}) {
+    async function run(perform, {
+        message, recoverable = true, expected = displayed.current.session, replay = false, apply = true, skipRefreshOn = null,
+    } = {}) {
         if (writing.current || (retry && !replay)) return null;
         if (sessionKey(expected) !== sessionKey(displayed.current.session)) {
             report('工位或操作员已变化，请重新扫码。');
@@ -87,12 +89,14 @@ export default function useStationDesk() {
         setBusy(true);
         setRetry(null);
         read.current?.abort();
+        let shouldRefresh = true;
         try {
             if (replay) {
                 const current = await api(stationRoot + '/session', { cache: 'no-store' });
                 if (sessionKey(expected) !== sessionKey(current)) throw new ApiError('工位或操作员已变化，请重新扫码。', { status: 409 });
             }
             const result = await perform();
+            if (skipRefreshOn?.(result)) shouldRefresh = false;
             if (apply && ['misscan_cancelled', 'completed'].includes(result?.status)) {
                 update({ desk: { ...result, job: null } });
             } else if (apply && result && Object.hasOwn(result, 'job') && result.status !== 'choose') {
@@ -116,7 +120,7 @@ export default function useStationDesk() {
         } catch (error) {
             if ([401, 403].includes(error.status)) clearSessionCache(expected?.worker?.session_id);
             if (isUncertain(error) && recoverable) {
-                setRetry({ perform, message, expected, apply });
+                setRetry({ perform, message, expected, apply, skipRefreshOn });
                 report('暂未收到操作结果。可用原请求编号重试。');
             } else {
                 const validation = error.details?.errors && Object.values(error.details.errors).flat()[0];
@@ -124,7 +128,7 @@ export default function useStationDesk() {
             }
             return null;
         } finally {
-            await refresh(true);
+            if (shouldRefresh) await refresh(true);
             writing.current = false;
             setBusy(false);
         }

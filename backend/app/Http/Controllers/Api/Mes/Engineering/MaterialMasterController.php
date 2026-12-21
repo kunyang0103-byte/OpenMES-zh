@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Mes\Engineering;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\Mes\Engineering\EmptyRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\MaterialBatchTrackingImpactRequest;
 use App\Http\Requests\Api\Mes\Engineering\MaterialBatchTrackingRequest;
@@ -15,9 +16,11 @@ use App\Models\InspectionPlan;
 use App\Models\Material;
 use App\Models\MaterialTrackingChange;
 use App\Models\MaterialType;
+use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\UnitAlias;
 use App\Scopes\TenantScope;
+use App\Services\Material\ManufacturedMaterialService;
 use App\Services\Material\MaterialTrackingChangeService;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -27,7 +30,29 @@ use Illuminate\Validation\ValidationException;
 
 class MaterialMasterController extends Controller
 {
-    public function __construct(private readonly MaterialTrackingChangeService $trackingChanges) {}
+    public function __construct(
+        private readonly MaterialTrackingChangeService $trackingChanges,
+        private readonly ManufacturedMaterialService $manufactured,
+    ) {}
+
+    public function reference(EmptyRequest $request): JsonResponse
+    {
+        $templates = ManufacturedMaterialService::templates($request->user()->tenant_id)
+            ->with('productType:id,code,name')->orderBy('name')->orderBy('id')->get();
+
+        return Api::ok(['process_templates' => $templates->map(fn (ProcessTemplate $template) => [
+            ...$template->only('id', 'name', 'product_type_id'),
+            'product_code' => $template->productType->code, 'product_name' => $template->productType->name,
+            'latest_released_revision' => $template->latest_released_revision,
+        ])]);
+    }
+
+    public function showMaterial(MaterialMasterRequest $request, int $material): JsonResponse
+    {
+        $row = Material::where('tenant_id', $request->user()->tenant_id)->findOrFail($material);
+
+        return Api::ok($this->material($row));
+    }
 
     public function trackingImpact(MaterialTrackingImpactRequest $request, int $material): JsonResponse
     {
@@ -85,7 +110,7 @@ class MaterialMasterController extends Controller
         $data = $request->safe()->except(['tracking_type', 'tracking_reason', 'confirm_impact']);
 
         return $this->writeUnique('code', '该物料编码已存在。', function () use ($tenantId, $material, $data, $request) {
-            $row = Material::where('tenant_id', $tenantId)->lockForUpdate()->findOrFail($material);
+            [$row, $product] = $this->manufactured->lockForEdit($tenantId, $material, $data);
             if (array_key_exists('unit_of_measure', $data) && blank($data['unit_of_measure'])) {
                 $data['unit_of_measure'] = $row->unit_of_measure ?: 'pcs';
             }
@@ -103,7 +128,7 @@ class MaterialMasterController extends Controller
                 );
             }
             if ($data !== []) {
-                $row->update($data);
+                $this->manufactured->save($row->fill($data), $product);
             }
 
             return Api::ok($this->material($row));
@@ -113,11 +138,11 @@ class MaterialMasterController extends Controller
     public function toggleMaterial(MaterialMasterRequest $request, int $material): JsonResponse
     {
         return DB::transaction(function () use ($request, $material) {
-            $row = Material::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($material);
-            $row->update(['is_active' => ! $row->is_active]);
+            [$row, $product] = $this->manufactured->lockForEdit($request->user()->tenant_id, $material);
+            $this->manufactured->save($row->fill(['is_active' => ! $row->is_active]), $product);
 
             return Api::ok($this->material($row));
-        });
+        }, 3);
     }
 
     public function destroyMaterial(MaterialMasterRequest $request, int $material): JsonResponse
@@ -236,6 +261,7 @@ class MaterialMasterController extends Controller
         return $material->only(
             'id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure',
             'tracking_type', 'default_intake_mode', 'default_scrap_percentage', 'is_active',
+            'is_manufactured', 'producing_process_template_id',
         );
     }
 
@@ -258,7 +284,7 @@ class MaterialMasterController extends Controller
     private function writeUnique(string $field, string $message, callable $write): JsonResponse
     {
         try {
-            return DB::transaction($write);
+            return DB::transaction($write, 3);
         } catch (UniqueConstraintViolationException) {
             throw ValidationException::withMessages([$field => $message]);
         }

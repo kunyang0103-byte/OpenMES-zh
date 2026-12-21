@@ -41,6 +41,7 @@ class StepMaterials
         $lotInfo = $lots->map(fn ($lot) => [
             'key' => $this->key($lot->material_id, $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null)),
             'qualified' => $this->qualified($lot) && ! $stoppedLots->has($lot->id),
+            'semi_finished' => ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE,
             'expired' => $lot->isExpired(),
             'identifier' => $lot->lot_number,
         ]);
@@ -81,8 +82,12 @@ class StepMaterials
             $lotBalances[$lotKey] = $this->floorUnits($this->substitutes->project($approval, $net));
             $available[$pool] = ($available[$pool] ?? 0) + $lotBalances[$lotKey];
         }
-        $installed = $components->whereNull('unbound_at')->groupBy('serial_unit_id');
-        $inventory = compact('available', 'installed', 'lotInfo', 'serials', 'approvals');
+        $active = $components->whereNull('unbound_at');
+        $installed = $active->groupBy('serial_unit_id');
+        $semiFinishedIds = $active->filter(fn ($part) => $lotInfo->get($part->material_lot_id)['semi_finished'] ?? false)
+            ->pluck('component_serial_unit_id')->filter()->unique();
+        $releasedSemiFinishedLots = LotSerialRegistry::releasedSemiFinishedLots($order->tenant_id, $semiFinishedIds);
+        $inventory = compact('available', 'installed', 'lotInfo', 'serials', 'approvals', 'releasedSemiFinishedLots');
         // Cards at the same step share the lookup only within this order snapshot.
         $inventory['materialMeta'] = collect();
         $inventory['cards'] = $cards->keyBy('unit_id');
@@ -608,6 +613,10 @@ class StepMaterials
     {
         if ($part->material_lot_id) {
             $info = $inventory['lotInfo']->get($part->material_lot_id);
+            if (($info['semi_finished'] ?? false)
+                && $inventory['releasedSemiFinishedLots']->get($part->component_serial_unit_id) !== $part->material_lot_id) {
+                return false;
+            }
             $approval = $inventory['approvals']->get($part->substitute_approval_id);
             if ($approval) {
                 return $info && $info['qualified'] && $part->actual_revision === $approval->actual_revision

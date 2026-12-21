@@ -34,6 +34,7 @@ class TerminalMaterialSignService
     {
         $query = $this->unsignedLineTransfersQuery($station, $activeUser->tenant_id)
             ->whereIn('l.status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
+            ->where(fn ($q) => $q->whereNull('l.expiry_date')->orWhereDate('l.expiry_date', '>', today()))
             ->whereNotIn('l.id', MaterialLotStopService::stoppedLots());
         if (Execution::can($activeUser, Execution::MATERIAL_SIGN)) {
             $query->where(fn ($q) => $q->whereNull('t.issued_by')->orWhere('t.issued_by', '!=', $activeUser->id));
@@ -159,8 +160,7 @@ class TerminalMaterialSignService
                 'issuer.name as issued_by_name',
             ]);
 
-        $stoppedIds = $this->stoppedLotIds($rows->pluck('lot_id')->unique()->values());
-        $presented = $rows->map(fn (object $row) => $this->presentTransfer($row, $signer, $stoppedIds));
+        $presented = $this->presentTransfers($rows, $signer);
 
         $vouchers = $presented->groupBy('voucher_id')->map(function (Collection $items) {
             $first = $items->first();
@@ -257,6 +257,38 @@ class TerminalMaterialSignService
         ];
     }
 
+    public function batchSign(Workstation $station, User $signer, array $data): array
+    {
+        Execution::authorize($signer, Execution::MATERIAL_SIGN);
+        $voucherId = $data['voucher_id'] ?? null;
+        $ids = $data['transfer_ids'] ?? null;
+        Execution::require($voucherId !== null || ! empty($ids), '请选择发料单或勾选待签收批次。');
+
+        return app(LinesideWarehouseService::class)->transaction(function () use ($station, $signer, $voucherId, $ids) {
+            if ($voucherId !== null) {
+                $targets = $this->scopedLineVoucher($station, $signer, $voucherId);
+                abort_unless($targets, 404);
+            } else {
+                $targets = Voucher::where('tenant_id', $signer->tenant_id)
+                    ->whereIn('work_order_id', WorkOrder::where('tenant_id', $signer->tenant_id)->forUser($signer)
+                        ->where('line_id', $station->line_id)->select('id'))
+                    ->whereIn('id', VoucherLine::where('tenant_id', $signer->tenant_id)
+                        ->whereIn('id', DB::table('execution_transfers')->whereIn('id', $ids)->select('voucher_line_id'))
+                        ->select('voucher_id'))->get();
+            }
+            $result = $this->vouchers->batchReceive($targets, ['transfer_ids' => $ids], $signer, $station);
+            $message = "已足量签收 {$result['signed_count']} 个批次。";
+            if ($result['skipped']) {
+                $message .= '已跳过 '.count($result['skipped']).' 个批次：'.implode('、', array_unique(array_column($result['skipped'], 'reason'))).'。';
+            }
+
+            return [
+                'status' => 'signed', 'message' => $message, 'batch_result' => $result,
+                'queue' => $this->queue($station, $signer, $voucherId),
+            ];
+        });
+    }
+
     public function scan(Workstation $station, User $signer, array $data): array
     {
         Execution::authorize($signer, Execution::MATERIAL_SIGN);
@@ -296,7 +328,7 @@ class TerminalMaterialSignService
                 'voucher_id' => $voucherHit->id,
                 'voucher_no' => $voucherHit->voucher_no,
                 'order_no' => $voucherHit->workOrder?->order_no,
-                'message' => "已锁定发料单 {$voucherHit->voucher_no}（工单 {$voucherHit->workOrder?->order_no}），请逐批扫描物料条码签收。",
+                'message' => "已锁定发料单 {$voucherHit->voucher_no}，可一键整单签收、勾选批量签收，或继续逐批核量签收。",
                 'queue' => $this->queue($station, $signer, $voucherHit->id),
             ];
         }
@@ -394,8 +426,7 @@ class TerminalMaterialSignService
                 : '未识别到有效的发料单号或物料批次条码。');
         }
 
-        $stoppedIds = $this->stoppedLotIds($allMatches->pluck('lot_id')->unique()->values());
-        $presented = $allMatches->map(fn (object $row) => $this->presentTransfer($row, $signer, $stoppedIds))->values();
+        $presented = $this->presentTransfers($allMatches, $signer)->values();
 
         if (isset($data['transfer_id'])) {
             $presented = $presented->where('transfer_id', (int) $data['transfer_id'])->values();
@@ -480,8 +511,7 @@ class TerminalMaterialSignService
             Execution::require((int) $row->voucher_id === $voucherFilterId, '该记录不属于当前锁定的发料单。');
         }
 
-        $stoppedIds = $this->stoppedLotIds(collect([$row->lot_id]));
-        $target = $this->presentTransfer($row, $signer, $stoppedIds);
+        $target = $this->presentTransfers(collect([$row]), $signer)->sole();
         Execution::require($target['can_sign'], $target['blocked_reason'] ?? '该批物料当前不可签收。');
 
         $quantity = (float) $data['quantity'];
@@ -539,7 +569,7 @@ class TerminalMaterialSignService
                 'lot_number' => $target['lot_number'],
                 'issued_qty' => $issuedQty,
                 'received_qty' => $quantity,
-                'discrepancy_qty' => round($issuedQty - $quantity, 3),
+                'discrepancy_qty' => round($issuedQty - $quantity, 4),
                 'discrepancy_reason' => $reason,
                 'uom' => $target['uom'],
                 'signer_name' => $signer->name,
@@ -563,6 +593,14 @@ class TerminalMaterialSignService
             ->where('wo.tenant_id', $tenantId)
             ->where('l.tenant_id', $tenantId)
             ->where('wo.line_id', $station->line_id)
+            ->whereColumn('t.work_order_id', 'wo.id')
+            ->whereColumn('d.work_order_id', 'wo.id')
+            ->where('d.tenant_id', $tenantId)
+            ->where('d.type', StockDocument::TYPE_MATERIAL_ISSUE)
+            ->whereNull('d.deleted_at')
+            ->whereNull('l.deleted_at')
+            ->where('t.auto_signed', false)
+            ->where('vl.requires_line_sign', true)
             ->whereNull('v.deleted_at')
             ->whereNull('vl.deleted_at')
             ->whereNull('wo.deleted_at')
@@ -621,31 +659,25 @@ class TerminalMaterialSignService
             ]);
     }
 
-    private function stoppedLotIds(Collection $lotIds): array
+    private function presentTransfers(Collection $rows, User $signer): Collection
     {
-        if ($lotIds->isEmpty()) {
-            return [];
+        if ($rows->isEmpty()) {
+            return collect();
         }
+        $lotIds = $rows->pluck('lot_id')->unique();
+        $lots = MaterialLot::where('tenant_id', $signer->tenant_id)->whereIn('id', $lotIds)
+            ->get(['id', 'status', 'expiry_date', 'inspection_id', 'extra_data'])->keyBy('id');
+        $stopped = MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lotIds)
+            ->pluck('l.material_lot_id')->flip();
 
-        return MaterialLotStopService::stoppedLots()
-            ->whereIn('l.material_lot_id', $lotIds->all())
-            ->pluck('l.material_lot_id')
-            ->map(fn ($id) => (int) $id)
-            ->all();
+        return $rows->map(fn ($row) => $this->presentTransfer($row,
+            $this->vouchers->pendingReceiptBlock($row, $lots->get($row->lot_id), $signer, $stopped->has($row->lot_id))));
     }
 
-    private function presentTransfer(object $row, User $signer, array $stoppedLotIds): array
+    private function presentTransfer(object $row, ?string $blockedReason): array
     {
         $materialTracking = $row->voucher_tracking_type ?? $row->master_tracking_type;
         $capture = $row->voucher_capture_mode ?? $materialTracking;
-        $sameIssuer = $row->issued_by !== null && (int) $row->issued_by === (int) $signer->id;
-        $lotBlocked = ! in_array($row->lot_status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
-            || in_array((int) $row->lot_id, $stoppedLotIds, true);
-        $blockedReason = match (true) {
-            $sameIssuer => '发料人与签收人不能为同一账号',
-            $lotBlocked => '该批物料当前处于冻结/停用或非可用状态，暂不可签收',
-            default => null,
-        };
 
         return [
             'transfer_id' => (int) $row->transfer_id,
@@ -698,7 +730,7 @@ class TerminalMaterialSignService
 
     private function formatQty(float $qty): string
     {
-        $formatted = number_format($qty, 3, '.', '');
+        $formatted = number_format($qty, 4, '.', '');
 
         return rtrim(rtrim($formatted, '0'), '.') ?: '0';
     }

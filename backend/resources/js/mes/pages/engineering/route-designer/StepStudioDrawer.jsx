@@ -5,13 +5,14 @@ import {
     MoreHorizontal, Package, Plus, RotateCcw, ScanLine, Search, Sparkles, Trash2, User,
     Users, X, Zap,
 } from 'lucide-react';
-import { CaptureModeSelect } from './BomWorkspaceV2.jsx';
+import { CaptureModeSelect, LineSignSwitch } from './BomWorkspaceV2.jsx';
+import ConsumableCombobox from './ConsumableCombobox.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
 import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
 import {
     ACTION_CATALOG, ACTION_GROUPS, ACTION_SCENES, CERT_PRESETS, PPE_PRESETS, STEP_CLASSES,
     SUPPLY_MODE_SHORT, TRACKING_META, canAddAction, canRouteFailure, createActionEntry,
-    latestActionVersionForKind, orderPinnedActions, resolveActionKind,
+    latestActionVersionForKind, materialOptionLabel, orderPinnedActions, resolveActionKind,
     resolveActionMeta, resolvedBomRows, validIssueSteps, validNgTargets, versionsForKind,
 } from './routeCatalog.js';
 import { connectionProblem, upstreamSteps } from '../routeGraphHelper.js';
@@ -230,6 +231,9 @@ export default function StepStudioDrawer({
     serverProblems = [],
     tab = 'actions',
     readOnly = false,
+    canEditQuality = !readOnly,
+    canEditEhs = !readOnly,
+    canEditTools = !readOnly,
     busy = false,
     onTabChange,
     onClose,
@@ -333,6 +337,16 @@ export default function StepStudioDrawer({
 
     const isOpen = Boolean(propStep);
     const step = propStep ?? closingStep;
+    const inspAct = step?.actions?.find((a) => a.id === inspModalActId);
+    // Keep unsaved inspection changes when a toast or the outer canvas re-renders.
+    const inspActParams = useMemo(() => {
+        if (!inspAct) return null;
+        if (frozen && data?.selected_version !== 0) {
+            const published = frozen.actions?.find((a) => a.id === inspAct.id);
+            if (published) return published.parameters;
+        }
+        return { ...(catalogMap.get(inspAct.action_version_id)?.parameters ?? {}), ...(inspAct.parameters ?? {}) };
+    }, [inspAct, frozen, data?.selected_version, catalogMap]);
 
     if (!step) {
         return (
@@ -373,7 +387,7 @@ export default function StepStudioDrawer({
     });
 
     function addActionByKind(kind, at = null) {
-        if (readOnly) return;
+        if (readOnly && !(canEditQuality && kind === 'inspection_sheet')) return;
         const why = canAddAction(kind, step, design, actionsCatalog);
         if (why) { onToast?.(why, 'warn'); return; }
         const version = latestActionVersionForKind(actionsCatalog, kind);
@@ -381,7 +395,7 @@ export default function StepStudioDrawer({
         const next = [...stepActions];
         const insertAt = at == null ? next.filter((a) => !ACTION_CATALOG[resolveActionKind(a, catalogMap)]?.pin).length : at;
         next.splice(insertAt, 0, entry);
-        const ordered = orderPinnedActions(next, catalogMap);
+        const ordered = readOnly ? next : orderPinnedActions(next, catalogMap);
         patch({ actions: ordered });
         setSelActId(entry.id);
         setPickerState({ open: false, at: null });
@@ -433,8 +447,14 @@ export default function StepStudioDrawer({
     }
 
     function removeAction(actId) {
-        if (readOnly) return;
         const target = stepActions.find((a) => a.id === actId);
+        if (readOnly) {
+            if (!canEditQuality || !target || resolveActionKind(target, catalogMap) !== 'inspection_sheet') return;
+            if (steps.some((s) => s.actions?.some((a) => a.depends_on?.includes(actId)))) {
+                onToast?.('其他动作仍依赖此检验表，请先联系工艺工程师调整依赖。', 'warn');
+                return;
+            }
+        }
         const remaining = stepActions.filter((a) => a.id !== actId);
         patch({
             actions: remaining,
@@ -597,7 +617,7 @@ export default function StepStudioDrawer({
             (data?.materials ?? []).filter((m) => !existingIds.has(Number(m.id))).forEach((m) => {
                 items.push({
                     v: `mat:${m.id}`, g: 'BOM 外物料（新增到试制 BOM）', main: m.name,
-                    sub: m.code, badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
+                    sub: materialOptionLabel(m), badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
                     q: `${m.code} ${m.name}`, av: <MatAvatar track={m.tracking_type ?? 'none'} />,
                 });
             });
@@ -691,16 +711,10 @@ export default function StepStudioDrawer({
                     { t: '保存为工序模板', Icon: Layers, disabled: !stepActions.length || !step.name?.trim(), onClick: () => onSaveTemplate?.(step) },
                     '-',
                     { t: '删除工序', Icon: Trash2, danger: true, r: 'Delete', onClick: () => onRequestDeleteStep?.(step.id) },
-                ] : [{ label: '只读快照模式' }]),
+                ] : [{ label: (canEditQuality || canEditEhs || canEditTools) ? '协同维护模式（工序结构只读）' : '只读快照模式' }]),
             ],
         });
     }
-
-    const inspAct = stepActions.find((a) => a.id === inspModalActId);
-    const inspActParams = inspAct
-        ? (frozen?.actions?.find((x) => x.id === inspAct.id)?.parameters
-            ?? { ...(catalogMap.get(inspAct.action_version_id)?.parameters ?? {}), ...(inspAct.parameters ?? {}) })
-        : null;
 
     const missingBind = !readOnly && bindBom.length > 0 && !stepActions.some((a) => resolveActionKind(a, catalogMap) === 'material_bind');
     const inSteps = edges.filter((e) => e.to === step.id).map((e) => steps.find((s) => s.id === e.from)).filter(Boolean).sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
@@ -873,6 +887,11 @@ export default function StepStudioDrawer({
                                 <span className="rd2-faint" style={{ fontSize: 11.5 }}>{stepActions.length} 个动作 · 工人按此顺序操作</span>
                                 <span className="rd2-grow" />
                                 {!readOnly && <span className="rd2-faint" style={{ fontSize: 11.5 }}>拖动左侧序号可调整顺序</span>}
+                                {readOnly && canEditQuality && (
+                                    <button type="button" className="rd2-btn rd2-btn-outline rd2-btn-xs" onClick={() => addActionByKind('inspection_sheet')}>
+                                        <Plus size={12} />添加检验表
+                                    </button>
+                                )}
                             </div>
 
                             <div className="rd2-timeline">
@@ -954,6 +973,7 @@ export default function StepStudioDrawer({
                                                             type="button"
                                                             className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs"
                                                             title="更多"
+                                                            disabled={readOnly}
                                                             onClick={(e) => openActMoreMenu(e.currentTarget, action)}
                                                         >
                                                             <MoreHorizontal size={14} />
@@ -1052,12 +1072,19 @@ export default function StepStudioDrawer({
                                                                     </tbody>
                                                                 </table>
                                                             ) : (
-                                                                <div className="rd2-faint" style={{ fontSize: 12 }}>尚未添加检验项，点击「全屏编辑」配置</div>
+                                                                <div className="rd2-faint" style={{ fontSize: 12 }}>
+                                                                    {canEditQuality ? '尚未添加检验项，点击「全屏编辑」配置' : '尚未添加检验项'}
+                                                                </div>
                                                             )}
                                                             <div className="rd2-row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
                                                                 <button type="button" className="rd2-btn rd2-btn-outline rd2-btn-xs" onClick={() => setInspModalActId(action.id)}>
-                                                                    <Maximize2 size={12} />{readOnly ? '查看检验表' : '全屏编辑'}
+                                                                    <Maximize2 size={12} />{canEditQuality ? '全屏编辑' : '查看检验表'}
                                                                 </button>
+                                                                {readOnly && canEditQuality && (
+                                                                    <button type="button" className="rd2-btn rd2-btn-danger-ghost rd2-btn-xs" onClick={() => removeAction(action.id)}>
+                                                                        <Trash2 size={12} />移除检验表
+                                                                    </button>
+                                                                )}
                                                                 <span className="rd2-faint" style={{ fontSize: 11.5 }}>
                                                                     签认：{params.sign_policy === 'both' ? '自检 + 互检' : params.sign_policy === 'self' ? '仅自检' : params.sign_policy === 'mutual' ? '仅互检' : '无'}
                                                                     {params.supervisor_sign ? ' · 主管三级签认' : ''}
@@ -1432,16 +1459,7 @@ export default function StepStudioDrawer({
                                                         </select>
                                                     </td>
                                                     <td>
-                                                        {b.mode === 'supplier_provided' ? (
-                                                            <span className="rd2-faint">—</span>
-                                                        ) : (
-                                                            <button
-                                                                type="button"
-                                                                className={`rd2-switch sm ${b.sign ? 'on' : ''}`}
-                                                                disabled={readOnly}
-                                                                onClick={() => onUpdateBom?.('patch', { uid: b.uid, changes: { requires_line_sign: b.sign ? false : undefined } })}
-                                                            />
-                                                        )}
+                                                        <LineSignSwitch row={b} readOnly={readOnly} onUpdateBom={onUpdateBom} />
                                                     </td>
                                                     {!readOnly && (
                                                         <td style={{ borderRight: 0 }}>
@@ -1712,7 +1730,7 @@ export default function StepStudioDrawer({
                                             <div className="rd2-row" style={{ flexWrap: 'wrap' }}>
                                                 <div className="rd2-seg">
                                                     {[[0, '不抽检'], [1, '每台'], [5, '每 5 台']].map(([v, t]) => (
-                                                        <button key={v} type="button" disabled={readOnly} className={(step.ipqc_every ?? 0) === v ? 'on' : ''}
+                                                        <button key={v} type="button" disabled={!canEditQuality} className={(step.ipqc_every ?? 0) === v ? 'on' : ''}
                                                             onClick={() => patch({ ipqc_every: v })}>{t}</button>
                                                     ))}
                                                 </div>
@@ -1722,7 +1740,7 @@ export default function StepStudioDrawer({
                                                     type="number"
                                                     min={0}
                                                     max={999999}
-                                                    disabled={readOnly}
+                                                    disabled={!canEditQuality}
                                                     aria-label="IPQC 巡检频率"
                                                     value={step.ipqc_every ?? 0}
                                                     onChange={(e) => {
@@ -1731,6 +1749,12 @@ export default function StepStudioDrawer({
                                                     }}
                                                 />
                                             </div>
+                                            <label className="rd2-row">
+                                                <input type="checkbox" disabled={!canEditQuality} checked={Boolean(step.ipqc_daily_first)}
+                                                    onChange={(e) => patch({ ipqc_daily_first: e.target.checked })} />
+                                                每日首件必检
+                                            </label>
+                                            <span className="rd2-hint">按工厂自然日判断，同一工单在该工序每天首台须通过 IPQC 才能过站。可单独开启，也可与每 N 台抽检组合。</span>
                                             <span className="rd2-hint">检验表中勾选「专检」的项目由 IPQC 复核</span>
                                         </div>
 
@@ -1740,7 +1764,7 @@ export default function StepStudioDrawer({
                                                 <select
                                                     id="rd2-f-ng-mode"
                                                     className="rd2-select"
-                                                    disabled={readOnly}
+                                                    disabled={!canEditQuality}
                                                     value={failureRouting?.mode ?? ''}
                                                     onChange={(e) => {
                                                         const mode = e.target.value;
@@ -1757,7 +1781,7 @@ export default function StepStudioDrawer({
                                                     <option value="direct_recheck">原位复检关闭</option>
                                                     <option value="route_back" disabled={!priorNgSteps.length}>回退到指定前置工序</option>
                                                 </select>
-                                                <span className="rd2-hint">也可在画布上拖工序底部红点连到上游工序</span>
+                                                {!readOnly && <span className="rd2-hint">也可在画布上拖工序底部红点连到上游工序</span>}
                                             </div>
                                         )}
                                     </div>
@@ -1769,7 +1793,7 @@ export default function StepStudioDrawer({
                                                 <select
                                                     id="rd2-f-ng-target"
                                                     className="rd2-select"
-                                                    disabled={readOnly}
+                                                    disabled={!canEditQuality}
                                                     value={failureRouting.target_step_id ?? ''}
                                                     onChange={(e) => {
                                                         const tid = e.target.value;
@@ -1793,7 +1817,7 @@ export default function StepStudioDrawer({
                                                             <button
                                                                 key={other.id}
                                                                 type="button"
-                                                                disabled={readOnly || (!on && list.length >= 20)}
+                                                                disabled={!canEditQuality || (!on && list.length >= 20)}
                                                                 className={`rd2-chip ${on ? 'on' : ''}`}
                                                                 onClick={() => {
                                                                     const next = on ? list.filter((id) => id !== other.id) : [...list, other.id];
@@ -1814,20 +1838,33 @@ export default function StepStudioDrawer({
                                             <button
                                                 type="button"
                                                 className={`rd2-switch sm ${failureRouting.allow_concession ? 'on' : ''}`}
-                                                disabled={readOnly}
+                                                disabled={!canEditQuality}
                                                 onClick={() => patchClean('failure_routing', { ...failureRouting, allow_concession: !failureRouting.allow_concession })}
                                             />
                                             允许主管 / 质量凭证受控让步放行（需写审批单号）
                                         </label>
                                     )}
 
+                                    {(step.quality_disposition || stepActions.some((a) => a.test_report)) && (
+                                        <div className="rd2-field">
+                                            <label htmlFor="rd2-f-retest-mode">设备测试不合格处置</label>
+                                            <select id="rd2-f-retest-mode" className="rd2-select" disabled={!canEditQuality}
+                                                value={step.quality_disposition?.mode ?? 'quality_review'}
+                                                onChange={(e) => patchClean('quality_disposition', e.target.value === 'quality_review'
+                                                    ? null : { mode: e.target.value })}>
+                                                <option value="quality_review">质量评审</option>
+                                                <option value="direct_retest">直接复测</option>
+                                                <option value="rework_retest">返工后复测</option>
+                                            </select>
+                                        </div>
+                                    )}
                                     {step.quality_disposition?.mode === 'rework_retest' && (
                                         <div className="rd2-field">
                                             <label htmlFor="rd2-f-rework">返工后复测的返工工序</label>
                                             <select
                                                 id="rd2-f-rework"
                                                 className="rd2-select"
-                                                disabled={readOnly}
+                                                disabled={!canEditQuality}
                                                 value={step.quality_disposition.target_step_id ?? ''}
                                                 onChange={(e) => patch({ quality_disposition: { ...step.quality_disposition, target_step_id: e.target.value || null } })}
                                             >
@@ -1967,7 +2004,7 @@ export default function StepStudioDrawer({
                                 <div className="rd2-card-b rd2-stack">
                                     <div className="rd2-field">
                                         <label htmlFor="rd2-f-safety">安全注意事项</label>
-                                        <textarea id="rd2-f-safety" className="rd2-textarea" rows={3} maxLength={2000} disabled={readOnly}
+                                        <textarea id="rd2-f-safety" className="rd2-textarea" rows={3} maxLength={2000} disabled={!canEditEhs}
                                             placeholder="如 高压测试需双人协同，严禁带电触碰端子"
                                             value={step.safety_notes ?? ''} onChange={(e) => patchClean('safety_notes', e.target.value)} />
                                     </div>
@@ -1977,14 +2014,14 @@ export default function StepStudioDrawer({
                                             {allPpeChoices.map((p) => {
                                                 const on = ppeList.includes(p);
                                                 return (
-                                                    <button key={p} type="button" disabled={readOnly} className={on ? 'on' : ''}
+                                                    <button key={p} type="button" disabled={!canEditEhs} className={on ? 'on' : ''}
                                                         onClick={() => patchClean('ppe', on ? ppeList.filter((x) => x !== p) : [...ppeList, p])}>
                                                         {on ? <Check size={12} /> : <HardHat size={12} />}{p}
                                                     </button>
                                                 );
                                             })}
                                         </div>
-                                        {!readOnly && (
+                                        {canEditEhs && (
                                             <div className="rd2-row" style={{ marginTop: 4 }}>
                                                 <input className="rd2-input rd2-input-sm" style={{ maxWidth: 220 }} placeholder="其他防护用品，回车添加"
                                                     value={customPpe} onChange={(e) => setCustomPpe(e.target.value)}
@@ -2004,7 +2041,7 @@ export default function StepStudioDrawer({
                             <div className="rd2-card">
                                 <div className="rd2-card-h">
                                     <div className="rd2-grow"><h3>工装工具</h3></div>
-                                    {!readOnly && (
+                                    {canEditTools && (
                                         <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-xs" disabled={tools.length >= 30}
                                             onClick={() => patchClean('tools', [...tools, { name: '', quantity: 1 }])}>
                                             <Plus size={12} />添加
@@ -2013,23 +2050,23 @@ export default function StepStudioDrawer({
                                 </div>
                                 <div className="rd2-card-b" style={{ padding: 12 }}>
                                     {tools.length === 0 ? (
-                                        <div className="rd2-faint" style={{ fontSize: 12.5, padding: '6px 4px' }}>暂无，点击右上角「添加」</div>
+                                        <div className="rd2-faint" style={{ fontSize: 12.5, padding: '6px 4px' }}>{canEditTools ? '暂无，点击右上角「添加」' : '暂无工装工具'}</div>
                                     ) : (
                                         <table className="rd2-mini-table">
-                                            <thead><tr><th>名称</th><th>型号 / 规格</th><th style={{ width: 68 }}>数量</th>{!readOnly && <th style={{ width: 34 }} />}</tr></thead>
+                                            <thead><tr><th>名称</th><th>型号 / 规格</th><th style={{ width: 68 }}>数量</th>{canEditTools && <th style={{ width: 34 }} />}</tr></thead>
                                             <tbody>
                                                 {tools.map((t, i) => (
                                                     <tr key={i}>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={t.name ?? ''} placeholder="工具名称"
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={!canEditTools} value={t.name ?? ''} placeholder="工具名称"
                                                             onChange={(e) => patchClean('tools', tools.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={t.model ?? ''} placeholder="规格"
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={!canEditTools} value={t.model ?? ''} placeholder="规格"
                                                             onChange={(e) => patchClean('tools', tools.map((x, idx) => (idx === i ? omitEmpty(x, 'model', e.target.value) : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" type="number" min={1} max={999} disabled={readOnly} value={t.quantity ?? 1}
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" type="number" min={1} max={999} disabled={!canEditTools} value={t.quantity ?? 1}
                                                             onChange={(e) => {
                                                                 const n = Number(e.target.value);
                                                                 if (Number.isInteger(n) && n >= 1) patchClean('tools', tools.map((x, idx) => (idx === i ? { ...x, quantity: n } : x)));
                                                             }} /></td>
-                                                        {!readOnly && (
+                                                        {canEditTools && (
                                                             <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => patchClean('tools', tools.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
                                                         )}
                                                     </tr>
@@ -2055,21 +2092,39 @@ export default function StepStudioDrawer({
                                 </div>
                                 <div className="rd2-card-b" style={{ padding: 12 }}>
                                     {consumables.length === 0 ? (
-                                        <div className="rd2-faint" style={{ fontSize: 12.5, padding: '6px 4px' }}>暂无，点击右上角「添加」</div>
+                                        <div className="rd2-faint" style={{ fontSize: 12.5, padding: '6px 4px' }}>{readOnly ? '暂无辅料清单' : '暂无，点击右上角「添加」'}</div>
                                     ) : (
                                         <table className="rd2-mini-table">
                                             <thead><tr><th>名称</th><th>物料编码</th><th style={{ width: 92 }}>用量</th>{!readOnly && <th style={{ width: 34 }} />}</tr></thead>
                                             <tbody>
                                                 {consumables.map((c, i) => (
                                                     <tr key={i}>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={c.name ?? ''} placeholder="辅料名称"
-                                                            onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" disabled={readOnly} value={c.code ?? ''} placeholder="可选"
+                                                        <td style={{ padding: '3px 4px' }}>
+                                                            <ConsumableCombobox
+                                                                disabled={readOnly}
+                                                                value={c.name ?? ''}
+                                                                selectedCode={c.code ?? ''}
+                                                                materials={data?.materials ?? []}
+                                                                onNameChange={(nextName) => patchClean(
+                                                                    'consumables',
+                                                                    consumables.map((x, idx) => (idx === i ? { ...x, name: nextName } : x)),
+                                                                )}
+                                                                onSelectMaterial={(material) => patchClean(
+                                                                    'consumables',
+                                                                    consumables.map((x, idx) => (
+                                                                        idx === i
+                                                                            ? omitEmpty({ ...x, name: material.name ?? '' }, 'code', material.code ?? '')
+                                                                            : x
+                                                                    )),
+                                                                )}
+                                                            />
+                                                        </td>
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" aria-label="辅料物料编码" disabled={readOnly} value={c.code ?? ''} placeholder="可选"
                                                             onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? omitEmpty(x, 'code', e.target.value) : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={c.qty_note ?? ''} placeholder="如 按需"
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" aria-label="辅料用量" disabled={readOnly} value={c.qty_note ?? ''} placeholder="如 按需"
                                                             onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? omitEmpty(x, 'qty_note', e.target.value) : x)))} /></td>
                                                         {!readOnly && (
-                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => patchClean('consumables', consumables.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
+                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" aria-label="删除辅料" title="删除辅料" onClick={() => patchClean('consumables', consumables.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
                                                         )}
                                                     </tr>
                                                 ))}
@@ -2151,11 +2206,11 @@ export default function StepStudioDrawer({
                 open={isOpen && Boolean(inspModalActId && inspAct)}
                 step={step}
                 initialValue={inspActParams}
-                readOnly={readOnly}
+                readOnly={!canEditQuality}
                 crafts={data?.crafts ?? []}
                 presets={data?.inspection_presets ?? []}
                 onSave={(nextSheet) => {
-                    if (inspAct) {
+                    if (canEditQuality && inspAct) {
                         updateAction(inspAct.id, { parameters: nextSheet });
                         onToast?.('检验表已更新');
                     }

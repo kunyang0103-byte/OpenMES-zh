@@ -239,7 +239,10 @@ describe('按台套发料与按工位备料', () => {
     it('按工位预览和下载使用相同模式，打印时逐组列出签字栏', async () => {
         const path = vouchers + '/21/prep-list';
         const item = { ...material, line_id: 31, qty_pending_issue: '10.0000',
-            suggested_lots: [{ lot_number: 'LOT-2', warehouse_code: 'WH01', bin_code: 'A02', quantity_available: 8 }] };
+            suggested_lots: [
+                { lot_number: 'ERP:SZ1:ZYCL::B058001208::20261019', warehouse_code: 'ERP:SZ1:ZYCL', bin_code: 'ZYCL/3SC-J3-10.1091W26101', quantity_available: 9 },
+                { lot_number: 'LOT-2', warehouse_code: 'WH01', bin_code: 'A02', quantity_available: 8 },
+            ] };
         const groups = [
             { step_no: 10, step_name: '预装', step_stage: 'offline', workstation_label: '一线 · 预装台', items: [item] },
             { step_no: 20, step_name: '总装', step_stage: 'online', items: [{ ...item, line_id: 32, requires_line_sign: true }] },
@@ -258,11 +261,22 @@ describe('按台套发料与按工位备料', () => {
         const modal = dialog();
         expect(button('按工位分组（备料发料）', modal).getAttribute('aria-pressed')).toBe('true');
         expect(modal.querySelectorAll('.mes-prep-group')).toHaveLength(2);
-        for (const label of ['物料项数 2', '一线 · 预装台', '总装', '离线预装', '在线', '发料自动签收', '需产线签收', 'LOT-2 / WH01 / A02']) {
+        for (const label of ['物料项数 2', '一线 · 预装台', '总装', '离线预装', '在线', '发料自动签收', '需产线签收', '批次', '库位', 'LOT-2', 'WH01', 'A02']) {
             expect(modal.textContent).toContain(label);
         }
+        const firstGroupLots = modal.querySelectorAll('.mes-prep-group')[0].querySelectorAll('.mes-prep-lot');
+        expect(firstGroupLots).toHaveLength(2);
+        expect(firstGroupLots[0].querySelector('.mes-prep-lot__val').textContent).toBe('ERP:SZ1:ZYCL::B058001208::20261019');
+        expect(firstGroupLots[0].querySelector('.mes-prep-lot__wh').textContent).toBe('ERP:SZ1:ZYCL');
+        expect(firstGroupLots[0].querySelector('.mes-prep-lot__bin').textContent).toBe('ZYCL/3SC-J3-10.1091W26101');
+        expect(firstGroupLots[0].querySelector('.mes-prep-lot__qty').textContent).toBe('× 9');
+        expect(firstGroupLots[1].querySelector('.mes-prep-lot__val').textContent).toBe('LOT-2');
+        expect(firstGroupLots[1].querySelector('.mes-prep-lot__wh').textContent).toBe('WH01');
+        expect(firstGroupLots[1].querySelector('.mes-prep-lot__bin').textContent).toBe('A02');
+        expect(firstGroupLots[1].querySelector('.mes-prep-lot__qty').textContent).toBe('× 8');
         expect([...modal.querySelectorAll('a[download]')].map((link) => link.getAttribute('href'))).toEqual([
             path + '/export?format=xlsx&mode=by_workstation', path + '/export?format=csv&mode=by_workstation',
+            path + '/export?format=pdf&mode=by_workstation',
         ]);
         await click('打印备料单', modal);
         expect(paper.querySelector('h2').textContent).toBe('按工位分组备料与发料单');
