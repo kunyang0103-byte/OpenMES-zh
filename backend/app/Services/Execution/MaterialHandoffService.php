@@ -250,6 +250,7 @@ class MaterialHandoffService
         $lot = $this->lot($order, $code);
         Execution::require($row->issued_by !== $actor->id && $row->material_lot_id === $lot->id, '请由产线人员另行扫码并核对实收批次。');
         if ($row->signed_at) {
+            Execution::require((int) $row->signed_by === $actor->id, '该笔发料已由其他人员完成签收，请刷新核对最新状态。');
             Execution::require((float) ($row->received_qty ?? $row->quantity) === $qty, '原签收实收数量已锁定，请通过差异处理登记补签。');
 
             return;

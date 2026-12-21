@@ -243,6 +243,22 @@ class MaterialTrackingChangeTest extends TestCase
         $this->assertSame($count, AuditLog::where('action', self::ACTION)->count());
     }
 
+    public function test_omitted_and_blank_tracking_reasons_still_record_each_change_in_both_ledgers(): void
+    {
+        $this->actingAs($this->actor);
+        $material = Material::factory()->create(['tracking_type' => 'none']);
+        $url = self::MATERIALS.'/'.$material->id;
+        $this->patchJson($url, ['tracking_type' => 'batch'])->assertOk()->assertJsonPath('data.tracking_type', 'batch');
+        $this->patchJson($url, ['tracking_type' => 'serial', 'tracking_reason' => '   '])
+            ->assertOk()->assertJsonPath('data.tracking_type', 'serial');
+        $this->postJson(self::MATERIALS.'/batch-tracking', ['material_ids' => [$material->id], 'tracking_type' => 'none'])
+            ->assertOk()->assertJsonPath('data.tracking_type', 'none');
+
+        $this->assertLedgers(3);
+        $this->assertSame(['', '', ''], MaterialTrackingChange::forMaterial($material)->pluck('reason')->all());
+        $this->assertSame(['', '', ''], AuditLog::where('action', self::ACTION)->get()->pluck('after_state.reason')->all());
+    }
+
     public function test_validation_and_non_tracking_updates_never_create_ledger_entries(): void
     {
         $this->actingAs($this->actor);
@@ -258,13 +274,15 @@ class MaterialTrackingChangeTest extends TestCase
         $this->patchJson($url, ['tracking_type' => 'invalid'])->assertUnprocessable()
             ->assertJsonPath('errors.tracking_type.0', '追溯方式须为无需追溯、批次或序列号。');
         foreach ([
-            [['tracking_type' => 'batch', 'tracking_reason' => ['调整']], 'tracking_reason'],
+            [['tracking_type' => 'batch', 'tracking_reason' => ['invalid']], 'tracking_reason'],
             [['tracking_type' => 'serial', 'tracking_reason' => str_repeat('件', 501)], 'tracking_reason'],
             [['tracking_type' => 'batch', 'tracking_reason' => '调整', 'confirm_impact' => 'yes'], 'confirm_impact'],
         ] as [$input, $key]) {
             $this->patchJson($url, $input)->assertUnprocessable()->assertJsonValidationErrors($key);
         }
         $this->postJson($batch, [...$selection, 'reason' => ['调整']])->assertUnprocessable()->assertJsonValidationErrors('reason');
+        $this->postJson($batch, [...$selection, 'reason' => str_repeat('件', 501)])
+            ->assertUnprocessable()->assertJsonValidationErrors('reason');
         foreach ([
             [['material_ids' => []], 'material_ids'],
             [['material_ids' => [$material->id, $material->id]], 'material_ids.1'],
@@ -349,12 +367,13 @@ class MaterialTrackingChangeTest extends TestCase
         $url = '/admin/materials/'.$material->id;
         $fields = [...$material->only('code', 'name', 'unit_of_measure', 'is_active'), 'tracking_type' => 'batch'];
         $this->put($url, [...$fields, 'tracking_type' => ['batch']])->assertSessionHasErrors('tracking_type');
+        $this->put($url, [...$fields, 'tracking_reason' => str_repeat('件', 501)])->assertSessionHasErrors('tracking_reason');
         $this->put($url, $fields)->assertSessionHasErrors('confirm_impact')->assertSessionDoesntHaveErrors('tracking_reason');
         $this->put($url, [...$fields, 'tracking_reason' => '按批次管理'])->assertSessionHasErrors('confirm_impact');
-        $this->put($url, [...$fields, 'tracking_reason' => '按批次管理', 'confirm_impact' => true])
+        $this->put($url, [...$fields, 'confirm_impact' => true])
             ->assertSessionHasNoErrors()->assertRedirect(route('admin.materials.index'));
         $this->get($url)->assertOk()->assertInertia(fn (AssertableInertia $page) => $page
-            ->has('trackingChanges', 1)->where('trackingChanges.0.source', 'admin')
+            ->has('trackingChanges', 1)->where('trackingChanges.0.source', 'admin')->where('trackingChanges.0.reason', '')
             ->where('trackingChanges.0.performer_name', $admin->name)
             ->where('trackingChanges.0.impact.counts.active_lots_count', 1));
 

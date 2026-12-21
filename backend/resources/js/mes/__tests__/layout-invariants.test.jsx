@@ -19,6 +19,16 @@ import { usePolledResource } from '../lib/realtime.js';
 import MaterialVouchersPage from '../pages/warehouse/MaterialVouchersPage.jsx';
 
 const css = readFileSync(new NodeURL('../mes.css', import.meta.url), 'utf8');
+const routeDesignerCss = readFileSync(new NodeURL('../pages/engineering/route-designer/route-designer.css', import.meta.url), 'utf8');
+
+function cssRulesFrom(source) {
+    const sheet = document.createElement('style');
+    sheet.textContent = source;
+    document.head.append(sheet);
+    const rules = [...sheet.sheet.cssRules];
+    sheet.remove();
+    return rules;
+}
 
 function styleFor(rules, selector) {
     const rule = [...rules].find((entry) => entry.selectorText === selector);
@@ -48,6 +58,16 @@ describe('MES layout defaults', () => {
         expect(styleFor(rules, '.mes-shortcut > .mes-button').getPropertyValue('min-width')).toBe('44px');
         expect(Number(styleFor(rules, '.mes-toasts').getPropertyValue('z-index')))
             .toBeGreaterThan(Number(styleFor(rules, '.mes-wallboard--immersive').getPropertyValue('z-index')));
+        const topbarZ = Number(styleFor(rules, '.mes-topbar').getPropertyValue('z-index'));
+        const routeRules = cssRulesFrom(routeDesignerCss);
+        expect(topbarZ).toBeGreaterThan(Number(styleFor(rules, '.ws-topbar').getPropertyValue('z-index')));
+        expect(topbarZ).toBeGreaterThan(Number(styleFor(routeRules, '.rd2-topbar').getPropertyValue('z-index')));
+        expect(topbarZ).toBeGreaterThan(Number(styleFor(routeRules, '.rd2-banners').getPropertyValue('z-index')));
+        expect(topbarZ).toBeGreaterThan(Number(styleFor(routeRules, '.rd2-drawer').getPropertyValue('z-index')));
+        expect(Number(styleFor(rules, '.mes-toasts').getPropertyValue('z-index'))).toBeGreaterThan(topbarZ);
+        expect(Number(styleFor(rules, '.ws-palette-overlay').getPropertyValue('z-index'))).toBeGreaterThan(topbarZ);
+        expect(Number(styleFor(routeRules, '.rd2-overlay').getPropertyValue('z-index'))).toBeGreaterThan(topbarZ);
+        expect(Number(styleFor(routeRules, '.rd2-pop').getPropertyValue('z-index'))).toBeGreaterThan(topbarZ);
         const mobile = rules.find((entry) => entry.conditionText?.includes('760px') || entry.media?.mediaText?.includes('760px'));
         expect(styleFor(mobile.cssRules, '.mes-topbar').getPropertyValue('min-height')).toBe('56px');
     });
@@ -247,6 +267,39 @@ describe('MES layout markup', () => {
         await act(async () => vi.advanceTimersByTime(1));
         expect(stack.children).toHaveLength(0);
         expect(stack.hidePopover).toHaveBeenCalled();
+        stack.showPopover.mockClear();
+        dialog.removeAttribute('open');
+        dialog.setAttribute('open', '');
+        dialog.dispatchEvent(new Event('toggle'));
+        document.dispatchEvent(new Event('fullscreenchange'));
+        await Promise.resolve();
+        expect(stack.showPopover).not.toHaveBeenCalled();
+    });
+
+    it('弹窗打开时和打开期间再次收到通知时，都先隐藏再显示通知层', async () => {
+        function Notices() {
+            const { toast } = useToast();
+            return <button onClick={() => toast('已保存', { durationMs: 0 })}>通知</button>;
+        }
+        await act(async () => root.render(<ToastProvider><Notices /><dialog /></ToastProvider>));
+        const stack = container.querySelector('.mes-toasts');
+        const notify = container.querySelector('button');
+        const dialog = container.querySelector('dialog');
+        const calls = [];
+        stack.hidePopover = () => calls.push('hide');
+        stack.showPopover = () => calls.push('show');
+        await act(async () => notify.click());
+        expect(calls).toEqual(['hide', 'show']);
+
+        calls.length = 0;
+        dialog.setAttribute('open', '');
+        await Promise.resolve();
+        expect(calls).toEqual(['hide', 'show']);
+
+        calls.length = 0;
+        await act(async () => notify.click());
+        expect(stack.children).toHaveLength(2);
+        expect(calls).toEqual(['hide', 'show']);
     });
 
     it('resumes the polling schedule without a visibility fetch and only reloads on Reverb reconnection', async () => {

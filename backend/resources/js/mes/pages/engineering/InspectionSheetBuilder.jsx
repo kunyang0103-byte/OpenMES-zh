@@ -2,9 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Camera, Trash2, Zap } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { newOperationId } from '../../lib/api.js';
+import { verdictFor } from '../terminal/inspectionState.js';
 
 const types = { numeric: '数值公差', boolean: '合格判定', enum: '枚举选项', text: '文本记录' };
 const photos = { none: '不需要', optional: '可选', required: '必传照片', required_on_ng: 'NG时必传' };
@@ -86,6 +88,11 @@ const cleanBooleanFlag = (obj, key, checked, defaultValue = false) => {
     }
     return { ...obj, [key]: checked };
 };
+
+function hasNominalBoundsConflict(item) {
+    // Limits and nominal values allow six decimal places regardless of measurement precision.
+    return verdictFor({ ...item, precision: 6 }, item.nominal) === 'ng';
+}
 
 function numericBoundsText(item) {
     const loOp = item.min_inclusive === false ? '>' : '≥';
@@ -187,7 +194,7 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
                     <div className="rd-grid">
                         <Select label="检验项类型" value={item.type} options={choices(types)} onChange={(event) => {
                             const type = event.target.value;
-                            const { min, max, min_inclusive, max_inclusive, nominal, tolerance, precision, options, ok_values, ...base } = item;
+                            const { min, max, min_inclusive, max_inclusive, nominal, tolerance, precision, unit, options, ok_values, ...base } = item;
                             setItem(index, {
                                 ...base, type,
                                 ...(type === 'numeric' ? { precision: 6 } : {}),
@@ -212,6 +219,12 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
                             <label className="rd-check"><input type="checkbox" checked={item.max_inclusive !== false}
                                 onChange={(event) => setItem(index, cleanBooleanFlag(item, 'max_inclusive', event.target.checked, true))} />含上限 ≤（不勾为 &lt;）</label>
                         </div>
+                        {hasNominalBoundsConflict(item) && <InlineAlert tone="warning" role="alert" actions={
+                            !readOnly && <Button variant="secondary" onClick={() => {
+                                const { nominal, tolerance, ...rest } = item;
+                                setItem(index, rest);
+                            }}>清除标称值与公差</Button>
+                        }>标称值超出当前上下限范围，请在发布前调整或清除标称值与公差。</InlineAlert>}
                     </>}
                     {item.type === 'enum' && <EnumEditor item={item} onChange={update} />}
                     <details className="rd-fields">

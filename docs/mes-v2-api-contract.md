@@ -252,7 +252,7 @@ RouteView = {revision:Revision,draft:Draft|null,published:FrozenRoute|null,selec
 TemplateBomRow = {material_id:Id,code:string,name:string,tracking_type:TrackingType,quantity_per_unit:BomQuantity,
                   step_number:Id|null,supply_mode:SupplyMode|null,effective_supply_mode:SupplyMode}
 RouteOptions = {lines:Line[],stations:Station[],capabilities:Capability[],crafts:{id:Id,name:string}[],
-                materials:(CodeRef & MaterialSource & {tracking_type:TrackingType,producing_revision:string|null})[],erp_ref:string|null,
+                materials:(CodeRef & MaterialSource & {tracking_type:TrackingType,producing_revision:string|null,material_type_id:Id|null,material_type_code:string|null,material_type_name:string|null})[],erp_ref:string|null,
                 erp_rows:(FrozenBom & {key:KeyId,name:string|null,tracking_type:TrackingType|null,template_supply_mode:SupplyMode|null})[],
                 template_bom:TemplateBomRow[],
                 actions:ActionVersion[],operation_templates:OperationTemplate[]}

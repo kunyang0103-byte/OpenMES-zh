@@ -296,9 +296,14 @@ describe('发料与签收', () => {
         checkMode('summary');
         expect(modal.querySelectorAll('tbody tr')).toHaveLength(1);
         for (const text of ['物料项数 1', '应备总数 6', '已发数量 4', '待备数量 2',
-            jobs.join('、'), 'RAW-01', '主材扫码绑定', 'LOT-DEMO-01 / WH-DEMO / BIN-DEMO', '10、20']) {
+            jobs.join('、'), 'RAW-01', '主材扫码绑定', '批次', 'LOT-DEMO-01', '库位', 'WH-DEMO', 'BIN-DEMO', '× 8', '10、20']) {
             expect(modal.textContent).toContain(text);
         }
+        const lotBlock = modal.querySelector('.mes-prep-lot');
+        expect(lotBlock?.querySelector('.mes-prep-lot__val')?.textContent).toBe('LOT-DEMO-01');
+        expect(lotBlock?.querySelector('.mes-prep-lot__wh')?.textContent).toBe('WH-DEMO');
+        expect(lotBlock?.querySelector('.mes-prep-lot__bin')?.textContent).toBe('BIN-DEMO');
+        expect(lotBlock?.querySelector('.mes-prep-lot__qty')?.textContent).toBe('× 8');
         await click('按 ERP 任务号展开', modal);
         checkMode('by_job');
         expect([...modal.querySelectorAll('tbody tr')].map((row) => row.cells[1].textContent)).toEqual(jobs);

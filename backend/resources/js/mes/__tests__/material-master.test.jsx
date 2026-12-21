@@ -621,6 +621,11 @@ describe('物料主数据', () => {
         </>);
         expect(container.querySelector('fieldset').disabled).toBe(true);
         expect(container.querySelectorAll('[role="search"]')).toHaveLength(2);
+        for (const label of ['物料分类', '单位别名']) {
+            const form = container.querySelector(`form[role="search"][aria-label="筛选${label}"]`);
+            expect(form.querySelector('input[type="search"]').getAttribute('aria-label')).toBe(`搜索${label}`);
+            expect(container.querySelectorAll(`[aria-label="搜索${label}"]`)).toHaveLength(1);
+        }
         expect(container.textContent).toContain('金属');
         expect(container.textContent).toContain('Stück');
         expect(container.textContent).not.toMatch(/新建|保存|编辑|删除/);

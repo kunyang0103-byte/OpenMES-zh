@@ -18,8 +18,8 @@ Route::prefix('api/mes/v1')
         Route::get('csrf-token', [AuthController::class, 'csrf'])->name('csrf');
         Route::get('me', [AuthController::class, 'me'])->name('me');
         Route::prefix('auth')->name('auth.')->controller(AuthController::class)->group(function () {
-            Route::post('login', 'login')->middleware('throttle:10,1,mes-password:')->block()->name('login');
-            Route::post('pin', 'pin')->middleware('throttle:5,1,mes-pin:')->block()->name('pin');
+            Route::post('login', 'login')->middleware('throttle:mes-auth-flood')->block()->name('login');
+            Route::post('pin', 'pin')->middleware('throttle:mes-auth-flood')->block()->name('pin');
             Route::post('2fa', 'twoFactor')->middleware('throttle:5,1,mes-2fa:')->block()->name('2fa');
             Route::post('logout', 'logout')->block()->name('logout');
             Route::post('change-password', 'changePassword')->middleware('auth:web')->block()->name('change-password');

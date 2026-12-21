@@ -6,6 +6,7 @@ import {
     Users, X, Zap,
 } from 'lucide-react';
 import { CaptureModeSelect, LineSignSwitch } from './BomWorkspaceV2.jsx';
+import ConsumableCombobox from './ConsumableCombobox.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
 import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
 import {
@@ -2053,14 +2054,32 @@ export default function StepStudioDrawer({
                                             <tbody>
                                                 {consumables.map((c, i) => (
                                                     <tr key={i}>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={c.name ?? ''} placeholder="辅料名称"
-                                                            onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" disabled={readOnly} value={c.code ?? ''} placeholder="可选"
+                                                        <td style={{ padding: '3px 4px' }}>
+                                                            <ConsumableCombobox
+                                                                disabled={readOnly}
+                                                                value={c.name ?? ''}
+                                                                selectedCode={c.code ?? ''}
+                                                                materials={data?.materials ?? []}
+                                                                onNameChange={(nextName) => patchClean(
+                                                                    'consumables',
+                                                                    consumables.map((x, idx) => (idx === i ? { ...x, name: nextName } : x)),
+                                                                )}
+                                                                onSelectMaterial={(material) => patchClean(
+                                                                    'consumables',
+                                                                    consumables.map((x, idx) => (
+                                                                        idx === i
+                                                                            ? omitEmpty({ ...x, name: material.name ?? '' }, 'code', material.code ?? '')
+                                                                            : x
+                                                                    )),
+                                                                )}
+                                                            />
+                                                        </td>
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" aria-label="辅料物料编码" disabled={readOnly} value={c.code ?? ''} placeholder="可选"
                                                             onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? omitEmpty(x, 'code', e.target.value) : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={c.qty_note ?? ''} placeholder="如 按需"
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" aria-label="辅料用量" disabled={readOnly} value={c.qty_note ?? ''} placeholder="如 按需"
                                                             onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? omitEmpty(x, 'qty_note', e.target.value) : x)))} /></td>
                                                         {!readOnly && (
-                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => patchClean('consumables', consumables.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
+                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" aria-label="删除辅料" title="删除辅料" onClick={() => patchClean('consumables', consumables.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
                                                         )}
                                                     </tr>
                                                 ))}

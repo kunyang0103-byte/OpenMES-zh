@@ -341,7 +341,7 @@
     /* ---------- Shell ---------- */
     .mes-shell { --sidebar-width: var(--mes-nav-width); display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); min-height: 100dvh; transition: grid-template-columns .22s var(--rd-ease); }
     .mes-shell--collapsed { --sidebar-width: 3.75rem; }
-    .mes-skip-link { position: fixed; z-index: 15; top: .5rem; left: .5rem; min-height: var(--mes-touch); padding: .45rem 1rem; background: #fff; border-radius: 8px; box-shadow: var(--rd-sh-3); transform: translateY(-200%); }
+    .mes-skip-link { position: fixed; z-index: 45; top: .5rem; left: .5rem; min-height: var(--mes-touch); padding: .45rem 1rem; background: #fff; border-radius: 8px; box-shadow: var(--rd-sh-3); transform: translateY(-200%); }
     .mes-skip-link:focus { transform: none; }
     .mes-sidebar { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; min-width: 0; background: #fff; border-right: 1px solid var(--rd-line); color: var(--rd-ink-2); overflow: hidden; }
     .mes-brand { display: flex; align-items: center; min-width: 0; }
@@ -397,7 +397,7 @@
     .mes-mobile-nav .mes-navigation { padding-bottom: calc(1rem + env(safe-area-inset-bottom)); }
 
     .mes-workspace { min-width: 0; display: flex; flex-direction: column; }
-    .mes-topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: var(--mes-topbar-h); padding: 0 .875rem 0 1rem; background: rgba(255, 255, 255, .92); backdrop-filter: saturate(1.4) blur(8px); border-bottom: 1px solid var(--rd-line); white-space: nowrap; }
+    .mes-topbar { position: sticky; top: 0; z-index: 40; display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: var(--mes-topbar-h); padding: 0 .875rem 0 1rem; background: rgba(255, 255, 255, .92); backdrop-filter: saturate(1.4) blur(8px); border-bottom: 1px solid var(--rd-line); white-space: nowrap; }
     .mes-breadcrumb, .mes-topbar__controls, .mes-account, .mes-shortcut { display: flex; align-items: center; gap: .4rem; }
     .mes-breadcrumb { min-width: 0; color: var(--rd-ink-3); font-size: 13px; }
     .mes-breadcrumb > svg { color: var(--rd-ink-4); }

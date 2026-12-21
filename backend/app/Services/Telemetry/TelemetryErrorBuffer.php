@@ -35,6 +35,8 @@ class TelemetryErrorBuffer
      * entries that matter are impossible to see.
      */
     private const IGNORED = [
+        \App\Services\Traceability\BindingException::class,
+        \App\Services\Logistics\ShipmentLoadingException::class,
         \Illuminate\Validation\ValidationException::class,
         \Illuminate\Auth\AuthenticationException::class,
         \Illuminate\Auth\Access\AuthorizationException::class,

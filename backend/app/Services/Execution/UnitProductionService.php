@@ -415,7 +415,7 @@ class UnitProductionService
                 $blocker = $sequence->blocker($unit, $card, $step, 'timed_operation', $record);
             }
             if (! $terminal && $actions !== []) {
-                if ($mapped && ! $step['timed']) {
+                if (! $step['timed'] && ($mapped || ($step['traveler']['pack_to_stock'] ?? false))) {
                     if ($assignments->actual($card, $step) === null) {
                         $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
                     }

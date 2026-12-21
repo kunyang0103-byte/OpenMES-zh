@@ -351,7 +351,7 @@ function DirectoryPanel({ canWrite, isAlias = false, label, onChanged }) {
 
     return (
         <section className="mes-stack" aria-label={label}>
-            <form className="mes-button-row" role="search" aria-label={`搜索${label}`} onSubmit={search}>
+            <form className="mes-button-row" role="search" aria-label={`筛选${label}`} onSubmit={search}>
                 <Input type="search" name="q" aria-label={`搜索${label}`} maxLength={120}
                     placeholder={isAlias ? '别名或标准单位' : '分类编码或名称'} />
                 <Button type="submit" variant="secondary">搜索</Button>

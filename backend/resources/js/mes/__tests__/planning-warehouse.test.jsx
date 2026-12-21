@@ -987,6 +987,22 @@ describe('生产计划与仓库', () => {
         expect(container.textContent).toContain('扫码上架已完成');
     });
 
+    it('库存各页签的搜索表单与搜索框使用不同的无障碍名称', async () => {
+        await mount(InventoryErpPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/reconciliation')) return json({ stock_documents: [] }, listMeta(0));
+            return json([], listMeta(0));
+        }, { path: '/warehouse/inventory' });
+        for (const [tab, label] of [
+            ['原料批次库存', '搜索原料批次'], ['成品整机库存', '搜索成品'],
+            ['库位管理', '搜索库位'], ['ERP 同步与凭证对账', '搜索库存凭证'],
+        ]) {
+            await click(tab);
+            const form = container.querySelector('form[role="search"]');
+            expect(form.getAttribute('aria-label')).toBe(`${label}表单`);
+            expect(form.querySelector('input[type="search"]').labels[0].textContent).toBe(label);
+        }
+    });
+
     it('只读库存账号可查已耗用、过期和拒收批次，不能补录或打印 SN', async () => {
         await mount(InventoryErpPage, ['warehouse.inventory'], (url) => {
             if (url.pathname.endsWith('/inventory/materials')) return json([{

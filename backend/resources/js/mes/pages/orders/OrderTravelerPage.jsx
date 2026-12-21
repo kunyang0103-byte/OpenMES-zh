@@ -1897,12 +1897,12 @@ export function ReworkHistory({ work }) {
     if (!work) return null;
     const name = (field) => work[`${field}_name`] ?? (work[field] ? `#${work[field]}` : '');
     return <div className="grid gap-1 text-sm whitespace-normal">
-        {name('claimed_by') && <p>签收人 {name('claimed_by')}</p>}
-        {work.handover_count != null && <p>交接 {work.handover_count} 次</p>}
+        {name('claimed_by') && <p><span className="mes-muted">签收人 </span><strong className="font-semibold">{name('claimed_by')}</strong></p>}
+        {work.handover_count != null && <p><span className="mes-muted">交接 </span><strong className="font-semibold mes-numeric">{work.handover_count} 次</strong></p>}
         {(name('last_handover_from') || work.last_handover_at) &&
-            <p>上次交接人 {name('last_handover_from')} · {formatDateTime(work.last_handover_at)}</p>}
+            <p><span className="mes-muted">上次交接人 </span><strong className="font-semibold">{name('last_handover_from')}</strong> · {formatDateTime(work.last_handover_at)}</p>}
         {(name('reassigned_by') || work.reassigned_at) &&
-            <p>改派人 {name('reassigned_by')} · {formatDateTime(work.reassigned_at)}</p>}
+            <p><span className="mes-muted">改派人 </span><strong className="font-semibold">{name('reassigned_by')}</strong> · {formatDateTime(work.reassigned_at)}</p>}
         {work.max_rework_override_reason && <Badge tone="warning" className="whitespace-normal break-all">
             超限返工 · {work.max_rework_override_reason}
         </Badge>}

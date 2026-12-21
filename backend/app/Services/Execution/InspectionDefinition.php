@@ -103,6 +103,12 @@ class InspectionDefinition
                     unset($item[$field]);
                 }
             }
+            if (isset($item['unit']) && trim((string) $item['unit']) === '') {
+                unset($item['unit']);
+            }
+            if ($item['type'] === 'boolean') {
+                Execution::require(! filled($item['unit'] ?? null), '布尔型检验项不可配置计量单位。');
+            }
             if ($item['type'] === 'numeric') {
                 $item['precision'] = (int) ($item['precision'] ?? 6);
                 self::freezeLimits($item);
@@ -146,8 +152,8 @@ class InspectionDefinition
                 $item[$field] = self::decimal($item[$field], 6);
             }
         }
-        if (isset($item['nominal'], $item['tolerance'])) {
-            $nominal = self::scaled($item['nominal']);
+        $nominal = isset($item['nominal']) ? self::scaled($item['nominal']) : null;
+        if ($nominal !== null && isset($item['tolerance'])) {
             $tolerance = self::scaled($item['tolerance']);
             $item['min'] ??= self::formatScaled($nominal - $tolerance);
             $item['max'] ??= self::formatScaled($nominal + $tolerance);
@@ -155,13 +161,18 @@ class InspectionDefinition
         foreach (['min', 'max'] as $limit) {
             $item[$limit] = isset($item[$limit]) ? self::decimal($item[$limit], 6) : null;
         }
-        if (isset($item['min'], $item['max'])) {
-            $min = self::scaled($item['min']);
-            $max = self::scaled($item['max']);
+        $min = isset($item['min']) ? self::scaled($item['min']) : null;
+        $max = isset($item['max']) ? self::scaled($item['max']) : null;
+        if ($min !== null && $max !== null) {
             $inclusive = ($item['min_inclusive'] ?? true) && ($item['max_inclusive'] ?? true);
             Execution::require($min < $max || ($inclusive && $min === $max), $inclusive
                 ? '检验项下限不能大于上限。'
                 : '不包含边界时，检验项下限必须小于上限。');
+        }
+        if ($nominal !== null) {
+            $aboveMin = $min === null || $nominal > $min || ($nominal === $min && ($item['min_inclusive'] ?? true));
+            $belowMax = $max === null || $nominal < $max || ($nominal === $max && ($item['max_inclusive'] ?? true));
+            Execution::require($aboveMin && $belowMax, '数值型检验项的标称值必须位于上下限范围内。');
         }
     }
 

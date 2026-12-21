@@ -33,8 +33,8 @@ class MesMaterialMasterBatchTest extends TestCase
         $second = Material::factory()->inactive()->create(['tracking_type' => 'batch', 'material_type_id' => null]);
         $other = Material::factory()->create(['tracking_type' => 'batch']);
 
-        foreach (['none', 'batch', 'serial'] as $tracking) {
-            $payload = ['material_ids' => [$second->id, $first->id], 'tracking_type' => $tracking, 'reason' => '调整来料管理'];
+        foreach (['none' => [], 'batch' => ['reason' => '   '], 'serial' => ['reason' => '调整来料管理']] as $tracking => $reason) {
+            $payload = ['material_ids' => [$second->id, $first->id], 'tracking_type' => $tracking, ...$reason];
             $response = $this->postJson(self::BATCH, $payload)->assertOk()->assertJsonPath('ok', true)
                 ->assertJsonPath('data.updated_count', 2)->assertJsonPath('data.tracking_type', $tracking)
                 ->assertJsonCount(2, 'data.items')->assertJsonMissingPath('data.items.0.tenant_id')
@@ -43,6 +43,9 @@ class MesMaterialMasterBatchTest extends TestCase
             $this->postJson(self::BATCH, $payload)->assertOk()->assertExactJson($response->json());
             $this->assertSame($tracking, $first->refresh()->tracking_type);
             $this->assertSame($tracking, $second->refresh()->tracking_type);
+            $this->assertDatabaseHas('material_tracking_changes', [
+                'material_id' => $first->id, 'to_type' => $tracking, 'source' => 'batch', 'reason' => trim($reason['reason'] ?? ''),
+            ]);
             $this->assertSame('卷', $first->unit_of_measure);
             $this->assertFalse($second->is_active);
             $this->assertSame('batch', $other->refresh()->tracking_type);
@@ -56,7 +59,7 @@ class MesMaterialMasterBatchTest extends TestCase
         $valid = ['material_ids' => [$row->id], 'tracking_type' => 'serial', 'reason' => '关键件追溯'];
 
         foreach ([
-            [['reason' => ['关键件追溯']], 'reason'],
+            [['reason' => ['invalid']], 'reason'],
             [['reason' => str_repeat('件', 501)], 'reason'],
             [['confirm_impact' => 'yes'], 'confirm_impact'],
             [['material_ids' => []], 'material_ids'],
