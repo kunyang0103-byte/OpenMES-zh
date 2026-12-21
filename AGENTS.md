@@ -1,11 +1,21 @@
-# OpenMES-zh — Agent Execution & Parallel Collaboration Guide
+# OpenMES-zh — Agent 路由与硬红线
 
-This file is automatically loaded by coding agents (Codex, etc.) working in this repository. All project-wide stack conventions, verification gates, and Layer 1–7 governance rules in [`CLAUDE.md`](CLAUDE.md) apply in full (including `./scripts/agent-verify.sh`, `zh-CN` UI/i18n strictness, Form Requests, SQLite + PostgreSQL 17 parity, soft-delete rules, and 4-dimensional tests).
+本文件为本仓库常驻精简规则；详细技术栈、命令与 Layer 1–7 门禁见 [`CLAUDE.md`](CLAUDE.md)。
 
-## Multi-Agent Parallel Execution & Review（多子 Agent 并行协作规范）
+## 1. 分级路由与工具边界
 
-1. **主动并行拆分独立切片**：凡涉及多模块、多维度或较大范围的研发与审核任务（例如：后端核心逻辑、后端 4 维 PHPUnit 专项测试、前端页面与 Vitest 测试、API 契约 `docs/mes-v2-api-contract.md` 与 `CHANGELOG.md` 文档、以及最终代码审核），应主动并发拉起多个子 agent 同步推进，避免单线程全程串行。
-2. **严格划分无冲突文件边界**：并行写手子 agent 必须分配互不重叠的文件集合，严禁在同一工作区让两个写手并发编辑同一文件；若核心契约或共享文件需要串行收口，由主线程负责核心改动，同时将测试、文档、独立页面等无冲突切片并行外派给子 agent（或在独立隔离 worktree 中并行开发后再合并）。
-3. **调研与审核阶段默认并行只读审查**：代码库调研和 Layer 7 最终代码审核时，按独立视角并发拉起只读子 agent（例如：① 领域不变量与并发/锁安全性，② 双库迁移与多租户/权限隔离，③ 前端交互与 API/i18n 契约）。
-4. **主线程统一集成与整体验证**：由主协调线程收口所有子 agent 的产出，并在交付前统一运行格式化与验证门禁（`./scripts/agent-verify.sh --fast` / `--full` / `--pgsql`），确认 100% 通过后汇报结果。
-5. **隐私与交付边界**：严禁在仓库文件中写入私有内网域名、凭据或本地敏感路径；受托实现 worker 在未获得最终审核指令前不得擅自提交、部署或推送。
+- **T1（轻量/只读/≤2 文件极小修改）**：主控直接处理；多文件代码调研、文档检索与多视角复核优先使用内置只读子 Agent 或工作流，无需创建隔离 worktree。
+- **T2（标准单模块研发）**：主控先出实现 Spec → 委托实现 Worker（如 Codex）按 Spec 编码并补 4 维测试 → 主控审核 `git diff` 后放行。
+- **T3（多模块/并行/核心迁移或状态机变更）**：主控拆分为互不重叠的文件集合（或独立隔离 worktree）并行推进，审核阶段按「领域不变量与并发锁 / 双库迁移与权限隔离 / 前端交互与 API·i18n 契约」并发只读审查，最后由主控统一收口验证。
+
+## 2. 项目硬红线
+
+1. **自动化门禁 100% 通过**：所有交付必须满足 [`CLAUDE.md`](CLAUDE.md) 的 Layer 1–6 门禁（`./scripts/agent-verify.sh --fast` / `--full` / `--pgsql`，重型测试与构建优先在远程环境执行），禁止跳过或弱化断言凑绿。
+2. **中文化与规范底线**：UI 与报错提示严格使用简体中文（`zh-CN`），代码标识符与路由保持纯 ASCII；控制器禁新增内联 `$request->validate()`（统一走 Form Request）；严禁重命名已合并迁移文件；新 CRUD 实体遵守软删除规范；跨库查询保持 SQLite 与 PostgreSQL 17 行为一致。
+3. **隐私与安全边界**：严禁在任何仓库跟踪文件、测试夹具或文档中写入公司内网域名、内网 IP、凭据、Token 或本地私有路径。
+4. **交付权限边界**：未获最终审核指令前，受托实现 Worker 严禁擅自 `git commit`、`git push`、部署或发布。
+
+## 3. 角色边界与交付证据
+
+- **Worker 契约**：严格在 Spec 授权的文件与功能范围内修改，绝不私自扩大范围或并行双写同一文件；完工必须回报：① 改动文件清单与摘要、② 实际执行的验证命令与通过/失败统计、③ 未覆盖风险与待审核重点。
+- **按需索引**：技术栈与完整规范见 [`CLAUDE.md`](CLAUDE.md)；OpenMES v2 接口契约见 [`docs/mes-v2-api-contract.md`](docs/mes-v2-api-contract.md)；仓库专项验证/测试/i18n 技能见 `.claude/skills/`。
