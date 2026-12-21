@@ -144,12 +144,36 @@ it('adds steps on v2 canvas, attaches categorized actions via picker modal, and 
         const [, request] = fetcher.mock.calls.find(([path, options]) => path === url + '/draft' && options.method === 'PUT');
         expect(JSON.parse(request.body).design.steps).toMatchObject([
             { number: 10, name: '预装', actions: [{ action_version_id: 11 }] },
-            { number: 20, name: '最终贴码', actions: [{ action_version_id: 12 }] },
+            { number: 20, name: '最终贴码', actions: [{ action_version_id: 12, parameters: { rescan: true } }] },
         ]);
         expect(errors).not.toHaveBeenCalled();
     } finally {
         errors.mockRestore();
     }
+});
+
+it('flags a clear validation issue when bind_final_sn is combined with unit_label_confirm in the same route', async () => {
+    const conflictDesign = {
+        ...design,
+        line_id: 1,
+        steps: [
+            { id: 'step_a', number: 10, name: '首道贴码', responsible: '标识岗', station_id: 5, actions: [{ id: 'act_label', action_version_id: 11 }] },
+            { id: 'step_b', number: 20, name: '贴最终 SN', responsible: '标识岗', station_id: 5, actions: [{ id: 'act_bind', action_version_id: 12 }] },
+        ],
+        graph: { version: 1, edges: [{ from: 'step_a', to: 'step_b' }], options: [], conditions: [] },
+    };
+    const conflictActions = [
+        { id: 11, code: 'STD-LABEL', name: '首次贴码并回扫', version: 1, kind: 'unit_label_confirm' },
+        { id: 12, code: 'STD-BIND-FINAL-SN', name: '贴最终 SN', version: 1, kind: 'bind_final_sn', parameters: { rescan: true } },
+    ];
+    await mountEditor((body) => receipt(body, newerToken), () => ({
+        ...draftView,
+        design: conflictDesign,
+        draft: { token: initialToken, design: conflictDesign },
+        actions: conflictActions,
+    }));
+    await act(async () => button('校验').click());
+    expect(container.textContent).toContain('「贴最终 SN」与「首次贴码并回扫」不能同时使用');
 });
 
 it('publishes directly without quality sign-off, auto-saving dirty changes and showing Chinese error on failure', async () => {
