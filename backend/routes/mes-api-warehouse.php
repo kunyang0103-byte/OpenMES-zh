@@ -62,6 +62,7 @@ Route::prefix('api/mes/v1')
                 Route::get('vouchers', 'index');
                 Route::post('vouchers', 'store');
                 Route::get('vouchers/{voucher}', 'show');
+                Route::get('material-vouchers/{voucher}', 'show');
                 Route::get('vouchers/{voucher}/prep-list', 'prepList');
                 Route::get('vouchers/{voucher}/prep-list/export', 'exportPrepList');
                 Route::get('vouchers/{voucher}/outbound-pdf', 'outboundPdf');
@@ -87,6 +88,7 @@ Route::prefix('api/mes/v1')
             Route::controller(InventoryErpController::class)->group(function () {
                 Route::get('inventory/materials', 'materials');
                 Route::get('inventory/finished-goods', 'finishedGoods');
+                Route::post('warehouses', 'storeWarehouse');
                 Route::get('bins', 'bins');
                 Route::post('bins', 'storeBin');
                 Route::put('bins/{bin}', 'updateBin');

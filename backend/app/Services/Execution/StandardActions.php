@@ -11,6 +11,8 @@ use Illuminate\Validation\Rule;
 
 class StandardActions
 {
+    public const DEFAULT_BIND_FINAL_SN_CODE = 'STD-BIND-FINAL-SN';
+
     public const EXECUTORS = [
         WorkOrderPreparation::KIND => ['label' => '工单级准备（贴码前）', 'trace' => false, 'parameters' => ['text' => '准备内容']],
         'unit_label_confirm' => ['label' => '首次贴码并回扫', 'trace' => false, 'parameters' => []],
@@ -26,7 +28,7 @@ class StandardActions
             'mutual_craft' => 'Mutual-check craft', 'mutual_reauth' => 'Require mutual-check reauthentication',
             'supervisor_sign' => 'Require supervisor signature',
         ]],
-        UnitProductionService::BIND_FINAL_SN => ['label' => 'Bind final serial number', 'trace' => true, 'parameters' => ['rescan' => 'Require physical rescan']],
+        UnitProductionService::BIND_FINAL_SN => ['label' => '贴最终 SN', 'trace' => true, 'parameters' => ['rescan' => '要求回扫核对']],
         'pack_to_stock' => ['label' => '包装入库', 'trace' => true, 'parameters' => []],
         'finish_step' => ['label' => '扫码完工', 'trace' => true, 'parameters' => []],
     ];
@@ -92,6 +94,79 @@ class StandardActions
             return DB::table('execution_action_versions')->insertGetId([
                 'process_segment_id' => $segment->id, 'version' => ($previous->version ?? 0) + 1,
                 'definition' => Execution::json($definition), 'created_by' => $actor->id, 'created_at' => now(),
+            ]);
+        });
+    }
+
+    public function ensureBindFinalSnForScope(?int $tenantId, ?User $actor = null): ?int
+    {
+        return DB::transaction(function () use ($tenantId, $actor): ?int {
+            $existing = DB::table('execution_action_versions as v')
+                ->join('process_segments as s', 's.id', '=', 'v.process_segment_id')
+                ->when($tenantId === null, fn ($q) => $q->whereNull('s.tenant_id'), fn ($q) => $q->where('s.tenant_id', $tenantId))
+                ->whereNull('s.deleted_at')
+                ->where('s.is_active', true)
+                ->orderByDesc('v.version')
+                ->orderByDesc('v.id')
+                ->get(['v.id', 'v.definition'])
+                ->first(function (object $row): bool {
+                    $decoded = json_decode((string) $row->definition, true);
+
+                    return is_array($decoded) && ($decoded['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN;
+                });
+            if ($existing !== null) {
+                return (int) $existing->id;
+            }
+
+            $creator = $actor;
+            if ($creator === null) {
+                $users = User::query()
+                    ->when($tenantId === null, fn ($q) => $q->whereNull('tenant_id'), fn ($q) => $q->where('tenant_id', $tenantId))
+                    ->orderByRaw("CASE WHEN account_type = 'user' THEN 0 ELSE 1 END")
+                    ->orderBy('id')
+                    ->get();
+                $creator = $users->first(fn (User $user) => Execution::can($user, Execution::ENGINEER)) ?? $users->first();
+            }
+            if ($creator === null) {
+                return null;
+            }
+
+            $code = self::DEFAULT_BIND_FINAL_SN_CODE;
+            $suffix = 2;
+            while (ProcessSegment::withTrashed()
+                ->when($tenantId === null, fn ($q) => $q->whereNull('tenant_id'), fn ($q) => $q->where('tenant_id', $tenantId))
+                ->where('code', $code)
+                ->exists()) {
+                $code = self::DEFAULT_BIND_FINAL_SN_CODE.'-'.$suffix;
+                $suffix++;
+            }
+
+            $name = self::EXECUTORS[UnitProductionService::BIND_FINAL_SN]['label'];
+            $segment = ProcessSegment::create([
+                'tenant_id' => $tenantId,
+                'code' => $code,
+                'name' => $name,
+                'description' => '临时追溯码转为正式出厂序列号，扫描正式铭牌 SN 并与整机码自动关联。',
+                'segment_type' => ProcessSegment::TYPE_PRODUCTION,
+                'is_active' => true,
+                'created_by_id' => $creator->id,
+            ]);
+
+            $definition = [
+                'code' => $code,
+                'name' => $name,
+                'description' => '临时追溯码转为正式出厂序列号，扫描正式铭牌 SN 并与整机码自动关联。',
+                'kind' => UnitProductionService::BIND_FINAL_SN,
+                'parameters' => ['rescan' => true],
+                'requires_unit_trace' => self::EXECUTORS[UnitProductionService::BIND_FINAL_SN]['trace'],
+            ];
+
+            return (int) DB::table('execution_action_versions')->insertGetId([
+                'process_segment_id' => $segment->id,
+                'version' => 1,
+                'definition' => Execution::json($definition),
+                'created_by' => $creator->id,
+                'created_at' => now(),
             ]);
         });
     }

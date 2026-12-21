@@ -5,8 +5,11 @@ namespace Tests\Feature\Telemetry;
 use App\Exceptions\InsufficientStockException;
 use App\Models\Material;
 use App\Models\MaterialType;
+use App\Services\Logistics\ShipmentLoadingException;
 use App\Services\Telemetry\TelemetryErrorBuffer;
+use App\Services\Traceability\BindingException;
 use App\Support\TelemetrySettings;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
@@ -161,6 +164,16 @@ class TelemetryErrorCaptureTest extends TestCase
         TelemetryErrorBuffer::record(new \Symfony\Component\HttpKernel\Exception\HttpException(422, 'nope'));
 
         $this->assertSame([], TelemetryErrorBuffer::collect()['items']);
+    }
+
+    public function test_expected_binding_and_loading_conflicts_are_neither_logged_nor_buffered(): void
+    {
+        $handler = app(ExceptionHandler::class);
+        foreach ([new BindingException('重复绑定'), new ShipmentLoadingException('装车状态已变更')] as $exception) {
+            $this->assertFalse($handler->shouldReport($exception));
+            TelemetryErrorBuffer::record($exception);
+            $this->assertSame([], TelemetryErrorBuffer::collect()['items']);
+        }
     }
 
     public function test_a_fault_is_located_in_our_code_not_in_the_framework(): void

@@ -291,6 +291,19 @@ class MesTraceEnhancementsTest extends TestCase
             ->assertJsonPath('data.order_units.0.sn', 'FG-TRACE')->assertJsonPath('data.order_units.499.sn', 'BULK-499');
     }
 
+    public function test_numeric_zero_is_a_valid_serial_and_component_identifier(): void
+    {
+        $this->unit->update(['serial_no' => '0']);
+        $this->signInAs($this->issuer)->getJson(self::SEARCH.'?type=serial&q=0')->assertOk()
+            ->assertJsonPath('data.unit.sn', '0')->assertJsonFragment(['aliases' => ['0']]);
+        $this->unit->update(['serial_no' => 'FG-TRACE']);
+        $lot = $this->lot('PUMP', 'serial');
+        $part = $this->receivedPart($lot);
+        $part->update(['serial_no' => '0']);
+        $this->bind($this->unit, $lot, $part);
+        $this->getJson(self::SEARCH.'?type=component_sn&q=0')->assertOk()->assertJsonPath('data.component.identifier', '0');
+    }
+
     public function test_component_search_follows_receipt_removal_and_reinstallation_by_serial_or_psn(): void
     {
         $lot = $this->lot('MOTOR', 'serial');

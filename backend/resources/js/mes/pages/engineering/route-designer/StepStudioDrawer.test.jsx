@@ -74,7 +74,7 @@ function makeDesign(stepOverrides = {}, extra = {}) {
     };
 }
 
-function Harness({ initialStep, initialTab = 'basic', extraDesign = {}, stepBOverrides = {}, readOnly = false, onStepSnapshot, onCloseRequest }) {
+function Harness({ initialStep, initialTab = 'basic', extraDesign = {}, dataOverrides = {}, stepBOverrides = {}, readOnly = false, onStepSnapshot, onCloseRequest }) {
     const [design, setDesign] = useState(() => {
         const d = makeDesign(initialStep, extraDesign);
         if (Object.keys(stepBOverrides).length > 0) {
@@ -100,7 +100,7 @@ function Harness({ initialStep, initialTab = 'basic', extraDesign = {}, stepBOve
             step={currentStep}
             revisionId={34}
             design={design}
-            data={baseData}
+            data={{ ...baseData, ...dataOverrides }}
             readOnly={readOnly}
             tab={tab}
             onTabChange={setTab}
@@ -623,5 +623,151 @@ describe('StepStudioDrawer — 安全定岗与持证门禁折叠卡片状态控�
 
         await act(async () => staffingToggle().click());
         expect(staffingToggle().getAttribute('aria-expanded')).toBe('false');
+    });
+});
+
+describe('StepStudioDrawer — SOP 辅料清单渐进式 Combobox', () => {
+    const sampleMaterials = [
+        { id: 1, code: 'AUX-704', name: '导热硅脂 704', tracking_type: 'none', material_type_id: 4, material_type_code: 'auxiliary', material_type_name: '辅料' },
+        { id: 2, code: 'AUX-243', name: '螺纹防松胶 243', tracking_type: 'batch', material_type_id: 4, material_type_code: 'auxiliary', material_type_name: '辅料' },
+        { id: 3, code: 'RAW-PUMP', name: '主循环水泵', tracking_type: 'serial', material_type_id: 1, material_type_code: 'raw_material', material_type_name: '原材料' },
+        { id: 4, code: 'MAT-MISC', name: '通用扎带', tracking_type: 'none', material_type_id: null, material_type_code: null, material_type_name: null },
+    ];
+
+    const consumableInput = () => container.querySelector('input[role="combobox"][aria-label="辅料名称"]');
+    const codeInput = () => container.querySelector('input[aria-label="辅料物料编码"]');
+    const listbox = () => container.querySelector('[role="listbox"][aria-label="辅料主数据候选列表"]');
+
+    it('prioritizes auxiliary materials by default, switches to all materials, and auto-fills name & code on selection while keeping code editable', async () => {
+        let latestStep;
+        await act(async () => {
+            root.render(
+                <Harness
+                    initialTab="sop"
+                    initialStep={{ consumables: [{ name: '', qty_note: '按需' }] }}
+                    dataOverrides={{ materials: sampleMaterials }}
+                    onStepSnapshot={(s) => { latestStep = s; }}
+                />,
+            );
+        });
+
+        // Open combobox on focus -> defaults to auxiliary tab (2) and hides non-auxiliary items
+        await act(async () => { consumableInput().focus(); });
+        expect(listbox()).not.toBeNull();
+        expect(findButton('辅料 (2)', listbox()).getAttribute('aria-selected')).toBe('true');
+        expect(findButton('全部物料 (4)', listbox()).getAttribute('aria-selected')).toBe('false');
+
+        let options = [...listbox().querySelectorAll('[role="option"]')].map((el) => el.textContent);
+        expect(options).toHaveLength(2);
+        expect(options[0]).toContain('导热硅脂 704');
+        expect(options[0]).toContain('AUX-704');
+        expect(options[0]).toContain('辅料');
+        expect(options.some((text) => text.includes('主循环水泵'))).toBe(false);
+
+        // One-click switch to 全部物料 reveals all 4 materials with category badges
+        await act(async () => findButton('全部物料 (4)', listbox()).click());
+        expect(findButton('全部物料 (4)', listbox()).getAttribute('aria-selected')).toBe('true');
+        options = [...listbox().querySelectorAll('[role="option"]')].map((el) => el.textContent);
+        expect(options).toHaveLength(4);
+        expect(options.some((text) => text.includes('主循环水泵') && text.includes('RAW-PUMP') && text.includes('原材料'))).toBe(true);
+        expect(options.some((text) => text.includes('通用扎带') && text.includes('未分类'))).toBe(true);
+
+        // Search by code and pick an auxiliary material -> auto-fills both name & code while preserving qty_note
+        await act(async () => findButton('辅料 (2)', listbox()).click());
+        await enter(consumableInput(), '243');
+        const matchedOptions = [...listbox().querySelectorAll('[role="option"]')];
+        expect(matchedOptions[0].textContent).toContain('螺纹防松胶 243');
+        await act(async () => matchedOptions[0].click());
+
+        expect(latestStep.consumables).toEqual([{ name: '螺纹防松胶 243', code: 'AUX-243', qty_note: '按需' }]);
+        expect(consumableInput().value).toBe('螺纹防松胶 243');
+        expect(codeInput().value).toBe('AUX-243');
+        expect(listbox()).toBeNull();
+
+        // Code field remains editable and clearable after auto-fill
+        await enter(codeInput(), '');
+        expect(latestStep.consumables).toEqual([{ name: '螺纹防松胶 243', qty_note: '按需' }]);
+        expect('code' in latestStep.consumables[0]).toBe(false);
+    });
+
+    it('preserves free-text uncatalogued consumables on Enter and blur without clearing or blocking', async () => {
+        let latestStep;
+        await act(async () => {
+            root.render(
+                <Harness
+                    initialTab="sop"
+                    initialStep={{ consumables: [{ name: '' }] }}
+                    dataOverrides={{ materials: sampleMaterials }}
+                    onStepSnapshot={(s) => { latestStep = s; }}
+                />,
+            );
+        });
+
+        const input = consumableInput();
+        await act(async () => { input.focus(); });
+        await enter(input, '防松标记笔');
+        expect(listbox()).not.toBeNull();
+        expect(listbox().textContent).toContain('使用自定义辅料「防松标记笔」');
+
+        // Pressing Enter preserves custom text and closes dropdown
+        await act(async () => {
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        });
+        expect(listbox()).toBeNull();
+        expect(latestStep.consumables).toEqual([{ name: '防松标记笔' }]);
+        expect(input.value).toBe('防松标记笔');
+
+        // Typing another custom consumable and blurring preserves value intact
+        await act(async () => { input.focus(); });
+        await enter(input, '酒精棉');
+        await act(async () => { input.blur(); });
+        expect(listbox()).toBeNull();
+        expect(latestStep.consumables).toEqual([{ name: '酒精棉' }]);
+        expect(input.value).toBe('酒精棉');
+    });
+
+    it('shows friendly guidance and a quick switch to all materials when auxiliary category is empty', async () => {
+        let latestStep;
+        const nonAuxOnly = sampleMaterials.filter((m) => m.material_type_code !== 'auxiliary');
+        await act(async () => {
+            root.render(
+                <Harness
+                    initialTab="sop"
+                    initialStep={{ consumables: [{ name: '' }] }}
+                    dataOverrides={{ materials: nonAuxOnly }}
+                    onStepSnapshot={(s) => { latestStep = s; }}
+                />,
+            );
+        });
+
+        await act(async () => { consumableInput().focus(); });
+        expect(listbox()).not.toBeNull();
+        expect(listbox().textContent).toContain('辅料 (0)');
+        expect(listbox().textContent).toContain('物料主数据「辅料」分类下暂无记录');
+
+        // Quick action button inside empty state switches to all materials
+        await act(async () => findButton('切换到全部物料 (2)', listbox()).click());
+        expect(findButton('全部物料 (2)', listbox()).getAttribute('aria-selected')).toBe('true');
+        const options = [...listbox().querySelectorAll('[role="option"]')];
+        expect(options).toHaveLength(2);
+        await act(async () => options[0].click());
+        expect(latestStep.consumables).toEqual([{ name: '主循环水泵', code: 'RAW-PUMP' }]);
+    });
+
+    it('keeps consumable combobox disabled and closed in readOnly mode', async () => {
+        await act(async () => {
+            root.render(
+                <Harness
+                    initialTab="sop"
+                    initialStep={{ consumables: [{ name: '无纺布', code: 'AUX-WIPE' }] }}
+                    dataOverrides={{ materials: sampleMaterials }}
+                    readOnly
+                />,
+            );
+        });
+
+        expect(consumableInput().disabled).toBe(true);
+        await act(async () => { consumableInput().click(); });
+        expect(listbox()).toBeNull();
     });
 });

@@ -95,6 +95,9 @@ class RouteDesignService
 
     private function insertDraft(ProductRevision $revision, User $actor, array $design, ?object $source = null): void
     {
+        if ($source === null && $revision->productType->isSemiFinished()) {
+            $design['end_mode'] ??= 'semi_finished';
+        }
         DB::table('execution_route_versions')->insert([
             'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
             'source' => $design['source'], 'definition' => Execution::json($design), 'edit_token' => Str::ulid(),

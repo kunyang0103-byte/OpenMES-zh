@@ -18,6 +18,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Material\LotPickingService;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Traceability\BindingException;
@@ -503,7 +504,8 @@ class UnitPackingService
                     && (int) $container->active_workstation_id !== $workstationId, 409, '请选择当前工位的包装箱或托盘。');
             }
             $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
-            Execution::require(! $card || ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists(),
+            Execution::require(! $card || (! DB::table('execution_stock_units')->where('card_id', $card->id)->exists()
+                && ! SemiFinishedStockService::stored($card->id)),
                 '请先撤销成品入库，再移出包装容器。');
             Execution::require(! $this->isLoaded($carton, $pallet), '请先从发运装车单卸下后再移出容器。');
 

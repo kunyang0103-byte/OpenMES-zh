@@ -35,7 +35,7 @@ class RouteCompiler
         $finalBindings = collect($designSteps)->flatMap(fn ($step) => $step['actions'] ?? [])
             ->filter(fn ($action) => ($versions->get($action['action_version_id'] ?? 0)['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN)
             ->count();
-        Execution::require($finalBindings <= 1, 'A route can bind the final serial number only once.');
+        Execution::require($finalBindings <= 1, '一条工艺路线只能配置一次「贴最终 SN」。');
         $startsWithPsn = $finalBindings === 1;
         $seenSteps = [];
         $seenNumbers = [];
@@ -195,10 +195,12 @@ class RouteCompiler
             $signers = array_values($entry['dual_sign'] ?? []);
             Execution::require($signers === [] || count($signers) === 2, '双签需要两个责任岗位。');
             if ($kind === UnitLabelService::KIND) {
-                Execution::require(! $startsWithPsn && ! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '首次贴码并回扫只可设置一次，请单独设置该动作。');
+                Execution::require(! $startsWithPsn, '「贴最终 SN」与「首次贴码并回扫」不能在同一路线同时使用，请仅保留一种贴码方式。');
+                Execution::require(! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '首次贴码并回扫只可设置一次，请单独设置该动作。');
                 $hasLabel = true;
             } elseif ($kind === WorkOrderPreparation::KIND) {
-                Execution::require(! $startsWithPsn && ($graph || ! $hasLabel) && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
+                Execution::require(! $startsWithPsn, '使用「贴最终 SN」的临时码路线不能同时配置「工单级准备」。');
+                Execution::require(($graph || ! $hasLabel) && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
             } else {
                 Execution::require($startsWithPsn || $graph || $hasLabel, '首次贴码回扫须先于逐台追溯动作。');
             }
@@ -206,7 +208,7 @@ class RouteCompiler
                 StationCrafts::definition($actor, $parameters['mutual_craft']);
             }
             if ($kind === UnitProductionService::BIND_FINAL_SN) {
-                Execution::require(! $hasPack, 'Bind the final serial number before packaging.');
+                Execution::require(! $hasPack, '「贴最终 SN」须排在「包装入库」之前。');
             }
             $dependencies = array_values(array_unique($entry['depends_on'] ?? []));
             if ($graph) {

@@ -38,6 +38,7 @@ let grants;
 let materials;
 let categories;
 let lastPage;
+let templates;
 
 beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -54,6 +55,7 @@ beforeEach(() => {
     grants = ['execution.engineer'];
     materials = [material, pump, tape];
     categories = [type, shared];
+    templates = [{ id: 24, name: '控制箱工艺', product_type_id: 12, product_code: 'BOX', product_name: '控制箱', latest_released_revision: 'B2' }];
     lastPage = 1;
     reply = (body) => Response.json({ ok: true, data: body });
     preview = () => Response.json({ data: { changed: true, has_impact: false, affected_count: 2, items: [] } });
@@ -70,6 +72,7 @@ beforeEach(() => {
             if (pathname === base + '/materials') {
                 return Response.json({ ok: true, data: materials, meta: { page, total: materials.length, last_page: lastPage } });
             }
+            if (pathname === base + '/materials/reference') return Response.json({ data: { process_templates: templates } });
             const data = pathname === base + '/material-types' ? categories : [alias];
             const all = searchParams.get('per_page') === '100';
             return Response.json({
@@ -313,6 +316,48 @@ describe('物料主数据页面', () => {
         expect(catalog().textContent).toContain('按检验计划');
     });
 
+    it('自制半成品按需加载工艺模板，创建后回填模板，取消自制时清空关联', async () => {
+        await renderPage();
+        await click('新建物料');
+        const form = dialog().querySelector('form');
+        expect(form.elements.producing_process_template_id).toBeUndefined();
+        expect(queries.some(({ pathname }) => pathname.endsWith('/materials/reference'))).toBe(false);
+        await act(async () => form.elements.is_manufactured.click());
+        expect(queries.at(-1).pathname).toBe(base + '/materials/reference');
+        const template = form.elements.producing_process_template_id;
+        expect(template.options[1].textContent).toBe('BOX · 控制箱 · 控制箱工艺 · 已发布 B2');
+        await act(async () => {
+            template.value = '24';
+            template.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        reply = () => invalid('producing_process_template_id', '该产品已关联其他自制物料。');
+        await submit(form, { code: 'BOX', name: '控制箱', tracking_type: 'serial' });
+        expect(form.textContent).toContain('该产品已关联其他自制物料');
+        expect(template.value).toBe('24');
+        reply = (body) => {
+            materials = [{ ...body, id: 10 }];
+            return Response.json({ data: materials[0] });
+        };
+        await submit(form, {});
+        expect(writes[1]).toMatchObject({
+            method: 'POST', pathname: base + '/materials',
+            body: { is_manufactured: true, producing_process_template_id: 24, tracking_type: 'serial' },
+        });
+        expect(catalog().textContent).toContain('自制半成品');
+        await click('编辑');
+        const editing = dialog().querySelector('form');
+        expect(editing.elements.is_manufactured.checked).toBe(true);
+        expect(editing.elements.producing_process_template_id.value).toBe('24');
+        await act(async () => editing.elements.is_manufactured.click());
+        expect(editing.elements.producing_process_template_id).toBeUndefined();
+        await submit(editing, {});
+        expect(writes[2]).toMatchObject({
+            method: 'PATCH', pathname: base + '/materials/10',
+            body: { is_manufactured: false, producing_process_template_id: null },
+        });
+        expect(catalog().textContent).not.toContain('自制半成品');
+    });
+
     it('新建弹窗使用完整物料字段，校验失败后重试只发送创建请求', async () => {
         await renderPage();
         await click('新建物料');
@@ -434,6 +479,32 @@ describe('物料主数据页面', () => {
 });
 
 describe('物料主数据', () => {
+    it('抽屉快速创建半成品后清空模板选择，不将关联带入下一条物料', async () => {
+        reply = (body) => {
+            materials = [{ id: 10 + writes.length, ...body }, ...materials];
+            return Response.json({ data: materials[0] });
+        };
+        await render(<AuthProvider><MaterialsDrawer open onClose={vi.fn()} /></AuthProvider>);
+        const create = () => container.querySelector('form[aria-label="快速创建物料"]');
+        await act(async () => create().elements.is_manufactured.click());
+        await submit(create(), { code: 'BOX', name: '控制箱', tracking_type: 'serial', producing_process_template_id: '24' });
+        expect(writes[0].body).toMatchObject({ is_manufactured: true, producing_process_template_id: 24 });
+        expect(container.querySelector('section[aria-label="物料目录"]').textContent).toContain('自制半成品');
+        expect(create().elements.is_manufactured.checked).toBe(false);
+        expect(create().elements.producing_process_template_id).toBeUndefined();
+        await submit(create(), { code: 'RING', name: '垫圈' });
+        expect(writes[1].body).not.toHaveProperty('producing_process_template_id');
+    });
+
+    it('候选模板列表缺失原模板时不静默清除关联', async () => {
+        templates = [];
+        await render(<MaterialEditForm material={{ ...pump, is_manufactured: true, producing_process_template_id: 24 }} />);
+        const form = container.querySelector('form');
+        expect(form.elements.producing_process_template_id.value).toBe('24');
+        await submit(form, { name: '水泵组件' });
+        expect(writes[0].body).toMatchObject({ is_manufactured: true, producing_process_template_id: 24 });
+    });
+
     it('编辑物料时显示校验错误，重试保留输入并回传保存结果', async () => {
         const onSaved = vi.fn();
         const onCancel = vi.fn();
@@ -550,6 +621,11 @@ describe('物料主数据', () => {
         </>);
         expect(container.querySelector('fieldset').disabled).toBe(true);
         expect(container.querySelectorAll('[role="search"]')).toHaveLength(2);
+        for (const label of ['物料分类', '单位别名']) {
+            const form = container.querySelector(`form[role="search"][aria-label="筛选${label}"]`);
+            expect(form.querySelector('input[type="search"]').getAttribute('aria-label')).toBe(`搜索${label}`);
+            expect(container.querySelectorAll(`[aria-label="搜索${label}"]`)).toHaveLength(1);
+        }
         expect(container.textContent).toContain('金属');
         expect(container.textContent).toContain('Stück');
         expect(container.textContent).not.toMatch(/新建|保存|编辑|删除/);

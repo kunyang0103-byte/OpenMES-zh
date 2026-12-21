@@ -94,7 +94,7 @@ export async function run(ctx, fixtures) {
     await step('ledger', '台账 KPI 及收货状态切换', async (page, frame) => {
         await tab(page, '收货与入库台账').click();
         for (const [index, label] of ['今日收货', '今日已入库', '待上架', '待 IQC', '待处理异常'].entries()) {
-            await clickAndWait(page, page.locator('button.mes-kpi').filter({ hasText: label }));
+            await clickAndWait(page, page.locator('button.ws-stat').filter({ hasText: label }));
             await frame('kpi-' + index);
         }
         for (const [index, label] of ['待上架', '待 IQC', '已上架入库', '待处理', '全部'].entries()) {

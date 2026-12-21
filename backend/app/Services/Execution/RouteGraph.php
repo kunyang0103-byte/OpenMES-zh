@@ -129,7 +129,7 @@ class RouteGraph
                     Execution::require($labelConfirmed, $name.'的每条进入路径都须先完成首次贴码回扫。');
                 }
                 if ($kind === UnitProductionService::BIND_FINAL_SN) {
-                    Execution::require(! isset($conditions[$id]), 'The final serial binding operation must apply to every product option.');
+                    Execution::require(! isset($conditions[$id]), $name.'的「贴最终 SN」必须对全部产品选配生效。');
                 }
                 foreach ($action['depends_on'] as $dependency) {
                     $owner = $actionSteps[$dependency];

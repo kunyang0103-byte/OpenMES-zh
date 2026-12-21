@@ -323,6 +323,51 @@ describe('冻结与返工', () => {
         expect(container.textContent).toContain('让步审批单号 · CON-789');
     });
 
+    it('平板活动冻结与返工卡片分区展示冻结信息与返工单标题键值', async () => {
+        await mount(<IpqcReworkVerifyPanel onBusyChange={vi.fn()} />, {
+            'GET /quality/holds': [{
+                ...hold,
+                id: 5,
+                serial: 'CDU125-2612-0007',
+                order_no: 'WO-202612-125-03',
+                kind: 'process_inspection',
+                step_no: 80,
+                step_name: '气密试验',
+                reason: '二次侧压降 0.03 MPa 超出工艺标准 (<=0.02 MPa)',
+                guidance_stage: 'awaiting_reinspection',
+                guidance_text: '请从R125-04 管路模组安装开始复检。',
+                rework: {
+                    id: 5,
+                    status: 'awaiting_retest',
+                    target_step: 60,
+                    target_step_name: '管路模组安装',
+                    test_step: 80,
+                    test_step_name: '气密试验',
+                    claimed_by: 1,
+                    claimed_by_name: '张师傅',
+                    handover_count: 1,
+                    reason: '需拆检二次侧管路卡箍并更换密封件',
+                },
+            }],
+        });
+        const card = find('[aria-label="冻结 #5"]');
+        const holdSec = card.querySelector('[aria-label="冻结信息"]');
+        const reworkSec = card.querySelector('[aria-label="返工单 #5"]');
+        expect(holdSec).toBeTruthy();
+        expect(reworkSec).toBeTruthy();
+        expect([...holdSec.querySelectorAll('dt')].map((node) => node.textContent)).toEqual(['冻结来源', '不合格原因']);
+        expect(holdSec.textContent).toContain('WO-202612-125-03');
+        expect(holdSec.textContent).toContain('工序 80 · 气密试验');
+        expect(holdSec.textContent).toContain('二次侧压降 0.03 MPa 超出工艺标准 (<=0.02 MPa)');
+        expect([...reworkSec.querySelectorAll('dt')].map((node) => node.textContent)).toEqual(['返工路径', '交接状态', '返工原因']);
+        expect(reworkSec.querySelector('.ipqc-route-pill').textContent).toContain('返工 工序 60 · 管路模组安装');
+        expect(reworkSec.querySelector('.ipqc-route-pill').textContent).toContain('复测 工序 80 · 气密试验');
+        expect(reworkSec.textContent).toContain('签收人');
+        expect(reworkSec.textContent).toContain('张师傅');
+        expect(reworkSec.textContent).toContain('已交接 1 次');
+        expect(reworkSec.textContent).toContain('需拆检二次侧管路卡箍并更换密封件');
+    });
+
     it('终检打回超限时保留工序与打回原因，补填超限返工原因后才可重试', async () => {
         const path = 'POST /quality/fqc/reject';
         await mount(<FqcQueueTab />, {

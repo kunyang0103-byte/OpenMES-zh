@@ -128,8 +128,21 @@ async function verifySignature(d, user, fixtures) {
     await d.waitFor({ state: 'hidden' });
 }
 
+async function terminalAction(page, name) {
+    await click(page, '更多');
+    await page.getByRole('menu', { name: '更多工位操作' })
+        .getByRole('menuitem', { name, exact: typeof name === 'string' }).click();
+}
+
+const materialRow = (page, code) => page.locator('[aria-label="物料绑定"] > ul.st-materials > li')
+    .filter({ has: page.getByText(code, { exact: true }) });
+
+async function expand(summary) {
+    if (!await summary.evaluate(el => el.parentElement.open)) await summary.click();
+}
+
 async function leave(p, fixtures, worker) {
-    await click(p, '离岗');
+    await terminalAction(p, '离岗');
     await seen(field(p, '扫描当前员工牌离岗'));
     const result = await swipe(p, badge(fixtures, worker));
     if (result.status !== 'left' || result.worker) throw new Error('离岗后仍有员工会话');
@@ -156,7 +169,7 @@ export async function bindTravelerModule(ctx, fixtures, step) {
             await seen(btn(p, '保存检验记录'));
             await shot('verified');
         } finally {
-            if (await btn(p, '离岗').isEnabled()) await leave(p, fixtures, 1);
+            if (await p.locator('.st-operator[data-on="true"]').isVisible()) await leave(p, fixtures, 1);
         }
     });
     await page?.context().close();
@@ -207,12 +220,12 @@ export async function run(ctx, fixtures) {
         await startUnit(p, terminalSn);
         await seen(p.locator('.st-job').filter({ hasText: terminalSn }));
         await shot('job');
-        await click(p, '工程图纸 / 3D');
-        await seen(dialog(p));
+        await terminalAction(p, '工程图纸 / 3D');
+        await seen(p.getByRole('dialog', { name: '工单工程图纸与 3D 模型' }));
         await shot('drawings');
         await close(p);
-        await click(p, /^待打标签/);
-        await seen(dialog(p));
+        await terminalAction(p, /^待打标签/);
+        await seen(p.getByRole('dialog', { name: '待打标签' }));
     });
     await atStation('05-sop', '展开作业指导并放大参考图', async (p, shot) => {
         const sop = p.locator('aside[aria-label="作业指导"]');
@@ -230,14 +243,18 @@ export async function run(ctx, fixtures) {
         await click(lightbox, '关闭大图');
     });
     await atStation('06-escape', '核心件无码应急的两种补录方式', async (p, shot) => {
-        await btn(p, '无码应急').first().click();
+        const pump = materialRow(p, fixtures.materials.pump.code);
+        await expand(pump.locator('details.st-row-help > summary'));
+        await click(pump, '无码应急');
         await seen(btn(dialog(p), '确认补录并绑定'));
         await shot('existing');
         await click(dialog(p), '生成并打印补录 SN 标签');
         await seen(btn(dialog(p), '确认生成并预览标签'));
     });
     await atStation('07-shortage', '质量员二次核验、放行欠料并在备料到位后撤销', async (p, shot) => {
-        const tube = p.locator('[aria-label="物料绑定"] li').filter({ hasText: fixtures.materials.tube.code });
+        const tube = materialRow(p, fixtures.materials.tube.code);
+        const help = tube.locator('details.st-row-help > summary');
+        await expand(help);
         for (const cancel of [false, true]) {
             await click(tube, cancel ? '撤销放行' : '主管授权欠料放行');
             const d = dialog(p);
@@ -248,6 +265,7 @@ export async function run(ctx, fixtures) {
             await shot(cancel ? 'cancel' : 'authorize');
             await click(d, cancel ? '确认撤销放行' : '确认授权放行');
             await d.waitFor({ state: 'hidden' });
+            if (cancel) await expand(help);
             await seen(btn(tube, cancel ? '主管授权欠料放行' : '扫码补齐'));
             if (!cancel) await shot('released');
         }
@@ -268,7 +286,8 @@ export async function run(ctx, fixtures) {
     }, true);
     await atStation('11-lot', '绑定管材批次并核对已装组件', async p => {
         await swipe(p, fixtures.materials.tube.lot);
-        await seen(p.locator('[aria-label="物料绑定"]').getByText(fixtures.materials.tube.lot, { exact: false }));
+        await expand(p.locator('details.st-fold > summary').filter({ hasText: /^本台已装物料/ }));
+        await seen(materialRow(p, fixtures.materials.tube.code).getByText(fixtures.materials.tube.lot, { exact: false }));
     });
     await atStation('12-inspection', '填写工位检验表并保存', async (p, shot) => {
         const sheet = p.locator('[aria-label="工序检验"]');
@@ -319,7 +338,7 @@ export async function run(ctx, fixtures) {
         const sheet = p.locator('[aria-label="工序检验"]');
         const review = btn(p, /^查看整机装配过程检验/);
         if (await review.isVisible() && await review.getAttribute('aria-pressed') === 'false') await review.click();
-        await click(sheet.getByRole('group', { name: '水泵方向正确' }), 'NG');
+        await click(sheet.getByRole('group', { name: '水泵方向正确' }), '不合格');
         await click(sheet, '保存检验记录');
         await seen(btn(p, '提交 NG 冻结并登记异常'));
         await shot('saved');
@@ -329,6 +348,7 @@ export async function run(ctx, fixtures) {
         if (await available(d.locator('[name=defect_code_id]'))) await firstOption(d.locator('[name=defect_code_id]'));
         await shot('reason');
         await click(d, '确认冻结并登记异常');
+        await d.waitFor({ state: 'hidden' });
         await seen(p.getByText(/已冻结|本台设备已冻结/));
     });
     await atStation('16-rework', '回扫待返工整机，签收返工单并查看复测要求', async (p, shot) => {
@@ -342,7 +362,7 @@ export async function run(ctx, fixtures) {
         await seen(btn(panel, '完成返工修复并提交复测'));
     });
     await atStation('17-handover', '换人交接并刷接班员工牌离岗', async (p, shot) => {
-        await click(p, '换人交接');
+        await terminalAction(p, '换人交接');
         await seen(field(p, '扫描接班员工牌'));
         await clockIn(p, fixtures, 2);
         await shot('successor');

@@ -20,6 +20,8 @@ Route::prefix('api/mes/v1/engineering')
     ->controller(MaterialMasterController::class)
     ->group(function () {
         Route::middleware(EngineeringEndpoint::class.':material-read')->group(function () {
+            Route::get('materials/reference', 'reference');
+            Route::get('materials/{material}', 'showMaterial');
             Route::get('materials/{material}/tracking-impact', 'trackingImpact');
             Route::get('materials/{material}/tracking-changes', 'trackingChanges');
             Route::get('material-types', 'materialTypes');

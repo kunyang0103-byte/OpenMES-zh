@@ -952,6 +952,146 @@ describe('办公室工单与预装', () => {
         expect(await find(() => container.querySelector('a[href="/mes/orders/18"]'))).toBeTruthy();
     });
 
+    const stockPath = '/execution/preassembly/semi-finished';
+    const box = { id: 201, serial_no: 'BOX/A+01', order_no: 'WO-BOX', work_order_id: 26,
+        material: { id: 71, code: 'CTRL', name: '控制箱' }, completed_at: '2026-12-20 08:20:00', lifecycle_status: 'pending', can_store: true };
+    const warehouse = { id: 5, code: 'SF-WH', name: '半成品仓' };
+    const location = { id: 9, code: 'BIN-SF', name: '预装区', warehouse_id: warehouse.id,
+        warehouse_code: warehouse.code, warehouse_name: warehouse.name };
+    const stocked = { ...box, lifecycle_status: 'stocked', location, warehouse, lot: { lot_number: 'SF-WO-BOX' },
+        document: { document_no: 'MR-001' }, received_at: '2026-12-20 08:30:00' };
+    const installed = { ...stocked, id: 202, serial_no: 'BOX-02', lifecycle_status: 'installed',
+        parent: { id: 101, serial_no: 'MAIN#01', work_order_id: 18, order_no: 'WO-018' } };
+    const ledger = { summary: { pending: 1, stocked: 0, installed: 1 }, can_store: true, locations: [location],
+        pending_units: [box], stocked_units: [installed] };
+
+    it('默认打开半成品工作台，按原 SN 追溯并扫码入库，成功后刷新两张台账', async () => {
+        const requests = [];
+        let received = false;
+        await mount('/mes/preassembly', (url, { method, body }) => {
+            const path = url.pathname.slice(base.length);
+            requests.push([path, body && JSON.parse(body)]);
+            if (method === 'POST') {
+                received = true;
+                return json(stocked);
+            }
+            return json(received ? { ...ledger, summary: { pending: 0, stocked: 1, installed: 1 },
+                pending_units: [], stocked_units: [stocked, installed] } : ledger);
+        }, ['execution.operate', 'view work orders']);
+
+        const pending = await find(() => container.querySelector('table[aria-label="待入库半成品"]'));
+        expect(container.querySelector('h1').textContent).toBe('半成品与预装工作台');
+        expect(container.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('半成品入库与库存台账');
+        expect([...container.querySelectorAll('.ws-stat strong')].map((node) => node.textContent)).toEqual(['1', '0', '1']);
+        expect(pending.querySelector('a[href="/mes/trace?type=serial&q=BOX%2FA%2B01"]').textContent).toBe(box.serial_no);
+        expect(pending.querySelector('a[href="/mes/orders/26"]').textContent).toBe(box.order_no);
+        const table = container.querySelector('table[aria-label="半成品 SN 台账"]');
+        expect(table.textContent).toContain('已安装');
+        expect(table.querySelector('a[href="/mes/trace?type=serial&q=MAIN%2301"]').textContent).toBe('MAIN#01');
+        expect(table.querySelector('a[href="/mes/orders/18"]').textContent).toBe('WO-018');
+
+        await click('扫码入库');
+        expect(dialog().textContent).toContain(box.serial_no);
+        expect(dialog().textContent).toContain('半成品仓 · SF-WH');
+        expect(dialog().querySelector('select, [role=combobox], [name=warehouse_id]')).toBeNull();
+        expect(dialog().querySelector('input[name=location_code]').value).toBe('BIN-SF');
+        await submit();
+        await find(() => container.textContent.includes('暂无待入库半成品'));
+        expect(requests).toEqual([[stockPath, undefined], ['/execution/units/201/semi-finished-store', { location_code: 'BIN-SF' }], [stockPath, undefined]]);
+        expect([...container.querySelectorAll('.ws-stat strong')].map((node) => node.textContent)).toEqual(['0', '1', '1']);
+        const receipt = container.querySelector('table[aria-label="半成品 SN 台账"] tbody tr');
+        for (const text of ['BOX/A+01', '已入库', 'SF-WO-BOX', '半成品仓 / BIN-SF', 'MR-001']) expect(receipt.textContent).toContain(text);
+        expect(button('扫码入库')).toBeUndefined();
+    });
+
+    it('多个半成品仓按扫码或点选的库位自动匹配仓库，只提交库位码', async () => {
+        const second = { id: 10, code: 'BIN-B', name: '二号区', warehouse_id: 6, warehouse_name: '半成品二仓', warehouse_code: 'SF-B' };
+        const writes = [];
+        await mount('/mes/preassembly', (_, { method, body }) => {
+            if (method !== 'POST') return json({ ...ledger, locations: [location, second] });
+            writes.push(JSON.parse(body));
+            return json(stocked);
+        });
+        await click('扫码入库');
+        const modal = dialog();
+        const field = modal.querySelector('input[name=location_code]');
+        expect(field.value).toBe('');
+        expect(modal.querySelector('select, [role=combobox], [name=warehouse_id]')).toBeNull();
+        await type(field, ' BIN-SF ');
+        expect(modal.textContent).toContain('半成品仓 · SF-WH');
+        expect(button('BIN-SF · 预装区 · 半成品仓', modal).getAttribute('aria-pressed')).toBe('true');
+        await click('BIN-B · 二号区 · 半成品二仓', modal);
+        expect(field.value).toBe('BIN-B');
+        expect(modal.textContent).toContain('半成品二仓 · SF-B');
+        expect(writes).toEqual([]);
+        await submit();
+        expect(writes).toEqual([{ location_code: 'BIN-B' }]);
+    });
+
+    it('阻止空库位和重复扫码，拒绝时保留入库对话框及明确原因', async () => {
+        let resolve;
+        const save = vi.fn(() => new Promise((done) => { resolve = done; }));
+        await mount('/mes/preassembly?tab=semi_finished', (_, { method }) => method === 'POST' ? save() : json(ledger));
+        await click('扫码入库');
+        await submit({ location_code: '   ' });
+        expect(dialog().textContent).toContain('请扫描或输入半成品库位码。');
+        expect(save).not.toHaveBeenCalled();
+        await submit({ location_code: 'BIN-OLD' });
+        expect(button('正在入库…', dialog()).disabled).toBe(true);
+        await act(async () => dialog().querySelector('form').requestSubmit());
+        expect(save).toHaveBeenCalledTimes(1);
+        const message = '该半成品已在其他库位入库。';
+        await act(async () => resolve(Response.json({ message }, { status: 422 })));
+        expect(dialog().querySelector('[role=alert]').textContent).toContain(message);
+        expect(button('确认入库', dialog()).disabled).toBe(false);
+    });
+
+    it('只读角色可独立翻页与查询，切换预装台账保留其他网址参数', async () => {
+        const reads = [];
+        await mount('/mes/preassembly?source=orders', (url) => {
+            if (url.pathname.endsWith('/batches')) return json([]);
+            const query = Object.fromEntries(url.searchParams);
+            reads.push(query);
+            return json({ ...ledger, can_store: false, pagination: {
+                pending: { page: Number(query.pending_page), last_page: 2, total: 20 },
+                stocked: { page: Number(query.stocked_page), last_page: 3, total: 30 },
+            } });
+        }, ['execution.quality']);
+        await find(() => container.querySelector('table[aria-label="待入库半成品"]'));
+        expect(button('扫码入库')).toBeUndefined();
+        expect(container.querySelector('table a')).toBeNull();
+        for (const label of ['待入库半成品', '半成品 SN 台账']) {
+            const section = container.querySelector(`table[aria-label="${label}"]`).closest('section');
+            await click('下一页', section);
+        }
+        expect(reads.at(-1)).toMatchObject({ pending_page: '2', stocked_page: '2' });
+        await type(container.querySelector('input[type=search]'), ' BOX/A+01 ');
+        await click('查询');
+        expect(reads.at(-1)).toMatchObject({ q: 'BOX/A+01', pending_page: '1', stocked_page: '1' });
+        await click('预装批次 PA-B-*');
+        expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({ source: 'orders', tab: 'batches' });
+        expect(container.textContent).toContain('暂无预装批次');
+        await click('半成品入库与库存台账');
+        expect(new URLSearchParams(window.location.search).get('tab')).toBe('semi_finished');
+    });
+
+    it('仅允许已放行单件入库，库位停用后禁用所有扫码操作', async () => {
+        let locations = [location];
+        await mount('/mes/preassembly', () => json({ ...ledger, locations,
+            pending_units: [{ ...box, material: null, serial_no: null, psn: 'PSN-201', can_store: false, reason: '请先完成终检。' },
+                { ...box, id: 203 }], stocked_units: [{ ...installed, parent: null }] }), ['execution.operate', 'receiving.receive']);
+        await find(() => container.textContent.includes('请先完成终检。'));
+        expect(container.textContent).toContain('PSN-201');
+        expect(container.textContent).toContain('上级工单不可见');
+        expect([...container.querySelectorAll('tbody button')].map((node) => node.disabled)).toEqual([true, false]);
+        locations = [];
+        await click('刷新');
+        await find(() => container.textContent.includes('暂无可用的半成品库位'));
+        expect(container.querySelector('a[href="/mes/warehouse/inventory?tab=bins"]').textContent).toBe('库存查询 → 库位管理');
+        expect(container.textContent).toContain('创建或启用半成品仓及其非隔离库位');
+        expect([...container.querySelectorAll('tbody button')].map((node) => node.disabled)).toEqual([true, true]);
+    });
+
     it('creates, receives, inspects and allocates a preassembly batch using the API fields', async () => {
         const batch = { id: 8, code: 'PA-B-DEMO', item: 'PA-KIT', revision: 'A', revision_id: 41, workstation_id: 8,
             location: 5, work_order_id: 27, quantity: 1, received: 0, available: 0, status: 'open' };
@@ -960,7 +1100,7 @@ describe('办公室工单与预装', () => {
         let parts = [];
         let reservations = [];
         const catalog = { options: [{ option: 'a'.repeat(64), item_code: 'PA-KIT', revision: 'A', station_name: '预装工位' }], locations: [{ id: 5, code: 'PA-BIN' }] };
-        await mount('/mes/preassembly', (url, { method, body }) => {
+        await mount('/mes/preassembly?tab=batches', (url, { method, body }) => {
             const path = url.pathname.slice(base.length);
             if (method === 'POST') {
                 requests.push([path, JSON.parse(body)]);
@@ -1017,7 +1157,7 @@ describe('办公室工单与预装', () => {
         const batch = { id: 8, code: 'PA-B-DEMO', item: '配件', quantity: 1, received: 1, available: 0, status: 'released' };
         const detail = { ...batch, parts: [{ id: 12, code: 'PA-U-DEMO' }],
             reservations: [{ id: 16, target_order_no: 'WO-DEMO', step_no: 30, remaining_qty: 1 }] };
-        await mount('/mes/preassembly', (url) => url.pathname.endsWith('/batches/8') ? json(detail) : json([batch]),
+        await mount('/mes/preassembly?tab=batches', (url) => url.pathname.endsWith('/batches/8') ? json(detail) : json([batch]),
             ['view work orders', 'create work orders']);
 
         async function expectHeading(title) {
@@ -1040,7 +1180,7 @@ describe('办公室工单与预装', () => {
         const detail = { ...batch, parts: [{ id: 2, code: 'PA-U-DEMO', bound_at: '2026-12-11T12:00:00Z' }],
             reservations: [{ id: 3, target_order_no: 'WO-DEMO', step_no: 5, remaining_qty: 1 }] };
         let first = true;
-        await mount('/mes/preassembly', (url) => {
+        await mount('/mes/preassembly?tab=batches', (url) => {
             if (url.pathname.endsWith('/batches/8')) {
                 if (!first) return json(detail);
                 first = false;
@@ -1075,7 +1215,7 @@ describe('办公室工单与预装', () => {
             reservations = allocate ? [{ id: 17, release_id: 92, step_no: 30, feeder_key: 'new-demand', remaining_qty: 1 }] : [];
             return json({ batch });
         });
-        await mount('/mes/preassembly', (url, { method, body }) => {
+        await mount('/mes/preassembly?tab=batches', (url, { method, body }) => {
             switch (url.pathname.slice(base.length)) {
                 case '/preassembly/allocations':
                     expect(method).toBe('POST');

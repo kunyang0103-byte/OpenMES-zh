@@ -77,15 +77,23 @@ class StationTerminalExecution
             }
         }
         $found = Execution::lookup($scan, $actor);
-        if (! $found || ($found->material_id !== null && ! $found->workOrder?->execution_release_id && isset($data['unit']))) {
+        if (! $found || (isset($data['unit']) && (int) $data['unit'] !== $found->id && $this->isComponent($found))) {
             $notFound = '未找到编号「'.$scan.'」对应的设备，请核对标签或联系计划员先在后台生成 SN。';
             Execution::require(isset($data['unit'], $data['step'], $data['cycle']), $notFound);
             $unit = $this->lockUnit($data['unit'], $station, $actor, $data['step']);
             $job = $this->requireStep($unit, $station, $actor, $data, $session);
+            if (($job['next']['kind'] ?? null) === 'store_semi_finished' || $job['mode'] === 'stored') {
+                Execution::require(! $found, '请扫描半成品入库库位码。');
+                $receipt = app(SemiFinishedStockService::class)->store($unit, $scan, $actor, $station->id);
+
+                return $this->result('completed', '半成品已入库。', $unit, $job)
+                    + ['semi_finished_stock' => $receipt, 'already_stored' => $job['mode'] === 'stored'];
+            }
             if (($job['next']['kind'] ?? null) !== 'material' && $job['mine']) {
                 $compact = strtoupper(str_replace(' ', '', $scan));
-                Execution::require(! collect($job['installed_components'] ?? [])->contains(fn ($component) => $component['lot_number'] !== null
-                    && strtoupper(str_replace(' ', '', $component['lot_number'])) === $compact),
+                $matches = fn (?string $code) => $code !== null && strtoupper(str_replace(' ', '', $code)) === $compact;
+                Execution::require(! collect($job['installed_components'] ?? [])->contains(fn ($component) => $matches($component['identifier'])
+                    || $matches($component['lot_number'])),
                     '该物料在本工序已绑齐或将超出 BOM 需求量，请勿重复扫描。');
             }
             Execution::require(in_array($job['next']['kind'] ?? null, ['material', 'store'], true), $notFound);
@@ -130,7 +138,7 @@ class StationTerminalExecution
                 Execution::require($packageState !== 'sealed', ($package['pallet_id'] ?? null) !== null
                     ? '当前托盘已封托，请先扫码入库后再作业下一台。'
                     : '当前外箱已封箱，暂不能直接扫入下一台。如需多箱合托，请先开新托盘并点击「本箱上托」后再扫下一台；如需直接入库，请先扫码入库。');
-                Execution::require(($desk['job']['next']['kind'] ?? null) === 'material' && $found->material_id !== null,
+                Execution::require(($desk['job']['next']['kind'] ?? null) === 'material' && $this->isComponent($found),
                     '当前工位人员已有在制设备，请扫描当前设备实物编号。');
                 $target = $this->lockUnit($desk['job']['unit'], $station, $actor);
                 $job = $this->requireStep($target, $station, $actor, $desk['job'], $session);
@@ -189,6 +197,13 @@ class StationTerminalExecution
         if ($current['waiting'] !== null) {
             $this->blockedStart($current['waiting'], $current['shortage_diagnosis'] ?? null);
         }
+        if ($current['mode'] === 'stored') {
+            return $this->result('completed', '该半成品已入库。', $unit, $current)
+                + ['semi_finished_stock' => $current['semi_finished_stock'], 'already_stored' => true];
+        }
+        if ($current['mode'] === 'store_semi_finished') {
+            return $this->result('pending', '已核对半成品，请扫描半成品仓库位码。', $unit, $current);
+        }
         if (in_array($current['mode'], ['rework_open', 'rework_claimed', 'rework_handover'], true)) {
             $this->present($station, $card, $step, $actor, $session);
 
@@ -197,7 +212,9 @@ class StationTerminalExecution
         if ($current['mode'] === 'fqc') {
             $this->present($station, $card, $step, $actor, $session);
 
-            return $this->result('quality', '设备已核对，请逐项确认成品检验。', $unit, $current);
+            $message = $current['end_mode'] === 'semi_finished' ? '已核对半成品，请逐项确认终检。' : '设备已核对，请逐项确认成品检验。';
+
+            return $this->result('quality', $message, $unit, $current);
         }
         if ($current['mode'] === 'inspection_hold') {
             $this->present($station, $card, $step, $actor, $session);
@@ -230,7 +247,7 @@ class StationTerminalExecution
         $this->present($station, $card, $step, $actor, $session);
         StationTerminalWork::stepState($station, $card, $step)
             ->update(['finish_requested_by' => $actor->id, 'finish_session' => $session]);
-        if ($step['traveler']['pack_to_stock'] ?? false) {
+        if (($step['traveler']['pack_to_stock'] ?? false) && $current['end_mode'] !== 'semi_finished') {
             return $this->result('pending', '已核对本台包装，请扫描成品库位。', $unit, $current);
         }
 
@@ -242,6 +259,12 @@ class StationTerminalExecution
             ->update(['presented_session' => $session, 'scanned_at' => now()->format('Y-m-d H:i:s.u')]);
 
         return $result;
+    }
+
+    private function isComponent(SerialUnit $unit): bool
+    {
+        return $unit->material_id !== null && (! $unit->workOrder?->execution_release_id
+            || ($unit->status === SerialUnit::STATUS_COMPLETED && ! empty($unit->extra_data['received_lot_id'])));
     }
 
     private function blockedStart(string $message, ?array $diagnosis): never
@@ -314,6 +337,7 @@ class StationTerminalExecution
             return $this->result('recorded', __('Inspection photo upload link revoked.'), $unit, $data);
         }
         $job = $this->requireStep($unit, $station, $actor, $data, $session);
+        Execution::require(! in_array($job['mode'], ['store_semi_finished', 'stored'], true), '本台半成品工序已完成，不能再修改作业记录。');
         $card = Execution::card($unit);
         $step = Execution::step(Execution::plan($card->release_id), $job['step']);
         if (str_starts_with($job['mode'], 'rework_')) {
@@ -366,8 +390,10 @@ class StationTerminalExecution
             $signature = $this->quality->finishSignature($request, 'fqc', $unit,
                 ['checks' => $data['checks'], 'station_id' => $station->id], $actor, $data['kind'] === 'fqc_prepare');
 
+            $message = $job['end_mode'] === 'semi_finished' ? '半成品终检已签放行。' : '成品检验已签放行。';
+
             return $signature === null
-                ? $this->result('quality_signed', '成品检验已签放行。', $unit, $job)
+                ? $this->result('quality_signed', $message, $unit, $job)
                 : $this->result('quality_challenge', '', $unit, $job) + ['signature' => $signature, 'job' => $job];
         }
         $next = $job['next'] ?? [];
@@ -554,6 +580,10 @@ class StationTerminalExecution
 
     private function mayChangeInspection(array $job, bool $checker, bool $heldPhoto): bool
     {
+        if (in_array($job['mode'], ['store_semi_finished', 'stored'], true)) {
+            return false;
+        }
+
         return ($job['mine'] ?? false) || (($checker || $heldPhoto) && ($job['presented'] ?? false));
     }
 
@@ -701,6 +731,17 @@ class StationTerminalExecution
         $inputs = $job['inputs'];
         $this->production->finish($unit, $number, $station->id, $inputs['checks'] ?? [], $actor,
             $inputs['feeders'] ?? [], $inputs['records'] ?? [], shiftSupport: true);
+        if ($job['end_mode'] === 'semi_finished') {
+            $next = $this->work->forUnit($unit->fresh(), $station, $actor, $number, $session);
+            if (($next['mode'] ?? null) === 'store_semi_finished') {
+                return $this->result('pending', '半成品已完工，请扫描半成品仓库位码。', $unit, $next);
+            }
+            if (($next['mode'] ?? null) === 'fqc') {
+                $this->present($station, Execution::card($unit), Execution::step(Execution::plan($job['release']), $number), $actor, $session);
+
+                return $this->result('quality', '半成品已完工，请逐项确认终检。', $unit, $next);
+            }
+        }
 
         return $this->result('completed', '本台工序已完工。', $unit, $job);
     }

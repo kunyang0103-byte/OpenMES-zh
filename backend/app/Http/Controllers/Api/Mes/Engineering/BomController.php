@@ -20,6 +20,7 @@ use App\Services\Execution\Execution;
 use App\Services\Import\SpreadsheetReader;
 use App\Services\Material\BomExplosionService;
 use App\Services\Material\BomService;
+use App\Services\Material\ManufacturedMaterialService;
 use App\Services\Material\TemplateBomSyncService;
 use App\Support\TabRegistry;
 use Illuminate\Contracts\Cache\LockTimeoutException;
@@ -59,14 +60,17 @@ class BomController extends Controller
         return Api::page($request->paginate($request->filter($query)), $this->material(...));
     }
 
-    public function materialStore(MaterialRequest $request): JsonResponse
+    public function materialStore(MaterialRequest $request, ManufacturedMaterialService $manufactured): JsonResponse
     {
-        $data = $request->validated();
-        $material = Material::create([
-            ...$data, 'tenant_id' => $request->user()->tenant_id, 'unit_of_measure' => $data['unit_of_measure'] ?? 'pcs',
-        ]);
+        return DB::transaction(function () use ($request, $manufactured) {
+            $data = $request->validated();
+            $material = new Material([
+                ...$data, 'tenant_id' => $request->user()->tenant_id, 'unit_of_measure' => $data['unit_of_measure'] ?? 'pcs',
+            ]);
+            $manufactured->save($material);
 
-        return Api::ok($this->material($material->refresh()), 201);
+            return Api::ok($this->material($material->refresh()), 201);
+        }, 3);
     }
 
     public function index(ListRequest $request, ProcessTemplate $template): JsonResponse
@@ -409,7 +413,9 @@ class BomController extends Controller
 
     private function material(Material $material): array
     {
-        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'default_intake_mode', 'is_active')
-            + ['default_scrap_percentage' => (float) $material->default_scrap_percentage];
+        return $material->only(
+            'id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type',
+            'default_intake_mode', 'is_active', 'is_manufactured', 'producing_process_template_id',
+        ) + ['default_scrap_percentage' => (float) $material->default_scrap_percentage];
     }
 }

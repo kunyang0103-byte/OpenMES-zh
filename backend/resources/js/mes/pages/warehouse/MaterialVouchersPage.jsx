@@ -791,10 +791,26 @@ function LineSignBadge({ line }) {
 }
 
 function renderSuggestedLots(row) {
-    return <div className="mes-prep-wrap">
-        {row.suggested_lots?.length ? row.suggested_lots.map((lot) => <div key={lot.lot_number}>
-            {[lot.lot_number, lot.warehouse_code, lot.bin_code].filter(Boolean).join(' / ')} × {formatQty(lot.quantity_available)}
-        </div>) : '—'}
+    if (!row.suggested_lots?.length) return <span className="mes-muted">—</span>;
+    return <div className="mes-prep-lots" aria-label="推荐批次与库位">
+        {row.suggested_lots.map((lot, index) => {
+            const hasLocation = Boolean(lot.warehouse_code || lot.bin_code);
+            return <div className="mes-prep-lot" key={`${lot.lot_number}-${lot.warehouse_code ?? ''}-${lot.bin_code ?? ''}-${index}`}>
+                <div className="mes-prep-lot__row">
+                    <span className="mes-prep-lot__tag mes-prep-lot__tag--batch">批次</span>
+                    <code className="mes-prep-lot__val">{lot.lot_number}</code>
+                    <span className="mes-prep-lot__qty mes-numeric" title="可用库存数量">× {formatQty(lot.quantity_available)}</span>
+                </div>
+                {hasLocation && <div className="mes-prep-lot__row mes-prep-lot__row--loc">
+                    <span className="mes-prep-lot__tag mes-prep-lot__tag--loc">库位</span>
+                    <span className="mes-prep-lot__loc">
+                        {lot.warehouse_code && <code className="mes-prep-lot__wh">{lot.warehouse_code}</code>}
+                        {lot.warehouse_code && lot.bin_code && <span className="mes-prep-lot__sep" aria-hidden="true">›</span>}
+                        {lot.bin_code && <code className="mes-prep-lot__bin">{lot.bin_code}</code>}
+                    </span>
+                </div>}
+            </div>;
+        })}
     </div>;
 }
 
@@ -1271,6 +1287,50 @@ const queueStyles = `
 .mes-prep-group__sign { display: none; }
 .mes-prep-list th, .mes-prep-list td { white-space: nowrap; padding-inline: .6rem; }
 .mes-prep-list .mes-prep-wrap { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
+.mes-prep-list .mes-prep-lots { display: grid; gap: .375rem; min-width: 18rem; max-width: 28rem; white-space: normal; }
+.mes-prep-lot {
+    display: grid;
+    gap: .25rem;
+    padding: .35rem .5rem;
+    border: 1px solid var(--rd-line);
+    border-radius: 8px;
+    background: var(--rd-surface-2);
+}
+.mes-prep-lot__row { display: flex; align-items: baseline; gap: .4rem; min-width: 0; }
+.mes-prep-lot__row--loc { padding-top: .2rem; border-top: 1px dashed var(--rd-line); }
+.mes-prep-lot__tag {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 .35rem;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.5;
+}
+.mes-prep-lot__tag--batch { background: var(--rd-indigo-50); color: var(--rd-indigo-700); }
+.mes-prep-lot__tag--loc { background: var(--rd-brand-50); color: var(--rd-brand-700); }
+.mes-prep-lot__val, .mes-prep-lot__wh, .mes-prep-lot__bin {
+    font-family: var(--rd-mono);
+    font-size: 11.5px;
+    overflow-wrap: anywhere;
+}
+.mes-prep-lot__val { flex: 1; min-width: 0; font-weight: 650; color: var(--rd-ink); }
+.mes-prep-lot__loc { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .3rem; flex: 1; min-width: 0; }
+.mes-prep-lot__wh { color: var(--rd-ink-3); }
+.mes-prep-lot__sep { color: var(--rd-ink-4); font-weight: 700; }
+.mes-prep-lot__bin { color: var(--rd-ink); font-weight: 600; }
+.mes-prep-lot__qty {
+    flex: none;
+    margin-left: auto;
+    padding: .05rem .4rem;
+    border-radius: 999px;
+    background: var(--rd-brand-100);
+    color: var(--rd-brand-700);
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}
 @media (max-width: 1250px) {
     .mes-voucher-layout { grid-template-columns: minmax(0, 1fr); }
     .mes-voucher-layout > .ws-rail { position: static; max-height: 24rem; border-right: 0; border-bottom: 1px solid var(--rd-line); }
@@ -1291,6 +1351,14 @@ const queueStyles = `
     .mes-prep-list tr { break-inside: avoid; }
     .mes-prep-list th, .mes-prep-list td { white-space: normal; padding: 2pt; font-size: 8pt; height: auto; }
     .mes-prep-list .mes-prep-wrap { min-width: 0; }
+    .mes-prep-list .mes-prep-lots { min-width: 0; max-width: none; gap: 3pt; }
+    .mes-prep-lot { background: transparent; border: 0; border-bottom: .5pt dashed #cbd5e1; border-radius: 0; padding: 2pt 0; gap: 1.5pt; break-inside: avoid; }
+    .mes-prep-lot:last-child { border-bottom: 0; }
+    .mes-prep-lot__row { gap: 3pt; }
+    .mes-prep-lot__row--loc { padding-top: 1pt; border-top: 0; }
+    .mes-prep-lot__tag { font-size: 7pt; padding: 0 2pt; border: .5pt solid #94a3b8; background: transparent; color: #334155; }
+    .mes-prep-lot__val, .mes-prep-lot__wh, .mes-prep-lot__bin { font-size: 7.5pt; }
+    .mes-prep-lot__qty { font-size: 7.5pt; padding: 0 3pt; border: .5pt solid #475569; background: transparent; color: #0f172a; }
     .mes-prep-group { break-inside: avoid; margin-top: 12pt; }
     .mes-prep-group header { break-after: avoid; }
     .mes-prep-group .mes-badge { font-size: 8pt; padding: 0; white-space: normal; }

@@ -18,8 +18,10 @@ use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\LinesideWarehouseService;
 use App\Services\Execution\LotSerialRegistry;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Packaging\UnitPackingService;
 use App\Services\Quality\MaterialLotStopService;
@@ -141,7 +143,7 @@ class SerialTraceService
             if ($unit->workOrder?->execution_release_id && ($data['parameters']['event'] ?? '') === 'test') {
                 \App\Services\Execution\Execution::require($deviceReport, '受控工单的测试记录必须从设备或质量补录入口提交。');
                 if (empty($data['skip_fail_policy'])) {
-                    app(\App\Services\Execution\UnitQualityService::class)->capture($unit, $entry, $operator, $evidence, $report, $operationNumber);
+                    app(UnitQualityService::class)->capture($unit, $entry, $operator, $evidence, $report, $operationNumber);
                 }
 
                 return $entry;
@@ -600,8 +602,24 @@ class SerialTraceService
             if ($sourceLot) {
                 $lot = MaterialLot::where('tenant_id', $operator->tenant_id)->whereKey($sourceLot)
                     ->where('material_id', $componentUnit->material_id)->lockForUpdate()->firstOrFail();
+            } elseif (! $controlled && $componentUnit?->work_order_id && DB::table('execution_cards as c')
+                ->join('execution_releases as r', 'r.id', '=', 'c.release_id')
+                ->where('c.serial_unit_id', $componentUnit->id)->where('r.plan->end_mode', 'semi_finished')->exists()) {
+                throw new BindingException('受控半成品须先入库，再由受控工单领料并签收后安装。');
             }
             if ($lot) {
+                if (($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE) {
+                    if (! $controlled) {
+                        throw new BindingException('库存半成品须由受控工单领料并签收后安装。');
+                    }
+                    if ($componentUnit?->serial_no !== $identifier || (float) ($context['quantity'] ?? 1) !== 1.0) {
+                        throw new BindingException('请逐件扫描半成品入库时的原始 SN。');
+                    }
+                    $released = LotSerialRegistry::releasedSemiFinishedLots($operator->tenant_id, collect([$componentUnit->id]));
+                    if ($released->get($componentUnit->id) !== $lot->id) {
+                        throw new BindingException('该半成品未完成入库或尚未放行，不能安装。');
+                    }
+                }
                 try {
                     $lot->assertUsableForProduction(allowConsumed: true);
                 } catch (\DomainException $e) {
@@ -838,7 +856,7 @@ class SerialTraceService
                 throw new BindingException(__('Unit :sn is not blocked.', ['sn' => $unit->display_id]));
             }
             $unit->update([
-                'status' => $unit->packed_at ? SerialUnit::STATUS_COMPLETED : SerialUnit::STATUS_IN_PRODUCTION,
+                'status' => UnitQualityService::statusAfterRelease($unit, $card),
                 'extra_data' => array_diff_key($unit->extra_data ?? [], ['hold' => true]) ?: null,
             ]);
             $this->recordStep($unit, $operator, null, [

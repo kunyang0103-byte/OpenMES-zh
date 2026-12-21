@@ -144,7 +144,7 @@ it('adds steps on v2 canvas, attaches categorized actions via picker modal, and 
         const [, request] = fetcher.mock.calls.find(([path, options]) => path === url + '/draft' && options.method === 'PUT');
         expect(JSON.parse(request.body).design.steps).toMatchObject([
             { number: 10, name: '预装', actions: [{ action_version_id: 11 }] },
-            { number: 20, name: '最终贴码', actions: [{ action_version_id: 12 }] },
+            { number: 20, name: '最终贴码', actions: [{ action_version_id: 12, parameters: { rescan: true } }] },
         ]);
         expect(errors).not.toHaveBeenCalled();
     } finally {
@@ -180,6 +180,30 @@ it('协同用户在正式版本只读且需要等待工艺工程师创建草稿'
     await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
     await act(async () => button('基础与工位').click());
     expect(field('每日首件必检').disabled).toBe(true);
+});
+
+it('flags a clear validation issue when bind_final_sn is combined with unit_label_confirm in the same route', async () => {
+    const conflictDesign = {
+        ...design,
+        line_id: 1,
+        steps: [
+            { id: 'step_a', number: 10, name: '首道贴码', responsible: '标识岗', station_id: 5, actions: [{ id: 'act_label', action_version_id: 11 }] },
+            { id: 'step_b', number: 20, name: '贴最终 SN', responsible: '标识岗', station_id: 5, actions: [{ id: 'act_bind', action_version_id: 12 }] },
+        ],
+        graph: { version: 1, edges: [{ from: 'step_a', to: 'step_b' }], options: [], conditions: [] },
+    };
+    const conflictActions = [
+        { id: 11, code: 'STD-LABEL', name: '首次贴码并回扫', version: 1, kind: 'unit_label_confirm' },
+        { id: 12, code: 'STD-BIND-FINAL-SN', name: '贴最终 SN', version: 1, kind: 'bind_final_sn', parameters: { rescan: true } },
+    ];
+    await mountEditor((body) => receipt(body, newerToken), () => ({
+        ...draftView,
+        design: conflictDesign,
+        draft: { token: initialToken, design: conflictDesign },
+        actions: conflictActions,
+    }));
+    await act(async () => button('校验').click());
+    expect(container.textContent).toContain('「贴最终 SN」与「首次贴码并回扫」不能同时使用');
 });
 
 it('publishes directly without quality sign-off, auto-saving dirty changes and showing Chinese error on failure', async () => {
@@ -288,6 +312,18 @@ it('switches cleanly between the three v2 workspace views: 工艺流程, 物料�
 
     await act(async () => button('工艺流程').click());
     expect(container.querySelector('[aria-label="工艺流程视图"]')).toBeTruthy();
+});
+
+it('半成品路线提示终检条件，允许保存空终检清单', async () => {
+    const save = vi.fn((body) => receipt(body, newerToken));
+    await mountEditor(save);
+    await act(async () => button('基础与终检').click());
+    await selectControl(field('路线终点模式'), 'semi_finished');
+    expect(container.textContent).toContain('清单为空时，半成品完工后可直接入库');
+    expect(container.textContent).toContain('须通过终检才能入库');
+    expect(container.textContent).toContain('含包装入库工序的路线必须设置终检项');
+    await act(async () => button('保存草稿').click());
+    expect(save.mock.calls[0][0].design).toMatchObject({ end_mode: 'semi_finished', fqc: [] });
 });
 
 it('空工序可切换工位绑定方式，按模式筛选候选项且不影响下一道工序', async () => {
@@ -451,10 +487,17 @@ describe('路线草稿和工序模板保存校验', () => {
         await mountEditor(undefined, () => view([numeric]), create);
         await act(async () => container.querySelector('[aria-label="工序 过程检验"]').click());
         await act(async () => container.querySelector('button[aria-label="工序更多操作"]').click());
-        await act(async () => button('保存为工序模板').click());
-        expect(create).toHaveBeenCalledTimes(1);
-        expect(toastAlert().textContent).toBe('工序 20「过程检验」：' + reason);
-        expect(container.querySelector('.rd-inspector [role="alert"]').textContent).toBe(reason);
+        vi.useFakeTimers();
+        try {
+            await act(async () => button('保存为工序模板').click());
+            expect(create).toHaveBeenCalledTimes(1);
+            expect(toastAlert().textContent).toBe('工序 20「过程检验」：' + reason);
+            await act(async () => { vi.advanceTimersByTime(3500); });
+            expect(toastAlert()).toBeNull();
+            expect(container.querySelector('.rd-inspector [role="alert"]').textContent).toBe(reason);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 
@@ -515,11 +558,14 @@ describe('BOM 供料与绑定方式', () => {
         { id: 14, code: 'LEGACY', name: '旧物料' },
     ];
 
-    async function mountBom(bom, erpRows, templateBom) {
+    const box = { id: 15, code: 'BOX', name: '控制箱', tracking_type: 'serial', is_manufactured: true, producing_revision: 'B2' };
+    const tank = { id: 16, code: 'TANK', name: '储液罐', tracking_type: 'serial', is_manufactured: true, producing_revision: null };
+
+    async function mountBom(bom, erpRows, templateBom, catalog = materials) {
         const current = { ...design, source: erpRows ? 'erp' : 'trial', bom };
         const save = vi.fn((body) => receipt(body, newerToken));
         await mountEditor(save, () => ({
-            ...draftView, design: current, draft: { ...draftView.draft, design: current }, materials, erp_rows: erpRows, template_bom: templateBom,
+            ...draftView, design: current, draft: { ...draftView.draft, design: current }, materials: catalog, erp_rows: erpRows, template_bom: templateBom,
         }));
         await act(async () => button('物料分配').click());
         return save;
@@ -530,6 +576,87 @@ describe('BOM 供料与绑定方式', () => {
     const expectNoMaterialPatch = () => {
         expect(fetch.mock.calls.some(([path, options]) => path.includes('/materials/') && options?.method === 'PATCH')).toBe(false);
     };
+
+    async function pickMaterial(name) {
+        const option = [...document.querySelectorAll('.rd2-combo-opt')].find((row) => row.textContent.includes(name));
+        await act(async () => option.click());
+    }
+
+    it.each(['物料分配', '本工序物料'])('%s 加入自制半成品时带入已发布生产版本，并按 SN 绑码', async (source) => {
+        const save = await mountBom([], undefined, [], [box]);
+        if (source === '本工序物料') {
+            await act(async () => button('工艺流程').click());
+            await act(async () => container.querySelector('[data-node="step_a"]').click());
+            await act(async () => button('本工序物料').click());
+            await act(async () => button('添加到本工序').click());
+        } else {
+            await act(async () => button('添加物料').click());
+        }
+        expect(document.querySelector('.rd2-combo-opt').textContent).toContain('BOX · 自制半成品 · B2');
+        await pickMaterial('控制箱');
+        if (source === '本工序物料') await act(async () => button('物料分配').click());
+        expect(container.querySelector('.rd2-mat-cell').textContent).toContain('自制半成品');
+        expect(container.querySelector('input[aria-label="控制箱 物料版本"]').value).toBe('B2');
+        expect(supply('控制箱').value).toBe('factory_bind');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom).toEqual([{
+            id: 15, revision: 'B2', qty: '1', supply_mode: 'factory_bind', step_id: source === '本工序物料' ? 'step_a' : null,
+        }]);
+    });
+
+    it('更换物料重算版本，保留同物料的手填版本，不沿用其他物料的版本', async () => {
+        const save = await mountBom([{ id: 11, step_id: 'step_a', qty: '1', revision: 'P1', requires_line_sign: false }], undefined, [], [...materials, box, tank]);
+        async function change(name) {
+            await act(async () => container.querySelector('[title="点击更换物料"]').click());
+            await pickMaterial(name);
+            return container.querySelector(`input[aria-label="${name} 物料版本"]`);
+        }
+        const version = await change('控制箱');
+        expect(version.value).toBe('B2');
+        expect(container.querySelector('[aria-label="控制箱 产线签收"]').disabled).toBe(true);
+        await enter(version, 'B1');
+        expect((await change('控制箱')).value).toBe('B1');
+        expect((await change('循环泵')).value).toBe('');
+        expect(container.querySelector('[aria-label="循环泵 产线签收"]').getAttribute('aria-pressed')).toBe('true');
+        expect((await change('控制箱')).value).toBe('B2');
+        expect((await change('储液罐')).value).toBe('');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom[0]).toEqual({ id: 16, step_id: 'step_a', qty: '1', supply_mode: 'factory_bind' });
+    });
+
+    it('自制半成品按 SN 绑码时强制签收，批量关闭只影响允许免签的行', async () => {
+        const save = await mountBom([
+            { id: 15, step_id: 'step_a', qty: '1', requires_line_sign: false },
+            { id: 11, step_id: 'step_a', qty: '1' },
+            { id: 16, step_id: 'step_a', qty: '1', supply_mode: 'factory_bind', capture_mode: 'batch' },
+        ], undefined, [], [...materials, box, tank]);
+        const boxSign = () => container.querySelector('[aria-label="控制箱 产线签收"]');
+        expect(boxSign().getAttribute('aria-pressed')).toBe('true');
+        expect(boxSign().disabled).toBe(true);
+        expect(boxSign().title).toContain('必须完成产线签收');
+        await act(async () => container.querySelector('[aria-label="选择 控制箱"]').click());
+        expect(button('关闭签收').disabled).toBe(true);
+        await act(async () => container.querySelector('[aria-label="全选当前列表"]').click());
+        await act(async () => button('关闭签收').click());
+        expect(container.textContent).toContain('已关闭 2 项的产线签收，1 项未变更');
+        await act(async () => button('工艺流程').click());
+        await act(async () => container.querySelector('[data-node="step_a"]').click());
+        await act(async () => button('本工序物料').click());
+        expect(boxSign().disabled).toBe(true);
+        expect(boxSign().getAttribute('aria-pressed')).toBe('true');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom.map((entry) => entry.requires_line_sign)).toEqual([undefined, false, false]);
+    });
+
+    it('从模板导入时采用自制件已发布版本，允许在草稿中调整版本', async () => {
+        const save = await mountBom([], undefined, [{ material_id: 15, quantity_per_unit: 1, step_number: 1 }], [box]);
+        await act(async () => button('从模板 BOM 导入明细').click());
+        const version = container.querySelector('input[aria-label="控制箱 物料版本"]');
+        expect(version.value).toBe('B2');
+        await enter(version, 'B1');
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.bom[0]).toMatchObject({ id: 15, revision: 'B1' });
+    });
 
     it.each(['trial', 'erp'])('%s 按物料等级限制采集选项，同步默认供料方式并保留供应商随件', async (source) => {
         const erp = source === 'erp';
@@ -693,15 +820,17 @@ describe('BOM 供料与绑定方式', () => {
             ...design, source, bom: [
                 { id: 11, code: 'PUMP', qty: '1', step: 1, capture_mode: 'batch', supply_mode: 'factory_consumable' },
                 { id: 12, code: 'SEAL', qty: '1', step: 1 },
+                { id: 15, code: 'BOX', qty: '1', step: 1, capture_mode: 'serial', requires_line_sign: false },
             ],
         };
         await mountEditor(undefined, () => ({
-            ...draftView, selected_version: 1, versions: [{ version: 1 }], materials,
+            ...draftView, selected_version: 1, versions: [{ version: 1 }], materials: [...materials, box],
             design: { ...design, source }, published, inspection: { valid: true, frozen: published },
             erp_rows: [{ ...materials[2], key: 'tape', qty: 1 }],
         }));
         await act(async () => button('物料分配').click());
         expect(capture('循环泵').disabled).toBe(true);
+        expect(container.querySelector('[aria-label="控制箱 产线签收"]').getAttribute('aria-pressed')).toBe('false');
         expect(capture('循环泵').value).toBe('batch');
         expect(supply('循环泵').value).toBe('factory_consumable');
         expect(capture('密封圈').value).toBe('');
@@ -968,6 +1097,49 @@ describe('route graph', () => {
 });
 
 describe('inspection sheet builder', () => {
+    const torque = { id: 'torque', label: '扭矩', type: 'numeric', unit: 'N·m', min: '6', max: '7', precision: 1 };
+
+    it('数值检验项切换为合格判定时移除单位和数值配置', async () => {
+        const onChange = vi.fn();
+        await act(async () => root.render(<InspectionSheetBuilder value={{ items: [torque] }} onChange={onChange} />));
+        await selectControl(field('检验项类型'), 'boolean');
+        expect(onChange.mock.lastCall[0].items[0]).toStrictEqual({ id: 'torque', label: '扭矩', type: 'boolean' });
+    });
+
+    it('调整上下限不会自动清空标称值与公差，确认清除后保留上下限和单位', async () => {
+        const item = { ...torque, nominal: '30', tolerance: '2' };
+        let updated;
+        function Sheet() {
+            const [value, setValue] = useState({ items: [{ ...item, max: '32' }] });
+            return <InspectionSheetBuilder value={value} onChange={(next) => { updated = next; setValue(next); }} />;
+        }
+        await act(async () => root.render(<Sheet />));
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+        await enter(field('上限'), '7');
+        expect(updated.items[0]).toStrictEqual(item);
+        const alert = container.querySelector('[role="alert"]');
+        expect(alert.textContent).toContain('标称值超出当前上下限范围');
+        await act(async () => button('清除标称值与公差', alert).click());
+        expect(updated.items[0]).toStrictEqual(torque);
+        expect(field('标称值（可选）').value).toBe('');
+        expect(field('公差 ±（可选）').value).toBe('');
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it.each([
+        [{ nominal: '6.000000' }, false],
+        [{ nominal: '6', min_inclusive: false }, true],
+        [{ nominal: '7' }, false],
+        [{ nominal: '7', max_inclusive: false }, true],
+        [{ nominal: '7.000001' }, true],
+        [{ nominal: '' }, false],
+        [{ nominal: '30x' }, false],
+    ])('只读检验项按上下限判断标称值且不提供清除操作 %j', async (values, conflict) => {
+        await act(async () => root.render(<InspectionSheetBuilder readOnly value={{ items: [{ ...torque, ...values }] }} />));
+        expect(Boolean(container.querySelector('[role="alert"]'))).toBe(conflict);
+        expect(container.querySelector('[role="alert"] button')).toBeNull();
+    });
+
     it('加载经后端保存转为 null 的空枚举选项与合格值时不崩溃且可继续编辑', async () => {
         await act(async () => root.render(<InspectionSheetBuilder value={{ items: [
             { id: 'choice', label: '外观', type: 'enum', options: [null], ok_values: [null] },
@@ -1190,11 +1362,12 @@ describe('draft save governance', () => {
             throw new Error('Unexpected request ' + path);
         });
         vi.stubGlobal('fetch', fetcher);
-        await act(async () => root.render(
+        const renderEditor = () => act(async () => root.render(
             <MemoryRouter initialEntries={['/engineering/routes/34']}>
                 <AuthProvider><Routes><Route path="/engineering/routes/:revisionId?" element={<RouteDesignerPage />} /></Routes></AuthProvider>
             </MemoryRouter>,
         ));
+        await renderEditor();
 
         // Open step drawer -> sees missing material_bind warning -> click 一键补加
         await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
@@ -1208,6 +1381,8 @@ describe('draft save governance', () => {
         await act(async () => { await new Promise((r) => setTimeout(r, 150)); });
         const presetSel = container.querySelector('select[aria-label="载入巡检样板"]');
         await selectControl(presetSel, 'electrical_safety_cdu');
+        await renderEditor();
+        expect(container.querySelector('input[placeholder="过程检验表标题"]').value).toBe('安规耐压与绝缘测试');
         await act(async () => button('完成').click());
         expect(container.textContent).toContain('安规耐压与绝缘测试');
 

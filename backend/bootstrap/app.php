@@ -114,6 +114,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->dontReport([
+            \App\Services\Traceability\BindingException::class,
+            \App\Services\Logistics\ShipmentLoadingException::class,
+        ]);
         $exceptions->shouldRenderJsonWhen(fn (\Illuminate\Http\Request $request, \Throwable $e) => EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
         $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code', 'credential',
             'default_password', 'users.*.password', 'users', 'default_pin', 'workers.*.pin', 'workers']);

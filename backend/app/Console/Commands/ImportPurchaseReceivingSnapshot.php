@@ -176,6 +176,9 @@ class ImportPurchaseReceivingSnapshot extends Command
     {
         $warehouse = Warehouse::where('tenant_id', $tenantId)
             ->where('code', $row['warehouse_code'])->active()->sole();
+        if (($row['is_quarantine'] ?? false) && ! $warehouse->acceptsMaterials()) {
+            throw new \DomainException('隔离区须设置在可存放原料的仓库。');
+        }
         $key = ['tenant_id' => $tenantId, 'code' => $row['code']];
         $location = ReceivingLocation::where($key)->lockForUpdate()->first();
         if ($location && $location->warehouse_id !== $warehouse->id) {

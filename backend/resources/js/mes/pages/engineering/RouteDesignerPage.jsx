@@ -47,6 +47,10 @@ const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
 const routeEndpoint = MES_API + routesPath;
 
+function trialRevision(material, revision) {
+    return revision ?? (material?.is_manufactured ? material.producing_revision : null) ?? undefined;
+}
+
 function RouteTrackingUpgradeModal({ target, onClose, onUpgraded }) {
     const mutation = useEngineeringMutation();
     const review = useTrackingReview({
@@ -351,6 +355,7 @@ function RouteEditor({ revisionId }) {
     const toastTimersRef = useRef(new Map());
 
     const { design, pendingTemplateSync } = history.present;
+    const bomRows = useMemo(() => resolvedBomRows(design, data), [design, data]);
     const serialized = JSON.stringify(design);
     const dirty = Boolean(design && (serialized !== baseline || pendingTemplateSync));
     const draft = data?.selected_version === 0 && Boolean(data.draft);
@@ -365,9 +370,18 @@ function RouteEditor({ revisionId }) {
     const readOnly = !canEditStructure;
     const scopes = [quality && '质量字段', ehs && '安环字段', tools && '工装工具'].filter(Boolean);
     const original = data?.draft?.design ?? data?.design;
-    const requestDesign = useMemo(() => !engineer && canSaveDraft && original?.steps && design
-        ? collaborationDesign(original, design, quality, ehs, tools)
-        : sanitizeDesignForSave(design), [design, original, engineer, canSaveDraft, quality, ehs, tools]);
+    const requestDesign = useMemo(() => {
+        if (!engineer && canSaveDraft && original?.steps && design) {
+            return collaborationDesign(original, design, quality, ehs, tools);
+        }
+        const snapshot = sanitizeDesignForSave(design);
+        // 旧草稿可能保留免签标记。ERP 指派顺序与 BOM 显示顺序可能不同，按原指派对象匹配。
+        const exempt = new Set(bomRows.filter((row) => row.signRequired && row.entry.requires_line_sign === false).map((row) => row.entry));
+        if (exempt.size && design?.bom) design.bom.forEach((entry, index) => {
+            if (exempt.has(entry) && snapshot?.bom?.[index]) delete snapshot.bom[index].requires_line_sign;
+        });
+        return snapshot;
+    }, [design, bomRows, original, engineer, canSaveDraft, quality, ehs, tools]);
     const token = data?.draft_token ?? data?.draft?.token;
     const busy = Boolean(command || pendingView);
 
@@ -1182,36 +1196,35 @@ function RouteEditor({ revisionId }) {
         }
         if (actionType === 'batchSign') {
             const uidSet = new Set(payload.uids);
-            mapAllEntries((row) => (uidSet.has(row.uid) && row.mode !== 'supplier_provided'
+            mapAllEntries((row) => (uidSet.has(row.uid) && row.mode !== 'supplier_provided' && !row.signRequired
                 ? { ...row.entry, requires_line_sign: payload.on ? undefined : false } : row.entry));
             return;
         }
-        if (actionType === 'addTrial' && design.source === 'trial') {
+        if (design.source === 'trial' && (actionType === 'addTrial' || actionType === 'changeMaterial')) {
             const mat = payload.material;
-            const tpl = templateById.get(Number(mat.id));
+            const id = Number(mat.id);
+            const tpl = templateById.get(id);
             const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type ?? 'none');
-            update((curr) => ({
-                ...curr,
-                bom: [{
-                    id: Number(mat.id),
-                    qty: '1',
-                    step_id: payload.stepId ?? null,
-                    supply_mode: mode,
-                }, ...curr.bom],
-            }));
-            return;
-        }
-        if (actionType === 'changeMaterial' && design.source === 'trial') {
-            const mat = payload.material;
-            const tpl = templateById.get(Number(mat.id));
+            const revision = trialRevision(mat, payload.revision);
+            if (actionType === 'addTrial') {
+                update((curr) => ({
+                    ...curr,
+                    bom: [{ id, revision, qty: '1', step_id: payload.stepId ?? null, supply_mode: mode }, ...curr.bom],
+                }));
+                return;
+            }
             mapAllEntries((row) => {
                 if (row.uid !== payload.uid) return row.entry;
+                if (row.materialId === id) {
+                    return { ...row.entry, revision: payload.revision ?? (row.revision || revision) };
+                }
                 const keepSupplier = !tpl?.supply_mode && row.entry.supply_mode === 'supplier_provided';
-                const mode = tpl?.supply_mode ?? defaultSupplyMode(mat.tracking_type ?? 'none');
                 return {
                     ...row.entry,
-                    id: Number(mat.id),
+                    id,
+                    revision,
                     capture_mode: undefined,
+                    ...(mat.is_manufactured && mat.tracking_type === 'serial' ? { requires_line_sign: undefined } : {}),
                     supply_mode: keepSupplier ? 'supplier_provided' : mode,
                     ...(keepSupplier ? {} : { supplier_qty: undefined }),
                 };
@@ -1297,10 +1310,12 @@ function RouteEditor({ revisionId }) {
     function handleImportTemplateBom() {
         if (readOnly || !design || !(data?.template_bom?.length)) return;
         const stepsByNumber = new Map(design.steps.filter((s) => s.number).map((s) => [Number(s.number), s.id]));
+        const materials = new Map((data.materials ?? []).map((mat) => [Number(mat.id), mat]));
         update((curr) => ({
             ...curr,
             bom: data.template_bom.map((item) => ({
                 id: item.material_id,
+                revision: trialRevision(materials.get(Number(item.material_id)), item.revision),
                 qty: String(item.quantity_per_unit),
                 step_id: stepsByNumber.get(Number(item.step_number)) ?? null,
                 ...(item.effective_supply_mode ? { supply_mode: item.effective_supply_mode } : {}),
@@ -1372,7 +1387,6 @@ function RouteEditor({ revisionId }) {
     /* ---------- Derived Issues & Governance Reasons ---------- */
     const allIssues = useMemo(() => computeRouteIssues(design, data, errors, readOnly), [design, data, errors, readOnly]);
     const blockingCount = allIssues.filter((i) => i.lv === 'err').length;
-    const bomRows = useMemo(() => resolvedBomRows(design, data), [design, data]);
     const unassignedBomCount = bomRows.filter((b) => !b.stepId).length;
     const selectedStep = design?.steps?.find((s) => s.id === selectedStepId) ?? null;
 

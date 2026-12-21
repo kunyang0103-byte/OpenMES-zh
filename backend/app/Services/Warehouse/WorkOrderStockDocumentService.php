@@ -11,6 +11,7 @@ use App\Models\StockDocument;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
 use App\Services\Material\LotPickingService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -56,6 +57,10 @@ class WorkOrderStockDocumentService
         return DB::transaction(function () use ($workOrder) {
             $lockedOrder = WorkOrder::query()->whereKey($workOrder->id)->lockForUpdate()->first();
             if (! $lockedOrder) {
+                return [];
+            }
+            // Controlled subassemblies are received by SN, after any required FQC.
+            if ($lockedOrder->execution_release_id && (Execution::plan($lockedOrder->execution_release_id)['end_mode'] ?? null) === 'semi_finished') {
                 return [];
             }
 

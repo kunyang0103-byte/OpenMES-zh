@@ -266,7 +266,7 @@ class MaterialPrepListService
             ->whereColumn('s.material_id', 'material_lots.material_id')->whereColumn('s.warehouse_id', 'material_lots.warehouse_id')
             ->where('material_lots.tenant_id', $tenant)->where('s.tenant_id', $tenant)->where('w.tenant_id', $tenant)
             ->whereNull('w.deleted_at')->where('w.is_active', true)
-            ->whereIn('w.kind', [Warehouse::KIND_RAW_MATERIAL, Warehouse::KIND_MIXED])
+            ->whereIn('w.kind', Warehouse::ISSUABLE_MATERIAL_KINDS)
             ->whereIn('material_lots.material_id', $materials)->where('material_lots.status', MaterialLot::STATUS_RELEASED)
             ->where('material_lots.quantity_available', '>', 0)->where('s.quantity', '>', 0)
             ->whereNotIn('material_lots.id', MaterialLotStopService::stoppedLots())

@@ -29,6 +29,8 @@ import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
+import SemiFinishedLocationField, { NoSemiFinishedLocations } from '../../components/SemiFinishedLocationField.jsx';
+import SemiFinishedReceipt from '../../components/SemiFinishedReceipt.jsx';
 import { OrderReadiness, OrderStatusBadge } from './OrdersListPage.jsx';
 import TestLogImportModal from './TestLogImportModal.jsx';
 import TravelerDagStrip from './TravelerDagStrip.jsx';
@@ -397,6 +399,50 @@ function UnitState({ unit, selected, data }) {
     );
 }
 
+function SemiFinishedStock({ unit, locations, loading, setAction }) {
+    if (unit.semi_finished_stock) return <SemiFinishedReceipt receipt={unit.semi_finished_stock} />;
+    if (!unit.can_store_semi_finished) return null;
+    if (!locations?.length) return <NoSemiFinishedLocations />;
+    return <div className="mes-button-row">
+        <Button disabled={loading} onClick={() => setAction({
+            title: '办理半成品入库', context: serial(unit), path: `${MES_API}/execution/units/${unit.id}/semi-finished-store`, receipt: true,
+            fields: <SemiFinishedLocationField locations={locations} />,
+            body: (fields) => {
+                const code = fields.location_code.trim();
+                if (!code) throw new Error('请扫描或输入半成品库位码。');
+                return { location_code: code };
+            },
+            submitLabel: '确认入库', success: '半成品已入库。',
+        })}><ScanLine size={14} aria-hidden="true" />办理半成品入库</Button>
+    </div>;
+}
+
+function SemiFinishedPutaway({ data, loading, setAction, onTab, onStep }) {
+    const { order, route, unit, fqc } = data;
+    if (order.is_preassembly_branch) return <Card title="预装件交接">
+        <p>支线工单完工后，请在「半成品与预装工作台」的预装批次中办理交接。</p>
+    </Card>;
+    const packStep = route.steps?.find((step) => step.traveler?.pack_to_stock);
+    const needsPacking = packStep && data.steps?.some((step) => same(step.number, packStep.number) && step.state !== 'completed');
+    let content;
+    if (unit.semi_finished_stock || unit.can_store_semi_finished) {
+        content = <SemiFinishedStock locations={data.semi_finished_locations} {...{ unit, loading, setAction }} />;
+    } else if (route.fqc?.length && !fqc?.passed) {
+        content = <div className="mes-button-row">
+            <Badge tone="warning">待 FQC 放行</Badge>
+            <Button variant="secondary" onClick={() => onTab('quality')}>前往质量与返工</Button>
+        </div>;
+    } else if (needsPacking && data.packing?.state === 'sealed') {
+        content = <div className="mes-button-row">
+            <span>封装完成，请确认包装工序完工后扫描半成品库位码。</span>
+            <Button variant="secondary" onClick={() => { onStep(packStep.number); onTab('steps'); }}>前往包装工序</Button>
+        </div>;
+    } else {
+        content = <p className="mes-muted">{unit.semi_finished_stock_reason || '请确认工序已全部完成，并由有入库权限的人员扫描半成品库位码。'}</p>;
+    }
+    return <Card title="半成品入库">{content}</Card>;
+}
+
 function ReprintFields({ label, station }) {
     const [mode, setMode] = useState(label?.can_reprint ? 'readable' : 'unreadable');
     return (
@@ -506,6 +552,10 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     const [printLabels, setPrintLabels] = useState(false);
     const [materialRevision, setMaterialRevision] = useState(0);
     const { order, unit, unit_label: label, route = {}, current } = data;
+    const semiFinished = route.end_mode === 'semi_finished' || order.is_preassembly_branch;
+    const showPacking = !semiFinished || (!order.is_preassembly_branch && route.steps?.some((step) => step.traveler?.pack_to_stock));
+    const tabList = showPacking ? tabs : tabs.map((entry) => entry.value === 'packing'
+        ? { ...entry, label: order.is_preassembly_branch ? '预装件交接' : '半成品入库' } : entry);
     const product = order.productType ?? order.product_type;
     const progress = data.steps?.find((row) => same(row.number, current?.number));
     const labelStep = route.steps?.find((step) => step.actions?.some((row) => row.kind === 'unit_label_confirm'));
@@ -585,7 +635,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
 
     const orderClosed = ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase());
     useWorkbenchCommands([
-        ...tabs.map((entry, index) => ({
+        ...tabList.map((entry, index) => ({
             id: `traveler:tab:${entry.value}`, group: '电子流转卡 · 页签', title: `切换到「${entry.label}」`, icon: entry.icon,
             hint: entry.value === tab ? '当前页签' : undefined, keywords: `${entry.label} ${index + 1}`, run: () => onTab(entry.value),
         })),
@@ -636,6 +686,8 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             {unit && data.units.length > 8 && <div className="mes-button-row"><UnitState unit={unit} selected data={data} /></div>}
                         </div>
                     )}
+                    {unit && tab !== 'packing' && !order.is_preassembly_branch
+                        && <SemiFinishedStock locations={data.semi_finished_locations} {...{ unit, loading, setAction }} />}
                     <div className="mes-button-row">
                         {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}><ScanLine size={14} aria-hidden="true" />批量生成 SN</Button>}
                         {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} title="批量打印标签（P）" onClick={() => setPrintLabels(true)}><Printer size={14} aria-hidden="true" />批量打印标签</Button>}
@@ -712,7 +764,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                 <TravelerDagStrip graph={data.graph} steps={data.steps} selected={current?.number} disabled={loading || !unit} onSelect={onStep} />
             </Card>
             {unit && <UnitShortages key={unit.id} revision={materialRevision} {...{ data, identity, auth, loading, setAction }} />}
-            <AnimatedTabs id="traveler" label="流转卡页签" tabs={tabs} value={tab} onChange={onTab} />
+            <AnimatedTabs id="traveler" label="流转卡页签" tabs={tabList} value={tab} onChange={onTab} />
             {loading && <p className="sr-only" role="status">正在读取选中的流转记录…</p>}
             {!loading && !unit && <EmptyState title="本工单尚无单台" description="在首站发号建台后查看单台工序和作业记录。" />}
             {unit && (
@@ -724,7 +776,8 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
                     {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, progress, stationField, setAction, auth, orderId, reload }} />}
                     {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction, reload, onTab }} />}
-                    {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
+                    {tab === 'packing' && showPacking && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
+                    {tab === 'packing' && semiFinished && <SemiFinishedPutaway {...{ data, loading, setAction, onTab, onStep }} />}
                 </motion.div>
             )}
             {!loading && action?.scope === scope && <ActionDialog key={`${scope}:${action.title}`} action={action} onClose={() => setAction(null)} onDone={finishAction} />}
@@ -1058,6 +1111,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
     const sheet = data.inspections?.find((row) => same(row.step, step.number));
     const rework = reworkForStep(data, progress);
     const working = operate && (['active', 'ready'].includes(progress?.state) || Boolean(rework));
+    const canFinish = !meta.pack_to_stock || (data.route?.end_mode === 'semi_finished' && data.packing?.state === 'sealed' && data.fqc?.passed);
     const startTitle = progress?.needs_resume ? '恢复 / 接续作业'
         : !progress?.timed && (progress?.station_choices?.length ?? 0) > 1 ? '认领工位' : '开工';
     const stockFeeders = meta.stock_feeders ?? [];
@@ -1167,7 +1221,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                             });
                         }}>{startTitle}</Button>}
                         {working && rework?.status !== 'claimed' && manualGroup.length > 0 && <Button variant="secondary" onClick={saveOperationGroup}>保存本组作业记录</Button>}
-                        {working && rework?.status !== 'claimed' && !meta.pack_to_stock && <Button variant="secondary" onClick={() => actionTitle('完工确认', 'finish', {
+                        {working && rework?.status !== 'claimed' && canFinish && <Button variant="secondary" onClick={() => actionTitle('完工确认', 'finish', {
                             fields: <>
                                 {stationField}
                                 <CheckList checks={fields.checks} />
@@ -1851,12 +1905,12 @@ export function ReworkHistory({ work }) {
     if (!work) return null;
     const name = (field) => work[`${field}_name`] ?? (work[field] ? `#${work[field]}` : '');
     return <div className="grid gap-1 text-sm whitespace-normal">
-        {name('claimed_by') && <p>签收人 {name('claimed_by')}</p>}
-        {work.handover_count != null && <p>交接 {work.handover_count} 次</p>}
+        {name('claimed_by') && <p><span className="mes-muted">签收人 </span><strong className="font-semibold">{name('claimed_by')}</strong></p>}
+        {work.handover_count != null && <p><span className="mes-muted">交接 </span><strong className="font-semibold mes-numeric">{work.handover_count} 次</strong></p>}
         {(name('last_handover_from') || work.last_handover_at) &&
-            <p>上次交接人 {name('last_handover_from')} · {formatDateTime(work.last_handover_at)}</p>}
+            <p><span className="mes-muted">上次交接人 </span><strong className="font-semibold">{name('last_handover_from')}</strong> · {formatDateTime(work.last_handover_at)}</p>}
         {(name('reassigned_by') || work.reassigned_at) &&
-            <p>改派人 {name('reassigned_by')} · {formatDateTime(work.reassigned_at)}</p>}
+            <p><span className="mes-muted">改派人 </span><strong className="font-semibold">{name('reassigned_by')}</strong> · {formatDateTime(work.reassigned_at)}</p>}
         {work.max_rework_override_reason && <Badge tone="warning" className="whitespace-normal break-all">
             超限返工 · {work.max_rework_override_reason}
         </Badge>}
@@ -1928,6 +1982,8 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
     const inspectionStep = (data.steps ?? []).findLast((row) => !data.route?.steps?.find((step) => same(step.number, row.number))?.traveler?.pack_to_stock);
     const canQuality = auth.can('execution.quality');
     const canFqc = auth.can('execution.fqc');
+    const semiFinished = data.route?.end_mode === 'semi_finished';
+    const skipFqc = data.order.is_preassembly_branch || (semiFinished && !data.route.fqc?.length);
     const unitId = identity.unit_id;
     const context = serial(data.unit);
     const missingCodes = [...holds, ...reworks, ...(data.bad_part_cases ?? [])].some((row) => row.defect_code_id && !row.defect_code);
@@ -2054,7 +2110,7 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                 </div>
             </Card>
             <Card title="FQC 终检放行">
-                {data.fqc?.passed ? (() => {
+                {skipFqc ? <p className="mes-muted">本路线无需 FQC 终检放行。</p> : data.fqc?.passed ? (() => {
                     const shipped = data.packing?.state === 'shipped' || data.unit?.status === 'shipped';
                     const putAway = Boolean(data.putaway);
                     return <div className="grid gap-3">
@@ -2062,7 +2118,9 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                             <Badge tone="ok">已签字放行</Badge><span>{formatDateTime(data.fqc.at)} · {data.fqc.by_name ?? `签字人 #${data.fqc.by}`}</span>
                             {(data.fqc.checks ?? []).map((check) => <Badge key={check}>{check}</Badge>)}
                         </div>
-                        {!putAway && !shipped ? (
+                        {semiFinished ? (
+                            !data.unit.semi_finished_stock && <div><Button onClick={() => onTab('packing')}>前往半成品入库</Button></div>
+                        ) : !putAway && !shipped ? (
                             <div className="mes-button-row">
                                 <p className="mes-muted">FQC 已放行，下一步请前往「包装与入库」完成装箱入库，再至「发运管理」扫码装车。</p>
                                 {onTab && <Button variant="primary" onClick={() => onTab('packing')}>前往包装与入库</Button>}
@@ -2107,12 +2165,13 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
     const feeders = packStep?.traveler?.feeders ?? [];
     const canStore = auth.can('receiving.receive') || (packStep && operate);
     const canUnpack = (operate || auth.can('execution.quality')) && ['open', 'sealed'].includes(packaging.state);
+    const canEditPackaging = Boolean(packStep && !data.unit.semi_finished_stock && (operate || canUnpack) && packaging.state !== 'shipped');
     const canScan = canStore && data.fqc?.passed && !data.putaway && (!packStep || packaging.state === 'sealed');
     const label = data.unit_label;
     const sn = data.unit.sn ?? data.unit.serial_no;
     const inlinePack = usePolledResource(
         ({ signal }) => api(`${orders}/units/${identity.unit_id}/packaging`, { signal }),
-        { enabled: Boolean(packStep && (operate || canUnpack) && packaging.state !== 'shipped'), deps: [identity.unit_id, packRev], intervalMs: 0 },
+        { enabled: canEditPackaging, deps: [identity.unit_id, packRev], intervalMs: 0 },
     );
     const inlineState = inlinePack.data?.data;
     const stationChoices = progress?.station_choices?.length ? progress.station_choices : inlineState?.station_choices ?? [];
@@ -2172,7 +2231,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                     ))}
                 </ol>
                 <dl className="my-4 grid grid-cols-2 gap-3"><div><dt>箱号</dt><dd>{packaging.carton ?? '—'}</dd></div><div><dt>托盘号</dt><dd>{packaging.pallet ?? '—'}</dd></div></dl>
-                {(operate || canUnpack) && packStep && packaging.state !== 'shipped' && (
+                {canEditPackaging && (
                     <div className="mt-3 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
                         {packError && <InlineAlert tone="danger">{packError}</InlineAlert>}
                         {operate && !data.fqc?.passed && <InlineAlert tone="warning">请先完成 FQC 终检放行，再在本页办理装箱或装托。</InlineAlert>}
@@ -2265,7 +2324,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                         href={url} target="_blank" rel="noreferrer">{name}</a>)}</div>
                 </details>}
             </Card>
-            <Card title="成品入库">
+            {data.route?.end_mode !== 'semi_finished' && <Card title="成品入库">
                 {data.putaway ? <div className="mes-button-row">
                     <Badge tone="ok">已上架</Badge><span>成品库位 {data.putaway.bin_code}</span><strong>入库单 {data.putaway.document_no}</strong>
                     <span>{formatDateTime(data.putaway.posted_at)}</span>
@@ -2285,7 +2344,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                         }),
                     })}>扫码上架</Button>}
                 </div>}
-            </Card>
+            </Card>}
         </>
     );
 }

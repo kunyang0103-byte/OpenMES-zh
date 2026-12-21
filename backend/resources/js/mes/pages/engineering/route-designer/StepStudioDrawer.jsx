@@ -5,13 +5,14 @@ import {
     MoreHorizontal, Package, Plus, RotateCcw, ScanLine, Search, Sparkles, Trash2, User,
     Users, X, Zap,
 } from 'lucide-react';
-import { CaptureModeSelect } from './BomWorkspaceV2.jsx';
+import { CaptureModeSelect, LineSignSwitch } from './BomWorkspaceV2.jsx';
+import ConsumableCombobox from './ConsumableCombobox.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
 import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
 import {
     ACTION_CATALOG, ACTION_GROUPS, ACTION_SCENES, CERT_PRESETS, PPE_PRESETS, STEP_CLASSES,
     SUPPLY_MODE_SHORT, TRACKING_META, canAddAction, canRouteFailure, createActionEntry,
-    latestActionVersionForKind, orderPinnedActions, resolveActionKind,
+    latestActionVersionForKind, materialOptionLabel, orderPinnedActions, resolveActionKind,
     resolveActionMeta, resolvedBomRows, validIssueSteps, validNgTargets, versionsForKind,
 } from './routeCatalog.js';
 import { connectionProblem, upstreamSteps } from '../routeGraphHelper.js';
@@ -340,11 +341,11 @@ export default function StepStudioDrawer({
     // Keep unsaved inspection changes when a toast or the outer canvas re-renders.
     const inspActParams = useMemo(() => {
         if (!inspAct) return null;
-        if (frozen && data.selected_version !== 0) {
+        if (frozen && data?.selected_version !== 0) {
             const published = frozen.actions?.find((a) => a.id === inspAct.id);
             if (published) return published.parameters;
         }
-        return { ...catalogMap.get(inspAct.action_version_id)?.parameters, ...inspAct.parameters };
+        return { ...(catalogMap.get(inspAct.action_version_id)?.parameters ?? {}), ...(inspAct.parameters ?? {}) };
     }, [inspAct, frozen, data?.selected_version, catalogMap]);
 
     if (!step) {
@@ -616,7 +617,7 @@ export default function StepStudioDrawer({
             (data?.materials ?? []).filter((m) => !existingIds.has(Number(m.id))).forEach((m) => {
                 items.push({
                     v: `mat:${m.id}`, g: 'BOM 外物料（新增到试制 BOM）', main: m.name,
-                    sub: m.code, badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
+                    sub: materialOptionLabel(m), badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
                     q: `${m.code} ${m.name}`, av: <MatAvatar track={m.tracking_type ?? 'none'} />,
                 });
             });
@@ -1458,16 +1459,7 @@ export default function StepStudioDrawer({
                                                         </select>
                                                     </td>
                                                     <td>
-                                                        {b.mode === 'supplier_provided' ? (
-                                                            <span className="rd2-faint">—</span>
-                                                        ) : (
-                                                            <button
-                                                                type="button"
-                                                                className={`rd2-switch sm ${b.sign ? 'on' : ''}`}
-                                                                disabled={readOnly}
-                                                                onClick={() => onUpdateBom?.('patch', { uid: b.uid, changes: { requires_line_sign: b.sign ? false : undefined } })}
-                                                            />
-                                                        )}
+                                                        <LineSignSwitch row={b} readOnly={readOnly} onUpdateBom={onUpdateBom} />
                                                     </td>
                                                     {!readOnly && (
                                                         <td style={{ borderRight: 0 }}>
@@ -2106,14 +2098,32 @@ export default function StepStudioDrawer({
                                             <tbody>
                                                 {consumables.map((c, i) => (
                                                     <tr key={i}>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={c.name ?? ''} placeholder="辅料名称"
-                                                            onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" disabled={readOnly} value={c.code ?? ''} placeholder="可选"
+                                                        <td style={{ padding: '3px 4px' }}>
+                                                            <ConsumableCombobox
+                                                                disabled={readOnly}
+                                                                value={c.name ?? ''}
+                                                                selectedCode={c.code ?? ''}
+                                                                materials={data?.materials ?? []}
+                                                                onNameChange={(nextName) => patchClean(
+                                                                    'consumables',
+                                                                    consumables.map((x, idx) => (idx === i ? { ...x, name: nextName } : x)),
+                                                                )}
+                                                                onSelectMaterial={(material) => patchClean(
+                                                                    'consumables',
+                                                                    consumables.map((x, idx) => (
+                                                                        idx === i
+                                                                            ? omitEmpty({ ...x, name: material.name ?? '' }, 'code', material.code ?? '')
+                                                                            : x
+                                                                    )),
+                                                                )}
+                                                            />
+                                                        </td>
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" aria-label="辅料物料编码" disabled={readOnly} value={c.code ?? ''} placeholder="可选"
                                                             onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? omitEmpty(x, 'code', e.target.value) : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={c.qty_note ?? ''} placeholder="如 按需"
+                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" aria-label="辅料用量" disabled={readOnly} value={c.qty_note ?? ''} placeholder="如 按需"
                                                             onChange={(e) => patchClean('consumables', consumables.map((x, idx) => (idx === i ? omitEmpty(x, 'qty_note', e.target.value) : x)))} /></td>
                                                         {!readOnly && (
-                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => patchClean('consumables', consumables.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
+                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" aria-label="删除辅料" title="删除辅料" onClick={() => patchClean('consumables', consumables.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
                                                         )}
                                                     </tr>
                                                 ))}

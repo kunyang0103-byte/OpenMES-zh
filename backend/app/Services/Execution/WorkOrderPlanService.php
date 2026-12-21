@@ -503,7 +503,7 @@ class WorkOrderPlanService
             $activeReceipt = DB::table('execution_stock_units as s')->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')
                 ->where('s.card_id', $card->id)->where('d.status', '!=', StockDocument::STATUS_CANCELLED)->exists();
             Execution::require(! $unit->packed_at && $unit->status !== SerialUnit::STATUS_SHIPPED
-                && ! $activeReceipt
+                && ! $activeReceipt && ! SemiFinishedStockService::stored($card->id)
                 && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '整机已有包装、入库或发运记录，须先按企业流程完成撤回。');
             DB::table('execution_scrap_decisions')->insert(['original_card_id' => $card->id, ...$data,
                 'recorded_by' => $actor->id, 'created_at' => now()]);

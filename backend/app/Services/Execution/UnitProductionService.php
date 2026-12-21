@@ -415,7 +415,7 @@ class UnitProductionService
                 $blocker = $sequence->blocker($unit, $card, $step, 'timed_operation', $record);
             }
             if (! $terminal && $actions !== []) {
-                if ($mapped && ! $step['timed']) {
+                if (! $step['timed'] && ($mapped || ($step['traveler']['pack_to_stock'] ?? false))) {
                     if ($assignments->actual($card, $step) === null) {
                         $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
                     }
@@ -535,9 +535,14 @@ class UnitProductionService
         [$card,$plan,$step] = $this->station($unit, $number, $station, $actor, true, shiftSupport: $shiftSupport);
         app(StepCrew::class)->assertStepCrewReady($unit, $card, $step, $actor, $shiftSupport);
         if ($step['traveler']['pack_to_stock'] ?? false) {
-            app(UnitShortageService::class)->assertNoOpenShortages($unit);
+            UnitShortageService::assertNoOpenShortages($unit);
+            // Serialized subassemblies finish packing before the separate material receipt.
+            $semi = ($plan['end_mode'] ?? null) === 'semi_finished';
+            if ($semi) {
+                app(FinishedGoodsService::class)->requireSealedPackage($unit);
+            }
+            Execution::require(($puttingAway || $semi) && $unit->packed_at && $card->fqc_at, '请先完成成品质检和包装，再扫描库位完成包装入库。');
         }
-        Execution::require(! ($step['traveler']['pack_to_stock'] ?? false) || ($puttingAway && $unit->packed_at && $card->fqc_at), '请先完成成品质检和包装，再扫描库位完成包装入库。');
         $rw = Execution::openRework($card);
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
         $inspection = app(ProcessInspectionService::class)->evaluateGate($card, $number, Execution::stepCycle($card, $number), StationActionSequence::actions($step));

@@ -3,6 +3,7 @@ import { Ellipsis, FileBox, ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2
 import { Link } from 'react-router-dom';
 import { AnimatedModal, ScanFeedbackBanner as MotionScanFeedback } from '../../components/MotionPrimitives.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
+import SemiFinishedReceipt from '../../components/SemiFinishedReceipt.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -60,7 +61,9 @@ function scannerPrompt(intent, worker, job, scanMode, materialLabel) {
     if (intent === 'enter') return '扫描接班员工牌';
     if (intent === 'leave') return '扫描当前员工牌离岗';
     if (!worker) return '扫描员工牌上岗';
-    if (!job) return '请扫描设备 SN 码';
+    if (!job || job.semi_finished_stock) return '请扫描设备 SN 码';
+    if (job.mine && job.next?.kind === 'store_semi_finished') return '扫描半成品入库库位码';
+    if (job.mode === 'fqc' && job.end_mode === 'semi_finished') return '回扫半成品 SN';
     if (scanMode === 'bin') return '扫描成品库位码';
     if (scanMode === 'unit') return '回扫整机 SN 装箱 / 装托';
     if (job.next?.kind === 'wait' || job.mode === 'inspection_hold') return '工位扫码';
@@ -330,15 +333,19 @@ function StationCockpit({ model }) {
         return write('/crew-checkout', { ...focusOf(job), user_id: userId }, 'POST', { recoverable: false });
     }
 
-    function rememberCompletion(serial) {
-        if (serial) setLastCompleted((previous) => ({ serial, count: (previous?.count ?? 0) + 1 }));
+    function rememberCompletion(serial, result) {
+        const receipt = result?.semi_finished_stock;
+        if (serial) setLastCompleted((previous) => {
+            const repeated = receipt && (result.already_stored || (result.replayed && receipt.id === previous?.receipt?.id));
+            return { serial: receipt?.unit?.serial_no ?? serial, receipt, repeated, count: (previous?.count ?? 0) + (repeated ? 0 : 1) };
+        });
     }
 
     function acceptPreparation(result, serial) {
         if (result.status === 'preparation_required') {
             setPendingPreparation({ ...result, serial: result.serial || serial });
         } else if (result.job || ['completed', 'recorded'].includes(result.status)) {
-            if (result.status === 'completed') rememberCompletion(result.serial || job?.serial || serial);
+            if (result.status === 'completed') rememberCompletion(result.serial || job?.serial || serial, result);
             setPendingPreparation(null);
             focusScanner();
         }
@@ -498,7 +505,10 @@ function StationCockpit({ model }) {
     }
 
     async function badgeScan(code, badgeIntent) {
-        const result = await write('/badge', { code, intent: badgeIntent, revision: session.revision }, 'POST', { recoverable: false });
+        const result = await write('/badge', { code, intent: badgeIntent, revision: session.revision }, 'POST', {
+            recoverable: false,
+            skipRefreshOn: (res) => res?.status === 'not_badge',
+        });
         if (!result) return;
         if (result.status === 'not_badge') {
             return materialSignOnly ? materialScanRef.current?.(code) : workScan(code);
@@ -583,7 +593,7 @@ function StationCockpit({ model }) {
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 &&
                                 <> <Badge tone="warning">({pendingMaterialSignCount})</Badge></>}
                         </Button>
-                        {Boolean(job?.unit || job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
+                        {Boolean(job?.unit || job?.order_id) && !job.semi_finished_stock && <Button variant="secondary" disabled={!worker || locked}
                             onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
                         <Button variant={openExceptions.length > 0 ? 'danger' : 'secondary'} disabled={!worker || locked}
                             onClick={() => setExceptionModal({ mode: 'open', job })}>
@@ -686,8 +696,9 @@ function StationCockpit({ model }) {
                             <ScanArt />
                             <h2>请扫描设备 SN 码</h2>
                             {lastCompleted && <Badge className="st-last-completed" tone="ok">
-                                上一台已完工：{lastCompleted.serial} · 本班次已完工 {lastCompleted.count} 台
+                                {lastCompleted.repeated ? '已入库 SN ' : '上一台已完工：'}{lastCompleted.serial} · 本班次已完工 {lastCompleted.count} 台
                             </Badge>}
+                            {lastCompleted?.receipt && <SemiFinishedReceipt receipt={lastCompleted.receipt} />}
                             <p className={desk?.waiting ? 'text-amber-700 font-semibold' : 'mes-muted'}>
                                 {desk?.waiting || `当前工位：${station.name}（${station.code}）· 扫码后自动校验设备是否已到达本工序并进入作业流程`}
                             </p>

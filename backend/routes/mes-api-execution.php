@@ -50,6 +50,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
 
         Route::controller(OrderTravelerController::class)->group(function () {
             Route::get('execution/station-exceptions', 'stationExceptions')->name('station-exceptions');
+            Route::post('execution/units/{serialUnit}/semi-finished-store', 'semiFinishedStore')->name('semi-finished-store');
             Route::get('orders', 'index')->name('orders');
             Route::get('orders/{workOrder}/traveler', 'traveler')->name('traveler');
             Route::get('orders/{workOrder}/traveler/reference', 'reference')->name('reference');
@@ -103,6 +104,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
         });
 
         Route::controller(PreassemblyApiController::class)->group(function () {
+            Route::get('execution/preassembly/semi-finished', 'semiFinished')->name('semi-finished');
             Route::get('preassembly', 'index')->name('preassembly');
             Route::get('preassembly/batches', 'index')->name('batches');
             Route::get('preassembly/batches/{batch}', 'show')->name('batch');

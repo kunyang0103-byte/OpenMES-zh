@@ -50,16 +50,17 @@ class MaterialApiTest extends TestCase
         $this->assertSame(2, $row['bom_items_count']);
     }
 
-    public function test_tracking_update_requires_reason_and_current_stock_confirmation_and_audits_only_actual_changes(): void
+    public function test_tracking_update_allows_an_optional_reason_but_still_requires_current_stock_confirmation(): void
     {
         $this->actingAs($this->user, 'sanctum');
         $material = Material::factory()->create(['tracking_type' => 'batch']);
         MaterialLot::factory()->create(['material_id' => $material->id]);
         $url = '/api/v1/materials/'.$material->id;
-        $this->patchJson($url, ['tracking_type' => 'serial'])->assertUnprocessable()->assertJsonValidationErrors('tracking_reason');
+        $this->patchJson($url, ['tracking_type' => 'serial'])->assertUnprocessable()
+            ->assertJsonValidationErrors('confirm_impact')->assertJsonMissingValidationErrors('tracking_reason');
         $this->patchJson($url, ['tracking_type' => 'serial', 'tracking_reason' => str_repeat('件', 501)])
             ->assertUnprocessable()->assertJsonValidationErrors('tracking_reason');
-        $payload = ['tracking_type' => 'serial', 'tracking_reason' => '关键件逐件追溯', 'name' => '关键件'];
+        $payload = ['tracking_type' => 'serial', 'name' => '关键件'];
         $this->patchJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('confirm_impact');
         $this->assertSame($material->name, $material->fresh()->name);
         $this->assertDatabaseCount('material_tracking_changes', 0);
@@ -70,12 +71,16 @@ class MaterialApiTest extends TestCase
         $this->patchJson($url, ['tracking_type' => 'serial'])->assertOk();
         $change = MaterialTrackingChange::sole();
         $this->assertSame('api_v1', $change->source);
+        $this->assertSame('', $change->reason);
         $this->assertSame($this->user->id, $change->performed_by);
         $this->assertSame('batch', $change->from_type);
         $this->assertSame(1, $change->impact['counts']['active_lots_count']);
         $this->assertDatabaseHas('audit_logs', [
             'entity_id' => $material->id, 'action' => 'material.tracking_type_changed', 'user_id' => $this->user->id,
         ]);
+        $this->patchJson($url, ['tracking_type' => 'batch', 'tracking_reason' => '   ', 'confirm_impact' => true])
+            ->assertOk()->assertJsonPath('data.tracking_type', 'batch');
+        $this->assertSame('', MaterialTrackingChange::where('to_type', 'batch')->sole()->reason);
     }
 
     public function test_a_stale_caller_uses_the_current_locked_type_for_no_op_and_reason_checks(): void

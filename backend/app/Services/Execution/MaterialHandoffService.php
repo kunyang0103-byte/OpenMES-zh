@@ -4,6 +4,7 @@ namespace App\Services\Execution;
 
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionMaterialVoucherLine;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
@@ -110,6 +111,28 @@ class MaterialHandoffService
         return $lot;
     }
 
+    /** The source and consuming orders can move the same SF lot concurrently. */
+    public function lockStockLot(WorkOrder $order, string $code): MaterialLot
+    {
+        $snapshot = MaterialLot::where('tenant_id', $order->tenant_id)->where('lot_number', $code)
+            ->where('extra_data->source', SemiFinishedStockService::SOURCE)->first(['id', 'material_id', 'warehouse_id', 'extra_data']);
+        if ($snapshot) {
+            // Match putaway's bin, material, lot order, including when a consumed lot is replenished.
+            $bin = ReceivingLocation::where('tenant_id', $order->tenant_id)->lockForUpdate()
+                ->find($snapshot->extra_data['receiving_location_id'] ?? null, ['id', 'warehouse_id']);
+            Execution::require($bin && $bin->warehouse_id === $snapshot->warehouse_id, '半成品批次的库位与仓库不匹配。');
+            Material::where('tenant_id', $order->tenant_id)->lockForUpdate()->findOrFail($snapshot->material_id, ['id']);
+        }
+        $lot = $this->lot($order, $code);
+        if ($snapshot || ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE) {
+            Execution::require($snapshot && $lot->id === $snapshot->id && $lot->material_id === $snapshot->material_id && $lot->warehouse_id === $snapshot->warehouse_id
+                && ($lot->extra_data['receiving_location_id'] ?? null) === ($snapshot->extra_data['receiving_location_id'] ?? null)
+                && ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE, '半成品批次信息已变更，请重新扫码。');
+        }
+
+        return $lot;
+    }
+
     public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null, ?ExecutionMaterialVoucherLine $voucherLine = null, ?bool $requiresSerial = null): object
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
@@ -130,6 +153,10 @@ class MaterialHandoffService
             $order->forceFill(['consumption_mode' => 'execution_handoff'])->save();
         }
         $lot = $this->lot($order, $code);
+        if (($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE) {
+            Execution::require($voucherLine?->requires_line_sign && $voucherLine->voucher?->work_order_id === $order->id,
+                '库存半成品须通过本工单领料单发料，并由产线人员签收。');
+        }
         $old = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('reference', $ref)->first();
         if ($old) {
             Execution::require($old->material_lot_id === $lot->id && (float) $old->quantity === $qty
@@ -223,6 +250,7 @@ class MaterialHandoffService
         $lot = $this->lot($order, $code);
         Execution::require($row->issued_by !== $actor->id && $row->material_lot_id === $lot->id, '请由产线人员另行扫码并核对实收批次。');
         if ($row->signed_at) {
+            Execution::require((int) $row->signed_by === $actor->id, '该笔发料已由其他人员完成签收，请刷新核对最新状态。');
             Execution::require((float) ($row->received_qty ?? $row->quantity) === $qty, '原签收实收数量已锁定，请通过差异处理登记补签。');
 
             return;
@@ -539,7 +567,7 @@ class MaterialHandoffService
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
         $row = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('id', $id)->lockForUpdate()->firstOrFail();
-        $lot = $this->lot($order, $code);
+        $lot = $this->lockStockLot($order, $code);
         Execution::require($lot->id === $row->material_lot_id, '退料批次与原发料不符。');
         $old = DB::table('execution_returns')->where('transfer_id', $id)->where('reference', $ref)->first();
         if ($old) {
