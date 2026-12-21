@@ -22,6 +22,7 @@ use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\RouteGraph;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationCrafts;
+use App\Services\Material\ManufacturedMaterialService;
 use App\Services\Material\TemplateBomSyncService;
 use Carbon\CarbonImmutable;
 use Closure;
@@ -383,7 +384,14 @@ class RouteVersionController extends Controller
         [$reference, $erpRows] = RouteCompiler::erpRows($revision);
         $lines = Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')
             ->get(['id', 'code', 'name', 'description', 'is_active', 'planning_efficiency_pct']);
-        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name', 'tracking_type']);
+        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')
+            ->get(['id', 'code', 'name', 'tracking_type', 'is_manufactured', 'producing_process_template_id']);
+        $producerIds = $materials->where('is_manufactured', true)->pluck('producing_process_template_id')->filter()->unique();
+        $revisions = $producerIds->isEmpty() ? collect() : ManufacturedMaterialService::templates($actor->tenant_id)
+            ->whereKey($producerIds)->pluck('latest_released_revision', 'id');
+        foreach ($materials as $material) {
+            $material->producing_revision = $material->is_manufactured ? $revisions->get($material->producing_process_template_id) : null;
+        }
         $capabilities = WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get();
         $stations = Workstation::active()->whereIn('line_id', $lines->modelKeys())->with('executionCapabilities')
             ->orderBy('code')->orderBy('id')->get()->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name', 'is_active', 'execution_capacity') + [

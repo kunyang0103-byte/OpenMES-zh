@@ -230,8 +230,7 @@ class MaterialVoucherService
                 return $line;
             }
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), 'This voucher is closed for issue.');
-            $lot = MaterialLot::where('tenant_id', $issuer->tenant_id)->where('lot_number', $lotCode)->lockForUpdate()->first();
-            Execution::require((bool) $lot, '未找到扫描的物料批次。');
+            $lot = $this->handoff->lockStockLot($order, $lotCode);
             $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $issuer->tenant_id)
                 ->active()->forMaterials()->find($lot->warehouse_id);
             Execution::require($lotWarehouse !== null, '该批次所在仓库不存在、已停用或不可存放原料。');
@@ -251,6 +250,10 @@ class MaterialVoucherService
 
             $lot->loadMissing('material');
             $toRegister = $this->registry->prepareForIssue($lot, $line, $quantity, $serials);
+            // Existing vouchers and substitutes may predate the serialized subassembly rule.
+            if (($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE && ! $line->requires_line_sign) {
+                $line->update(['requires_line_sign' => true]);
+            }
             $transfer = $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId,
                 $voucher->execution_release_id, $line->setRelation('voucher', $voucher),
                 requiresSerial: $this->registry->requiresSerialRegistration($line, $lot));
@@ -587,7 +590,8 @@ class MaterialVoucherService
             'tracking_type' => $tracking,
             'capture_mode' => $row['capture_mode'] ?? $tracking,
             'is_consumable' => $mode === 'factory_consumable',
-            'requires_line_sign' => ($row['requires_line_sign'] ?? true) !== false,
+            'requires_line_sign' => ($row['requires_line_sign'] ?? true) !== false
+                || ($material?->is_manufactured && $mode === 'factory_bind' && ($row['capture_mode'] ?? $tracking) === 'serial'),
         ];
     }
 

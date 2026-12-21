@@ -179,6 +179,8 @@ const historyEvents = {
     unpacked: '移出容器',
     finished_stock_received: '成品入库',
     finished_receipt_reversed: '成品入库冲销',
+    semi_finished_stock_received: '半成品入库',
+    semi_finished_receipt_reversed: '半成品入库冲销',
     shipped: '发运出库',
 
     // 报废补投、异常处置、更正与工程变更
@@ -413,7 +415,7 @@ function InternalResult({ result }) {
                     ['MES 出库单号', shipment.issue_document_no], ['发运确认时间', dateTime(shipment.confirmed_at)],
                 ]} />
             </Card>}
-            <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} />
+            <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} internal />
             <OrderConsumableBatches batches={result.order_consumable_batches} internal />
             {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
             <TestReports tests={result.tests ?? []} serial={serialNumber(unit)} internal />
@@ -749,6 +751,9 @@ export default function TracePage() {
         <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
         {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
             {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
+            {internal && type === 'serial' && lookup.error.status === 404 && (
+                <Link className="underline" to={`/trace?type=component_sn&q=${encodeURIComponent(term)}`}>按关键件 SN 查询</Link>
+            )}
         </InlineAlert>}
         {!term && <section className="mes-card"><EmptyState icon={ScanBarcode}
             title={internal ? '扫描或输入追溯标识开始查询' : '扫描或输入整机出厂 SN 开始查询'}

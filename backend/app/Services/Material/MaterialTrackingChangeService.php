@@ -24,6 +24,7 @@ class MaterialTrackingChangeService
 
     private const SOURCES = [
         'manual' => '手动修改', 'batch' => '批量修改', 'erp_import' => 'ERP 主数据导入',
+        'product_sync' => '半成品产品同步',
         'admin' => '管理后台', 'api_v1' => 'V1 接口',
     ];
 

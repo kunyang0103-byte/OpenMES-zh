@@ -31,6 +31,8 @@ function directive(job, current, scanMode, flow) {
     if (mode === 'inspection_hold') return '本台设备已冻结，请核对异常记录或补充照片';
     if (mode === 'confirm_label') return '打印并贴好整机标签，再使用扫码枪回扫标签';
     if (mode === 'start') return job.waiting || '回扫整机 SN 开工';
+    if (job.semi_finished_stock) return '请扫描下一台设备 SN';
+    if (mode === 'fqc' && job.end_mode === 'semi_finished') return job.presented ? '完成半成品检验（FQC）放行签字' : '请回扫半成品 SN，核对检验对象';
     if (mode === 'fqc') return job.presented ? '完成成品检验（FQC）放行签字' : '请回扫整机 SN，核对成品检验对象';
     if (next?.kind === 'wait') return next.name || '等待前置条件或他人放行';
     if (!job.mine) return job.time_clock?.state === 'paused'
@@ -50,7 +52,8 @@ function directive(job, current, scanMode, flow) {
     if (next?.kind === 'sign') return `请完成责任签认 · ${next.name}`;
     if (next?.kind === 'timed') return '点击「登记开工」开始计时';
     if (next?.kind === 'test') return NOW.device_test;
-    if (next?.kind === 'pack_to_stock') return NOW.pack_to_stock;
+    if (next?.kind === 'pack_to_stock') return job.end_mode === 'semi_finished'
+        ? '开箱或选箱后回扫半成品 SN 装箱，封箱并完工后扫描物料库位码' : NOW.pack_to_stock;
     return next?.name || current?.now || '请核对本站作业要求';
 }
 

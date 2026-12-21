@@ -11,6 +11,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory as Inventory;
+use App\Services\Execution\SemiFinishedWorkbench;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -21,6 +22,14 @@ class PreassemblyApiController
     private function guard(User $actor): void
     {
         abort_unless(Inventory::canPlan($actor) || Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY), 403);
+    }
+
+    public function semiFinished(ExecutionRequest $request, SemiFinishedWorkbench $workbench)
+    {
+        $actor = $request->user();
+        $this->guard($actor);
+
+        return ExecutionJson::success($workbench->forUser($actor, $request->validated(), $request->perPage()));
     }
 
     public function index(ExecutionRequest $request)

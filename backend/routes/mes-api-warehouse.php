@@ -61,6 +61,7 @@ Route::prefix('api/mes/v1')
                 Route::get('vouchers', 'index');
                 Route::post('vouchers', 'store');
                 Route::get('vouchers/{voucher}', 'show');
+                Route::get('material-vouchers/{voucher}', 'show');
                 Route::get('vouchers/{voucher}/prep-list', 'prepList');
                 Route::get('vouchers/{voucher}/prep-list/export', 'exportPrepList');
                 Route::post('vouchers/{voucher}/batch-issue', 'batchIssue');

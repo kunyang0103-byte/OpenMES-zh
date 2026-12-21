@@ -41,7 +41,7 @@ export const pages = {
     orders: { path: '/orders', title: '生产工单', icon: ClipboardList,
         permissions: [supervise, planning, 'edit work orders', 'view work orders', 'approve work order changes'], roles: ['admin', 'supervisor'] },
     order: { path: '/orders/:orderId', title: '工单详情', icon: FileText, permissions: [supervise, planning, 'view work orders'], roles: ['admin', 'supervisor'] },
-    preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
+    preassembly: { path: '/preassembly', title: '半成品与预装工作台', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
     lineside: { path: '/lineside', title: '线边仓', icon: Forklift,
         permissions: [operate, materialSign, supervise, 'view work orders', planning, 'edit work orders', 'manage system settings'] },
     connectivity: { path: '/connectivity', title: '设备联网', icon: Cpu, permissions: ['manage system settings', 'tab:connectivity', 'tab:machine_counters', supervise], roles: ['admin', 'supervisor'] },

@@ -22,6 +22,7 @@ class ProductTypesShape extends Shape
             'id',
             'code',
             'name',
+            'product_kind',
             'description',
             // ERP classification + source identity (#212).
             'category',

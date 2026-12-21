@@ -23,6 +23,7 @@ use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\ShippingCommandAccess;
 use App\Services\Execution\StationAssignments;
@@ -81,6 +82,9 @@ class ExecutionReplayAuthorization
 
         $this->authorizeOrders($request, $data, $terminal !== null);
         $this->authorizeTenantResources($request, $data);
+        if ($command === 'semi-finished-store') {
+            SemiFinishedStockService::assertCurrentReceipt($actor, (int) $request->route('serialUnit'), $saved['body']['data']);
+        }
         if ($command === 'shipment-create') {
             $this->authorizeShipment($request, (int) $saved['body']['data']['id']);
         } elseif ($shipment = $request->route('shipment')) {
@@ -105,7 +109,7 @@ class ExecutionReplayAuthorization
             $row = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($unit);
             $stationActions = $request->command() === 'station-actions';
             $order = Execution::order($row->work_order_id, $actor, lock: false,
-                shiftSupport: $terminal || $stationActions || $request->command() === 'bad-part-register');
+                shiftSupport: $terminal || $stationActions || in_array($request->command(), ['bad-part-register', 'semi-finished-store'], true));
             if ($request->command() === 'ipqc-record') {
                 Execution::authorize($actor, Execution::QUALITY);
                 $card = Execution::card($row);

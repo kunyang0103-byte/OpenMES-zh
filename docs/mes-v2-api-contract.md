@@ -15,7 +15,7 @@ This contract defines the React 19 SPA and its Laravel browser-facing API. The r
 | 5 | Material vouchers | `/mes/warehouse/issues` · requests, ERP preparation lists, issue, receipt, returns and substitutes |
 | 6 | Inventory | `/mes/warehouse/inventory` · raw, finished goods, bins and ERP reconciliation |
 | 7 | Traveler | `/mes/orders/{id}/traveler` · order and per-unit route execution context |
-| 8 | Preassembly | `/mes/preassembly` · subassembly work orders, handoff, inventory and allocation |
+| 8 | Semi-finished stock and preassembly | `/mes/preassembly` · SN putaway and installation ledger, preassembly batches, parts and allocations |
 | 9 | IQC | `/mes/quality/iqc` · inbound inspections, plans and sampling |
 | 10 | Quality | `/mes/quality/cases` · approvals, containment, bad parts, rework, scrap and FQC |
 | 11 | Shipping | `/mes/shipping` · dispatch and loading/confirmation |
@@ -95,10 +95,11 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 
 | Method | Path relative to `/api/mes/v1/engineering` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/products` | `List & {is_active?:boolean}` | `Page<Product>` |
+| GET | `/products` | `List & {is_active?:boolean,product_kind?:ProductKind}` | `Page<Product>` |
 | POST | `/products` | `ProductInput` | `Product` · 201 |
+| POST | `/products/quick-start` | `QuickStartInput` | `{product:Product,template:Template,revision:Revision,route_revision_id:Id}` · 201 |
 | GET | `/products/{id}` | — | `Product & {revisions:Revision[]}` |
-| PATCH | `/products/{id}` | `Patch<ProductInput>` | `Product` |
+| PUT, PATCH | `/products/{id}` | `Patch<ProductInput>` | `Product` |
 | GET | `/products/{id}/revisions` | `List & {lifecycle_status?:RevisionState}` | `Page<Revision>` |
 | POST | `/products/{id}/revisions` | `RevisionInput` | `Revision` · 201 |
 | GET | `/revisions/{id}` | — | `Revision` |
@@ -111,11 +112,13 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | PATCH | `/templates/{id}` | `Patch<TemplateInput>` | `Template` |
 | GET | `/materials` | `List & {is_active?:boolean,tracking_type?:TrackingType,material_type_id?:Count,default_intake_mode?:"default"|"ordinary"|"quality"}` (`0` = uncategorized) | `Page<Material>` |
 | POST | `/materials` | `MaterialInput` | `Material` · 201 |
-| PUT, PATCH | `/materials/{material}` | `Patch<MaterialInput> & {tracking_reason?:S(500),confirm_impact?:boolean}` | `Material` |
+| GET | `/materials/reference` | — | `{process_templates:ProducingTemplate[]}` |
+| GET | `/materials/{material}` | — | `Material` |
+| PUT, PATCH | `/materials/{material}` | `Patch<MaterialInput> & {tracking_reason?:S(500)|null,confirm_impact?:boolean}` | `Material` |
 | GET | `/materials/{material}/tracking-impact` | `{to:TrackingType}` | `TrackingImpact` |
 | POST | `/materials/batch-tracking-impact` | `TrackingSelection` | `BatchTrackingImpact` |
 | GET | `/materials/{material}/tracking-changes` | `{page?:Id,per_page?:Id}` | `Page<TrackingChange>` |
-| POST | `/materials/batch-tracking` | `TrackingSelection & {reason:S(500),confirm_impact?:boolean}` | `{updated_count:Count,tracking_type:TrackingType,items:Material[]}` |
+| POST | `/materials/batch-tracking` | `TrackingSelection & {reason?:S(500)|null,confirm_impact?:boolean}` | `{updated_count:Count,tracking_type:TrackingType,items:Material[]}` |
 | POST | `/materials/{material}/toggle-active` | — | `Material` |
 | DELETE | `/materials/{material}` | — | `{id:Id,deleted:true}` |
 | GET | `/material-types` | `List` | `Page<MaterialType>` |
@@ -166,8 +169,12 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/revisions/{id}/route/publish` | `{token:ULID}` | `{revision_id:Id,version:Id,published_at:Time,fingerprint:Sha256,frozen:FrozenRoute}` · 201 |
 
 ```text
-ProductInput = {code:S(50),name:S(255),description?:string|null,unit_of_measure?:S(20)|null,is_active?:boolean}
-Product = {id:Id,code:string,name:string,description:string|null,unit_of_measure:string|null,is_active:boolean}
+ProductKind = "finished"|"semi_finished"
+ProductInput = {code:S(50),name:S(255),description?:string|null,unit_of_measure?:S(20)|null,is_active?:boolean,product_kind?:ProductKind}
+QuickStartInput = {code:S(50),name?:S(255)|null,description?:string|null,unit_of_measure?:S(20)|null,product_kind?:ProductKind,
+                   revision_code:S(50),template_name?:S(255)|null,blueprint?:S(64)|null,line_id?:Id|null,reuse_existing_product?:boolean}
+Product = CodeRef & {description:string|null,unit_of_measure:string|null,is_active:boolean,product_kind:ProductKind,
+                     manufactured_material:(CodeRef & {tracking_type:TrackingType,producing_process_template_id:Id|null})|null}
 RevisionState = "draft"|"released"|"obsolete"
 RevisionInput = {revision_code:S(50),process_template_id?:Id|null,description?:S(255)|null,
                  change_reason?:S(255)|null,external_ref?:S(255)|null,effective_from?:Date|null,effective_to?:Date|null}
@@ -187,13 +194,16 @@ TrackingImpact = {material_id:Id,material_code:string,material_name:string,from_
                   items:{key:string,label:string,count:Count,level:"warning"}[]}
 BatchTrackingImpact = {to_type:TrackingType,affected_count:Count,has_impact:boolean,totals:TrackingTotals,items:TrackingImpact[]}
 TrackingChange = {id:Id,material_id:Id,from_type:string,to_type:TrackingType,from_label:string,to_label:string,
-                  source:"manual"|"batch"|"admin"|"api_v1"|"erp_import",source_label:string,reason:string,
+                  source:"manual"|"batch"|"admin"|"api_v1"|"erp_import"|"product_sync",source_label:string,reason:string,
                   impact:TrackingImpact,performed_by:Id|null,performer_name:string|null,performed_at:Time}
 IntakeMode = "ordinary"|"quality"
+ProducingTemplate = {id:Id,name:string,product_type_id:Id,product_code:string,product_name:string,latest_released_revision:string|null}
+MaterialSource = {is_manufactured:boolean,producing_process_template_id:Id|null}
 MaterialInput = {code:S(50),name:S(255),description?:string|null,material_type_id?:Id|null,unit_of_measure?:S(20)|null,
+                 is_manufactured?:boolean,producing_process_template_id?:Id|null,
                  tracking_type?:TrackingType,default_intake_mode?:IntakeMode|null,default_scrap_percentage?:number,is_active?:boolean}
-Material = CodeRef & {description:string|null,material_type_id:Id|null,unit_of_measure:string,
-                      tracking_type:TrackingType,default_intake_mode:IntakeMode|null,default_scrap_percentage:number|string,is_active:boolean}
+Material = CodeRef & MaterialSource & {description:string|null,material_type_id:Id|null,unit_of_measure:string,
+           tracking_type:TrackingType,default_intake_mode:IntakeMode|null,default_scrap_percentage:number|string,is_active:boolean}
 MaterialTypeInput = {code:S(30),name:S(100)}
 MaterialType = CodeRef & {read_only:boolean}
 UnitAliasInput = {alias:S(20),unit:S(20)}
@@ -242,14 +252,14 @@ RouteView = {revision:Revision,draft:Draft|null,published:FrozenRoute|null,selec
 TemplateBomRow = {material_id:Id,code:string,name:string,tracking_type:TrackingType,quantity_per_unit:BomQuantity,
                   step_number:Id|null,supply_mode:SupplyMode|null,effective_supply_mode:SupplyMode}
 RouteOptions = {lines:Line[],stations:Station[],capabilities:Capability[],crafts:{id:Id,name:string}[],
-                materials:(CodeRef & {tracking_type:TrackingType})[],erp_ref:string|null,
+                materials:(CodeRef & MaterialSource & {tracking_type:TrackingType,producing_revision:string|null})[],erp_ref:string|null,
                 erp_rows:(FrozenBom & {key:KeyId,name:string|null,tracking_type:TrackingType|null,template_supply_mode:SupplyMode|null})[],
                 template_bom:TemplateBomRow[],
                 actions:ActionVersion[],operation_templates:OperationTemplate[]}
 RouteInspection = {valid:false,errors:Record<string,string[]>} |
                   {valid:true,requires_quality:boolean,fingerprint:Sha256,reviewed:boolean,
                    from_previous:boolean,may_publish:boolean,may_approve:boolean,frozen:FrozenRoute}
-RouteDesign = {title?:S(120)|null,notes?:S(1500)|null,line_id?:Id|null,source:"erp"|"trial",
+RouteDesign = {title?:S(120)|null,notes?:S(1500)|null,line_id?:Id|null,source:"erp"|"trial",end_mode?:"standard"|"semi_finished"|null,
                trial_ref?:S(120)|null,fqc?:S(200)[]|null,steps?:RouteStep[]|null,graph?:Graph,bom?:RouteBom[]|null}
 RouteStep = {id:KeyId,name?:S(120)|null,number?:Id|null,depends_on?:KeyId[]|null,station_id?:Id|null,
              capability_id?:Id|null,craft_id?:Id|null,responsible?:S(100)|null,
@@ -268,7 +278,7 @@ Graph = {version:1,edges:{from:KeyId,to:KeyId}[],positions?:Record<KeyId,{x:numb
          conditions?:{step_id:KeyId,option:KeyId,equals:KeyId}[]}
 RouteBom = {step_id:KeyId|null,issue_step_id?:KeyId|null,capture_mode?:TrackingType|null,supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:boolean} &
            ({key:KeyId,qty?:Qty} for ERP | {id:Id,revision?:S(80)|null,qty:Qty} for trial)
-FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",source_ref:string,
+FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",source_ref:string,end_mode?:"semi_finished",
                steps:FrozenStep[],bom:FrozenBom[],direct_bom:FrozenBom[],fqc:string[],graph:Graph|null}
 FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|null,capability_id:Id|null,
               craft_id:Id|null,responsible:string,class:string,ipqc_every:Count,critical:boolean,timed:boolean,
@@ -280,7 +290,11 @@ FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,issue_step?:
 ReleaseBom = FrozenBom & {tracking_type:TrackingType,capture_mode:TrackingType}
 ```
 
+New products default to `finished`. Quick start requires a name unless reusing an active product by code, in which case the existing kind applies. Saving a `semi_finished` product creates or updates the material with the same code in that tenant and marks it active and manufactured. New and unused materials use serial tracking. Existing lots, stock or bindings preserve the tracking mode. A soft-deleted match or a template link to another product returns 422. Creating an active template fills an empty producer link. An initial draft for this product defaults to `end_mode:"semi_finished"`.
+
 Material, category and unit alias reads require `execution.engineer`, `execution.quality` or `tab:materials`. Writes require `execution.engineer` or `tab:materials`. All three lists search code and name or, for aliases, alias and standard unit. Foreign write targets return 404. Tenants can reference shared categories marked `read_only:true`. Only the owning scope may change or delete a category.
+
+Choose an active template from `/materials/reference` in the current tenant. A producer link requires `is_manufactured:true`. Only one active material may link to a given product across all its templates. Duplicate links, including those created by reactivation, and circular BOM dependencies return 422. Deactivating a template requires unlinking or retiring its active manufactured material first. Route details and options expose the latest released producer revision as `materials[].producing_revision`, or `null` when unavailable. When adding or replacing a manufactured trial BOM material, the designer uses the supplied revision first and otherwise fills in this value.
 
 Material codes are unique among live materials in the same tenant. Creation defaults to `pcs` and `none`. Both PUT and PATCH accept partial updates. Omitting the unit leaves it unchanged. A blank or null unit preserves the current unit or falls back to `pcs`. Empty updates, unknown fields, invalid tracking types and duplicate codes return 422. Missing, deleted and foreign materials return 404 on update. A null `material_type_id` clears the category. The default scrap percentage accepts 0–100 with up to two fractional digits. List and create responses return a number, while edit and toggle responses use a two-place decimal string. Each toggle reverses the current state. Deletion returns 422 for a BOM reference or positive available lot quantity. Soft deletion frees the material code for reuse in the same scope.
 
@@ -288,7 +302,7 @@ Category deletion is permanent and returns 422 if any material or inspection pla
 
 Preview a proposed change with `GET /api/mes/v1/engineering/materials/{material}/tracking-impact?to=batch` (choose one of `none`, `batch` or `serial`). Both batch endpoints require write access and 1–200 distinct IDs in the current tenant. A missing, deleted or foreign ID returns 404 for the entire selection. The batch preview counts only materials that would change. Its totals sum the per-material counts. The published-route warning counts each revision's latest published route once per material when an explicit capture requirement exceeds the target. Previews write no history.
 
-A single change to `tracking_type` requires a nonblank `tracking_reason`. Batch writes always require `reason`. Both allow up to 500 characters. The server locks the selected materials in ID order and checks impact again. Any affected change with `has_impact:true` requires `confirm_impact:true`. Missing reasons or confirmation return 422 without partial writes. Each actual change records the impact and actor in `material_tracking_changes` and a `material.tracking_type_changed` event in `audit_logs` in the same transaction. Reapplying the same value adds no history. Batch `updated_count` includes every selected row. History is read-only, newest first, with 25 rows by default and 1–100 per page. [Material controller](../backend/app/Http/Controllers/Api/Mes/Engineering/MaterialMasterController.php) · [Tracking changes](../backend/app/Services/Material/MaterialTrackingChangeService.php)
+The single-material `tracking_reason` and batch `reason` are optional and allow up to 500 characters. Omitted or blank reasons are recorded as an empty string. The server locks the selected materials in ID order and checks impact again. Any affected change with `has_impact:true` requires `confirm_impact:true`. Missing required confirmation or an invalid reason returns 422 without partial writes. Each actual change records the impact and actor in `material_tracking_changes` and a `material.tracking_type_changed` event in `audit_logs` in the same transaction. Reapplying the same value adds no history. Batch `updated_count` includes every selected row. History is read-only, newest first, with 25 rows by default and 1–100 per page. [Material controller](../backend/app/Http/Controllers/Api/Mes/Engineering/MaterialMasterController.php) · [Tracking changes](../backend/app/Services/Material/MaterialTrackingChangeService.php)
 
 Template BOM rows store an optional `supply_mode`. `factory_bind` requires factory issue and per-unit binding, `factory_consumable` requires factory issue and order-level receipt, and `supplier_provided` skips both factory issue and station binding. PATCH preserves an omitted field. Sending `null` or an empty string restores automatic selection. Unknown values return 422. The read-only `effective_supply_mode` uses the explicit choice first. In automatic mode, `batch` and `none` select `factory_consumable`. Serial materials, unknown tracking types and child products default to `factory_bind`. The editor sends `null` for child products.
 
@@ -415,7 +429,7 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | --- | --- | --- | --- |
 | GET | `/vouchers` | `List & {work_order_id?:Id,warehouse_id?:Id,source?:VoucherSource,status?:VoucherStatus}` | `Page<Voucher>` |
 | POST | `/vouchers` | `Key`, `VoucherInput` | `Voucher` · 201 |
-| GET | `/vouchers/{id}` | — | `Voucher` |
+| GET | `/vouchers/{voucher}` or `/material-vouchers/{voucher}` | — | `Voucher` |
 | GET | `/vouchers/{voucher}/prep-list` | `{mode?:"summary"\|"by_job"\|"by_workstation"}` | `PrepList` |
 | GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job"\|"by_workstation",format?:"xlsx"\|"csv"}` | XLSX file or UTF-8 CSV with BOM |
 | POST | `/vouchers/{voucher}/batch-issue` | `{reference:S(48),items:BatchIssueItem[]}` | Updated `Voucher` |
@@ -711,6 +725,8 @@ StocktakeDetail = StocktakeHeader & {lines:[{id,balance_id,material_code,materia
 | Method | Path relative to `/api/mes/v1` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/orders/{workOrder}/traveler` | `{unit_id?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit_id` | `Traveler` |
+| GET | `/execution/preassembly/semi-finished` | `{page?:Id,per_page?:Id,q?:S(128),pending_page?:Id,stocked_page?:Id}` | `SemiFinishedLedger` |
+| POST | `/execution/units/{serialUnit}/semi-finished-store` | `{location_code:S(100)}` · optional `Idempotency-Key` UUID | `SemiFinishedReceipt` |
 | GET | `/execution/station-exceptions` | `List & {status?:"open"\|"resolved",category?:ExceptionCategory,line_id?:Id,workstation_id?:Id,work_order_id?:Id,serial_unit_id?:Id}` | `Page<StationException>` |
 | GET | `/orders/{id}/traveler/reference` | — | `image/png` |
 | POST | `/orders/{workOrder}/units/batch-launch` | `{quantity:Count,station_id?:Id\|null,serials?:S(128)[],request_key?:UUID\|null}` · optional `Idempotency-Key` UUID | `BatchLaunch` · 201 |
@@ -745,11 +761,23 @@ TravelerTab = "steps"|"materials"|"inspection"|"tests"|"rework"|"packing"
 UnitStatus = "in_production"|"completed"|"scrapped"|"shipped"|"blocked"
 Unit = {id:Id,order_id:Id,psn:string|null,sn:string|null,status:UnitStatus}
 TravelerUnit = Unit & {label_confirmed:boolean|null,open_shortages_count:Count,open_shortages:Shortage[]}
+SelectedTravelerUnit = TravelerUnit & {can_store_semi_finished:boolean,semi_finished_stock:SemiFinishedReceipt|null,
+                                       semi_finished_stock_reason:string|null}
+SemiFinishedReceipt = {id:Id,received_at:Time,document:{id:Id,document_no:string,status:string},lot:{id:Id,lot_number:string},
+                       location:CodeRef,material:CodeRef,unit:{id:Id,serial_no:string,status:UnitStatus,work_order_id:Id}}
+LedgerPage = {page:Id,per_page:Id,total:Count,last_page:Id}
+LedgerUnit = {id:Id,serial_no:string|null,work_order_id:Id,order_no:string}
+SemiFinishedRow = LedgerUnit & {psn:string|null,material:CodeRef|null,completed_at:Time}
+SemiFinishedLedger = {summary:{pending:Count,stocked:Count,installed:Count},can_store:boolean,locations:CodeRef[],
+                      pagination:{pending:LedgerPage,stocked:LedgerPage},
+                      pending_units:(SemiFinishedRow & {lifecycle_status:"pending",can_store:boolean,reason:string|null})[],
+                      stocked_units:(SemiFinishedRow & {lifecycle_status:"stocked"|"installed",received_at:Time,
+                        document:{id:Id,document_no:string},lot:{id:Id,lot_number:string},location:CodeRef,parent:LedgerUnit|null})[]}
 BatchLaunch = {order_id:Id,count:Count,units:Unit[],unit_ids:Id[],launch_capacity:Count,
                label_pdf_url:URL,label_zpl_url:URL}
 Preparation = {id:S(48),name:string,text:string,step:FrozenStep,current:boolean,
                person:string|null,workstation:string|null,performed_at:Time|null}
-Traveler = {order:Order,unit:TravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
+Traveler = {order:Order & {is_preassembly_branch:boolean},unit:SelectedTravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
             open_shortages_units:Count,open_shortages_count:Count,open_shortages:Shortage[],
             units:TravelerUnit[],launch_capacity:Count,requires_label:boolean,preparations:Preparation[],
             can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
@@ -797,6 +825,14 @@ Batch generation and printing require production operation, supervision, or work
 Label downloads accept a comma-separated list of unit IDs from the order. Without an explicit list, `all` selects non-terminal units and `unconfirmed` selects those with an initial label awaiting confirmation. Unknown or out-of-order IDs return 404. An explicit list containing completed, shipped, or scrapped units returns 422. Each download accepts up to 200 labels and uses the tenant's default serial-unit template with barcode or QR. Successful downloads use `Cache-Control: private, no-store`. The generated download URLs target the units created by that request. Split larger selections into groups of at most 200.
 
 Complete preparations in locked route order at the supplied qualified station. Use the order's current `release_id` and the preparation's `id` as `action_id`. The response returns the current preparation checklist. [Execution traveler API](../backend/app/Http/Controllers/Api/Mes/Execution/OrderTravelerController.php)
+
+The default `semi_finished` tab on `/mes/preassembly` lists units from independent orders visible to the current tenant and user. Reading requires preassembly planning access, `execution.operate` or `execution.quality`. Search by SN, PSN, work order, material or lot with `q`. Each list has its own page number, defaulting to `page`. Pending rows include blocked units with a reason. The ledger includes installed units. `summary.stocked` counts received SNs with no active parent, including issued units awaiting installation. Use the lot balance for available stock. Parent details require access to the parent order.
+
+Putaway requires `execution.operate` or `receiving.receive` and access to the source order. The frozen route must end in `semi_finished`. Complete all steps and `factory_bind` installations, assign the permanent SN, and resolve open shortages, bad parts, holds and rework. The order tracks `factory_consumable` lots through signed issues. A nonempty `fqc` checklist requires final sign-off. An empty checklist permits immediate putaway after completion. Routes with a packaging step require a checklist and a sealed package before that step can finish. The output must be an active serial-tracked manufactured material. The order's template identifies it first, with a unique match by product as fallback. The `PA-B-*` branch orders retain their existing preassembly receipt flow.
+
+Scan an active non-quarantine bin in an active warehouse accepting materials in the same tenant. Each SN posts one material receipt (`MR`) for one unit. The `SF-*` lot groups units with the same order, production revision, material and bin. A retry for that SN and bin returns the receipt. A new request for a different bin returns 422. Reversal requires sufficient available lot stock and free serials. The SN must still belong to the received lot, be free of quarantine and have no installation history. Reversal removes the stock link and returns the unit to production. A blocked unit remains blocked until its hold is cleared. Replaying a reversed receipt with its old request key returns 404.
+
+Both voucher detail paths include eligible `SF-*` lots and their registered SN counts in `lines[].available_lots`. Issue the material with a voucher and confirm line-side receipt before scanning the original SN on the parent's `material_bind` step. Direct issue and automatic sign-off are unavailable for these lots. The line-side balance uses category `semi_finished`. An SN can have only one active parent and cannot create an assembly cycle. [Semi-finished stock](../backend/app/Services/Execution/SemiFinishedStockService.php)
 
 Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and batch-scoped allocation UUID replay semantics. `from` identifies the existing reservation to reduce or move. Installation requires a matching released part and target release/step/feeder. Detachment preserves the old edge and places the part into disposition. [Preassembly controller](../backend/app/Http/Controllers/Web/PreassemblyController.php) · [Preassembly inventory](../backend/app/Services/Execution/PreassemblyInventory.php)
 
@@ -902,7 +938,8 @@ TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,p
                unit:Id|null,serial:string|null,cycle:Id|null,waiting:string|null,active:boolean,mine:boolean,
                finish_requested:boolean,presented:boolean,mode:"preparation"|"issue_label"|"launch_process"|
                  "preparation_required"|"confirm_label"|"start"|"work"|"fqc"|"choose"|
-                 "rework_open"|"rework_handover"|"rework_claimed",
+                 "rework_open"|"rework_handover"|"rework_claimed"|"store_semi_finished"|"stored",
+               end_mode?:"standard"|"semi_finished",semi_finished_stock?:SemiFinishedReceipt|null,
                shortage_diagnosis?:Readiness|null,rework_id?:Id,target_step?:Id,target_step_name?:string,
                test_step?:Id,test_step_name?:string,claimed_by?:Id|null,claimed_by_name?:string|null,
                claimed_at?:Time|null,reason?:string,defect_code?:DefectCodeRef|null,material_progress?:MaterialProgress[],
@@ -919,7 +956,8 @@ MaterialProgress = {id:Id,code:string,name:string|null,tracking_type:TrackingTyp
                     authorized_short_qty?:number,open_shortages?:{id:Id,kind:ShortageKind,remaining_qty:number,reason:string}[]}
 ActionProgress = {id:KeyId,kind:ActionKind,name:string,state:"waiting"|"ready"|"done"|"held",
                   parameters:ActionParameters,recorded:boolean,pending_signers:string[]}
-NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wait"|"legacy_feeders"|
+NextAction = {kind:"store_semi_finished",name:string,material:CodeRef} |
+             {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wait"|"legacy_feeders"|
                    "legacy_manual"|"store"|"finish"|"sign"|"inspection_sheet"|"bind_final_sn"|"pack"|"rework_claim"|"rework_handover"|"rework_repair",
               name:string,action_id:KeyId|null,parameters:ActionParameters|null,blockers:string[],
               fields?:{key:string,label:string}[],checks?:string[],
@@ -938,11 +976,14 @@ WorkOutcome = "duplicate"|"choose"|"quality"|"signer"|"started"|"pending"|"finis
 PendingPreparation = {id:S(48),name:string,text:string,step_no:Id,step_name:string,station_allowed:boolean,
                       required_station_names:string[]}
 TerminalReceipt = TerminalDesk & {status:WorkOutcome,message:string,unit:Id|null,replayed:boolean,
+                                  semi_finished_stock?:SemiFinishedReceipt,already_stored?:boolean,
                                   focus?:{step:Id,cycle:Id,release:Id},choices?:StepChoice[],release?:Id,
                                   order_id?:Id,preparation?:PendingPreparation,continuation_token?:S(4096),
                                   serial_no?:string,candidates?:SnCandidate[],candidate?:SnCandidate|null,
                                   blockers?:string[],operation?:UUID,print_jobs?:PrintJob[]}
 ```
+
+When `job.next.kind` is `store_semi_finished`, send the bin code through `POST /station-terminal/scan` with the current focus. The terminal returns `completed` and `semi_finished_stock`. On the main line, keep the parent unit in focus while scanning the stocked component SN. The same scan endpoint records the material binding.
 
 `GET /station-terminal/work` returns the open records for the station in top-level `station_exceptions`, including when `job` is null. Use this list directly for the terminal banner. `job.time_clock` describes the focused step's clock and `job.active_exception` identifies its open exception. Both may be null. A material-sign-only session gets an empty list.
 
@@ -1488,6 +1529,8 @@ InternalTrace = SerialTrace | LotTrace | ComponentTrace | {type:"work_order",ord
 `GET /api/mes/v1/trace/search` with `type=serial` returns the unit's non-cancelled shipment, including logistics, under `data.shipment`. `GET /api/mes/v1/after-sales/unit` exposes the same fields for confirmed shipments only. The object is `null` when no matching shipment is available.
 
 Internal lookup requires `view work orders` and applies tenant and production-line visibility. The `After Sales` role receives 403 from `/trace/search` even with that permission. Unknown targets, foreign targets and lots or components used only on inaccessible lines return 404. The response always uses the canonical type. `unit` maps to `serial`, `component` and `part_sn` map to `component_sn`, and `wo` and `order` map to `work_order`. Automatic detection tries `serial`, `lot`, `component_sn`, `work_order`, `pallet` and `preassembly` in that order. A batch code stored as a binding identifier therefore resolves to its lot first.
+
+For a stocked subassembly, `material_tree[].children` follows its original SN down to the installed components and their lots. Internal MES links each `component_sn` to `/trace?type=serial&q={encodedSN}` within the SPA. If the serial lookup returns 404, the operator can explicitly search for an incoming component SN in the same view. After-Sales displays the SN as plain text.
 
 **Unit lookup.** An internal serial query accepts a final SN, PSN or trace alias. Both internal and shipped-unit responses keep actual installations in `materials` and expose `order_consumable_batches` separately as order-level reference data. Entries come from signed transfers with posted stock documents, uncancelled vouchers and a `factory_consumable` mode or consumable flag. Missing orders and orders without such receipts yield `[]`. Transfer quantities are JSON numbers. Received quantity includes supplements. `net_qty = round(max(0, qty_received - qty_returned), 4)`. A shortage write-off covers quantities never received, so it does not reduce `net_qty`. Only internal batches include `voucher_no`, `issued_by_name` and `signed_by_name`. The shipped view omits all three fields and shows lot numbers as plain text.
 

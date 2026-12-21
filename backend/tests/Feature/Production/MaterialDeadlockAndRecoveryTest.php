@@ -197,7 +197,7 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->invalid(fn () => $this->bind($unit, $lot));
     }
 
-    public function test_serialized_parts_are_single_use_and_require_physical_removal(): void
+    public function test_serialized_parts_are_single_use_and_only_eligible_mistakes_restore_quota(): void
     {
         [$order, $voucher] = $this->release(perUnit: 2);
         $lot = $this->stockLot('SERIAL-SOURCE');
@@ -212,8 +212,19 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $context = ['step_number' => 1, 'workstation_id' => $station, 'reject_duplicate' => true];
         $binding = $this->trace->bindComponent($unit, $part->serial_no, $operator, $context);
         $this->invalid(fn () => $this->trace->bindComponent($unit, $part->serial_no, $operator, $context), '请勿重复扫描');
-        $this->invalid(fn () => $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true));
+        $part->update(['status' => SerialUnit::STATUS_BLOCKED]);
+        $this->invalid(fn () => $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true), '已冻结');
         $this->assertNull($binding->fresh()->unbound_at);
+        $this->assertSame(1.0, $this->handoff->used($order->id, $lot->id));
+
+        $part->update(['status' => SerialUnit::STATUS_COMPLETED]);
+        $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true);
+        $this->assertTrue($binding->fresh()->restores_lot_quota);
+        $this->assertSame(0.0, $this->handoff->used($order->id, $lot->id));
+        $physical = $this->trace->bindComponent($unit, $part->serial_no, $operator, $context);
+        $this->assertNotSame($binding->id, $physical->id);
+        $this->trace->unbindComponent($physical, $operator, '实物拆除', $station);
+        $this->assertFalse($physical->fresh()->restores_lot_quota);
         $this->assertSame(1.0, $this->handoff->used($order->id, $lot->id));
     }
 

@@ -40,7 +40,9 @@ class UnitWorklist
         $ipqc = DB::table('execution_ipqc')->whereIn('card_id', $ids)->latest('id')->get(['card_id', 'cycle', 'step_no', 'passed'])->groupBy('card_id');
         $recallHolds = \App\Services\Quality\MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
             ->pluck('u.serial_unit_id')->flip();
-        $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')->flip();
+        $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')
+            ->concat(DB::table(SemiFinishedStockService::RECEIPTS)->whereIn('card_id', $ids)->pluck('card_id'))->flip();
+        $branch = PreassemblyInventory::isBranchOrder($order->id);
         $stations = Workstation::active()->where('line_id', $order->line_id)
             ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
             ->get(['id', 'workstation_type_id', 'tenant_id', 'line_id']);
@@ -174,20 +176,26 @@ class UnitWorklist
                     });
                     $upNext = collect($rows)->firstWhere('state', 'ready');
                 }
-                if (($beforePacking || ! $step) && (! $isGraph || ! PreassemblyInventory::isBranchOrder($order->id))) {
+                if (($beforePacking || ! $step) && ! $branch) {
+                    $semi = ($frozenPlan['end_mode'] ?? null) === 'semi_finished';
                     $inspection = RouteRequirements::inspectionStep($frozenPlan);
                     if ($beforePacking && isset($last['stations']) && $actual($last) === null && ($ordered || $card->fqc_at || ! $card->serial_no)
                         && $operator && ($stations = $operatorCandidates($last))) {
                         $add('扫描认领包装工位', $last['name'], 'm-'.$last['number'], '工艺流程', $stations);
                     } elseif (! $card->serial_no && $operator && $operatorAt($last)) {
                         $add('绑定成品 SN', $last['name'], 'm-'.$last['number'], at: $actual($last));
-                    } elseif ($card->serial_no && ! $card->fqc_at && $final && $qualifiedAt($inspection, true)) {
+                    } elseif ($card->serial_no && ! $card->fqc_at && UnitQualityService::requiresFqc($frozenPlan) && $final && $qualifiedAt($inspection, true)) {
                         $add('签署 FQC 放行', $inspection['name'], 'm-'.$last['number'], at: $actual($inspection));
+                    } elseif ($semi && ! $step) {
+                        if (($warehouse || $operator) && ! $stored->has($card->id) && $card->serial_no && $card->completed_at
+                            && (! UnitQualityService::requiresFqc($frozenPlan) || $card->fqc_at)) {
+                            $add('半成品入库', $last['name'], 'm-'.$last['number']);
+                        }
                     } elseif ($card->fqc_at && $packing && (! $ordered || (in_array($upNext['kind'] ?? null, [null, 'pack_to_stock', 'finish_step'], true)
                             && (! $sealed || ($upNext['pending_signers'] ?? []) === [])))
                         && $operator && $operatorAt($last)) {
                         if (! $sealed || ! $stored->has($card->id)) {
-                            $add($sealed ? '确认包装入库' : ($stored->has($card->id) ? '补齐封装' : '包装整机'), $last['name'], 'm-'.$last['number'], at: $actual($last));
+                            $add($sealed ? ($semi ? '确认包装完工' : '确认包装入库') : ($stored->has($card->id) ? '补齐封装' : '包装整机'), $last['name'], 'm-'.$last['number'], at: $actual($last));
                         }
                     } elseif ($card->fqc_at && ! $packing && ! $stored->has($card->id) && $warehouse) {
                         $add('确认入库', $last['name'], 'm-'.$last['number']);

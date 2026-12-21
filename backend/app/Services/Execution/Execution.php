@@ -139,9 +139,10 @@ class Execution
         return SerialUnit::lockForUpdate()->findOrFail($unit->id);
     }
 
-    public static function card(SerialUnit $unit): object
+    public static function card(SerialUnit $unit, bool $lock = false): object
     {
-        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)
+            ->when($lock, fn ($query) => $query->lockForUpdate())->first();
         self::require((bool) $card, '请先在逐台生产页面给这台设备登记上线。');
 
         return $card;

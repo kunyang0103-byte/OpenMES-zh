@@ -757,6 +757,18 @@ describe('整机追溯', () => {
         expect(container.querySelector('a[href^="/orders/"]')).toBeNull();
     });
 
+    it('无生产工单的外购件可从内部序列号查询切换到关键件反查', async () => {
+        const requests = await mount(<TracePage />, (url) => {
+            if (url === `${apiRoot}/trace/search?q=PUMP-7&type=serial`) return Response.json({ code: 'NOT_FOUND' }, { status: 404 });
+            expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7&type=component_sn`);
+            return ok({ type: 'component_sn', component: { ...component, status: 'received_unbound', tracking_type: 'serial' }, bindings: [] });
+        }, { path: '/trace?type=serial&q=PUMP-7', permissions: ['view work orders'] });
+        await act(async () => container.querySelector('a[href="/trace?type=component_sn&q=PUMP-7"]').click());
+        expect(field('标识类型').value).toBe('component_sn');
+        expect(container.textContent).toContain('已来料未绑定');
+        expect(requests.mock.calls.some(([url]) => url.includes('/after-sales/'))).toBe(false);
+    });
+
     it('同一关键件再次查询返回 404 时清除上次拆下记录，不转查售后接口', async () => {
         let visible = true;
         const requests = await mount(<TracePage />, (url) => {
@@ -842,10 +854,12 @@ describe('整机追溯', () => {
         await click('预装模组');
         expect(container.textContent).toContain('连接器');
         expect(container.textContent).toContain('已解绑');
+        expect(container.querySelector('a[href^="/trace?"]')).toBeNull();
         await click('预装模组');
         expect(container.textContent).not.toContain('连接器');
         await click('平铺清单');
         expect(container.textContent).toContain('S-55');
+        expect(container.querySelector('a[href^="/trace?"]')).toBeNull();
         await click('查看原图 扭矩原图.jpg');
         const lightbox = container.querySelector('dialog[open]');
         expect(lightbox.querySelector('img').getAttribute('src')).toBe('blob:inspection-7');
@@ -898,6 +912,31 @@ describe('整机追溯', () => {
         expect(container.textContent).not.toContain('FQC 放行');
         expect(container.textContent).not.toContain('下载原件');
         expect(container.textContent).not.toContain('待处置');
+    });
+
+    it('内部用料树和平铺清单可按部件原始 SN 下钻并刷新追溯结果', async () => {
+        const serial = 'BOX/A+1#2';
+        const child = { id: 4, name: '接触器', identifier: 'K-4', component_sn: 'K-4-001' };
+        const box = { id: 3, name: '控制箱', identifier: 'BOX', component_sn: serial, children: [child] };
+        const link = `/trace?type=serial&q=${encodeURIComponent(serial)}`;
+        const requests = await mount(<TracePage />, (url) => {
+            if (url === `${apiRoot}/trace/search?q=MAIN-1&type=serial`) {
+                return ok({ type: 'serial', unit: { id: 1, sn: 'MAIN-1' }, material_tree: [box], materials: [box, child] });
+            }
+            expect(url).toBe(`${apiRoot}/trace/search?q=${encodeURIComponent(serial)}&type=serial`);
+            return ok({ type: 'serial', unit: { id: 2, sn: serial, order_id: 9, order_no: 'WO-BOX' }, material_tree: [child] });
+        }, { path: '/trace?type=serial&q=MAIN-1', permissions: ['view work orders'] });
+        expect(container.querySelector(`a[href="${link}"]`)?.textContent).toBe(serial);
+        await click('控制箱');
+        expect(container.querySelector('a[href="/trace?type=serial&q=K-4-001"]')?.textContent).toBe(child.component_sn);
+        await click('平铺清单');
+        const flatLink = container.querySelector(`table[aria-label="用料清单"] a[href="${link}"]`);
+        expect(flatLink?.textContent).toBe(serial);
+        await act(async () => flatLink.click());
+        expect(field('追溯标识').value).toBe(serial);
+        expect(container.textContent).toContain('WO-BOX');
+        expect(container.textContent).not.toContain('MAIN-1');
+        expect(requests.mock.calls.some(([url]) => url.includes('/after-sales/'))).toBe(false);
     });
 
     it('内部序列号查询默认展开嵌套用料视图并保留平铺清单', async () => {
@@ -1009,6 +1048,8 @@ describe('整机追溯', () => {
             ['replacement_authorized', '批准补投替代'],
             ['replacement_launched', '补投单台上线'],
             ['finished_receipt_reversed', '成品入库冲销'],
+            ['semi_finished_stock_received', '半成品入库'],
+            ['semi_finished_receipt_reversed', '半成品入库冲销'],
             ['completed_record_corrected', '完工记录更正'],
             ['issue_routed', '异常分派处理'],
             ['issue_escalated', '异常升级处理'],

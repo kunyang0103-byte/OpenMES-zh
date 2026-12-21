@@ -18,6 +18,7 @@ use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
 use App\Services\Execution\RouteDesignService;
+use App\Services\Material\ManufacturedMaterialService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -28,24 +29,34 @@ use Illuminate\Validation\ValidationException;
 
 class ProductController extends Controller
 {
+    public function __construct(private readonly ManufacturedMaterialService $manufactured) {}
+
     public function index(ListRequest $request): JsonResponse
     {
-        $query = $this->products($request)->orderBy('code')->orderBy('id');
+        $query = $this->products($request)->orderBy('code')->orderBy('id')
+            ->when($request->validated('product_kind'), fn ($rows, $kind) => $rows->where('product_kind', $kind));
         $page = $request->paginate($request->filter($query));
         $counts = ProductRevision::whereIn('product_type_id', $page->getCollection()->modelKeys())
             ->pluck('product_type_id')->countBy();
 
-        return Api::page($page, fn (ProductType $product) => $this->product($product, $counts->get($product->id, 0)));
+        $codes = $page->getCollection()->filter->isSemiFinished()->pluck('code');
+        $materials = $codes->isEmpty() ? collect() : Material::where('tenant_id', $request->user()->tenant_id)
+            ->manufactured()->whereIn('code', $codes)->get()->keyBy('code');
+
+        return Api::page($page, fn (ProductType $product) => $this->product($product, $counts->get($product->id, 0), $materials));
     }
 
     public function store(ProductRequest $request): JsonResponse
     {
-        $product = ProductType::create([
-            ...$request->validated(), 'unit_of_measure' => $request->validated('unit_of_measure') ?? 'pcs',
-            'tenant_id' => $request->user()->tenant_id,
-        ]);
+        return DB::transaction(function () use ($request) {
+            $product = ProductType::create([
+                ...$request->validated(), 'unit_of_measure' => $request->validated('unit_of_measure') ?? 'pcs',
+                'tenant_id' => $request->user()->tenant_id,
+            ]);
+            $this->manufactured->sync($product, $request->user());
 
-        return Api::ok($this->product($this->products($request)->findOrFail($product->id)), 201);
+            return Api::ok($this->product($this->products($request)->findOrFail($product->id)), 201);
+        }, 3);
     }
 
     public function quickStart(QuickStartRequest $request, RouteDesignService $routes): JsonResponse
@@ -64,6 +75,7 @@ class ProductController extends Controller
             }
             $product ??= ProductType::create([
                 'tenant_id' => $actor->tenant_id, 'code' => $data['code'], 'name' => $data['name'],
+                'product_kind' => $data['product_kind'] ?? ProductType::KIND_FINISHED,
                 'unit_of_measure' => $data['unit_of_measure'] ?? 'pcs', 'description' => $data['description'] ?? null, 'is_active' => true,
             ]);
             if ($this->revisions($product)->where('revision_code', $data['revision_code'])->exists()) {
@@ -73,6 +85,7 @@ class ProductController extends Controller
                 'tenant_id' => $actor->tenant_id, 'name' => $data['template_name'] ?? $product->name,
                 'version' => (int) $product->processTemplates()->withTrashed()->max('version') + 1, 'is_active' => true,
             ]);
+            $this->manufactured->sync($product, $actor, $template);
             $revision = ProductRevision::create([
                 'product_type_id' => $product->id, 'process_template_id' => $template->id, 'revision_code' => $data['revision_code'],
                 'lifecycle_status' => RevisionLifecycle::Released, 'released_at' => now(), 'released_by_id' => $actor->id,
@@ -88,7 +101,7 @@ class ProductController extends Controller
                 'product' => $this->product($product), 'template' => $this->template($template),
                 'revision' => $this->revision($revision), 'route_revision_id' => $revision->id,
             ], 201);
-        });
+        }, 3);
     }
 
     public function show(Request $request, ProductType $product): JsonResponse
@@ -106,9 +119,15 @@ class ProductController extends Controller
         if (array_key_exists('unit_of_measure', $data) && $data['unit_of_measure'] === null) {
             $data['unit_of_measure'] = 'pcs';
         }
-        $product->update($data);
 
-        return Api::ok($this->product($this->products($request)->findOrFail($product->id)));
+        return DB::transaction(function () use ($request, $product, $data) {
+            $product = ProductType::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($product->id);
+            $previousCode = $product->isSemiFinished() ? $product->code : null;
+            $product->update($data);
+            $this->manufactured->sync($product, $request->user(), previousCode: $previousCode);
+
+            return Api::ok($this->product($this->products($request)->findOrFail($product->id)));
+        }, 3);
     }
 
     public function destroy(EmptyRequest $request, ProductType $product): JsonResponse
@@ -318,9 +337,10 @@ class ProductController extends Controller
             $template = $product->processTemplates()->create([
                 ...$data, 'version' => $version, 'tenant_id' => $product->tenant_id, 'is_active' => $data['is_active'] ?? true,
             ]);
+            $this->manufactured->sync($product, $request->user(), $template);
 
             return Api::ok($this->template($template), 201);
-        });
+        }, 3);
     }
 
     public function templateShow(ProcessTemplate $template): JsonResponse
@@ -330,23 +350,32 @@ class ProductController extends Controller
 
     public function templateUpdate(TemplateRequest $request, ProcessTemplate $template): JsonResponse
     {
-        $data = $request->validated();
-        if (isset($data['version']) && (int) $data['version'] !== $template->version) {
-            return Api::error(409, 'STATE_CONFLICT', 'A template version number cannot be changed.');
-        }
-        $template->update($data);
-
-        return Api::ok($this->template($template));
+        return $this->editTemplate($template, $request->validated());
     }
 
     public function templateToggle(EmptyRequest $request, ProcessTemplate $template): JsonResponse
     {
-        return DB::transaction(function () use ($template) {
+        return $this->editTemplate($template, null);
+    }
+
+    private function editTemplate(ProcessTemplate $template, ?array $data): JsonResponse
+    {
+        return DB::transaction(function () use ($template, $data) {
             $template = ProcessTemplate::where('tenant_id', $template->tenant_id)->lockForUpdate()->findOrFail($template->id);
-            $template->update(['is_active' => ! $template->is_active]);
+            $data ??= ['is_active' => ! $template->is_active];
+            if (isset($data['version']) && (int) $data['version'] !== $template->version) {
+                return Api::error(409, 'STATE_CONFLICT', 'A template version number cannot be changed.');
+            }
+            // Producer assignment holds a shared lock on this template until the material is saved.
+            if ($template->is_active && ! ($data['is_active'] ?? true)
+                && Material::where('tenant_id', $template->tenant_id)->active()->manufactured()
+                    ->where('producing_process_template_id', $template->id)->exists()) {
+                throw ValidationException::withMessages(['is_active' => '该模板仍关联启用的自制半成品，请先解除关联或停用对应物料。']);
+            }
+            $template->update($data);
 
             return Api::ok($this->template($template));
-        });
+        }, 3);
     }
 
     private function products(Request $request): Builder
@@ -391,9 +420,16 @@ class ProductController extends Controller
             && $template->product_type_id === $revision->product_type_id ? $template : null;
     }
 
-    private function product(ProductType $product, ?int $revisionCount = null): array
+    private function product(ProductType $product, ?int $revisionCount = null, ?Collection $materials = null): array
     {
-        return $product->only('id', 'code', 'name', 'description', 'unit_of_measure', 'is_active') + [
+        $material = null;
+        if ($product->isSemiFinished()) {
+            $material = $materials !== null ? $materials->get($product->code)
+                : Material::where('tenant_id', $product->tenant_id)->manufactured()->where('code', $product->code)->first();
+        }
+
+        return $product->only('id', 'code', 'name', 'description', 'unit_of_measure', 'is_active', 'product_kind') + [
+            'manufactured_material' => $material?->only('id', 'code', 'name', 'tracking_type', 'producing_process_template_id'),
             'revisions_count' => $revisionCount ?? $this->revisions($product)->count(),
             'active_templates_count' => $product->processTemplates->count(),
             'active_templates' => $product->processTemplates->map(fn ($template) => $template->only('id', 'name', 'version', 'is_active')),

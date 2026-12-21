@@ -258,14 +258,13 @@ class MaterialTrackingChangeTest extends TestCase
         $this->patchJson($url, ['tracking_type' => 'invalid'])->assertUnprocessable()
             ->assertJsonPath('errors.tracking_type.0', '追溯方式须为无需追溯、批次或序列号。');
         foreach ([
-            [['tracking_type' => 'batch'], 'tracking_reason'],
-            [['tracking_type' => 'serial', 'tracking_reason' => '   '], 'tracking_reason'],
+            [['tracking_type' => 'batch', 'tracking_reason' => ['调整']], 'tracking_reason'],
             [['tracking_type' => 'serial', 'tracking_reason' => str_repeat('件', 501)], 'tracking_reason'],
             [['tracking_type' => 'batch', 'tracking_reason' => '调整', 'confirm_impact' => 'yes'], 'confirm_impact'],
         ] as [$input, $key]) {
             $this->patchJson($url, $input)->assertUnprocessable()->assertJsonValidationErrors($key);
         }
-        $this->postJson($batch, $selection)->assertUnprocessable()->assertJsonValidationErrors('reason');
+        $this->postJson($batch, [...$selection, 'reason' => ['调整']])->assertUnprocessable()->assertJsonValidationErrors('reason');
         foreach ([
             [['material_ids' => []], 'material_ids'],
             [['material_ids' => [$material->id, $material->id]], 'material_ids.1'],
@@ -279,6 +278,26 @@ class MaterialTrackingChangeTest extends TestCase
         $this->putJson($url, ['name' => '仅改名称'])->assertOk()->assertJsonPath('data.name', '仅改名称');
         $this->patchJson($url, ['tracking_type' => 'none'])->assertOk()->assertJsonPath('data.tracking_type', 'none');
         $this->assertLedgers(0);
+    }
+
+    public function test_missing_or_blank_tracking_reasons_still_preserve_history_and_require_impact_confirmation(): void
+    {
+        $this->actingAs($this->actor);
+        $material = Material::factory()->create(['tracking_type' => 'none']);
+        $url = self::MATERIALS.'/'.$material->id;
+        $this->patchJson($url, ['tracking_type' => 'batch'])->assertOk()->assertJsonPath('data.tracking_type', 'batch');
+        $this->patchJson($url, ['tracking_type' => 'serial', 'tracking_reason' => '   '])
+            ->assertOk()->assertJsonPath('data.tracking_type', 'serial');
+        $this->assertLedgers(2);
+        MaterialLot::factory()->create(['material_id' => $material->id]);
+        $batch = self::MATERIALS.'/batch-tracking';
+        $selection = ['material_ids' => [$material->id], 'tracking_type' => 'none'];
+        $this->postJson($batch, $selection)->assertUnprocessable()->assertJsonValidationErrors('confirm_impact');
+        $this->assertLedgers(2);
+        $this->postJson($batch, [...$selection, 'confirm_impact' => true])->assertOk();
+        $this->assertSame('none', $material->fresh()->tracking_type);
+        $this->assertLedgers(3);
+        $this->assertSame(['', '', ''], MaterialTrackingChange::orderBy('id')->pluck('reason')->all());
     }
 
     public function test_all_tracking_routes_require_the_correct_grant_and_hide_foreign_ids(): void
@@ -330,7 +349,7 @@ class MaterialTrackingChangeTest extends TestCase
         $url = '/admin/materials/'.$material->id;
         $fields = [...$material->only('code', 'name', 'unit_of_measure', 'is_active'), 'tracking_type' => 'batch'];
         $this->put($url, [...$fields, 'tracking_type' => ['batch']])->assertSessionHasErrors('tracking_type');
-        $this->put($url, $fields)->assertSessionHasErrors('tracking_reason');
+        $this->put($url, $fields)->assertSessionHasErrors('confirm_impact')->assertSessionDoesntHaveErrors('tracking_reason');
         $this->put($url, [...$fields, 'tracking_reason' => '按批次管理'])->assertSessionHasErrors('confirm_impact');
         $this->put($url, [...$fields, 'tracking_reason' => '按批次管理', 'confirm_impact' => true])
             ->assertSessionHasNoErrors()->assertRedirect(route('admin.materials.index'));

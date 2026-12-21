@@ -93,7 +93,9 @@ class FinishedGoodsService
     public function store(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = [], ?int $station = null): StockDocument
     {
         $card = Execution::card($unit);
-        $packing = RouteRequirements::packStep(Execution::plan($card->release_id));
+        $plan = Execution::plan($card->release_id);
+        Execution::require(($plan['end_mode'] ?? null) !== 'semi_finished', '半成品须扫描物料库位办理半成品入库。');
+        $packing = RouteRequirements::packStep($plan);
         $station = $this->authorizeStorage($unit, $card, $packing, $actor, $station);
         app(UnitShortageService::class)->assertNoOpenShortages($unit);
         Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件须通过预装交接办理入库。');
@@ -147,6 +149,9 @@ class FinishedGoodsService
         $order = $document->workOrder;
         if ($document->isMaterialDocument()) {
             if ($order?->execution_release_id) {
+                if ($document->type === StockDocument::TYPE_MATERIAL_RECEIPT && app(SemiFinishedStockService::class)->validatesReceipt($document)) {
+                    return;
+                }
                 $source = $document->type === StockDocument::TYPE_MATERIAL_ISSUE ? 'execution_transfers' : 'execution_returns';
                 Execution::require(DB::table($source)->where('stock_document_id', $document->id)->exists(), '受控工单的领退料须有扫码交接或退料记录。');
             }
@@ -178,6 +183,7 @@ class FinishedGoodsService
             Execution::eligible($unit, $card);
             BadPartWorkflowService::assertNoOpenCases($unit);
             $plan = Execution::plan($card->release_id);
+            Execution::require(($plan['end_mode'] ?? null) !== 'semi_finished', '半成品不能办理成品入库。');
             app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
             if (RouteRequirements::packStep($plan)) {
                 $this->requireSealedPackage($unit);
@@ -262,8 +268,11 @@ class FinishedGoodsService
             ->where('u.card_id', $card->id)->where('d.status', StockDocument::STATUS_POSTED)->exists(), '整机须已签放行并完成成品入库。');
     }
 
-    public function reverse(StockDocument $document): void
+    public function reverse(StockDocument $document, ?User $actor = null): void
     {
+        if ($document->type === StockDocument::TYPE_MATERIAL_RECEIPT) {
+            app(SemiFinishedStockService::class)->reverse($document, $actor);
+        }
         $this->assertReversibleUnits($document);
         DB::table('execution_stock_units')->where('stock_document_id', $document->id)->delete();
         Execution::require(! \App\Models\PurchaseReceipt::where('stock_document_id', $document->id)->exists(), '采购收货上架单不能脱离原收货记录单独冲销。');

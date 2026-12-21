@@ -189,7 +189,7 @@ class StockDocumentService
 
             if ($document->isPosted()) {
                 $document->load('lines');
-                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document);
+                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document, $user);
                 $this->lockEntitiesForDocument($document);
 
                 foreach ($document->lines as $line) {

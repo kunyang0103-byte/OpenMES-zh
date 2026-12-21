@@ -50,13 +50,14 @@ class MaterialApiTest extends TestCase
         $this->assertSame(2, $row['bom_items_count']);
     }
 
-    public function test_tracking_update_requires_reason_and_current_stock_confirmation_and_audits_only_actual_changes(): void
+    public function test_tracking_update_accepts_optional_reason_requires_current_stock_confirmation_and_audits_only_actual_changes(): void
     {
         $this->actingAs($this->user, 'sanctum');
         $material = Material::factory()->create(['tracking_type' => 'batch']);
         MaterialLot::factory()->create(['material_id' => $material->id]);
         $url = '/api/v1/materials/'.$material->id;
-        $this->patchJson($url, ['tracking_type' => 'serial'])->assertUnprocessable()->assertJsonValidationErrors('tracking_reason');
+        $this->patchJson($url, ['tracking_type' => 'serial'])->assertUnprocessable()
+            ->assertJsonValidationErrors('confirm_impact')->assertJsonMissingValidationErrors('tracking_reason');
         $this->patchJson($url, ['tracking_type' => 'serial', 'tracking_reason' => str_repeat('件', 501)])
             ->assertUnprocessable()->assertJsonValidationErrors('tracking_reason');
         $payload = ['tracking_type' => 'serial', 'tracking_reason' => '关键件逐件追溯', 'name' => '关键件'];

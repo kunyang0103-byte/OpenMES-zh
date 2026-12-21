@@ -21,7 +21,7 @@ import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useKnownUnits } from '../../components/ui/UnitCombobox.jsx';
 import {
-    ActiveBadge, ENGINEERING_API, EngineeringError, IntakeModeBadge, SaveActions, TrackingBadge,
+    ActiveBadge, ENGINEERING_API, EngineeringError, IntakeModeBadge, ManufacturedBadge, SaveActions, TrackingBadge,
     useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
 import {
@@ -178,22 +178,6 @@ function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
         });
     }
 
-    // MaterialEditForm normally sends PUT/PATCH. Capture only new submissions to use POST with the same fields.
-    function create(event) {
-        event.preventDefault();
-        event.stopPropagation();
-        const body = Object.fromEntries(new FormData(event.target));
-        body.is_active = body.is_active === '1';
-        body.default_intake_mode = body.default_intake_mode || null;
-        if (body.material_type_id) body.material_type_id = Number(body.material_type_id);
-        else delete body.material_type_id;
-        if (body.default_scrap_percentage === '') delete body.default_scrap_percentage;
-        write(() => api(endpoint, { method: 'POST', body }), (saved) => {
-            onUnitUsed?.(saved?.unit_of_measure);
-            return `已创建 ${saved.code} · ${saved.name}。`;
-        });
-    }
-
     function quickTracking(row) {
         const tracking = row.tracking_type === 'serial' ? 'batch' : 'serial';
         open('tracking', row, { tracking });
@@ -230,7 +214,10 @@ function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
 
     const columns = [
         { key: 'code', label: '物料编码与名称', sortable: false, render: (row) => (
-            <div className="min-w-36 break-words"><strong className="mes-mono">{row.code}</strong><div className="mes-muted">{row.name}</div></div>
+            <div className="min-w-36 break-words">
+                <div className="mes-button-row"><strong className="mes-mono">{row.code}</strong><ManufacturedBadge material={row} /></div>
+                <div className="mes-muted">{row.name}</div>
+            </div>
         ) },
         { key: 'material_type_id', label: '物料分类', sortable: false, render: (row) => (
             row.material_type_id == null ? '未分类' : typeNames.get(row.material_type_id) ?? `分类 #${row.material_type_id}`
@@ -328,14 +315,12 @@ function MaterialCatalog({ canWrite, mutation, knownUnits, onUnitUsed }) {
             )}
             {canWrite && (dialog?.mode === 'create' || dialog?.mode === 'edit') && (
                 <AnimatedModal open busy={mutation.busy} size="lg" title={record ? '编辑物料' : '新建物料'} onClose={close}>
-                    <div onSubmitCapture={record ? undefined : create}>
-                        <MaterialEditForm material={record ?? { is_active: true }} materialTypes={materialTypes}
-                            knownUnits={knownUnits} mutation={mutation} canWrite={canWrite} onCancel={close}
-                            onSaved={(saved) => {
-                                onUnitUsed?.(saved?.unit_of_measure);
-                                refresh(`已更新 ${saved.code} · ${saved.name}。`);
-                            }} />
-                    </div>
+                    <MaterialEditForm material={record ?? { is_active: true }} materialTypes={materialTypes}
+                        knownUnits={knownUnits} mutation={mutation} canWrite={canWrite} onCancel={close}
+                        onSaved={(saved) => {
+                            onUnitUsed?.(saved?.unit_of_measure);
+                            refresh(`${record ? '已更新' : '已创建'} ${saved.code} · ${saved.name}。`);
+                        }} />
                 </AnimatedModal>
             )}
         </div>

@@ -168,7 +168,7 @@ describe('#12a 生产计划页投产显性入口', () => {
 });
 
 describe('#12b FQC 放行后去向直达引导', () => {
-    it('FQC 放行回执卡片展示清晰后续流向并直达工单流转卡「包装与入库」页签', async () => {
+    it.each(['standard', 'semi_finished'])('FQC 放行回执按路线展示后续流向并直达对应流转卡（%s）', async (endMode) => {
         let released = false;
         await renderApp(<FqcQueueTab />, { path: '/quality?tab=fqc', authEnabled: false }, (url, options) => {
             if (url.pathname === `${QUALITY}/fqc-queue`) {
@@ -177,7 +177,7 @@ describe('#12b FQC 放行后去向直达引导', () => {
             if (url.pathname === `${API}/orders/19/traveler`) {
                 return json({
                     order: { id: 19, order_no: 'WO-19', product_type: { code: 'CDU', name: '冷却机组' } },
-                    route: { revision: 'A', fqc: ['外观铭牌确认'], steps: [{ number: 1, name: '装配' }] },
+                    route: { revision: 'A', end_mode: endMode, fqc: ['外观铭牌确认'], steps: [{ number: 1, name: '装配' }] },
                     steps: [{ number: 1, state: 'completed' }],
                 });
             }
@@ -206,6 +206,12 @@ describe('#12b FQC 放行后去向直达引导', () => {
         await act(async () => pinInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
 
         await find(() => container.textContent.includes('FQC 放行签名回执'));
+        if (endMode === 'semi_finished') {
+            expect(container.textContent).toContain('请扫描物料库位码办理半成品入库');
+            expect(link('前往流转卡办理半成品入库')?.getAttribute('href')).toBe('/orders/19?unit_id=88&tab=packing');
+            expect(link('前往发运管理')).toBeUndefined();
+            return;
+        }
         expect(container.textContent).toContain('FQC 已放行，下一步请前往工单流转卡「包装与入库」完成装箱入库，再至「发运管理」扫码装车。');
         expect(link('前往流转卡「包装与入库」')?.getAttribute('href')).toBe('/orders/19?unit_id=88&tab=packing');
         expect(link('前往发运管理')?.getAttribute('href')).toBe('/shipping');
@@ -320,6 +326,117 @@ describe('#12b FQC 放行后去向直达引导', () => {
         await find(() => container.textContent.includes('已签字放行'));
         expect(button('前往包装与入库')).toBeUndefined();
         expect(link('前往发运管理')?.getAttribute('href')).toBe('/shipping');
+    });
+});
+
+describe('半成品流转卡', () => {
+    const receipt = {
+        material: { code: 'BOX', name: '控制箱' }, document: { document_no: 'MR-19' },
+        location: { code: 'MAT-A' }, lot: { lot_number: 'SF-19' },
+    };
+
+    async function mountTraveler({ tab = 'quality', checks = [], passed = false, branch = false, packing = false } = {}) {
+        const writes = [];
+        const step = { number: 1, name: packing ? '封装' : '装配', traveler: { pack_to_stock: packing } };
+        let finished = !packing;
+        let stored = false;
+        await renderApp(
+            <Routes><Route path="/orders/:orderId" element={<OrderTravelerPage />} /></Routes>,
+            { path: `/orders/19?unit_id=101&tab=${tab}` },
+            (url, options) => {
+                if (options.method === 'POST') {
+                    writes.push({ path: url.pathname, body: JSON.parse(options.body), key: options.headers.get('Idempotency-Key') });
+                    if (url.pathname === `${API}/orders/execution/finish`) {
+                        finished = true;
+                        return json({});
+                    }
+                    if (url.pathname === `${API}/execution/units/101/semi-finished-store`) {
+                        if (writes.at(-1).body.location_code !== receipt.location.code) {
+                            return Response.json({ errors: { location_code: ['请扫描有效的物料库位。'] } }, { status: 422 });
+                        }
+                        stored = true;
+                        return json(receipt);
+                    }
+                }
+                if (url.pathname === `${API}/orders/19/readiness`) return json({ items: [], pending_sign_count: 0 });
+                if (url.pathname === `${API}/orders/units/101/shortages`) return json([]);
+                if (url.pathname === `${API}/orders/units/101/packaging`) return json({ cartons: [], pallets: [] });
+                if (url.pathname === `${API}/trace/search`) return json({ history: [] });
+                if (url.pathname === `${API}/orders/19/traveler`) {
+                    const unit = { id: 101, sn: 'BOX-101', status: stored ? 'completed' : 'in_production',
+                        can_store_semi_finished: !branch && !stored && finished && (!checks.length || passed),
+                        semi_finished_stock: stored ? receipt : null };
+                    return json({
+                        order: { id: 19, order_no: 'WO-19', execution_release_id: 50, is_preassembly_branch: branch },
+                        units: [unit], unit, current: step,
+                        route: { end_mode: 'semi_finished', steps: [step], fqc: checks }, graph: { nodes: [step], edges: [] },
+                        steps: [{ ...step, release: 50, cycle: 1, station_choices: [1], state: finished ? 'completed' : 'active' }],
+                        fqc: { passed, checks }, packing: { state: packing ? 'sealed' : 'unassigned' },
+                    });
+                }
+            },
+        );
+        return writes;
+    }
+
+    it('免终检单件可直接扫码入库，错误库位可重试，成功后展示回执', async () => {
+        const writes = await mountTraveler();
+        expect(container.textContent).toContain('本路线无需 FQC 终检放行。');
+        expect(button('FQC 终检放行')).toBeUndefined();
+        await click('办理半成品入库');
+        const drawer = await find(() => container.querySelector('dialog[open]'));
+        expect(drawer.textContent).toContain('BOX-101');
+        await fill('物料库位码', '   ', drawer);
+        await click('确认入库', drawer);
+        expect(drawer.textContent).toContain('请扫描或输入物料库位码。');
+        expect(writes).toHaveLength(0);
+        await fill('物料库位码', 'QUAR', drawer);
+        await click('确认入库', drawer);
+        expect(drawer.textContent).toContain('请扫描有效的物料库位。');
+        await fill('物料库位码', ' MAT-A ', drawer);
+        await click('确认入库', drawer);
+        expect(writes).toHaveLength(2);
+        expect(writes[1]).toEqual({ path: `${API}/execution/units/101/semi-finished-store`, body: { location_code: 'MAT-A' },
+            key: expect.stringMatching(/^[a-f0-9-]{36}$/i) });
+        expect(writes[1].key).not.toBe(writes[0].key);
+        await find(() => container.textContent.includes('入库单 MR-19'));
+        expect(button('办理半成品入库')).toBeUndefined();
+        await click('半成品入库');
+        const panel = await find(() => container.querySelector('#traveler-panel-packing'));
+        for (const text of ['半成品已入库', 'BOX · 控制箱', '批次 SF-19', '物料库位 MAT-A']) expect(panel.textContent).toContain(text);
+        expect(panel.textContent).not.toContain('包装状态');
+        expect(button('扫码上架')).toBeUndefined();
+    });
+
+    it('有终检配置时引导签核，未放行不得入库', async () => {
+        await mountTraveler({ tab: 'packing', checks: ['核对铭牌'] });
+        expect(container.textContent).toContain('待 FQC 放行');
+        expect(button('办理半成品入库')).toBeUndefined();
+        await click('前往质量与返工');
+        expect(button('FQC 终检放行')).toBeTruthy();
+        expect(link('前往发运管理')).toBeUndefined();
+    });
+
+    it('半成品封装后先确认包装工序完工，再开放物料库位入库', async () => {
+        const writes = await mountTraveler({ checks: ['核对铭牌'], passed: true, packing: true });
+        expect(link('前往发运管理')).toBeUndefined();
+        await click('前往半成品入库');
+        expect(container.textContent).toContain('包装状态');
+        expect(button('扫码上架')).toBeUndefined();
+        expect(button('办理半成品入库')).toBeUndefined();
+        await click('前往包装工序');
+        await click('完工确认');
+        const drawer = await find(() => container.querySelector('dialog[open]'));
+        await click('完工确认', drawer);
+        expect(writes[0]).toMatchObject({ path: `${API}/orders/execution/finish`, body: { unit_id: 101, step: 1, release: 50 } });
+        await find(() => button('办理半成品入库'));
+    });
+
+    it('预装支线保留交接提示且不开放独立半成品入库', async () => {
+        await mountTraveler({ tab: 'packing', branch: true });
+        expect(container.textContent).toContain('预装批次中办理交接');
+        expect(button('办理半成品入库')).toBeUndefined();
+        expect(button('扫码上架')).toBeUndefined();
     });
 });
 

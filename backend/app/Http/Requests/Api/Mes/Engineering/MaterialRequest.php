@@ -11,6 +11,7 @@ class MaterialRequest extends EngineeringRequest
         return [
             'code' => '物料编码', 'name' => '物料名称', 'description' => '规格说明',
             'unit_of_measure' => '计量单位', 'tracking_type' => '追溯方式',
+            'is_manufactured' => '自制半成品', 'producing_process_template_id' => '对应生产工艺模板',
             'default_intake_mode' => '默认来料质检',
             'default_scrap_percentage' => '默认损耗率', 'is_active' => '启用状态',
             'material_type_id' => '物料分类',
@@ -25,6 +26,8 @@ class MaterialRequest extends EngineeringRequest
             'description' => 'nullable|string',
             'unit_of_measure' => 'nullable|string|max:20',
             'tracking_type' => 'sometimes|in:none,batch,serial',
+            'is_manufactured' => 'sometimes|boolean',
+            'producing_process_template_id' => 'sometimes|nullable|integer|min:1',
             'default_intake_mode' => 'sometimes|nullable|string|in:ordinary,quality',
             'default_scrap_percentage' => 'sometimes|numeric|decimal:0,2|between:0,100',
             'is_active' => 'sometimes|boolean',

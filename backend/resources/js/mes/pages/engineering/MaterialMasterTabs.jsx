@@ -12,7 +12,7 @@ import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import UnitCombobox from '../../components/ui/UnitCombobox.jsx';
-import { ENGINEERING_API, SaveActions, useEngineeringMutation } from './MaterialsDrawer.jsx';
+import { ENGINEERING_API, SaveActions, useEngineeringData, useEngineeringMutation } from './MaterialsDrawer.jsx';
 
 function MasterError({ error, onRetry }) {
     if (!error) return null;
@@ -148,6 +148,58 @@ export function TrackingHistory({ material }) {
     );
 }
 
+export function materialFormFields(form, material) {
+    const fields = Object.fromEntries(new FormData(form));
+    fields.default_intake_mode = fields.default_intake_mode || null;
+    fields.material_type_id = fields.material_type_id ? Number(fields.material_type_id) : null;
+    if (fields.default_scrap_percentage === '') delete fields.default_scrap_percentage;
+    if ('is_active' in fields) fields.is_active = fields.is_active === '1';
+    // Older list responses omit master fields. Do not clear unseen values.
+    if (material?.material_type_id === undefined && fields.material_type_id === null) delete fields.material_type_id;
+    if (material?.id && material.default_intake_mode === undefined && fields.default_intake_mode === null) delete fields.default_intake_mode;
+    // Leave ordinary materials and older responses alone unless a previous link is being removed.
+    if (fields.is_manufactured || material?.is_manufactured) {
+        fields.is_manufactured = Boolean(fields.is_manufactured);
+        fields.producing_process_template_id = fields.is_manufactured && fields.producing_process_template_id
+            ? Number(fields.producing_process_template_id) : null;
+    }
+    return fields;
+}
+
+export function ManufacturedMaterialFields({ material }) {
+    const [manufactured, setManufactured] = useState(Boolean(material?.is_manufactured));
+    const [templateId, setTemplateId] = useState(material?.producing_process_template_id ?? '');
+    const reference = useEngineeringData(manufactured ? '/materials/reference' : null);
+    const templates = reference.data?.process_templates ?? [];
+    const missingTemplate = templateId !== '' && !templates.some(({ id }) => Number(id) === Number(templateId));
+
+    return (
+        <>
+            <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" className="size-4 accent-teal-700" name="is_manufactured" checked={manufactured}
+                    onChange={(event) => setManufactured(event.target.checked)} />
+                自制半成品
+            </label>
+            {manufactured && <>
+                <Select label="对应生产工艺模板" name="producing_process_template_id" value={templateId}
+                    onChange={(event) => setTemplateId(event.target.value)}
+                    hint={reference.loading ? '正在加载工艺模板…' : !reference.error && !templates.length ? '暂无可选工艺模板，可稍后关联。' : undefined}>
+                    <option value="">暂不关联</option>
+                    {missingTemplate && <option value={templateId}>保留当前模板（#{templateId}）</option>}
+                    {templates.map((template) => (
+                        <option key={template.id} value={template.id}>
+                            {[template.product_code, template.product_name, template.name,
+                                template.latest_released_revision && `已发布 ${template.latest_released_revision}`].filter(Boolean).join(' · ')}
+                        </option>
+                    ))}
+                </Select>
+                <p className="mes-muted text-sm">按原 SN 入库和装配的半成品需要选择序列号追溯。</p>
+                <MasterError error={reference.error} onRetry={reference.reload} />
+            </>}
+        </>
+    );
+}
+
 export function MaterialEditForm({ material, materialTypes = [], knownUnits, onSaved, onCancel, canWrite = true, mutation: sharedMutation }) {
     const ownMutation = useEngineeringMutation();
     const mutation = sharedMutation ?? ownMutation;
@@ -162,22 +214,18 @@ export function MaterialEditForm({ material, materialTypes = [], knownUnits, onS
     function save(event) {
         event.preventDefault();
         if (!canWrite || review.disabled) return;
-        const fields = Object.fromEntries(new FormData(event.currentTarget));
+        const fields = materialFormFields(event.currentTarget, material);
         if (review.enabled) {
             fields.tracking_reason = String(fields.tracking_reason ?? '').trim();
             fields.confirm_impact = Boolean(fields.confirm_impact);
         }
-        fields.is_active = fields.is_active === '1';
-        fields.material_type_id = fields.material_type_id ? Number(fields.material_type_id) : null;
-        fields.default_intake_mode = fields.default_intake_mode || null;
-        // Older list responses omit master fields. Do not clear unseen values.
-        if (material.material_type_id === undefined && fields.material_type_id === null) delete fields.material_type_id;
-        if (material.default_intake_mode === undefined && fields.default_intake_mode === null) delete fields.default_intake_mode;
-        if (fields.default_scrap_percentage === '') delete fields.default_scrap_percentage;
         const partial = fields.material_type_id === undefined || fields.default_scrap_percentage === undefined || fields.default_intake_mode === undefined;
-        if (partial && fields.code === material.code) delete fields.code;
+        if (material.id && partial && fields.code === material.code) delete fields.code;
         mutation.run(async () => {
-            const { data } = await api(`${ENGINEERING_API}/materials/${material.id}`, { method: partial ? 'PATCH' : 'PUT', body: fields });
+            const endpoint = `${ENGINEERING_API}/materials`;
+            const { data } = material.id
+                ? await api(`${endpoint}/${material.id}`, { method: partial ? 'PATCH' : 'PUT', body: fields })
+                : await api(endpoint, { method: 'POST', body: fields });
             onSaved?.(data);
         });
     }
@@ -210,6 +258,7 @@ export function MaterialEditForm({ material, materialTypes = [], knownUnits, onS
                         <option value="0">停用</option>
                     </Select>
                 </div>
+                <ManufacturedMaterialFields material={material} />
                 <TrackingReview key={tracking} review={review} />
             </fieldset>
             <p className="mes-muted text-sm">同版本的收货标准优先。按检验计划时，有可用计划则送检，无计划则免检。必检物料缺少计划时暂停上架。</p>

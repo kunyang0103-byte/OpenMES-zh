@@ -56,7 +56,7 @@ class MesMaterialMasterBatchTest extends TestCase
         $valid = ['material_ids' => [$row->id], 'tracking_type' => 'serial', 'reason' => '关键件追溯'];
 
         foreach ([
-            [['reason' => '   '], 'reason'],
+            [['reason' => ['关键件追溯']], 'reason'],
             [['reason' => str_repeat('件', 501)], 'reason'],
             [['confirm_impact' => 'yes'], 'confirm_impact'],
             [['material_ids' => []], 'material_ids'],

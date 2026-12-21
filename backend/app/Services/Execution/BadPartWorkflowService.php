@@ -64,6 +64,7 @@ class BadPartWorkflowService
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($unit->id);
             $card = Execution::card($unit);
             Execution::require(! $unit->packed_at && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '请选择尚未包装的在制整机。');
+            Execution::require(! SemiFinishedStockService::stored($card->id), '半成品已入库，请先撤销入库。若已安装，请从上级整机登记坏件。');
             $plan = Execution::plan($card->release_id);
 
             $componentId = $payload['removed_component_id'] ?? $payload['component_id'] ?? null;

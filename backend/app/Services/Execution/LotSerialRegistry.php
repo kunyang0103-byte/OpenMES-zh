@@ -42,23 +42,27 @@ class LotSerialRegistry
     /**
      * @param  Collection<int, MaterialLot>  $lots
      * @param  Collection<int, ExecutionMaterialVoucherLine>|null  $voucherLines
+     * @param  int[]  $excludeUnitIds  Receipts being considered for reversal.
      * @return array<int, array{available_registered: int, outstanding_binding: float, free_serials: int, serial_deficit: int}>
      */
-    public function poolsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null): array
+    public function poolsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null, array $excludeUnitIds = []): array
     {
-        // A voucher can still require a serial after the warehouse material was downgraded.
+        // Stocked semi-finished units and frozen vouchers retain serial tracking after a master change.
         $frozenSerials = $voucherLines?->filter(fn ($line) => $line->tenant_id === $tenantId && ! $line->is_consumable
             && ($line->supply_mode ?? 'factory_bind') === 'factory_bind' && ($line->capture_mode ?? $line->tracking_type) === 'serial')
             ->keyBy('material_id');
         $lotsById = (new EloquentCollection($lots->all()))->loadMissing('material:id,tenant_id,code,name,tracking_type')
             ->filter(fn (MaterialLot $lot) => $lot->tenant_id === $tenantId && $lot->material
-                && ($lot->material->tracking_type === 'serial' || isset($frozenSerials[$lot->material_id])))
+                && ($lot->material->tracking_type === 'serial' || isset($frozenSerials[$lot->material_id])
+                    || ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE))
             ->keyBy('id');
         if ($lotsById->isEmpty()) {
             return [];
         }
 
-        return $this->pools($lotsById, $this->availableRegistered($this->registered($tenantId, $lotsById)));
+        $available = $this->availableRegistered($this->registered($tenantId, $lotsById));
+
+        return $this->pools($lotsById, $available->except($excludeUnitIds));
     }
 
     private function pools(Collection $lotsById, Collection $availableUnits): array
@@ -146,6 +150,30 @@ class LotSerialRegistry
             ->where('status', '!=', ExecutionBadPartCase::CANCELLED);
     }
 
+    /**
+     * Engineering changes can freeze a card without changing the unit's completed status.
+     * Use the same receipt and clearance checks at issue, installation and final inspection.
+     *
+     * @return Collection<int, int> Released receipt lot IDs keyed by serial unit ID.
+     */
+    public static function releasedSemiFinishedLots(?int $tenantId, Collection $unitIds): Collection
+    {
+        if ($unitIds->isEmpty()) {
+            return collect();
+        }
+
+        return DB::table(SemiFinishedStockService::RECEIPTS.' as r')
+            ->join('execution_cards as c', 'c.id', '=', 'r.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'r.serial_unit_id')
+            ->where('r.tenant_key', $tenantId ?? 0)->where('u.tenant_id', $tenantId)
+            ->whereColumn('c.serial_unit_id', 'r.serial_unit_id')->whereColumn('c.work_order_id', 'r.work_order_id')
+            ->whereColumn('u.material_id', 'r.material_id')->where('u.status', SerialUnit::STATUS_COMPLETED)
+            ->whereIntegerInRaw('r.serial_unit_id', $unitIds)
+            ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'c.batch_id')
+                ->whereNull('h.cleared_at')->where(fn ($hold) => $hold->whereNull('h.card_id')->orWhereColumn('h.card_id', 'c.id')))
+            ->pluck('r.material_lot_id', 'r.serial_unit_id');
+    }
+
     private function availableRegistered(Collection $registered): Collection
     {
         $completed = $registered->where('status', SerialUnit::STATUS_COMPLETED);
@@ -163,8 +191,11 @@ class LotSerialRegistry
             ->pluck('b.component_serial_unit_id');
         // All candidates are completed, so the non-terminal check in holds() is satisfied.
         $held = MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $unitIds)->pluck('u.serial_unit_id');
+        $semiFinished = $completed->filter(fn ($unit) => ! empty($unit->extra_data['semi_finished_location_id']));
+        $released = self::releasedSemiFinishedLots($completed->first()->tenant_id, $semiFinished->keys());
+        $frozen = $semiFinished->filter(fn ($unit) => $released->get($unit->id) !== (int) $unit->extra_data['received_lot_id'])->keys();
 
-        return $this->withoutQuarantinedParts($completed->except([...$installed, ...$unavailable, ...$held]));
+        return $this->withoutQuarantinedParts($completed->except([...$installed, ...$unavailable, ...$held, ...$frozen]));
     }
 
     /** A direct scan must respect the same exclusion as the lot's available serial pool. */
@@ -243,6 +274,10 @@ class LotSerialRegistry
 
     private function capacity(MaterialLot $lot, array $pool, int $registered): int
     {
+        // Every manufactured unit already has its own production record and SN.
+        if (($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE) {
+            return 0;
+        }
         $received = (int) $lot->quantity_received;
         // A dispatch-only lot has no receipt. Installed pieces have already left outstanding_binding.
         if ($received === 0 && ($lot->extra_data['source'] ?? null) === 'erp_dispatch') {
@@ -576,7 +611,9 @@ class LotSerialRegistry
     /** The caller holds the lot lock through dispatch and registration. */
     public function prepareForIssue(MaterialLot $lot, ExecutionMaterialVoucherLine $line, float $quantity, array $rawSerials): array
     {
+        $semiFinished = ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE;
         if (! $this->requiresSerialRegistration($line, $lot)) {
+            Execution::require(! $semiFinished, '库存半成品须按逐件绑定 SN 的物料明细发料。');
             Execution::require($rawSerials === [], '仅需逐台绑码的序列号物料需要录入零件 SN。');
 
             return [];
@@ -592,6 +629,7 @@ class LotSerialRegistry
             return [];
         }
 
+        Execution::require(! $semiFinished, '本批次可用半成品 SN 不足，请核对入库或冻结记录，不能补录。');
         $normalized = $this->normalize($rawSerials);
         Execution::require(count($normalized) === $missing, "该核心件批次（{$lot->lot_number}）缺少零件序列号，发料须补录 {$missing} 个零件 SN。");
         $this->assertUnused($lot->tenant_id, $normalized);
@@ -629,6 +667,8 @@ class LotSerialRegistry
     /** The caller holds the lot lock. Claim in serial order across competing lots. */
     private function register(MaterialLot $lot, array $normalizedSerials, array $extra): Collection
     {
+        Execution::require($normalizedSerials === [] || ($lot->extra_data['source'] ?? null) !== SemiFinishedStockService::SOURCE,
+            '库存半成品只能使用生产入库时的原始 SN。');
         $created = collect();
         foreach ($normalizedSerials as $sn) {
             try {
