@@ -27,6 +27,7 @@ import Input from '../../components/ui/Input.jsx';
 import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
+import { readRecheckFields, RecheckSignatureSummary, ReworkFields, ReworkScopeBadge, travelerReworkSteps } from '../quality/ReworkScopePicker.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
 import SemiFinishedLocationField, { NoSemiFinishedLocations } from '../../components/SemiFinishedLocationField.jsx';
@@ -281,6 +282,7 @@ export function ActionDialog({ action, onClose, onDone }) {
         const fields = Object.fromEntries(form);
         const buildBody = () => {
             const body = action.body?.(fields, form) ?? {};
+            if (rework) Object.assign(body, readRecheckFields(form));
             if (limitWarning) body.max_rework_override_reason = fields.max_rework_override_reason.trim();
             return body;
         };
@@ -347,6 +349,7 @@ export function ActionDialog({ action, onClose, onDone }) {
                         <>
                             {rework && <p>复测工序 {challenge.body.step} · 报告 #{challenge.body.report_id} · {challenge.body.reason}
                                 {challenge.body.max_rework_override_reason && ` · 超限原因 ${challenge.body.max_rework_override_reason}`}</p>}
+                            {rework && <RecheckSignatureSummary body={challenge.body} target={action.reworkTarget} />}
                             <p>{time > 0 ? `本人签字核验剩余 ${time} 秒` : '签字核验已过期。'}</p>
                             <Select label="核验方式" name="quality_method" options={(challenge.methods ?? ['password']).map((method) => ({
                                 value: method, label: method === 'pin' ? '个人 PIN' : '个人密码',
@@ -1901,10 +1904,11 @@ function TestingPanel({ data, identity, progress, stationField, setAction, auth,
 const holdLabels = { ipqc: 'IPQC 冻结', process_inspection: '过程检验冻结', test: '测试冻结', fqc: '终检冻结', lot: '物料批次冻结' };
 const reworkStates = { open: '待签收', claimed: '返工中', awaiting_retest: '待复测', closed: '已关闭' };
 
-export function ReworkHistory({ work }) {
+export function ReworkHistory({ work, routeSteps }) {
     if (!work) return null;
     const name = (field) => work[`${field}_name`] ?? (work[field] ? `#${work[field]}` : '');
     return <div className="grid gap-1 text-sm whitespace-normal">
+        <ReworkScopeBadge work={work} routeSteps={routeSteps} />
         {name('claimed_by') && <p><span className="mes-muted">签收人 </span><strong className="font-semibold">{name('claimed_by')}</strong></p>}
         {work.handover_count != null && <p><span className="mes-muted">交接 </span><strong className="font-semibold mes-numeric">{work.handover_count} 次</strong></p>}
         {(name('last_handover_from') || work.last_handover_at) &&
@@ -2026,9 +2030,25 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
         }), true);
     }
 
-    const stepOptions = (data.steps ?? []).map(({ number }) => ({
-        value: number, label: `工序 ${number} · ${data.route?.steps?.find((step) => same(step.number, number))?.name ?? ''}`,
-    }));
+    const failed = active.length === 1 && active[0].step_no != null ? active[0] : null;
+    const routeSteps = travelerReworkSteps(data);
+    const row = { route_steps: routeSteps, route_edges: data.graph?.edges,
+        ...(failed && { id: failed.id, step_no: failed.step_no, failure_routing: failed.failure_routing }) };
+    const offers = data.quality_disposition_offers ?? [];
+    const canOpenRework = !offers.length || active.some((hold) => ['ipqc', 'process_inspection'].includes(hold.kind));
+
+    function authorizeRetest(offer) {
+        const path = `${quality}/rework/authorize-retest`;
+        setAction({
+            title: '授权复测', path, context, prepare: `${path}/signature`, reworkTarget: offer.target_step,
+            fields: <>
+                <p>复测工序 {offer.test_step} · 失败报告 #{offer.report_id}</p>
+                <ReworkFields row={row} mode="authorize_retest" offer={offer} />
+                <Input name="reason" label="授权原因" pattern=".*\S.*" maxLength={1500} required />
+            </>,
+            body: ({ reason }) => ({ unit_id: unitId, step: offer.test_step, report_id: offer.report_id, reason: reason.trim() }),
+        });
+    }
     const reworkProgress = data.steps?.find((row) => same(row.number, rework?.target_step));
     return (
         <>
@@ -2080,7 +2100,7 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                             <div className="mes-button-row"><strong>返工 #{row.id}</strong><Badge>{reworkStates[row.status] ?? row.status}</Badge></div>
                             <p>返工工序 {row.target_step} · 复检工序 {row.test_step} · {row.reason}</p>
                             {defectBadge(row)}
-                            <ReworkHistory work={row} />
+                            <ReworkHistory work={row} routeSteps={routeSteps} />
                             {row.repair_notes && <p>{row.repair_notes}</p>}
                         </section>
                     ))}
@@ -2090,11 +2110,16 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                     ))}
                     <div className="mes-button-row">
                         <Link className="mes-button mes-button--secondary" to="/quality?tab=bad-parts">不良品台账</Link>
-                        {canQuality && !rework && stepOptions.length > 0 && <Button variant="secondary" onClick={() => command('rework', '开返工单', <>
-                            <Select name="step" label="返工工序" options={stepOptions} defaultValue={identity.step} />
-                            <Select name="test_step" label="复检工序" options={stepOptions} defaultValue={identity.step} />
+                        {canQuality && !rework && offers.map((offer) => <div key={offer.report_id} className="mes-button-row">
+                            <span>工序 {offer.test_step} · 失败报告 #{offer.report_id}</span>
+                            <Button disabled={!offer.can_sign} onClick={() => authorizeRetest(offer)}>授权复测</Button>
+                            {!offer.can_sign && <span className="mes-muted">{offer.pending_review
+                                ? '请先复核测试报告。' : '请核对复测工序状态和签署资格。'}</span>}
+                        </div>)}
+                        {canQuality && !rework && canOpenRework && routeSteps.length > 0 && <Button variant="secondary" onClick={() => command('rework', '开返工单', <>
+                            <ReworkFields row={row} testLabel="复检工序" />
                             <Input name="reason" label="返工原因" maxLength={1500} required />
-                        </>, (values) => ({ ...values, unit_id: unitId }))}>开返工单</Button>}
+                        </>, (values) => ({ unit_id: unitId, step: Number(values.step), test_step: Number(values.test_step), reason: values.reason.trim() }))}>开返工单</Button>}
                         {operate && rework?.status === 'open' && <Button variant="secondary" onClick={() => command('rework/claim', '签收返工', <>
                             <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
                             <Input name="scanned_unit" label="扫描需返工的 SN / PSN" scanner maxLength={UNIT_IDENTIFIER_MAX_LENGTH} required />

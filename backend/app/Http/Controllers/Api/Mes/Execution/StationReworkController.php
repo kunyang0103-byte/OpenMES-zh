@@ -34,7 +34,7 @@ class StationReworkController
                 $this->assignments->claimTerminal($unit, $card, $target, $station, $actor, hash('sha256', $request->header('X-Station-Session')));
             }
 
-            return ExecutionJson::success(Execution::openRework($card));
+            return ExecutionJson::success(Execution::presentRework(Execution::openRework($card)));
         }, 3);
     }
 

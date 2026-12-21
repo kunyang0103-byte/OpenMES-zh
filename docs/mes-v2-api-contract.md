@@ -282,7 +282,8 @@ FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",so
                steps:FrozenStep[],bom:FrozenBom[],direct_bom:FrozenBom[],fqc:string[],graph:Graph|null}
 FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|null,capability_id:Id|null,
               craft_id:Id|null,responsible:string,class:string,ipqc_every:Count,critical:boolean,timed:boolean,
-              checks:string[],test:boolean,test_report:TestPolicy|null,quality_disposition:DispositionRule|null,
+              checks:string[],test:boolean,test_report:TestPolicy|null,quality_disposition?:FrozenDisposition|null,
+              failure_routing?:FrozenFailureRouting|null,
               actions:{id:KeyId,action_version_id:Id,kind:ActionKind,name:string,parameters:ActionParameters,
                        depends_on:KeyId[],parallel_preassembly:PreassemblyTask[],dual_sign:RouteTask[]}[]}
 FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,issue_step?:Id,capture_mode?:TrackingType|null,
@@ -796,7 +797,8 @@ Traveler = {order:Order & {is_preassembly_branch:boolean},unit:SelectedTravelerU
             can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
             steps:StepProgress[],workstations:CodeRef[],materials:TravelerMaterial[],inspections:TravelerInspection[],
             ipqc_records:SpotCheck[],bad_part_cases:BadPartCase[],station_exceptions:StationException[],
-            tests:TestRun[],test_reports:TravelerTestGroup[],reworks:Rework[],packing:PackingList|null,holds:HoldRecord[]}
+            tests:TestRun[],test_reports:TravelerTestGroup[],quality_disposition_offers:RetestOffer[],
+            graph:{nodes:FrozenStep[],edges:RouteEdge[]},reworks:Rework[],packing:PackingList|null,holds:HoldRecord[]}
 TravelerInspection = InspectionCycle & {step:Id,sheets:object[],gate:object,previous_cycles:InspectionCycle[]}
 InspectionCycle = {cycle:Id,items:InspectionResult[],ipqc_items:InspectionResult[],evidences:object[],signatures:object[]}
 InspectionResult = {action_id:KeyId,item_id:KeyId,numeric_value:string|null,text_value:string|null,
@@ -955,6 +957,8 @@ TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,p
                  "rework_open"|"rework_handover"|"rework_claimed"|"store_semi_finished"|"stored",
                end_mode?:"standard"|"semi_finished",semi_finished_stock?:SemiFinishedReceipt|null,
                shortage_diagnosis?:Readiness|null,rework_id?:Id,target_step?:Id,target_step_name?:string,
+               recheck_scope?:RecheckScope,recheck_steps?:Id[]|null,recheck_step_labels?:string[],
+               rework?:RecheckResult & {recheck_step_labels:string[]},
                test_step?:Id,test_step_name?:string,claimed_by?:Id|null,claimed_by_name?:string|null,
                claimed_at?:Time|null,reason?:string,defect_code?:DefectCodeRef|null,material_progress?:MaterialProgress[],
                preparation?:S(48)|PendingPreparation,text?:string,
@@ -1276,8 +1280,15 @@ HoldRecord = {id:Id,batch_id:Id,card_id:Id|null,step_no:Id|null,kind:string,reas
               raised_by:Id|null,created_at:Time,cleared_by:Id|null,cleared_at:Time|null}
 HoldStage = "open_rework"|"claim_rework"|"repair_rework"|"awaiting_reinspection"|"ready_to_clear"|
             "authorize_retest"|"other"|"cleared"
-HoldStep = {number:Id,name:string,test:boolean,stations:CodeRef[]}
-HoldRework = {id:Id,status:ReworkState,reason:string,target_step:Id,target_step_name:string|null,
+RouteEdge = {from:Id,to:Id}
+FrozenFailureRouting = {mode:"route_back"|"direct_recheck"|"quality_review",target_step:Id,target_step_id?:KeyId,
+                        cascade_recheck_steps?:Id[],allow_concession:boolean}
+FrozenDisposition = {mode:"rework_retest"|"direct_retest",target_step:Id,target_step_id:KeyId}
+RetestOffer = FrozenDisposition & {report_id:Id,test_step:Id,run_key:string,can_sign:boolean,pending_review:boolean,
+                                   failure_routing:FrozenFailureRouting|null,baseline_recheck_steps:Id[]}
+HoldStep = {number:Id,name:string,test:boolean,stations:CodeRef[],completed:boolean,is_packing:boolean,
+            failure_routing:FrozenFailureRouting|null,quality_disposition:FrozenDisposition|null}
+HoldRework = RecheckResult & {id:Id,status:ReworkState,reason:string,target_step:Id,target_step_name:string|null,
               test_step:Id,test_step_name:string|null,claimed_by:Id|null,claimed_by_name:string|null,
               claimed_at:Time|null,repaired_at:Time|null,handover_count:Count,last_handover_from:Id|null,
               last_handover_from_name:string|null,last_handover_at:Time|null,reassigned_by:Id|null,
@@ -1286,7 +1297,8 @@ HoldRework = {id:Id,status:ReworkState,reason:string,target_step:Id,target_step_
 FailedReport = {id:Id,step:Id,step_name:string|null,created_at:Time}
 Hold = HoldRecord & {unit_id:Id|null,serial:string|null,order_id:Id,order_no:string,step_name:string|null,
                      defect_code:DefectCodeRef|null,
-                     route_steps:HoldStep[],station_choices:CodeRef[],claimed_station_id:Id|null,
+                     route_steps:HoldStep[],route_edges:RouteEdge[],station_choices:CodeRef[],claimed_station_id:Id|null,
+                     failure_routing:FrozenFailureRouting|null,quality_disposition:FrozenDisposition|null,
                      rework:HoldRework|null,failed_report:FailedReport|null,allow_concession:boolean,
                      can_open_rework:boolean,can_clear:boolean,stage:HoldStage,
                      can_standard_clear:boolean,reinspection_ready:boolean,guidance_stage:HoldStage,guidance_text:string}
@@ -1336,7 +1348,7 @@ The approval queue submits the same engineering route approval mutation with the
 | POST | `/bad-parts/{case}/close` | `CloseEvidence` | `BadPartCase` |
 | POST | `/bad-parts/{case}/cancel` | `{reason:S(1500)}` | `BadPartCase` |
 | POST | `/ipqc` | `{unit_id:Id,step:Id,passed:boolean,notes:S(1500),batch_scope?:boolean,station_id?:Id,defect_code_id?:Id\|null}` | IPQC record · 201 |
-| POST | `/rework` | `QualityUnit & {step:Id,test_step:Id,reason:S(1500),max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
+| POST | `/rework` | `QualityUnit & RecheckInput & {step:Id,test_step:Id,reason:S(1500),max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
 | POST | `/rework/claim` | `QualityUnit & {station_id?:Id,scanned_unit:S(128)}` | `Rework` |
 | POST | `/rework/handover` | `ReworkChange & {scanned_unit?:S(128)}` | `Rework` |
 | POST | `/rework/release-claim` | `ReworkChange & {scanned_unit?:S(128)}` | `Rework` |
@@ -1353,7 +1365,7 @@ The approval queue submits the same engineering route approval mutation with the
 | POST | `/salvage/{binding}/reject` | `{reason:S(1000)} & Credential` | `Recovery` |
 | POST | `/fqc/signature` | `{unit_id:Id,checks:S(200)[],station_id?:Id}` | `Challenge` |
 | POST | `/fqc` | `{unit_id:Id,checks:S(200)[],station_id?:Id} & Credential` | Signed FQC result |
-| POST | `/fqc/reject` | `{unit_id:Id,target_step:Id,reason:S(1500),retest_step?:Id,max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
+| POST | `/fqc/reject` | `RecheckInput & {unit_id:Id,target_step:Id,reason:S(1500),retest_step?:Id,max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
 
 ```text
 BindingRef = {kind:"component"|"preassembly",id:Id}
@@ -1400,12 +1412,15 @@ EvidenceOption = {type:"retest_id"|"reinspection_id"|"structured_reinspection_ho
 CloseEvidence = {retest_id:Id}|{reinspection_id:Id}|{structured_reinspection_hold_id:Id}|{verified_pass_id:Id}
 ReworkState = "open"|"claimed"|"awaiting_retest"|"closed"|"retest_failed"|"cancelled"
 ReworkChange = QualityUnit & {station_id?:Id,rework_id?:Id,step?:Id,cycle?:Id,release?:Id,reason?:S(1500)}
-Rework = {id:Id,card_id:Id,target_step:Id,test_step:Id,status:ReworkState,reason:string,
+RecheckScope = "full_downstream"|"targeted"
+RecheckInput = {recheck_scope?:RecheckScope|null,recheck_steps?:Id[]|null}
+RecheckResult = {recheck_scope:RecheckScope,recheck_steps:Id[]|null}
+Rework = RecheckResult & {id:Id,card_id:Id,target_step:Id,test_step:Id,status:ReworkState,reason:string,
           claimed_by:Id|null,claimed_at:Time|null,handover_count:Count,last_handover_from:Id|null,
           last_handover_at:Time|null,reassigned_by:Id|null,reassigned_at:Time|null,
           max_rework_override_by:Id|null,max_rework_override_reason:string|null,
           repair_notes:string|null,created_at:Time,repaired_at:Time|null,closed_at:Time|null}
-RetestInput = QualityUnit & {step:Id,report_id:Id,reason:S(1500),max_rework_override_reason?:S(1500)}
+RetestInput = QualityUnit & RecheckInput & {step:Id,report_id:Id,reason:S(1500),max_rework_override_reason?:S(1500)}
 RecoveryRelease = {location:S(100),reason:S(1000)}
 Recovery = {id:Id,binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"released"|"rejected"|null,
             recovered_lot_id:Id|null,decided_at:Time|null}
@@ -1414,6 +1429,20 @@ Recovery = {id:Id,binding_id:Id,approved_at:Time|null,removed_at:Time|null,decis
 Defect code maintenance requires Admin, quality or supervisory access. Codes are unique within the tenant and contain no whitespace. Severity defaults to `major`, activation to `true` and sort order to zero. The workbench list includes inactive rows unless filtered. Terminal and bad-part selectors only offer active codes.
 
 `GET /api/mes/v1/quality/holds` includes undecided component and preassembly recoveries in `meta.pending_recoveries` even before a unit search. A hold or rework can end while a recovery still awaits disposition. Select a reassignment target from `meta.rework_operators`. Handover transfers a claimed job to the receiving operator. Releasing the claim returns it to the open queue. Reassignment selects an eligible operator explicitly. Supply the current rework ID, step, cycle and release to detect stale commands.
+
+**Recheck scope.** For process inspection, IPQC and ordinary test failures, `POST /rework` uses `step` as the repair target and `test_step` as the reinspection endpoint. Send up to 50 distinct JSON integers from 1 to 999999 in `recheck_steps`. Numeric strings and booleans return 422. Candidates must be reachable from the target and lead to the endpoint in the frozen route. The server adds both endpoints automatically. An explicit selection must include every applicable intermediate step in `failure_routing.cascade_recheck_steps`. Omitting a mandatory step or including an unrelated step returns 422.
+
+| Request | Effect |
+| --- | --- |
+| Omit both fields or set both to `null` | Use `targeted` with the applicable route preset when present. Otherwise use `full_downstream`. |
+| `targeted` or a non-null list without a scope | Invalidate only the endpoints and selected steps. An omitted list uses the preset. An empty list selects only the endpoints if the preset permits it. |
+| `full_downstream` | Invalidate the target and all descendants. A non-empty list returns 422. |
+
+A targeted response lists `recheck_steps` in frozen route order, matching the terminal's `recheck_step_labels` even when step numbers decrease. For example, a repair at 60 with a preset of `[80,120]` and retest at 120 returns `[60,80,120]`. Other completed operations retain their original pass, test, inspection and IPQC cycles. A failed ordinary retest reopens the same set. Full and legacy tickets return `full_downstream` and `null`. In either mode the target must have a valid finished pass before downstream testing, IPQC or hold clearance, including at an `any` join.
+
+For `POST /rework/authorize-retest/signature` and `POST /rework/authorize-retest`, send the same `RetestInput` using the failed test number in `step`. The frozen disposition supplies the target. The signature binds the resolved scope and step set. Changing either requires a new challenge. For `direct_retest`, omit both scope fields. Explicit `full_downstream` or a selection containing another step returns 422.
+
+`GET /fqc-queue?unit_id=` includes `route.edges:RouteEdge[]`, `route.steps[].completed`, `route.steps[].is_packing` and the resolved `RecheckResult` fields on each entry in `reworks`. For `POST /fqc/reject`, select completed, non-packing descendants of `target_step`. Without `retest_step`, the last selected operation in route order becomes the endpoint. An empty targeted list reopens only the target. An explicit endpoint limits choices to its path. The FQC hold remains until all selected branches have finished, then the unit returns to the FQC queue for a new signature.
 
 The default rework limit is three records per card. Zero disables the limit. When opening another rework would exceed it, the API returns 422 `MAX_REWORK_LIMIT_REACHED` and `max_rework_count`. Ask for `max_rework_override_reason` and resubmit with the reason. The service records the actor and the reason. This also applies to a new rework opened from a bad-part hold, retest authorization or FQC rejection.
 

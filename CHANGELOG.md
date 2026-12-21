@@ -9,6 +9,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- 质量人员可在过程检验、巡检、测试不合格、受控复测和终检退回时选择定向重检或全下游重做。工艺预设的必检项默认选中且不可取消，质量可加选。未选的已完工工序保留原轮次记录并自动跳过。复测签名绑定重检范围，工位终端和流转卡同步显示重检顺序。
 - 产线领料支持一键整单签收与勾选多行/多批批量签收：新增仓库发料单批量签收接口（`POST /api/mes/v1/warehouse/vouchers/{voucher}/batch-receive`）与工位终端批量签收接口（`POST /station-terminal/material-sign/batch-sign`，含 `operation` UUID 幂等回执与 PG17 并发锁保护），在发料单网页端和工位终端签收台解除强制禁止整单签收限制，同时完整保留单行核量、短缺差异签收、职责分离与受阻批次拦截。
 - 工艺步骤协同权限细分与解除编辑人自签核限制：移除工艺草稿质量签核的「编辑人不能自签核（`edited_by !== actor->id`）」限制；新增质量（`execution.route.edit_quality`：检验表与拍照必拍开关、抽检/首检频次、NG 返工流向）、安环（`execution.route.edit_ehs`：PPE 与安全注意事项）与班长（`execution.route.edit_tools`：工装工具清单）三项细粒度协同权限，前端分区只读灰显、后端按锁内草稿白名单硬校验并写入精简差异审计日志。
 - 工序质检频次新增「按天首件检验（每日首台必检，`ipqc_daily_first`）」：支持独立开启或与「每 N 台」组合，按工厂自然日（`config('app.timezone')`）与工单工序自动触发每日首台 IPQC 必检并拦截过站，跨天生产同一工单时次日首台自动再次触发，同步接入工位终端、工单待办、IPQC 平板待检队列及跨午夜安全 FQC 终检校验。

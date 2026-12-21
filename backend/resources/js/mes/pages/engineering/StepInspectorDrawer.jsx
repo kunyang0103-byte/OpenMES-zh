@@ -447,6 +447,7 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, busy, o
                     {failureRouting && <>
                         {failureRouting.mode === 'route_back' && <div className="rd-fields">
                             <span className="text-sm font-medium">联动失效重检工序</span>
+                            <p className="mes-muted text-sm">配置后，质量发起返工默认走「定向重检」，仅作废返工工序、复检工序及此处勾选的必检工序（质量可额外加选，不可取消工艺必检项）；不勾时默认全下游重做。</p>
                             {cascadeSteps.map((other) => {
                                 const selectedList = failureRouting.cascade_recheck_step_ids ?? [];
                                 const checked = selectedList.includes(other.id);

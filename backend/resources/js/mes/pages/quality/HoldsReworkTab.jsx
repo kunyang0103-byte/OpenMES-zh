@@ -17,6 +17,7 @@ import { formatDateTime } from '../../lib/format.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { ActionDialog, ReworkHistory, ReworkTransfers } from '../orders/OrderTravelerPage.jsx';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
+import { ReworkFields, travelerReworkSteps } from './ReworkScopePicker.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
 
 const reason = { name: 'reason', label: '原因 / 说明', maxLength: 1000 };
@@ -63,19 +64,8 @@ function unitAction(context, config) {
 }
 
 function openRework(context) {
-    const options = context.route_steps?.map(({ number, name }) => ({
-        value: number, label: `工序 ${number} · ${name}`,
-    }));
-    function stepField(name, label) {
-        if (!options?.length) return { name, label: `${label}号`, type: 'number', defaultValue: context.step_no };
-        const selected = options.find((option) => Number(option.value) === Number(context.step_no));
-        return {
-            name, label, type: 'select', defaultValue: selected?.value ?? '',
-            options: selected ? options : [{ value: '', label: options.length ? '请选择工序' : '暂无可选工序' }, ...options],
-        };
-    }
     return unitAction(context, {
-        title: '发起返工', path: `${QUALITY_API}/rework`, fields: [stepField('step', '返工工序'), stepField('test_step', '复测工序'), reason],
+        title: '发起返工', path: `${QUALITY_API}/rework`, fields: [reason], reworkRow: context,
     });
 }
 
@@ -104,7 +94,7 @@ function repairRework(context) {
 
 function authorizeRetest(context, reports) {
     return unitAction(context, {
-        title: '授权复测', path: `${QUALITY_API}/rework/authorize-retest`, signed: true, fields: [{
+        title: '授权复测', reworkRow: context, reports, path: `${QUALITY_API}/rework/authorize-retest`, signed: true, fields: [{
             name: 'report_id', label: '失败测试报告', type: 'select', defaultValue: reports[0].id,
             options: reports.map(({ id, step }) => ({ value: id, label: `工序 ${step} · 报告 #${id}`, extra: { step } })),
         }, reason],
@@ -368,7 +358,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
         { key: 'guidance_stage', label: '当前进度与指引', render: (row) => <>
             <Badge tone={(row.guidance_stage ?? row.stage) === 'ready_to_clear' ? 'ok' : 'warning'}>{stageLabels[row.guidance_stage ?? row.stage] ?? '冻结中'}</Badge>
             {row.guidance_text && <p className="mt-1 text-sm mes-muted whitespace-normal">{row.guidance_text}</p>}
-            <ReworkHistory work={row.rework} />
+            <ReworkHistory work={row.rework} routeSteps={row.route_steps} />
         </> },
         { key: 'action', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             <HoldActions can={can} row={row} start={setAction} refresh={refresh} />
@@ -447,9 +437,11 @@ function UnitRework({ detail, context, unavailable, start, transfers, activeHold
     const progress = detail.steps?.find((step) => step.number === work?.target_step);
     const stations = (progress?.station_choices ?? []).map((choice) => typeof choice === 'object'
         ? choice : detail.workstations?.find((station) => station.id === choice)).filter(Boolean);
-    const hold = detail.holds?.find((row) => !row.cleared_at && row.step_no != null);
+    const active = (detail.holds ?? []).filter((row) => !row.cleared_at);
+    const hold = active.length === 1 && active[0].step_no != null ? active[0] : null;
     const target = {
-        ...context, route_steps: detail.route?.steps, step_no: hold?.step_no ?? failedReports[0]?.step ?? detail.current?.number,
+        ...context, route_steps: travelerReworkSteps(detail), route_edges: detail.graph?.edges,
+        ...(hold && { id: hold.id, step_no: hold.step_no, failure_routing: hold.failure_routing }),
         station_choices: stations, claimed_station_id: work?.claimed_station_id ?? progress?.station_id,
     };
 
@@ -459,7 +451,7 @@ function UnitRework({ detail, context, unavailable, start, transfers, activeHold
             {failedReports.length > 0 && ` · 待复核失败报告 ${failedReports.length} 份`}
         </p>
         {hold?.defect_code && <Badge tone="danger">{hold.defect_code.code} · {hold.defect_code.name}</Badge>}
-        <ReworkHistory work={work && activeHold?.rework?.id === work.id ? { ...activeHold.rework, ...work } : work} />
+        <ReworkHistory routeSteps={target.route_steps} work={work && activeHold?.rework?.id === work.id ? { ...activeHold.rework, ...work } : work} />
         {!unavailable && <div className="mes-button-row">
             {!work && <Button onClick={() => start(openRework(target))}>发起返工</Button>}
             {!work && failedReports.length > 0 &&
@@ -590,8 +582,21 @@ function QualityAction({ action, onClose, onDone }) {
 
     // 返工超限既可能在发起时触发，也可能在签署时触发。保留表单，补填原因后重新签署。
     if (endpoint === `${QUALITY_API}/rework` || endpoint === `${QUALITY_API}/rework/authorize-retest`) {
+        const row = action.reworkRow;
+        const report = action.reports?.find((item) => String(item.id) === String(values.report_id));
+        const test = row.route_steps?.find((item) => Number(item.number) === Number(report?.step));
+        const target = test?.quality_disposition?.target_step ?? row.quality_disposition?.target_step;
         return <ActionDialog onClose={onClose} onDone={(_, result) => onDone(result)} action={{
-            title: action.title, context: action.subject, path: endpoint, fields, body: (_, form) => readBody(form),
+            title: action.title, context: action.subject, path: endpoint, reworkTarget: target,
+            fields: <>
+                {fields.slice(0, -1)}
+                <ReworkFields row={row} mode={action.signed ? 'authorize_retest' : 'rework'} report={report} />
+                {fields.at(-1)}
+            </>,
+            body: (_, form) => ({
+                ...readBody(form),
+                ...(!action.signed && { step: Number(form.get('step')), test_step: Number(form.get('test_step')) }),
+            }),
             ...(action.signed && { prepare: `${endpoint}/signature`, prepareLabel: '进入签署', submitLabel: '确认签署' }),
         }} />;
     }
