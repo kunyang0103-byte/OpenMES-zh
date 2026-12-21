@@ -328,12 +328,12 @@ describe('工位物料绑定与签收', () => {
 
 describe('半成品原码流转', () => {
     const material = { id: 17, code: 'BOX', name: '控制箱' };
-    const receipt = { id: 2, material, location: { code: 'MAT-A' }, lot: { lot_number: 'SF-20' },
+    const receipt = { id: 2, material, warehouse: { name: '预装仓' }, location: { code: 'MAT-A' }, lot: { lot_number: 'SF-20' },
         document: { document_no: 'MR-20' }, unit: { id: 7, serial_no: jobBase.serial } };
     const pending = { ...jobBase, mode: 'store_semi_finished', end_mode: 'semi_finished',
         next: { kind: 'store_semi_finished', name: '扫描半成品入库库位', material } };
 
-    it('完工后直接扫描物料库位，显示回执，复扫已入库单件不重复计数', async () => {
+    it('完工后直接扫描半成品库位，显示回执，复扫已入库单件不重复计数', async () => {
         const state = { job: { ...jobBase, end_mode: 'semi_finished', next: { kind: 'finish' } } };
         await mountTerminal(state, (path, options) => {
             if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
@@ -343,7 +343,7 @@ describe('半成品原码流转', () => {
                     state.job = pending;
                     return Response.json({ status: 'pending', job: pending });
                 }
-                if (code === 'BAD-BIN') return Response.json({ message: '请扫描有效物料库位。' }, { status: 422 });
+                if (code === 'BAD-BIN') return Response.json({ message: '请扫描已启用的半成品仓非隔离库位。' }, { status: 422 });
                 state.job = null;
                 return Response.json({ status: 'completed', job: null, already_stored: code === jobBase.serial, semi_finished_stock: receipt });
             }
@@ -355,7 +355,7 @@ describe('半成品原码流转', () => {
         await click('恢复扫码');
         expect(document.activeElement).toBe(container.querySelector('#st-scan'));
         await scan('BAD-BIN');
-        expect(container.textContent).toContain('请扫描有效物料库位。');
+        expect(container.textContent).toContain('请扫描已启用的半成品仓非隔离库位。');
         await scan('MAT-A');
         expect(JSON.parse(calls('/station-terminal/scan').at(-1)[1].body)).toMatchObject({
             code: 'MAT-A', unit: 7, step: 4, cycle: 2, release: 41, operation: expect.any(String),
@@ -363,7 +363,7 @@ describe('半成品原码流转', () => {
         expect(calls('/station-terminal/inline/bins')).toHaveLength(0);
         expect(calls('/station-terminal/inline/packaging/put-away')).toHaveLength(0);
         expect(container.textContent).toContain('本班次已完工 1 台');
-        for (const label of ['半成品已入库', '批次 SF-20', '物料库位 MAT-A', '入库单 MR-20']) {
+        for (const label of ['半成品已入库', '批次 SF-20', '半成品库位 预装仓 / MAT-A', '入库单 MR-20']) {
             expect(container.textContent).toContain(label);
         }
         await scan(jobBase.serial);

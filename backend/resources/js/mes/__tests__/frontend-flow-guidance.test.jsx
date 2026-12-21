@@ -207,7 +207,7 @@ describe('#12b FQC 放行后去向直达引导', () => {
 
         await find(() => container.textContent.includes('FQC 放行签名回执'));
         if (endMode === 'semi_finished') {
-            expect(container.textContent).toContain('请扫描物料库位码办理半成品入库');
+            expect(container.textContent).toContain('请扫描半成品仓库位码办理半成品入库');
             expect(link('前往流转卡办理半成品入库')?.getAttribute('href')).toBe('/orders/19?unit_id=88&tab=packing');
             expect(link('前往发运管理')).toBeUndefined();
             return;
@@ -330,12 +330,13 @@ describe('#12b FQC 放行后去向直达引导', () => {
 });
 
 describe('半成品流转卡', () => {
+    const location = { id: 9, code: 'SF-A', name: '预装区', warehouse_id: 5, warehouse_code: 'SF-WH', warehouse_name: '半成品仓' };
     const receipt = {
         material: { code: 'BOX', name: '控制箱' }, document: { document_no: 'MR-19' },
-        location: { code: 'MAT-A' }, lot: { lot_number: 'SF-19' },
+        location, lot: { lot_number: 'SF-19' },
     };
 
-    async function mountTraveler({ tab = 'quality', checks = [], passed = false, branch = false, packing = false } = {}) {
+    async function mountTraveler({ tab = 'quality', checks = [], passed = false, branch = false, packing = false, locations = [location] } = {}) {
         const writes = [];
         const step = { number: 1, name: packing ? '封装' : '装配', traveler: { pack_to_stock: packing } };
         let finished = !packing;
@@ -352,7 +353,7 @@ describe('半成品流转卡', () => {
                     }
                     if (url.pathname === `${API}/execution/units/101/semi-finished-store`) {
                         if (writes.at(-1).body.location_code !== receipt.location.code) {
-                            return Response.json({ errors: { location_code: ['请扫描有效的物料库位。'] } }, { status: 422 });
+                            return Response.json({ errors: { location_code: ['请扫描已启用的半成品仓非隔离库位。'] } }, { status: 422 });
                         }
                         stored = true;
                         return json(receipt);
@@ -368,7 +369,7 @@ describe('半成品流转卡', () => {
                         semi_finished_stock: stored ? receipt : null };
                     return json({
                         order: { id: 19, order_no: 'WO-19', execution_release_id: 50, is_preassembly_branch: branch },
-                        units: [unit], unit, current: step,
+                        units: [unit], unit, current: step, semi_finished_locations: locations,
                         route: { end_mode: 'semi_finished', steps: [step], fqc: checks }, graph: { nodes: [step], edges: [] },
                         steps: [{ ...step, release: 50, cycle: 1, station_choices: [1], state: finished ? 'completed' : 'active' }],
                         fqc: { passed, checks }, packing: { state: packing ? 'sealed' : 'unassigned' },
@@ -386,26 +387,37 @@ describe('半成品流转卡', () => {
         await click('办理半成品入库');
         const drawer = await find(() => container.querySelector('dialog[open]'));
         expect(drawer.textContent).toContain('BOX-101');
-        await fill('物料库位码', '   ', drawer);
+        expect(drawer.textContent).toContain('半成品仓 · SF-WH');
+        expect(drawer.querySelector('select, [role=combobox], [name=warehouse_id]')).toBeNull();
+        expect(drawer.querySelector('input[name=location_code]').value).toBe('SF-A');
+        await fill('半成品库位码', '   ', drawer);
         await click('确认入库', drawer);
-        expect(drawer.textContent).toContain('请扫描或输入物料库位码。');
+        expect(drawer.textContent).toContain('请扫描或输入半成品库位码。');
         expect(writes).toHaveLength(0);
-        await fill('物料库位码', 'QUAR', drawer);
+        await fill('半成品库位码', 'QUAR', drawer);
         await click('确认入库', drawer);
-        expect(drawer.textContent).toContain('请扫描有效的物料库位。');
-        await fill('物料库位码', ' MAT-A ', drawer);
+        expect(drawer.textContent).toContain('请扫描已启用的半成品仓非隔离库位。');
+        await fill('半成品库位码', ' SF-A ', drawer);
         await click('确认入库', drawer);
         expect(writes).toHaveLength(2);
-        expect(writes[1]).toEqual({ path: `${API}/execution/units/101/semi-finished-store`, body: { location_code: 'MAT-A' },
+        expect(writes[1]).toEqual({ path: `${API}/execution/units/101/semi-finished-store`, body: { location_code: 'SF-A' },
             key: expect.stringMatching(/^[a-f0-9-]{36}$/i) });
         expect(writes[1].key).not.toBe(writes[0].key);
         await find(() => container.textContent.includes('入库单 MR-19'));
         expect(button('办理半成品入库')).toBeUndefined();
         await click('半成品入库');
         const panel = await find(() => container.querySelector('#traveler-panel-packing'));
-        for (const text of ['半成品已入库', 'BOX · 控制箱', '批次 SF-19', '物料库位 MAT-A']) expect(panel.textContent).toContain(text);
+        for (const text of ['半成品已入库', 'BOX · 控制箱', '批次 SF-19', '半成品库位 SF-A']) expect(panel.textContent).toContain(text);
         expect(panel.textContent).not.toContain('包装状态');
         expect(button('扫码上架')).toBeUndefined();
+    });
+
+    it('半成品入库页无库位时提示联系仓库管理员，禁止提交', async () => {
+        const writes = await mountTraveler({ tab: 'packing', locations: [] });
+        expect(container.textContent).toContain('请联系仓库管理员');
+        expect(container.textContent).toContain('库存查询 → 库位管理');
+        expect(button('办理半成品入库')).toBeUndefined();
+        expect(writes).toEqual([]);
     });
 
     it('有终检配置时引导签核，未放行不得入库', async () => {
@@ -417,7 +429,7 @@ describe('半成品流转卡', () => {
         expect(link('前往发运管理')).toBeUndefined();
     });
 
-    it('半成品封装后先确认包装工序完工，再开放物料库位入库', async () => {
+    it('半成品封装后先确认包装工序完工，再开放半成品库位入库', async () => {
         const writes = await mountTraveler({ checks: ['核对铭牌'], passed: true, packing: true });
         expect(link('前往发运管理')).toBeUndefined();
         await click('前往半成品入库');

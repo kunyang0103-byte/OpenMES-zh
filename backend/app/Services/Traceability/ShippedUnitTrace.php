@@ -11,6 +11,7 @@ use App\Models\SerialUnitComponent;
 use App\Models\ShipmentItem;
 use App\Models\StockDocument;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\StationActionSequence;
@@ -49,12 +50,9 @@ class ShippedUnitTrace
             'carton.pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
             'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
         ]);
-        $card = $this->card($unit);
-        $releasePlan = $card ? DB::table('execution_releases')->where('id', $card->release_id)
-            ->where('work_order_id', $card->work_order_id)->value('plan') : null;
-        $plan = $releasePlan === null ? [] : json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR);
+        [$card, $plan] = $this->cardAndPlan($unit);
         $revision = $plan['revision'] ?? null;
-        [$materials, $tree] = $this->materialsAndTree($unit);
+        [$materials, $tree] = $this->materialsAndTree($unit, plan: $plan);
 
         return $this->isoTimes([
             'serial' => $unit->serial_no,
@@ -101,9 +99,9 @@ class ShippedUnitTrace
         return $value;
     }
 
-    public function qualityHistoryForInternal(SerialUnit $unit): array
+    public function qualityHistoryForInternal(SerialUnit $unit, ?object $card = null): array
     {
-        $card = $this->card($unit);
+        $card ??= $this->card($unit);
 
         return [
             'tests' => $this->tests($unit, $card, internal: true),
@@ -115,12 +113,23 @@ class ShippedUnitTrace
     private function card(SerialUnit $unit): ?object
     {
         return DB::table('execution_cards as c')->join('work_orders as o', 'o.id', '=', 'c.work_order_id')
+            ->when($unit->work_order_id !== null, fn ($q) => $q->where('c.work_order_id', $unit->work_order_id))
             ->where('o.tenant_id', $unit->tenant_id)->where('c.serial_unit_id', $unit->id)->first(['c.*']);
     }
 
-    public function shipmentForInternal(SerialUnit $unit): ?array
+    /** The order can move to a newer release after this unit was launched. */
+    public function cardAndPlan(SerialUnit $unit): array
     {
-        return $this->shipment($unit, $this->card($unit), confirmedOnly: false);
+        $card = $this->card($unit);
+        $releasePlan = $card ? DB::table('execution_releases')->where('id', $card->release_id)
+            ->where('work_order_id', $card->work_order_id)->value('plan') : null;
+
+        return [$card, json_decode($releasePlan ?? '{}', true, 512, JSON_THROW_ON_ERROR)];
+    }
+
+    public function shipmentForInternal(SerialUnit $unit, ?object $card = null): ?array
+    {
+        return $this->shipment($unit, $card ?? $this->card($unit), confirmedOnly: false);
     }
 
     private function shipment(SerialUnit $unit, ?object $card, bool $confirmedOnly = true): ?array
@@ -163,9 +172,7 @@ class ShippedUnitTrace
         $documents = StockDocument::withTrashed()->where('tenant_id', $unit->tenant_id);
         $palletDocuments = $pallet ? (clone $documents)->where('pallet_id', $pallet->id)
             ->whereNotNull('posted_at')->latest('posted_at')->get(['type', 'document_no']) : collect();
-        // The internal history eager-loads only the order number and product.
-        $order = $confirmedOnly ? $unit->workOrder : $unit->workOrder()->where('tenant_id', $unit->tenant_id)
-            ->first(['id', 'customer_id', 'customer_order_no']);
+        $order = $unit->workOrder;
         $customer = $order?->customer()->withTrashed()->value('name');
         $hasPackingList = $unit->pallet !== null || $unit->carton !== null;
 
@@ -262,12 +269,11 @@ class ShippedUnitTrace
             ->values()->all() ?: array_values($parameters['measurements'] ?? []);
     }
 
-    public function inspectionsForInternal(SerialUnit $unit): array
+    public function inspectionsForInternal(SerialUnit $unit, ?object $card = null, ?array $plan = null): array
     {
-        $card = $this->card($unit);
-        $releasePlan = $card ? DB::table('execution_releases')->where('id', $card->release_id)
-            ->where('work_order_id', $card->work_order_id)->value('plan') : null;
-        $plan = $releasePlan === null ? [] : json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR);
+        if ($plan === null) {
+            [$card, $plan] = $this->cardAndPlan($unit);
+        }
 
         return $this->inspections($unit, $card, $plan, internal: true);
     }
@@ -443,9 +449,11 @@ class ShippedUnitTrace
         return $case;
     }
 
-    public function materials(SerialUnit $unit): array
+    public function materials(SerialUnit $unit, ?User $actor = null): array
     {
-        return $this->materialsAndTree($unit)[0];
+        $orders = $actor ? WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor) : null;
+
+        return $this->materialsAndTree($unit, $orders)[0];
     }
 
     /** These batches were signed for the order, without a per-unit installation record. */
@@ -455,12 +463,8 @@ class ShippedUnitTrace
             return [];
         }
 
-        return $this->postedTransfers($unit->tenant_id, $internal)
-            ->join('material_lots as ml', 'ml.id', '=', 't.material_lot_id')
-            ->join('materials as m', 'm.id', '=', 'ml.material_id')
-            ->where('ml.tenant_id', $unit->tenant_id)->where('m.tenant_id', $unit->tenant_id)
-            ->where('t.work_order_id', $unit->work_order_id)->whereNotNull('t.signed_at')
-            ->where(fn ($q) => $q->where('vl.supply_mode', BomItem::SUPPLY_FACTORY_CONSUMABLE)->orWhere('vl.is_consumable', true))
+        return $this->signedConsumables($unit->tenant_id, $internal)
+            ->where('t.work_order_id', $unit->work_order_id)
             ->addSelect(['m.id as material_id', 'm.code as material_code', 'm.name as material_name', 'm.unit_of_measure',
                 'vl.uom', 'ml.id as lot_id', 'ml.lot_number', 'ml.supplier_lot_no'])
             ->get()->map(function (object $row) use ($internal) {
@@ -473,6 +477,16 @@ class ShippedUnitTrace
                     'net_qty' => round(max(0.0, $transfer['qty_received'] - $transfer['qty_returned']), 4),
                 ];
             })->all();
+    }
+
+    private function signedConsumables(?int $tenantId, bool $internal): Builder
+    {
+        return $this->postedTransfers($tenantId, $internal)
+            ->join('material_lots as ml', 'ml.id', '=', 't.material_lot_id')
+            ->join('materials as m', 'm.id', '=', 'ml.material_id')
+            ->where('ml.tenant_id', $tenantId)->where('m.tenant_id', $tenantId)
+            ->whereNotNull('t.signed_at')
+            ->where(fn ($q) => $q->where('vl.supply_mode', BomItem::SUPPLY_FACTORY_CONSUMABLE)->orWhere('vl.is_consumable', true));
     }
 
     public function lotOrderIssues(MaterialLot $lot, EloquentBuilder $orders): Collection
@@ -532,28 +546,75 @@ class ShippedUnitTrace
         ];
     }
 
-    /** Keep the legacy breadth-first list and build the nested tree from the same bindings. */
-    public function materialsAndTree(SerialUnit $unit): array
+    /** Count exactly the same signed rows that opening a child's dossier would show. */
+    private function childOrders(?int $tenantId, array $orderIds, EloquentBuilder $visibleOrders): Collection
     {
+        if (! $orderIds) {
+            return collect();
+        }
+        $counts = $this->signedConsumables($tenantId, internal: false)
+            ->whereIn('t.work_order_id', $orderIds)->reorder()->groupBy('t.work_order_id')
+            ->select('t.work_order_id')->selectRaw('count(*) as batch_count');
+
+        return (clone $visibleOrders)->whereIn('work_orders.id', $orderIds)
+            ->leftJoinSub($counts, 'batches', 'batches.work_order_id', '=', 'work_orders.id')
+            ->get(['work_orders.id', 'work_orders.order_no', 'batches.batch_count'])->keyBy('id');
+    }
+
+    private function stepNames(SerialUnit $unit, array $parentIds, Collection $childOrders, ?array $plan): array
+    {
+        $names = [];
+        if ($plan !== null) {
+            $names[$unit->id] = array_column($plan['steps'] ?? [], 'name', 'number');
+            unset($parentIds[$unit->id]);
+        }
+        if ($parentIds) {
+            $plans = DB::table('execution_cards as c')->join('execution_releases as r', 'r.id', '=', 'c.release_id')
+                ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+                ->where('u.tenant_id', $unit->tenant_id)->whereIn('u.id', array_keys($parentIds))
+                ->whereIn('c.work_order_id', [$unit->work_order_id, ...$childOrders->keys()])
+                ->whereColumn('c.work_order_id', 'u.work_order_id')->whereColumn('r.work_order_id', 'c.work_order_id')
+                ->pluck('r.plan', 'u.id');
+            foreach ($plans as $parent => $json) {
+                $names[$parent] = array_column(json_decode($json, true, 512, JSON_THROW_ON_ERROR)['steps'] ?? [], 'name', 'number');
+            }
+        }
+
+        return $names;
+    }
+
+    /** Keep the legacy breadth-first list and build the nested tree from the same bindings. */
+    public function materialsAndTree(SerialUnit $unit, ?EloquentBuilder $visibleOrders = null, ?array $plan = null): array
+    {
+        // Keep a direct binding visible on its parent, but stop before entering a restricted source order.
+        $visibleUnits = $visibleOrders ? SerialUnit::where('tenant_id', $unit->tenant_id)
+            ->whereIn('work_order_id', (clone $visibleOrders)->select('id'))->select('id') : null;
+        $visibleOrders ??= WorkOrder::withTrashed()->where('tenant_id', $unit->tenant_id);
+        $batches = DB::table('batches')->whereIn('work_order_id', (clone $visibleOrders)->select('id'))->select('id');
         $seen = [$unit->id => true];
         $frontier = [$unit->id];
-        $rows = [];
-        $children = [];
+        $allEdges = [];
+        $stepParents = [];
+        $orderIds = [];
         $hasPreassembly = Schema::hasTable('execution_preassembly_bindings');
         $hasDetach = $hasPreassembly && Schema::hasColumn('execution_preassembly_bindings', 'detached_at');
         while ($frontier !== []) {
             $bindings = SerialUnitComponent::where('tenant_id', $unit->tenant_id)->whereIn('serial_unit_id', $frontier)
+                ->when($visibleUnits, fn ($q) => $q->whereIn('serial_unit_id', $visibleUnits))
                 ->with([
                     'material' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
                     'materialLot' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
                     'componentUnit' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
                     'unit' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
+                    'batchStep' => fn ($q) => $q->withTrashed()->whereIn('batch_id', $batches)->select('id', 'step_number', 'name'),
                 ])->orderBy('id')->get();
             $edges = [];
             foreach ($bindings as $binding) {
                 $child = $binding->componentUnit;
-                $edges[] = [$binding->serial_unit_id, $child?->id, [
+                $edges[] = [$binding->serial_unit_id, $child?->id, $child?->work_order_id, [
                     'id' => $binding->id, 'parent' => $binding->unit?->display_id, 'identifier' => $binding->identifier,
+                    'step_no' => $binding->batchStep?->step_number, 'step_name' => $binding->batchStep?->name,
+                    'uom' => $binding->material?->unit_of_measure,
                     'component_serial' => $child?->serial_no, 'component_sn' => $child?->display_id, 'material' => $binding->material?->code,
                     'captured_tracking_type' => $binding->captured_tracking_type
                         ?? ($binding->component_serial_unit_id ? 'serial' : ($binding->material_lot_id ? 'batch' : 'none')),
@@ -572,15 +633,18 @@ class ShippedUnitTrace
                     ->join('serial_units as parent', 'parent.id', '=', 'destination.serial_unit_id')
                     ->where('parent.tenant_id', $unit->tenant_id)->where('child.tenant_id', $unit->tenant_id)
                     ->whereIn('parent.id', $frontier)
+                    ->when($visibleUnits, fn ($q) => $q->whereIn('parent.id', $visibleUnits))
                     ->orderBy('binding.id')->get(array_filter([
-                        'binding.id', 'binding.bound_at', 'part.code', 'child.id as child_id', 'child.serial_no', 'child.psn',
+                        'binding.id', 'binding.bound_at', 'binding.step_no', 'part.code',
+                        'child.id as child_id', 'child.serial_no', 'child.psn', 'child.work_order_id',
                         'parent.id as parent_id', 'parent.serial_no as parent_sn', 'parent.psn as parent_psn',
                         $hasDetach ? 'binding.detached_at' : null,
                     ]));
                 foreach ($modules as $module) {
                     $detachedAt = $module->detached_at ?? null;
-                    $edges[] = [$module->parent_id, $module->child_id, [
+                    $edges[] = [$module->parent_id, $module->child_id, $module->work_order_id, [
                         'id' => 'preassembly-'.$module->id, 'parent' => $module->parent_sn ?? $module->parent_psn,
+                        'step_no' => $module->step_no, 'step_name' => null, 'uom' => null,
                         'identifier' => $module->code, 'component_serial' => $module->serial_no, 'component_sn' => $module->serial_no ?? $module->psn,
                         'material' => null, 'name' => "\u{9884}\u{88C5}\u{6A21}\u{7EC4}", 'lot_number' => null, 'supplier_lot' => null, 'quantity' => 1,
                         'bound_at' => $module->bound_at, 'unbound_at' => $detachedAt, 'removed' => false, 'detached' => $detachedAt !== null,
@@ -589,14 +653,33 @@ class ShippedUnitTrace
             }
 
             $frontier = [];
-            foreach ($edges as [$parent, $child, $row]) {
-                $rows[] = $row;
-                $children[$parent][] = [$row, $child];
+            foreach ($edges as [$parent, $child, $orderId, $row]) {
+                $allEdges[] = [$parent, $child, $orderId, $row];
+                if ($orderId !== null) {
+                    $orderIds[$orderId] = $orderId;
+                }
+                if ($row['step_no'] !== null) {
+                    $stepParents[$parent] = true;
+                }
                 if ($child && ! $row['unbound_at'] && ! isset($seen[$child])) {
                     $seen[$child] = true;
                     $frontier[] = $child;
                 }
             }
+        }
+
+        $orders = $this->childOrders($unit->tenant_id, array_values($orderIds), $visibleOrders);
+        $names = $this->stepNames($unit, $stepParents, $orders, $plan);
+        $rows = [];
+        $children = [];
+        foreach ($allEdges as [$parent, $child, $orderId, $row]) {
+            $order = $orders->get($orderId);
+            $row['step_name'] = $names[$parent][$row['step_no']] ?? $row['step_name'];
+            $row['is_subassembly'] = $orderId !== null;
+            $row['child_order_no'] = $order?->order_no;
+            $row['child_consumable_count'] = (int) ($order?->batch_count ?? 0);
+            $rows[] = $row;
+            $children[$parent][] = [$row, $child];
         }
 
         return [$rows, $this->materialChildren($children, $unit->id, [])];

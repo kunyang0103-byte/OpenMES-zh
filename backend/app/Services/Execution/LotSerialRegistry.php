@@ -47,6 +47,12 @@ class LotSerialRegistry
      */
     public function poolsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null, array $excludeUnitIds = []): array
     {
+        return $this->poolsWithUnitsForLots($tenantId, $lots, $voucherLines, $excludeUnitIds)['pools'];
+    }
+
+    /** Inventory needs the same eligible SNs as issue, without repeating the availability queries. */
+    public function poolsWithUnitsForLots(?int $tenantId, Collection $lots, ?Collection $voucherLines = null, array $excludeUnitIds = []): array
+    {
         // Stocked semi-finished units and frozen vouchers retain serial tracking after a master change.
         $frozenSerials = $voucherLines?->filter(fn ($line) => $line->tenant_id === $tenantId && ! $line->is_consumable
             && ($line->supply_mode ?? 'factory_bind') === 'factory_bind' && ($line->capture_mode ?? $line->tracking_type) === 'serial')
@@ -57,12 +63,12 @@ class LotSerialRegistry
                     || ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE))
             ->keyBy('id');
         if ($lotsById->isEmpty()) {
-            return [];
+            return ['pools' => [], 'units' => collect()];
         }
 
-        $available = $this->availableRegistered($this->registered($tenantId, $lotsById));
+        $available = $this->availableRegistered($this->registered($tenantId, $lotsById))->except($excludeUnitIds);
 
-        return $this->pools($lotsById, $available->except($excludeUnitIds));
+        return ['pools' => $this->pools($lotsById, $available), 'units' => $available];
     }
 
     private function pools(Collection $lotsById, Collection $availableUnits): array

@@ -94,7 +94,7 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
                     </dl>
                     <InlineAlert tone="info" title="后续流程指引">
                         {receipt.semiFinished
-                            ? '半成品已通过终检。完成剩余工序后，请扫描物料库位码办理半成品入库。'
+                            ? '半成品已通过终检。完成剩余工序后，请扫描半成品仓库位码办理半成品入库。'
                             : 'FQC 已放行，下一步请前往工单流转卡「包装与入库」完成装箱入库，再至「发运管理」扫码装车。'}
                     </InlineAlert>
                     <div className="mes-button-row">

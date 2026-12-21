@@ -94,7 +94,7 @@ class FinishedGoodsService
     {
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
-        Execution::require(($plan['end_mode'] ?? null) !== 'semi_finished', '半成品须扫描物料库位办理半成品入库。');
+        Execution::require(($plan['end_mode'] ?? null) !== 'semi_finished', '半成品须扫描半成品仓库位码入库。');
         $packing = RouteRequirements::packStep($plan);
         $station = $this->authorizeStorage($unit, $card, $packing, $actor, $station);
         app(UnitShortageService::class)->assertNoOpenShortages($unit);

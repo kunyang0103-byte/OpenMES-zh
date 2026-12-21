@@ -1,4 +1,4 @@
-import React, { useId, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Link2, PackageCheck, RefreshCw, ScanLine, Search } from 'lucide-react';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
@@ -8,6 +8,7 @@ import { formatDateTime } from '../../lib/format.js';
 import { canAccessPage, pages } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import SemiFinishedLocationField, { NoSemiFinishedLocations } from '../../components/SemiFinishedLocationField.jsx';
 import { WorkbenchStat } from '../../components/workbench/Workbench.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -39,8 +40,9 @@ const commonColumns = [
 
 const stockedColumns = [
     ...commonColumns,
-    { key: 'lot', label: '批次 / 入库库位', value: (unit) => unit.lot.lot_number,
-        render: (unit) => <><strong className="mes-mono break-all">{unit.lot.lot_number}</strong><br />{unit.location.code}</> },
+    { key: 'lot', label: '批次 / 仓库 / 库位', value: (unit) => unit.lot.lot_number,
+        render: (unit) => <><strong className="mes-mono break-all">{unit.lot.lot_number}</strong><br />
+            {[unit.warehouse?.name, unit.location.code].filter(Boolean).join(' / ')}</> },
     { key: 'received_at', label: '入库时间 / 单号', render: (unit) => <>
         {formatDateTime(unit.received_at)}<br /><span className="mes-muted mes-mono">{unit.document.document_no}</span>
     </> },
@@ -51,18 +53,17 @@ const stockedColumns = [
 ];
 
 function StoreModal({ unit, locations, onClose, onStored }) {
-    const listId = useId();
     const submitting = useRef(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
 
     async function submit(event) {
         event.preventDefault();
-        if (submitting.current) return;
+        if (submitting.current || !locations.length) return;
         const field = event.currentTarget.elements.namedItem('location_code');
         const code = field.value.trim();
         if (!code) {
-            setError('请扫描或输入物料库位码。');
+            setError('请扫描或输入半成品库位码。');
             field.select();
             return;
         }
@@ -90,15 +91,11 @@ function StoreModal({ unit, locations, onClose, onStored }) {
                 <span>{unit.material?.code} · {unit.material?.name}</span>
                 <span className="mes-muted">来源工单 {unit.order_no}</span>
             </div>
-            <Input name="location_code" label="物料库位码" scanner autoFocus autoComplete="off" required maxLength={100}
-                list={listId} readOnly={busy} placeholder="扫描或输入库位码" hint="请核对半成品 SN，扫描目标物料库位码后回车确认。" />
-            <datalist id={listId}>
-                {locations.map((location) => <option key={location.id} value={location.code}>{location.name}</option>)}
-            </datalist>
+            <SemiFinishedLocationField locations={locations} busy={busy} />
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             <div className="mes-button-row justify-end">
                 <Button variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
-                <Button type="submit" disabled={busy}>{busy ? '正在入库…' : '确认入库'}</Button>
+                <Button type="submit" disabled={busy || !locations.length}>{busy ? '正在入库…' : '确认入库'}</Button>
             </div>
         </form>}
     </AnimatedModal>;
@@ -164,7 +161,7 @@ export default function SemiFinishedLedger({ refresh, reload }) {
         {loading && !data && <p role="status" className="mes-loading">正在读取半成品台账…</p>}
         {data && <>
             <Card title="待入库半成品" className="grid grid-cols-1 gap-3">
-                {data.can_store && !data.locations.length && <InlineAlert tone="warning">暂无可用物料库位，请先启用接收物料的仓库和非隔离库位。</InlineAlert>}
+                {data.can_store && !data.locations.length && <NoSemiFinishedLocations />}
                 <DataTable label="待入库半成品" columns={pendingColumns} rows={data.pending_units} searchable={false}
                     emptyTitle={search ? '没有匹配的待入库半成品' : '暂无待入库半成品'}
                     emptyDescription={search ? '请核对查询条件或清除筛选。' : '按半成品路线完工的单件会显示在这里。'} />

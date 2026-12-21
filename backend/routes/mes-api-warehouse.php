@@ -85,6 +85,7 @@ Route::prefix('api/mes/v1')
             Route::controller(InventoryErpController::class)->group(function () {
                 Route::get('inventory/materials', 'materials');
                 Route::get('inventory/finished-goods', 'finishedGoods');
+                Route::post('warehouses', 'storeWarehouse');
                 Route::get('bins', 'bins');
                 Route::post('bins', 'storeBin');
                 Route::put('bins/{bin}', 'updateBin');

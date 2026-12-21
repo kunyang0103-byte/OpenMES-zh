@@ -202,7 +202,7 @@ class StationTerminalExecution
                 + ['semi_finished_stock' => $current['semi_finished_stock'], 'already_stored' => true];
         }
         if ($current['mode'] === 'store_semi_finished') {
-            return $this->result('pending', '已核对半成品，请扫描物料库位码。', $unit, $current);
+            return $this->result('pending', '已核对半成品，请扫描半成品仓库位码。', $unit, $current);
         }
         if (in_array($current['mode'], ['rework_open', 'rework_claimed', 'rework_handover'], true)) {
             $this->present($station, $card, $step, $actor, $session);
@@ -734,7 +734,7 @@ class StationTerminalExecution
         if ($job['end_mode'] === 'semi_finished') {
             $next = $this->work->forUnit($unit->fresh(), $station, $actor, $number, $session);
             if (($next['mode'] ?? null) === 'store_semi_finished') {
-                return $this->result('pending', '半成品已完工，请扫描物料库位码。', $unit, $next);
+                return $this->result('pending', '半成品已完工，请扫描半成品仓库位码。', $unit, $next);
             }
             if (($next['mode'] ?? null) === 'fqc') {
                 $this->present($station, Execution::card($unit), Execution::step(Execution::plan($job['release']), $number), $actor, $session);

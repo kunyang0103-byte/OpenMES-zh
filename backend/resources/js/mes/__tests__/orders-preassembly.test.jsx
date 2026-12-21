@@ -955,8 +955,10 @@ describe('办公室工单与预装', () => {
     const stockPath = '/execution/preassembly/semi-finished';
     const box = { id: 201, serial_no: 'BOX/A+01', order_no: 'WO-BOX', work_order_id: 26,
         material: { id: 71, code: 'CTRL', name: '控制箱' }, completed_at: '2026-12-20 08:20:00', lifecycle_status: 'pending', can_store: true };
-    const location = { id: 9, code: 'BIN-SF', name: '半成品库位' };
-    const stocked = { ...box, lifecycle_status: 'stocked', location, lot: { lot_number: 'SF-WO-BOX' },
+    const warehouse = { id: 5, code: 'SF-WH', name: '半成品仓' };
+    const location = { id: 9, code: 'BIN-SF', name: '预装区', warehouse_id: warehouse.id,
+        warehouse_code: warehouse.code, warehouse_name: warehouse.name };
+    const stocked = { ...box, lifecycle_status: 'stocked', location, warehouse, lot: { lot_number: 'SF-WO-BOX' },
         document: { document_no: 'MR-001' }, received_at: '2026-12-20 08:30:00' };
     const installed = { ...stocked, id: 202, serial_no: 'BOX-02', lifecycle_status: 'installed',
         parent: { id: 101, serial_no: 'MAIN#01', work_order_id: 18, order_no: 'WO-018' } };
@@ -990,14 +992,40 @@ describe('办公室工单与预装', () => {
 
         await click('扫码入库');
         expect(dialog().textContent).toContain(box.serial_no);
-        expect(dialog().querySelector('input[name=location_code]').list.options[0].value).toBe('BIN-SF');
-        await submit({ location_code: ' BIN-SF ' });
+        expect(dialog().textContent).toContain('半成品仓 · SF-WH');
+        expect(dialog().querySelector('select, [role=combobox], [name=warehouse_id]')).toBeNull();
+        expect(dialog().querySelector('input[name=location_code]').value).toBe('BIN-SF');
+        await submit();
         await find(() => container.textContent.includes('暂无待入库半成品'));
         expect(requests).toEqual([[stockPath, undefined], ['/execution/units/201/semi-finished-store', { location_code: 'BIN-SF' }], [stockPath, undefined]]);
         expect([...container.querySelectorAll('.ws-stat strong')].map((node) => node.textContent)).toEqual(['0', '1', '1']);
         const receipt = container.querySelector('table[aria-label="半成品 SN 台账"] tbody tr');
-        for (const text of ['BOX/A+01', '已入库', 'SF-WO-BOX', 'BIN-SF', 'MR-001']) expect(receipt.textContent).toContain(text);
+        for (const text of ['BOX/A+01', '已入库', 'SF-WO-BOX', '半成品仓 / BIN-SF', 'MR-001']) expect(receipt.textContent).toContain(text);
         expect(button('扫码入库')).toBeUndefined();
+    });
+
+    it('多个半成品仓按扫码或点选的库位自动匹配仓库，只提交库位码', async () => {
+        const second = { id: 10, code: 'BIN-B', name: '二号区', warehouse_id: 6, warehouse_name: '半成品二仓', warehouse_code: 'SF-B' };
+        const writes = [];
+        await mount('/mes/preassembly', (_, { method, body }) => {
+            if (method !== 'POST') return json({ ...ledger, locations: [location, second] });
+            writes.push(JSON.parse(body));
+            return json(stocked);
+        });
+        await click('扫码入库');
+        const modal = dialog();
+        const field = modal.querySelector('input[name=location_code]');
+        expect(field.value).toBe('');
+        expect(modal.querySelector('select, [role=combobox], [name=warehouse_id]')).toBeNull();
+        await type(field, ' BIN-SF ');
+        expect(modal.textContent).toContain('半成品仓 · SF-WH');
+        expect(button('BIN-SF · 预装区 · 半成品仓', modal).getAttribute('aria-pressed')).toBe('true');
+        await click('BIN-B · 二号区 · 半成品二仓', modal);
+        expect(field.value).toBe('BIN-B');
+        expect(modal.textContent).toContain('半成品二仓 · SF-B');
+        expect(writes).toEqual([]);
+        await submit();
+        expect(writes).toEqual([{ location_code: 'BIN-B' }]);
     });
 
     it('阻止空库位和重复扫码，拒绝时保留入库对话框及明确原因', async () => {
@@ -1006,7 +1034,7 @@ describe('办公室工单与预装', () => {
         await mount('/mes/preassembly?tab=semi_finished', (_, { method }) => method === 'POST' ? save() : json(ledger));
         await click('扫码入库');
         await submit({ location_code: '   ' });
-        expect(dialog().textContent).toContain('请扫描或输入物料库位码。');
+        expect(dialog().textContent).toContain('请扫描或输入半成品库位码。');
         expect(save).not.toHaveBeenCalled();
         await submit({ location_code: 'BIN-OLD' });
         expect(button('正在入库…', dialog()).disabled).toBe(true);
@@ -1051,14 +1079,16 @@ describe('办公室工单与预装', () => {
         let locations = [location];
         await mount('/mes/preassembly', () => json({ ...ledger, locations,
             pending_units: [{ ...box, material: null, serial_no: null, psn: 'PSN-201', can_store: false, reason: '请先完成终检。' },
-                { ...box, id: 203 }], stocked_units: [{ ...installed, parent: null }] }));
+                { ...box, id: 203 }], stocked_units: [{ ...installed, parent: null }] }), ['execution.operate', 'receiving.receive']);
         await find(() => container.textContent.includes('请先完成终检。'));
         expect(container.textContent).toContain('PSN-201');
         expect(container.textContent).toContain('上级工单不可见');
         expect([...container.querySelectorAll('tbody button')].map((node) => node.disabled)).toEqual([true, false]);
         locations = [];
         await click('刷新');
-        await find(() => container.textContent.includes('暂无可用物料库位'));
+        await find(() => container.textContent.includes('暂无可用的半成品库位'));
+        expect(container.querySelector('a[href="/mes/warehouse/inventory?tab=bins"]').textContent).toBe('库存查询 → 库位管理');
+        expect(container.textContent).toContain('创建或启用半成品仓及其非隔离库位');
         expect([...container.querySelectorAll('tbody button')].map((node) => node.disabled)).toEqual([true, true]);
     });
 

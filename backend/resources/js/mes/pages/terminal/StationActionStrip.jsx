@@ -53,7 +53,7 @@ function directive(job, current, scanMode, flow) {
     if (next?.kind === 'timed') return '点击「登记开工」开始计时';
     if (next?.kind === 'test') return NOW.device_test;
     if (next?.kind === 'pack_to_stock') return job.end_mode === 'semi_finished'
-        ? '开箱或选箱后回扫半成品 SN 装箱，封箱并完工后扫描物料库位码' : NOW.pack_to_stock;
+        ? '开箱或选箱后回扫半成品 SN 装箱，封箱并完工后扫描半成品仓库位码' : NOW.pack_to_stock;
     return next?.name || current?.now || '请核对本站作业要求';
 }
 

@@ -51,11 +51,19 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
 
     private function boxOrder(int $quantity = 1, array $fqc = [], bool $consumablesOnly = false, bool $packing = false): WorkOrder
     {
-        $warehouse = $this->fixture['line']->warehouse_id;
-        foreach (['RAW-1', 'RAW-2', 'QUARANTINE', 'INACTIVE', 'FG-1'] as $code) {
+        $raw = $this->fixture['line']->warehouse_id;
+        $warehouse = Warehouse::factory()->isDefault()->create([
+            'code' => 'SF-WH', 'name' => '半成品仓', 'kind' => Warehouse::KIND_SEMI_FINISHED,
+        ]);
+        $bins = [
+            'SF-2' => $warehouse->id, 'SF-1' => $warehouse->id, 'INACTIVE' => $warehouse->id, 'SF-QUARANTINE' => $warehouse->id,
+            'RAW-1' => $raw, 'QUARANTINE' => $raw, 'FG-1' => Warehouse::where('code', 'CDU-FG')->sole()->id,
+            'MIXED-1' => Warehouse::factory()->create(['kind' => Warehouse::KIND_MIXED])->id,
+        ];
+        foreach ($bins as $code => $warehouseId) {
             ReceivingLocation::create([
-                'warehouse_id' => $code === 'FG-1' ? Warehouse::where('code', 'CDU-FG')->sole()->id : $warehouse,
-                'code' => $code, 'name' => $code, 'is_active' => $code !== 'INACTIVE', 'is_quarantine' => $code === 'QUARANTINE',
+                'warehouse_id' => $warehouseId, 'code' => $code, 'name' => $code,
+                'is_active' => $code !== 'INACTIVE', 'is_quarantine' => str_ends_with($code, 'QUARANTINE'),
             ]);
         }
         $product = ProductType::factory()->create(['code' => 'CONTROL-BOX', 'name' => '控制箱', 'product_kind' => 'semi_finished']);
@@ -71,6 +79,7 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $design = $this->assemblyDesign(nextSteps: $packing
             ? [['station' => 1, 'actions' => [['pack', 'pack_to_stock', []]]]] : []);
         $design['end_mode'] = 'semi_finished';
+        $design['steps'][0]['name'] = '控制箱装配';
         $design['fqc'] = $fqc;
         if ($consumablesOnly) {
             array_splice($design['steps'][0]['actions'], 1, 1);
@@ -128,6 +137,7 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         ]]]);
         $design['bom'][0]['id'] = $box->id;
         $design['bom'][0]['revision'] = 'BOX-R1';
+        $design['steps'][0]['name'] = '整机接线';
 
         return $this->createOrder($design, $quantity);
     }
@@ -137,7 +147,7 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         return self::API."/execution/units/{$unit->id}/semi-finished-store";
     }
 
-    private function putAway(SerialUnit $unit, string $code = 'RAW-1', array $headers = []): array
+    private function putAway(SerialUnit $unit, string $code = 'SF-1', array $headers = []): array
     {
         return $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => $code], $headers)
             ->assertOk()->assertJsonPath('data.unit.id', $unit->id)->assertJsonPath('data.location.code', $code)
@@ -147,10 +157,14 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
     private function assertStocked(SerialUnit $unit, array $stock): void
     {
         $unit->refresh();
-        $location = ReceivingLocation::where('code', 'RAW-1')->sole();
+        $location = ReceivingLocation::where('code', 'SF-1')->sole();
         $box = Material::where('code', 'CONTROL-BOX')->sole();
         $document = StockDocument::where('document_no', $stock['document']['document_no'])->sole();
         $lot = MaterialLot::where('lot_number', 'SF-WO-BOX')->sole();
+        $this->assertSame($location->warehouse_id, $stock['warehouse']['id']);
+        $this->assertSame('SF-WH', $stock['warehouse']['code']);
+        $this->assertSame('半成品仓', $stock['warehouse']['name']);
+        $this->assertSame($location->warehouse_id, $lot->warehouse_id);
         $this->assertStringStartsWith('MR/', $document->document_no);
         $this->assertSame(StockDocument::TYPE_MATERIAL_RECEIPT, $document->type);
         $this->assertSame(StockDocument::STATUS_POSTED, $document->status);
@@ -202,16 +216,22 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->travel(3)->seconds();
         $job = $this->scan($unit->serial_no)->assertOk()->assertJsonPath('job.next.kind', 'store_semi_finished')->json('job');
         $focus = array_intersect_key($job, array_flip(['unit', 'step', 'cycle', 'release']));
-        $this->scan('QUARANTINE', $focus)->assertUnprocessable();
+        $bins = $this->getJson('/station-terminal/inline/bins', $this->headers)->assertOk()->json('data');
+        $this->assertSame(['SF-1', 'SF-2'], array_column($bins['semi_finished'], 'code'));
+        $this->assertSame(['QUARANTINE'], array_column($bins['quarantine'], 'code'));
+        $this->assertSame(['FG-1', 'MIXED-1'], array_column($bins['finished_goods'], 'code'));
+        foreach (['RAW-1', 'MIXED-1', 'FG-1', 'SF-QUARANTINE'] as $code) {
+            $this->scan($code, $focus)->assertUnprocessable();
+        }
         $this->assertDatabaseCount('execution_semi_finished_receipts', 0);
         $operation = (string) Str::uuid();
-        $stock = $this->scan('RAW-1', $focus + compact('operation'))->assertOk()->assertJsonPath('status', 'completed')
+        $stock = $this->scan('SF-1', $focus + compact('operation'))->assertOk()->assertJsonPath('status', 'completed')
             ->assertJsonPath('job', null)->assertJsonPath('semi_finished_stock.unit.id', $unit->id)->json('semi_finished_stock');
-        $this->scan('RAW-1', $focus + compact('operation'))->assertOk()->assertJsonPath('replayed', true);
-        $this->scan('RAW-1', $focus)->assertOk()->assertJsonPath('already_stored', true)
+        $this->scan('SF-1', $focus + compact('operation'))->assertOk()->assertJsonPath('replayed', true);
+        $this->scan('SF-1', $focus)->assertOk()->assertJsonPath('already_stored', true)
             ->assertJsonPath('semi_finished_stock.document.id', $stock['document']['id']);
         $this->assertSame($stock['document']['id'], $this->putAway($unit)['document']['id']);
-        $this->postJson($this->storeUrl($unit), ['location_code' => 'RAW-2'])->assertUnprocessable()
+        $this->postJson($this->storeUrl($unit), ['location_code' => 'SF-2'])->assertUnprocessable()
             ->assertJsonPath('errors.execution.0', '该半成品已在其他库位入库。');
         $this->assertStocked($unit, $stock);
         $event = $unit->history()->get()->where('parameters.event', 'semi_finished_stock_received')->sole();
@@ -219,8 +239,9 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->assertSame('SF-WO-BOX', $event->parameters['lot']);
         $this->assertSame($stock['document']['document_no'], $event->parameters['document']);
         $this->assertSame('CONTROL-BOX', $event->parameters['material']);
-        $this->assertSame('RAW-1', $event->parameters['location']);
+        $this->assertSame('SF-1', $event->parameters['location']);
         $this->getJson(self::API."/orders/$order->id/traveler?unit_id=$unit->id")->assertOk()
+            ->assertJsonPath('data.unit.semi_finished_stock.warehouse.code', 'SF-WH')
             ->assertJsonPath('data.unit.semi_finished_stock.lot.lot_number', 'SF-WO-BOX')
             ->assertJsonPath('data.unit.can_store_semi_finished', false);
         $this->useFixtureRole('fqc')->getJson(self::API.'/quality/fqc-queue')->assertOk()->assertJsonCount(0, 'data');
@@ -228,11 +249,11 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
 
         $this->actingAsGuest('web');
         app(StockDocumentService::class)->cancel(StockDocument::findOrFail($stock['document']['id']), $this->admin);
-        $this->scan('RAW-1', $focus + compact('operation'))->assertNotFound();
+        $this->scan('SF-1', $focus + compact('operation'))->assertNotFound();
         $this->assertDatabaseCount('execution_semi_finished_receipts', 0);
-        $replacement = $this->scan('RAW-1', $focus)->assertOk()->json('semi_finished_stock');
+        $replacement = $this->scan('SF-1', $focus)->assertOk()->json('semi_finished_stock');
         $this->assertNotSame($stock['document']['id'], $replacement['document']['id']);
-        $this->scan('RAW-1', $focus + compact('operation'))->assertNotFound();
+        $this->scan('SF-1', $focus + compact('operation'))->assertNotFound();
     }
 
     public function test_fqc_route_requires_an_actual_signature_and_cannot_also_receive_as_finished_goods(): void
@@ -240,7 +261,7 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $checks = ['外观合格'];
         $order = $this->boxOrder(fqc: $checks);
         $unit = $this->completeBox($order);
-        $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => 'RAW-1'])->assertUnprocessable();
+        $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => 'SF-1'])->assertUnprocessable();
         $this->getJson(self::BENCH)->assertOk()->assertJsonPath('data.pending_units.0.can_store', false);
         $this->assertDatabaseCount('execution_semi_finished_receipts', 0);
         $this->signBoxFqc($unit, $checks);
@@ -248,7 +269,7 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
             ->assertOk()->assertJsonPath('data.unit.can_store_semi_finished', true);
         $this->assertThrows(fn () => app(FinishedGoodsService::class)->store($unit, 'FG-1', $this->fixture['users']['receiving']),
             ValidationException::class);
-        $result = $this->useFixtureRole('receiving')->postJson($this->storeUrl($unit), ['location_code' => 'RAW-1'])->assertOk();
+        $result = $this->useFixtureRole('receiving')->postJson($this->storeUrl($unit), ['location_code' => 'SF-1'])->assertOk();
         $this->assertStocked($unit, $result->json('data'));
         $this->assertDatabaseHas('execution_semi_finished_receipts', ['serial_unit_id' => $unit->id, 'received_by' => $this->fixture['users']['receiving']->id]);
     }
@@ -270,12 +291,12 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->assertNotNull(Execution::card($unit)->fqc_at);
     }
 
-    public function test_pack_to_stock_route_still_requires_sealing_and_scans_a_material_location_after_pack_completion(): void
+    public function test_pack_to_stock_route_still_requires_sealing_and_scans_a_semi_finished_location_after_pack_completion(): void
     {
         $checks = ['电气检查'];
         $unit = $this->completeBox($this->boxOrder(fqc: $checks, packing: true));
         $this->signBoxFqc($unit, $checks);
-        $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => 'RAW-1'])->assertUnprocessable();
+        $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => 'SF-1'])->assertUnprocessable();
         $station = $this->fixture['stations'][1];
         $context = ['station_id' => $station->id];
         $base = self::API."/orders/units/$unit->id/packaging";
@@ -288,36 +309,49 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $job = $this->scan($unit->serial_no)->assertOk()->assertJsonPath('job.next.kind', 'store_semi_finished')->json('job');
         $focus = array_intersect_key($job, array_flip(['unit', 'step', 'cycle', 'release']));
         $this->scan('FG-1', $focus)->assertUnprocessable();
-        $stock = $this->scan('RAW-1', $focus)->assertOk()->assertJsonPath('status', 'completed')->json('semi_finished_stock');
+        $stock = $this->scan('SF-1', $focus)->assertOk()->assertJsonPath('status', 'completed')->json('semi_finished_stock');
         $this->assertStocked($unit, $stock);
     }
 
-    public function test_workbench_and_receiving_enforce_roles_tenants_lines_and_active_material_bins(): void
+    public function test_workbench_and_receiving_enforce_roles_tenants_lines_and_active_semi_finished_bins(): void
     {
         $this->getJson(self::BENCH)->assertUnauthorized();
         $order = $this->boxOrder(consumablesOnly: true);
         $unit = $this->completeBox($order);
         $this->assertSame(0, $unit->components()->count());
         $url = $this->storeUrl($unit);
-        $input = ['location_code' => 'RAW-1'];
+        $input = ['location_code' => 'SF-1'];
         $this->actingAsGuest('web')->postJson($url, $input)->assertUnauthorized();
         $this->useFixtureRole('buyer')->getJson(self::BENCH)->assertForbidden();
         $this->postJson($url, $input)->assertForbidden();
         $this->useFixtureRole('operator')->getJson(self::BENCH.'?per_page=0')->assertUnprocessable();
         $this->postJson($url, [])->assertUnprocessable()->assertJsonValidationErrors('location_code');
-        $inactive = Warehouse::factory()->create(['is_active' => false, 'kind' => Warehouse::KIND_MIXED]);
+        $inactive = Warehouse::factory()->create(['is_active' => false, 'kind' => Warehouse::KIND_SEMI_FINISHED]);
         ReceivingLocation::create(['warehouse_id' => $inactive->id, 'code' => 'CLOSED', 'name' => '已停用仓库']);
         app(TenantContext::class)->within(Tenant::factory()->create()->id, fn () => ReceivingLocation::create([
-            'warehouse_id' => Warehouse::factory()->create(['kind' => Warehouse::KIND_MIXED])->id, 'code' => 'OTHER', 'name' => '其他组织',
+            'warehouse_id' => Warehouse::factory()->create(['kind' => Warehouse::KIND_SEMI_FINISHED])->id, 'code' => 'OTHER', 'name' => '其他组织',
         ]));
-        foreach (['INACTIVE', 'QUARANTINE', 'FG-1', 'CLOSED', 'OTHER', 'MISSING'] as $code) {
-            $this->postJson($url, ['location_code' => $code])->assertUnprocessable();
+        foreach (['RAW-1', 'MIXED-1', 'FG-1', 'SF-QUARANTINE', 'INACTIVE', 'QUARANTINE', 'CLOSED', 'OTHER', 'MISSING'] as $code) {
+            $this->postJson($url, ['location_code' => $code])->assertUnprocessable()
+                ->assertJsonPath('errors.execution.0', '请扫描已启用的半成品仓非隔离库位。');
         }
         $this->assertDatabaseCount('execution_semi_finished_receipts', 0);
+        $this->assertDatabaseMissing('material_lots', ['lot_number' => 'SF-WO-BOX']);
+        $secondary = Warehouse::factory()->create(['kind' => Warehouse::KIND_SEMI_FINISHED]);
+        ReceivingLocation::create(['warehouse_id' => $secondary->id, 'code' => 'A-1', 'name' => '备用库位']);
         $locations = $this->getJson(self::BENCH.'?q=BOX-1')->assertOk()->assertJsonPath('data.summary.pending', 1)
             ->assertJsonPath('data.pending_units.0.can_store', true)->assertJsonPath('data.pending_units.0.id', $unit->id)
+            ->assertJsonPath('data.locations.0.warehouse_code', 'SF-WH')->assertJsonPath('data.locations.0.warehouse_name', '半成品仓')
+            ->assertJsonPath('data.locations.2.warehouse_id', $secondary->id)
             ->assertJsonPath('data.pending_units.0.material.code', 'CONTROL-BOX')->json('data.locations');
-        $this->assertEqualsCanonicalizing(['RAW-1', 'RAW-2'], array_column($locations, 'code'));
+        $this->assertSame(['SF-1', 'SF-2', 'A-1'], array_column($locations, 'code'));
+        $this->assertTrue($locations[0]['warehouse_is_default']);
+        $this->assertFalse($locations[2]['warehouse_is_default']);
+        $traveler = $this->getJson(self::API."/orders/$order->id/traveler?unit_id=$unit->id")->assertOk()
+            ->assertJsonPath('data.semi_finished_locations.0.warehouse_id', $locations[0]['warehouse_id'])
+            ->assertJsonPath('data.semi_finished_locations.0.warehouse_code', 'SF-WH')
+            ->assertJsonPath('data.semi_finished_locations.0.warehouse_name', '半成品仓')->json('data.semi_finished_locations');
+        $this->assertSame(array_column($locations, 'code'), array_column($traveler, 'code'));
         $this->getJson(self::BENCH.'?q=NOMATCH')->assertOk()->assertJsonCount(0, 'data.pending_units');
         $this->operator->lines()->detach();
         $this->useFixtureRole('operator')->getJson(self::BENCH)->assertOk()->assertJsonCount(0, 'data.pending_units');
@@ -326,7 +360,8 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $stock = $this->putAway($unit);
         $this->assertStocked($unit, $stock);
         $this->getJson(self::BENCH)->assertOk()->assertJsonPath('data.summary.pending', 0)->assertJsonPath('data.summary.stocked', 1)
-            ->assertJsonPath('data.stocked_units.0.lifecycle_status', 'stocked')->assertJsonPath('data.stocked_units.0.location.code', 'RAW-1')
+            ->assertJsonPath('data.stocked_units.0.lifecycle_status', 'stocked')->assertJsonPath('data.stocked_units.0.location.code', 'SF-1')
+            ->assertJsonPath('data.stocked_units.0.warehouse.code', 'SF-WH')->assertJsonPath('data.stocked_units.0.warehouse.name', '半成品仓')
             ->assertJsonPath('data.stocked_units.0.lot.lot_number', 'SF-WO-BOX')->assertJsonPath('data.stocked_units.0.parent', null);
         $this->asForeignUser(Execution::OPERATE)->getJson(self::BENCH)->assertOk()->assertJsonCount(0, 'data.stocked_units')
             ->assertJsonCount(0, 'data.pending_units')->assertJsonCount(0, 'data.locations');
@@ -350,6 +385,11 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
                 ->assertJsonPath('data.lines.0.available_lots.0.registered_serial_count', 1)
                 ->assertJsonPath('data.lines.0.available_lots.0.free_serial_count', 1);
         }
+        $this->getJson(self::WAREHOUSE."/vouchers/$voucher->id/prep-list")->assertOk()
+            ->assertJsonPath('data.items.0.warehouse_available_qty', '1.0000')
+            ->assertJsonPath('data.items.0.suggested_lots.0.lot_number', 'SF-WO-BOX')
+            ->assertJsonPath('data.items.0.suggested_lots.0.warehouse_code', 'SF-WH')
+            ->assertJsonPath('data.items.0.suggested_lots.0.bin_code', 'SF-1');
         $this->assertThrows(fn () => DB::transaction(fn () => app(MaterialHandoffService::class)->dispatch(
             $main, $lot->lot_number, 1, 'NO-VOUCHER', $this->fixture['users']['receiving']
         )), ValidationException::class);
@@ -390,7 +430,9 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         ]);
         $this->travel(3)->seconds();
         $this->scan($parent->serial_no)->assertOk()->assertJsonPath('status', 'completed');
-        $this->useFixtureRole('operator')->postJson($this->storeUrl($parent), ['location_code' => 'RAW-1'])->assertUnprocessable();
+        $this->useFixtureRole('operator')->postJson($this->storeUrl($parent), ['location_code' => 'SF-1'])->assertUnprocessable();
+        $this->getJson(self::API."/orders/$main->id/traveler?unit_id=$parent->id")->assertOk()
+            ->assertJsonCount(0, 'data.semi_finished_locations');
         $this->getJson(self::BENCH)->assertOk()->assertJsonPath('data.summary.installed', 1)->assertJsonPath('data.summary.stocked', 0)
             ->assertJsonPath('data.stocked_units.0.lifecycle_status', 'installed')->assertJsonPath('data.stocked_units.0.parent.serial_no', 'CDU-1')
             ->assertJsonPath('data.stocked_units.0.parent.work_order_id', $main->id);
@@ -415,6 +457,9 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->assertEquals(2, $lot->refresh()->quantity_received);
         $this->assertEquals(1, $lot->quantity_available);
         $this->assertSame(MaterialLot::STATUS_RELEASED, $lot->status);
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/inventory/materials?scope=semi_finished')
+            ->assertOk()->assertJsonCount(1, 'data.0.semi_finished_units')
+            ->assertJsonPath('data.0.semi_finished_units.0.serial_no', 'BOX-2');
         $this->assertThrows(fn () => app(StockDocumentService::class)->cancel($document, $this->admin), ValidationException::class);
         $this->assertSame(StockDocument::STATUS_POSTED, $document->refresh()->status);
         $this->assertDatabaseCount('execution_semi_finished_receipts', 2);
@@ -438,12 +483,22 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->assertSame($lot->id, $case->material_lot_id);
         $this->assertSame('serial', $case->capture_mode);
         $this->assertNotNull($bad->refresh()->unbound_at);
+        $this->useFixtureRole('operator')->getJson(self::API.'/trace/search?type=serial&q=BOX-2')->assertOk()
+            ->assertJsonPath('data.installed_in', null);
         $this->assertSame('quarantined', $workflow->scanToQuarantine($case, 'QUARANTINE', $this->operator)->status);
         $this->assertDatabaseHas('lineside_movements', [
             'movement_type' => 'bad_part_quarantine', 'category' => 'semi_finished',
             'material_lot_id' => $lot->id, 'serial_unit_id' => $other->id, 'quantity_delta' => -1,
         ]);
         $this->assertSame(0, app(LotSerialRegistry::class)->poolsForLots($box->tenant_id, collect([$lot]))[$lot->id]['available_registered']);
+
+        $released = $workflow->disposeQuarantined($case, 'reinspected_ok', $this->fixture['users']['quality']);
+        $restored = StockDocument::findOrFail($released->quarantine_stock_document_id);
+        $this->assertTrue($restored->isPosted());
+        $this->assertSame($lot->warehouse_id, $restored->warehouse_id);
+        $this->assertEquals(1, $lot->refresh()->quantity_available);
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/inventory/materials?scope=semi_finished')
+            ->assertOk()->assertJsonCount(1, 'data.0.semi_finished_units')->assertJsonPath('data.0.semi_finished_units.0.serial_no', 'BOX-2');
 
         // The installing order can be outside the viewer's assigned lines.
         $hiddenLine = Line::factory()->create(['tenant_id' => $order->tenant_id]);
@@ -452,6 +507,8 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
             ->assertJsonPath('data.stocked_units.0.lifecycle_status', 'installed')
             ->assertJsonPath('data.stocked_units.0.parent', null)->assertJsonMissing(['serial_no' => 'CDU-1']);
         $this->getJson(self::BENCH.'?q=CDU-1')->assertOk()->assertJsonCount(0, 'data.stocked_units');
+        $this->getJson(self::API.'/trace/search?type=serial&q=BOX-1')->assertOk()
+            ->assertJsonPath('data.installed_in', null)->assertJsonMissing(['serial_no' => 'CDU-1']);
     }
 
     public function test_voucher_issue_and_replenishment_share_lock_order_and_keep_outstanding_serials_covered(): void
@@ -487,6 +544,9 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $second = $this->completeBox($order, 2);
         $refill = $this->putAway($second);
         $this->assertSame($lot->id, $refill['lot']['id']);
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/inventory/materials?scope=semi_finished')
+            ->assertOk()->assertJsonCount(2, 'data.0.semi_finished_units')
+            ->assertJsonPath('data.0.serial_pool.outstanding_binding', 1)->assertJsonPath('data.0.serial_pool.free_serials', 1);
         $stock = app(StockDocumentService::class);
         $stock->cancel(StockDocument::findOrFail($refill['document']['id']), $this->admin);
         $this->assertEquals(0, $lot->refresh()->quantity_available);
@@ -508,9 +568,9 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $key = ['Idempotency-Key' => (string) Str::uuid()];
         $first = $this->putAway($unit, headers: $key);
         $url = $this->storeUrl($unit);
-        $input = ['location_code' => 'RAW-1'];
+        $input = ['location_code' => 'SF-1'];
         $this->postJson($url, $input, $key)->assertOk()->assertJsonPath('data.document.id', $first['document']['id']);
-        $this->postJson($url, ['location_code' => 'RAW-2'], $key)->assertConflict();
+        $this->postJson($url, ['location_code' => 'SF-2'], $key)->assertConflict();
         $document = StockDocument::findOrFail($first['document']['id']);
         $lot = MaterialLot::findOrFail($first['lot']['id']);
         $stock = app(StockDocumentService::class);
@@ -528,6 +588,8 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->assertSame(0, app(LotSerialRegistry::class)->poolsForLots($unit->tenant_id, collect([$lot]))[$lot->id]['available_registered']);
         $this->postJson($url, $input, $key)->assertNotFound();
         $this->getJson(self::BENCH)->assertOk()->assertJsonPath('data.pending_units.0.can_store', true);
+        $this->getJson(self::API.'/trace/search?type=serial&q=BOX-1')->assertOk()
+            ->assertJsonPath('data.semi_finished_stock', null);
         $second = $this->putAway($unit);
         $this->assertNotSame($first['document']['id'], $second['document']['id']);
         $this->assertSame($lot->id, $second['lot']['id']);
@@ -542,7 +604,7 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $state = app(SemiFinishedStockService::class)->canStore($unit, $card, Execution::plan($card->release_id));
         $this->assertFalse($state['eligible']);
         $this->assertNotEmpty($state['reason']);
-        $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => 'RAW-1'])
+        $this->useFixtureRole('operator')->postJson($this->storeUrl($unit), ['location_code' => 'SF-1'])
             ->assertUnprocessable()->assertJsonPath('errors.execution.0', $state['reason']);
         $this->assertDatabaseMissing('execution_semi_finished_receipts', ['serial_unit_id' => $unit->id]);
     }
@@ -652,9 +714,9 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->useFixtureRole('operator')->getJson(self::BENCH.'?pending_page=2&per_page=1')->assertOk()
             ->assertJsonPath('data.summary.pending', 2)->assertJsonPath('data.pending_units.0.id', $two->id);
         $first = $this->putAway($one);
-        $second = $this->putAway($two, 'RAW-2');
+        $second = $this->putAway($two, 'SF-2');
         $this->assertNotSame($first['lot']['id'], $second['lot']['id']);
-        $this->assertStringStartsWith('SF-WO-BOX-RAW-2', $second['lot']['lot_number']);
+        $this->assertStringStartsWith('SF-WO-BOX-SF-2', $second['lot']['lot_number']);
         $this->getJson(self::BENCH.'?stocked_page=2&per_page=1')->assertOk()->assertJsonPath('data.summary.stocked', 2)
             ->assertJsonPath('data.stocked_units.0.id', $one->id);
         $document = StockDocument::with('lines')->findOrFail($first['document']['id']);

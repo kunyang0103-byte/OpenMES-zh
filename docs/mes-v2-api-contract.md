@@ -13,7 +13,7 @@ This contract defines the React 19 SPA and its Laravel browser-facing API. The r
 | 3 | Work orders | `/mes/planning` · order list, release and unlaunched-quantity changes |
 | 4 | Receiving | `/mes/warehouse/receiving` · delivery intake and opening stock |
 | 5 | Material vouchers | `/mes/warehouse/issues` · requests, ERP preparation lists, issue, receipt, returns and substitutes |
-| 6 | Inventory | `/mes/warehouse/inventory` · raw, finished goods, bins and ERP reconciliation |
+| 6 | Inventory | `/mes/warehouse/inventory` · raw materials, semi-finished stock, finished goods, warehouses, bins and ERP reconciliation |
 | 7 | Traveler | `/mes/orders/{id}/traveler` · order and per-unit route execution context |
 | 8 | Semi-finished stock and preassembly | `/mes/preassembly` · SN putaway and installation ledger, preassembly batches, parts and allocations |
 | 9 | IQC | `/mes/quality/iqc` · inbound inspections, plans and sampling |
@@ -437,9 +437,10 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | POST | `/vouchers/{voucher}/lines/{line}/receive` | `{transfer_id?:Id,lot:S(100),quantity:Qty,discrepancy_reason?:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{id}/cancel` | `{reason:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{voucher}/erp-voucher` | `{erp_voucher_no?:S(128)\|null,erp_sync_status?:"pending"\|"posted"\|"discrepancy"\|"not_required",erp_notes?:S(1500)\|null}` | `Voucher` |
-| GET | `/inventory/materials` | `List & {warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
+| GET | `/inventory/materials` | `List & {scope?:"raw"\|"semi_finished"\|"all",warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
 | GET | `/inventory/finished-goods` | `List & {warehouse_id?:Id,bin_id?:Id,product_id?:Id,serial?:S(100)}` | `Page<FinishedStock>` |
-| GET | `/bins` | `List & {warehouse_id?:Id,is_active?:boolean,is_quarantine?:boolean}` | `Page<Bin>` with `meta.warehouses` |
+| POST | `/warehouses` | `{code:S(50),name:S(255),kind:WarehouseKind,description?:S(1500)\|null,is_default?:boolean}` | `InventoryWarehouse & {description:string\|null,is_active:boolean}` · 201 |
+| GET | `/bins` | `List & {warehouse_id?:Id,is_active?:boolean,is_quarantine?:boolean}` | `Page<Bin>` with `meta.warehouses:InventoryWarehouse[]` |
 | POST | `/bins` | `BinInput & {warehouse_id:Id}` | `Bin` · 201 |
 | PUT | `/bins/{bin}` | `Patch<BinInput>` | `Bin` |
 | GET | `/returns` | `List & {voucher_id?:Id,work_order_id?:Id}` | `Page<MaterialReturn>` |
@@ -482,11 +483,14 @@ Transfer = {id:Id,material_lot_id:Id,lot:string,quantity:Qty,received_qty:Qty|nu
             written_off_qty:Qty,returned_qty:Qty,returnable_qty:number,substitute_approval_id:Id|null,
             stock_document_id:Id,issued_at:Time,signed_at:Time|null,auto_signed:boolean}
 LotStatus = "received"|"quarantine"|"released"|"consumed"|"expired"|"rejected"
+WarehouseKind = "raw_material"|"semi_finished"|"finished_goods"|"mixed"
+InventoryWarehouse = CodeRef & {kind:WarehouseKind,is_default:boolean}
 BinInput = {code:S(128),name:S(160),is_active?:boolean,is_quarantine?:boolean}
 Bin = {id:Id,warehouse_id:Id,code:string,name:string,is_active:boolean,is_quarantine:boolean}
 RawStock = {id:Id,material:CodeRef & {tracking_type:TrackingType},serial_pool:SerialPool|null,
-            lot_id:Id|null,lot:string|null,warehouse_id:Id,bin_id:Id|null,
-            revision:string|null,unit:string,status:LotStatus|null,on_hand_qty:Qty,available_qty:Qty}
+            lot_number:string,warehouse_id:Id|null,warehouse:CodeRef|null,bin_id:Id|null,bin:Bin|null,
+            revision:string|null,unit_of_measure:string,status:LotStatus,is_held:boolean,on_hand_qty:Qty|null,
+            quantity_available:Qty,semi_finished_units?:{id:Id,serial_no:string,work_order_id:Id,order_no:string}[]}
 FinishedStock = {id:Id,product:CodeRef,unit_id:Id,serial:string,warehouse_id:Id,bin_id:Id|null,status:string,
                  carton_id:Id|null,pallet_id:Id|null,stock_document_id:Id|null}
 MaterialReturn = AuditRef & {id:Id,voucher_id:Id,transfer_id:Id,lot:string,quantity:Qty+,reference:string,
@@ -545,7 +549,11 @@ Work-order plan reductions, including reductions and cancellations applied throu
 
 Cancellation requires an open voucher with no prior issue. Users with `receiving.receive` can cancel all three voucher types, including `auto_on_release`. Without that permission, users with `execution.operate` or `execution.material_sign` can cancel only `production_request` and `emergency_reissue` vouchers.
 
-Manual issue requires `receiving.receive`. Receipt requires `execution.material_sign` on the order's line. The signer must differ from any identified issuer. A voucher's `warehouse_id` (and `warehouse:{id,code,name}`) acts only as an advisory preferred warehouse (defaulting to the order line's `warehouse_id`, or an explicit tenant raw-material/mixed `warehouse_id` on `production_request`). `available_lots` returns eligible lots across all active raw-material/mixed warehouses in the tenant (sorting the preferred warehouse first and exposing `warehouse_code` and `warehouse_name`), and `issue`/`batch-issue` accepts any active raw-material/mixed lot in the tenant without locking cross-warehouse dispatch. Voucher states include `picking` for partial issue, `issued` for fully issued demand awaiting signatures, `partial_received` for incomplete receipt, `discrepancy` for unresolved shortages, and `received` for fully settled receipt. The independent `erp_sync_status` is one of `pending`, `posted`, `discrepancy`, `not_required`. Preserve `erp_voucher_no` and `erp_notes`. A posted ERP document can still have unsigned transfers.
+Warehouse and bin writes require `Admin` or `Warehouse Manager`. Warehouse codes are unique within a tenant among active and inactive records excluding soft deletes. Creating a default warehouse replaces the previous default of that kind in the same transaction. Only raw-material and mixed warehouses accept quarantine bins, raw receiving and opening stock. ERP material lot imports cannot overwrite semi-finished receipts. A successful reinspection can restore the original lot in its semi-finished warehouse. All lines of a material document for a semi-finished warehouse must be manufactured at both draft creation and posting.
+
+The default `raw` inventory scope includes raw-material and mixed warehouses and legacy lots without a warehouse. Receipts tagged `semi_finished_receipt` belong to `semi_finished` even if they predate the dedicated warehouse. This scope includes all semi-finished warehouses and adds `semi_finished_units` for eligible, uninstalled SNs. A blocked, held, depleted or otherwise unavailable lot has no eligible links. Issue reserves a quantity until a specific SN is bound, so use `quantity_available` for the balance. The `all` scope removes the warehouse filter. Other filters and pagination apply in every scope.
+
+Manual issue requires `receiving.receive`. Receipt requires `execution.material_sign` on the order's line. The signer must differ from any identified issuer. A voucher's `warehouse_id` (and `warehouse:{id,code,name}`) acts only as an advisory preferred warehouse (defaulting to the order line's `warehouse_id`, or an explicit tenant raw-material/mixed `warehouse_id` on `production_request`). `available_lots` returns eligible lots across all active raw-material, semi-finished and mixed warehouses in the tenant (sorting the preferred warehouse first and exposing `warehouse_code` and `warehouse_name`), and `issue`/`batch-issue` accepts eligible lots from these warehouses in the tenant without locking cross-warehouse dispatch. Voucher states include `picking` for partial issue, `issued` for fully issued demand awaiting signatures, `partial_received` for incomplete receipt, `discrepancy` for unresolved shortages, and `received` for fully settled receipt. The independent `erp_sync_status` is one of `pending`, `posted`, `discrepancy`, `not_required`. Preserve `erp_voucher_no` and `erp_notes`. A posted ERP document can still have unsigned transfers.
 
 ### Material serial registration and reconciliation
 
@@ -726,7 +734,7 @@ StocktakeDetail = StocktakeHeader & {lines:[{id,balance_id,material_code,materia
 | --- | --- | --- | --- |
 | GET | `/orders/{workOrder}/traveler` | `{unit_id?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit_id` | `Traveler` |
 | GET | `/execution/preassembly/semi-finished` | `{page?:Id,per_page?:Id,q?:S(128),pending_page?:Id,stocked_page?:Id}` | `SemiFinishedLedger` |
-| POST | `/execution/units/{serialUnit}/semi-finished-store` | `{location_code:S(100)}` · optional `Idempotency-Key` UUID | `SemiFinishedReceipt` |
+| POST | `/execution/units/{serialUnit}/semi-finished-store` | `{location_code:S(128)}` · optional `Idempotency-Key` UUID | `SemiFinishedReceipt` |
 | GET | `/execution/station-exceptions` | `List & {status?:"open"\|"resolved",category?:ExceptionCategory,line_id?:Id,workstation_id?:Id,work_order_id?:Id,serial_unit_id?:Id}` | `Page<StationException>` |
 | GET | `/orders/{id}/traveler/reference` | — | `image/png` |
 | POST | `/orders/{workOrder}/units/batch-launch` | `{quantity:Count,station_id?:Id\|null,serials?:S(128)[],request_key?:UUID\|null}` · optional `Idempotency-Key` UUID | `BatchLaunch` · 201 |
@@ -763,21 +771,24 @@ Unit = {id:Id,order_id:Id,psn:string|null,sn:string|null,status:UnitStatus}
 TravelerUnit = Unit & {label_confirmed:boolean|null,open_shortages_count:Count,open_shortages:Shortage[]}
 SelectedTravelerUnit = TravelerUnit & {can_store_semi_finished:boolean,semi_finished_stock:SemiFinishedReceipt|null,
                                        semi_finished_stock_reason:string|null}
-SemiFinishedReceipt = {id:Id,received_at:Time,document:{id:Id,document_no:string,status:string},lot:{id:Id,lot_number:string},
+SemiFinishedLocation = CodeRef & {warehouse_id:Id,warehouse_code:string,warehouse_name:string}
+SemiFinishedReceipt = {id:Id,warehouse:CodeRef,received_at:Time,document:{id:Id,document_no:string,status:string},lot:{id:Id,lot_number:string},
                        location:CodeRef,material:CodeRef,unit:{id:Id,serial_no:string,status:UnitStatus,work_order_id:Id}}
 LedgerPage = {page:Id,per_page:Id,total:Count,last_page:Id}
 LedgerUnit = {id:Id,serial_no:string|null,work_order_id:Id,order_no:string}
 SemiFinishedRow = LedgerUnit & {psn:string|null,material:CodeRef|null,completed_at:Time}
-SemiFinishedLedger = {summary:{pending:Count,stocked:Count,installed:Count},can_store:boolean,locations:CodeRef[],
+SemiFinishedLedger = {summary:{pending:Count,stocked:Count,installed:Count},can_store:boolean,
+                      locations:(SemiFinishedLocation & {warehouse_is_default:boolean})[],
                       pagination:{pending:LedgerPage,stocked:LedgerPage},
                       pending_units:(SemiFinishedRow & {lifecycle_status:"pending",can_store:boolean,reason:string|null})[],
                       stocked_units:(SemiFinishedRow & {lifecycle_status:"stocked"|"installed",received_at:Time,
-                        document:{id:Id,document_no:string},lot:{id:Id,lot_number:string},location:CodeRef,parent:LedgerUnit|null})[]}
+                        document:{id:Id,document_no:string},lot:{id:Id,lot_number:string},warehouse:CodeRef,location:CodeRef,parent:LedgerUnit|null})[]}
 BatchLaunch = {order_id:Id,count:Count,units:Unit[],unit_ids:Id[],launch_capacity:Count,
                label_pdf_url:URL,label_zpl_url:URL}
 Preparation = {id:S(48),name:string,text:string,step:FrozenStep,current:boolean,
                person:string|null,workstation:string|null,performed_at:Time|null}
 Traveler = {order:Order & {is_preassembly_branch:boolean},unit:SelectedTravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
+            semi_finished_locations:SemiFinishedLocation[],
             open_shortages_units:Count,open_shortages_count:Count,open_shortages:Shortage[],
             units:TravelerUnit[],launch_capacity:Count,requires_label:boolean,preparations:Preparation[],
             can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
@@ -830,7 +841,7 @@ The default `semi_finished` tab on `/mes/preassembly` lists units from independe
 
 Putaway requires `execution.operate` or `receiving.receive` and access to the source order. The frozen route must end in `semi_finished`. Complete all steps and `factory_bind` installations, assign the permanent SN, and resolve open shortages, bad parts, holds and rework. The order tracks `factory_consumable` lots through signed issues. A nonempty `fqc` checklist requires final sign-off. An empty checklist permits immediate putaway after completion. Routes with a packaging step require a checklist and a sealed package before that step can finish. The output must be an active serial-tracked manufactured material. The order's template identifies it first, with a unique match by product as fallback. The `PA-B-*` branch orders retain their existing preassembly receipt flow.
 
-Scan an active non-quarantine bin in an active warehouse accepting materials in the same tenant. Each SN posts one material receipt (`MR`) for one unit. The `SF-*` lot groups units with the same order, production revision, material and bin. A retry for that SN and bin returns the receipt. A new request for a different bin returns 422. Reversal requires sufficient available lot stock and free serials. The SN must still belong to the received lot, be free of quarantine and have no installation history. Reversal removes the stock link and returns the unit to production. A blocked unit remains blocked until its hold is cleared. Replaying a reversed receipt with its old request key returns 404.
+Scan an active non-quarantine bin in an active `semi_finished` warehouse in the same tenant. The ledger and traveler list these bins with the default warehouse first, then bin code and ID. The traveler returns an empty list for other routes. The bin determines the warehouse. Each SN posts one material receipt (`MR`) for one unit. The `SF-*` lot groups units with the same order, production revision, material and bin. A retry for that SN and bin returns the receipt. A new request for a different bin returns 422. Reversal requires sufficient available lot stock and free serials. The SN must still belong to the received lot, be free of quarantine and have no installation history. Reversal removes the stock link and returns the unit to production. A blocked unit remains blocked until its hold is cleared. Replaying a reversed receipt with its old request key returns 404.
 
 Both voucher detail paths include eligible `SF-*` lots and their registered SN counts in `lines[].available_lots`. Issue the material with a voucher and confirm line-side receipt before scanning the original SN on the parent's `material_bind` step. Direct issue and automatic sign-off are unavailable for these lots. The line-side balance uses category `semi_finished`. An SN can have only one active parent and cannot create an assembly cycle. [Semi-finished stock](../backend/app/Services/Execution/SemiFinishedStockService.php)
 
@@ -899,6 +910,7 @@ Authorization covers the outstanding quantity of a locked step, revision and cyc
 | Method | Path relative to `/station-terminal` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/session` | — | `TerminalSession` |
+| GET | `/inline/bins` | — | `{finished_goods:CodeRef[],semi_finished:CodeRef[],quarantine:CodeRef[]}` |
 | POST | `/badge` | `{code:ScanCode,intent:"auto"\|"enter"\|"leave",revision:Count}` | `TerminalSession` |
 | GET | `/work` | `{unit?:Id,step?:Id,cycle?:Id,release?:Id}` · all four when focusing a step | `TerminalDesk` |
 | POST | `/exceptions` | `OpenException` | `TerminalDesk & {status:"exception_opened",message:string,exception:StationException,clock_paused:boolean}` |
@@ -1494,15 +1506,20 @@ TraceShipment = Logistics & {shipment_no:string,status:ShipmentState,erp_referen
 TraceType = "serial"|"unit"|"lot"|"component_sn"|"component"|"part_sn"|"work_order"|"wo"|"order"|"pallet"|"preassembly"
 TraceUnit = Unit & {serial_no:string|null}
 TraceMaterial = {id:Id|string,parent:string|null,identifier:string,component_serial:string|null,component_sn:string|null,
-                 captured_tracking_type?:TrackingType|null,
+                 captured_tracking_type?:TrackingType|null,step_no:Id|null,step_name:string|null,uom:string|null,
+                 is_subassembly:boolean,child_order_no:string|null,child_consumable_count:Count,
                  material:string|null,name:string|null,lot_number:string|null,supplier_lot:string|null,quantity:string|number,
                  bound_at:Time|null,unbound_at:Time|null,removed:boolean,detached:boolean,children?:TraceMaterial[]}
 TraceTransfer = {transfer_id:Id,step_no:Id|null,supply_mode:SupplyMode,qty_issued:number,qty_received:number,qty_returned:number}
 InternalIssueFields = {voucher_no:string,issued_by_name:string|null,signed_by_name:string|null}
 OrderConsumableBatch = TraceTransfer & {material_id:Id,material_code:string,material_name:string,uom:string,
                         lot_id:Id,lot_number:string,supplier_lot:string|null,net_qty:number,signed_at:Time}
-SerialTrace = {type:"serial",unit:TraceUnit,aliases:string[],materials:TraceMaterial[],material_tree:TraceMaterial[],
-               history:object[],shipment:TraceShipment|null,
+SerialTrace = {type:"serial",unit:TraceUnit & {product_code:string|null,product_name:string|null,product_kind:ProductKind|null,
+               revision_code:string|null},aliases:string[],materials:TraceMaterial[],material_tree:TraceMaterial[],
+               semi_finished_stock:{warehouse_code:string,warehouse_name:string,bin_code:string,bin_name:string,
+                                    lot_number:string,document_no:string,received_at:Time}|null,
+               installed_in:{unit_id:Id,serial_no:string,work_order_id:Id,order_no:string,step_no:Id|null,bound_at:Time}|null,
+               history:(object & {summary:string})[],shipment:TraceShipment|null,
                order_consumable_batches:(OrderConsumableBatch & InternalIssueFields)[],process_inspections:object,
                packing:{carton_id:Id|null,pallet_id:Id|null,packed_at:Time|null}}
 ShippedTrace = {serial:string,order:string|null,product:string|null,product_revision:string|null,shipped_at:Time,
@@ -1530,7 +1547,7 @@ InternalTrace = SerialTrace | LotTrace | ComponentTrace | {type:"work_order",ord
 
 Internal lookup requires `view work orders` and applies tenant and production-line visibility. The `After Sales` role receives 403 from `/trace/search` even with that permission. Unknown targets, foreign targets and lots or components used only on inaccessible lines return 404. The response always uses the canonical type. `unit` maps to `serial`, `component` and `part_sn` map to `component_sn`, and `wo` and `order` map to `work_order`. Automatic detection tries `serial`, `lot`, `component_sn`, `work_order`, `pallet` and `preassembly` in that order. A batch code stored as a binding identifier therefore resolves to its lot first.
 
-For a stocked subassembly, `material_tree[].children` follows its original SN down to the installed components and their lots. Internal MES links each `component_sn` to `/trace?type=serial&q={encodedSN}` within the SPA. If the serial lookup returns 404, the operator can explicitly search for an incoming component SN in the same view. After-Sales displays the SN as plain text.
+For a stocked subassembly, `material_tree[].children` follows its original SN down to the installed components and their lots. Internal MES opens a manufactured subassembly with `type=serial` and a purchased component with `type=component_sn`. Step names use the release pinned to the parent at each level. For an order outside the viewer’s line scope, the parent still shows the directly installed SN, with no link, child order details or descendants. The child count covers signed consumable transfers from the source order. Only an active installation on a visible parent order returns `installed_in`. A reversed receipt clears `semi_finished_stock`. After-Sales displays the SN as plain text.
 
 **Unit lookup.** An internal serial query accepts a final SN, PSN or trace alias. Both internal and shipped-unit responses keep actual installations in `materials` and expose `order_consumable_batches` separately as order-level reference data. Entries come from signed transfers with posted stock documents, uncancelled vouchers and a `factory_consumable` mode or consumable flag. Missing orders and orders without such receipts yield `[]`. Transfer quantities are JSON numbers. Received quantity includes supplements. `net_qty = round(max(0, qty_received - qty_returned), 4)`. A shortage write-off covers quantities never received, so it does not reduce `net_qty`. Only internal batches include `voucher_no`, `issued_by_name` and `signed_by_name`. The shipped view omits all three fields and shows lot numbers as plain text.
 

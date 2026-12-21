@@ -232,8 +232,8 @@ class MaterialVoucherService
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), 'This voucher is closed for issue.');
             $lot = $this->handoff->lockStockLot($order, $lotCode);
             $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $issuer->tenant_id)
-                ->active()->forMaterials()->find($lot->warehouse_id);
-            Execution::require($lotWarehouse !== null, '该批次所在仓库不存在、已停用或不可存放原料。');
+                ->active()->forIssuableMaterials()->find($lot->warehouse_id);
+            Execution::require($lotWarehouse !== null, '该批次所在仓库不存在、已停用或不可发料。');
             $revision = $this->handoff->revision($lot);
             $approval = $approvalId === null ? null : $this->substitutes->match(
                 $order, $voucher->execution_release_id, $approvalId, $lot->material_id, $revision, $line->step_no

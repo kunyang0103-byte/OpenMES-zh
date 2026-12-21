@@ -48,6 +48,54 @@ class StockDocumentServiceTest extends TestCase
         ];
     }
 
+    public function test_semi_finished_warehouse_is_independent_from_mixed_raw_and_finished_defaults(): void
+    {
+        $mixed = Warehouse::factory()->isDefault()->create();
+        $this->assertNull(Warehouse::resolveDefault(Warehouse::KIND_SEMI_FINISHED));
+        $semi = Warehouse::factory()->isDefault()->create(['kind' => Warehouse::KIND_SEMI_FINISHED]);
+        $this->assertTrue($semi->acceptsSemiFinished());
+        $this->assertTrue($semi->acceptsIssuableMaterials());
+        $this->assertFalse($semi->acceptsMaterials());
+        $this->assertFalse($semi->acceptsProducts());
+        $this->assertSame($semi->id, Warehouse::resolveDefault(Warehouse::KIND_SEMI_FINISHED)->id);
+        $this->assertSame($mixed->id, Warehouse::resolveDefault(Warehouse::KIND_RAW_MATERIAL)->id);
+        $this->assertSame($mixed->id, Warehouse::resolveDefault(Warehouse::KIND_FINISHED_GOODS)->id);
+        $this->assertSame($mixed->id, Warehouse::forMaterials()->sole()->id);
+        $this->assertSame($semi->id, Warehouse::forSemiFinished()->sole()->id);
+        $this->assertEqualsCanonicalizing([$mixed->id, $semi->id], Warehouse::forIssuableMaterials()->pluck('id')->all());
+        $semi->update(['is_active' => false]);
+        $this->assertNull(Warehouse::resolveDefault(Warehouse::KIND_SEMI_FINISHED));
+    }
+
+    public function test_all_semi_finished_lines_must_be_manufactured_at_draft_and_again_at_posting(): void
+    {
+        $warehouse = Warehouse::factory()->create(['kind' => Warehouse::KIND_SEMI_FINISHED]);
+        $first = Material::factory()->manufactured()->create(['stock_quantity' => 0]);
+        $second = Material::factory()->create(['is_manufactured' => false, 'stock_quantity' => 0]);
+        $attributes = [
+            'warehouse_id' => $warehouse->id,
+            'lines' => [['material_id' => $first->id, 'quantity' => 1], ['material_id' => $second->id, 'quantity' => 1]],
+        ];
+        foreach ([StockDocument::TYPE_MATERIAL_RECEIPT, StockDocument::TYPE_MATERIAL_ISSUE] as $type) {
+            $this->assertThrows(fn () => $this->service->createDraft($attributes + ['type' => $type]),
+                fn (ValidationException $e) => isset($e->errors()['lines']));
+        }
+        $this->assertDatabaseCount('stock_documents', 0);
+        $second->update(['is_manufactured' => true]);
+        $draft = $this->service->createDraft($attributes + ['type' => StockDocument::TYPE_MATERIAL_RECEIPT]);
+        $second->update(['is_manufactured' => false]);
+        $this->assertThrows(fn () => $this->service->post($draft),
+            fn (ValidationException $e) => isset($e->errors()['lines']));
+        $this->assertTrue($draft->refresh()->isDraft());
+        $this->assertDatabaseCount('warehouse_stocks', 0);
+        $this->assertEquals(0, $first->refresh()->stock_quantity);
+        $second->update(['is_manufactured' => true]);
+        $this->service->post($draft);
+        $this->service->post($draft);
+        $this->assertEquals(1, $first->refresh()->stock_quantity);
+        $this->assertEquals(1, $second->refresh()->stock_quantity);
+    }
+
     public function test_posting_a_material_issue_reduces_balances_and_writes_the_ledger(): void
     {
         $warehouse = $this->rawWarehouse();

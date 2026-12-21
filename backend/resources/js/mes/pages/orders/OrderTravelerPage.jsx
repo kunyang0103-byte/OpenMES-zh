@@ -29,6 +29,7 @@ import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
+import SemiFinishedLocationField, { NoSemiFinishedLocations } from '../../components/SemiFinishedLocationField.jsx';
 import SemiFinishedReceipt from '../../components/SemiFinishedReceipt.jsx';
 import { OrderReadiness, OrderStatusBadge } from './OrdersListPage.jsx';
 import TestLogImportModal from './TestLogImportModal.jsx';
@@ -398,17 +399,17 @@ function UnitState({ unit, selected, data }) {
     );
 }
 
-function SemiFinishedStock({ unit, loading, setAction }) {
+function SemiFinishedStock({ unit, locations, loading, setAction }) {
     if (unit.semi_finished_stock) return <SemiFinishedReceipt receipt={unit.semi_finished_stock} />;
     if (!unit.can_store_semi_finished) return null;
+    if (!locations?.length) return <NoSemiFinishedLocations />;
     return <div className="mes-button-row">
         <Button disabled={loading} onClick={() => setAction({
             title: '办理半成品入库', context: serial(unit), path: `${MES_API}/execution/units/${unit.id}/semi-finished-store`, receipt: true,
-            fields: <Input name="location_code" label="物料库位码" scanner autoFocus required autoComplete="off" maxLength={100}
-                placeholder="扫描或输入半成品入库库位码" />,
+            fields: <SemiFinishedLocationField locations={locations} />,
             body: (fields) => {
                 const code = fields.location_code.trim();
-                if (!code) throw new Error('请扫描或输入物料库位码。');
+                if (!code) throw new Error('请扫描或输入半成品库位码。');
                 return { location_code: code };
             },
             submitLabel: '确认入库', success: '半成品已入库。',
@@ -425,7 +426,7 @@ function SemiFinishedPutaway({ data, loading, setAction, onTab, onStep }) {
     const needsPacking = packStep && data.steps?.some((step) => same(step.number, packStep.number) && step.state !== 'completed');
     let content;
     if (unit.semi_finished_stock || unit.can_store_semi_finished) {
-        content = <SemiFinishedStock {...{ unit, loading, setAction }} />;
+        content = <SemiFinishedStock locations={data.semi_finished_locations} {...{ unit, loading, setAction }} />;
     } else if (route.fqc?.length && !fqc?.passed) {
         content = <div className="mes-button-row">
             <Badge tone="warning">待 FQC 放行</Badge>
@@ -433,11 +434,11 @@ function SemiFinishedPutaway({ data, loading, setAction, onTab, onStep }) {
         </div>;
     } else if (needsPacking && data.packing?.state === 'sealed') {
         content = <div className="mes-button-row">
-            <span>封装完成，请确认包装工序完工后扫描物料库位码。</span>
+            <span>封装完成，请确认包装工序完工后扫描半成品库位码。</span>
             <Button variant="secondary" onClick={() => { onStep(packStep.number); onTab('steps'); }}>前往包装工序</Button>
         </div>;
     } else {
-        content = <p className="mes-muted">{unit.semi_finished_stock_reason || '请确认工序已全部完成，并由有入库权限的人员扫描物料库位码。'}</p>;
+        content = <p className="mes-muted">{unit.semi_finished_stock_reason || '请确认工序已全部完成，并由有入库权限的人员扫描半成品库位码。'}</p>;
     }
     return <Card title="半成品入库">{content}</Card>;
 }
@@ -685,7 +686,8 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             {unit && data.units.length > 8 && <div className="mes-button-row"><UnitState unit={unit} selected data={data} /></div>}
                         </div>
                     )}
-                    {unit && tab !== 'packing' && !order.is_preassembly_branch && <SemiFinishedStock {...{ unit, loading, setAction }} />}
+                    {unit && tab !== 'packing' && !order.is_preassembly_branch
+                        && <SemiFinishedStock locations={data.semi_finished_locations} {...{ unit, loading, setAction }} />}
                     <div className="mes-button-row">
                         {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}><ScanLine size={14} aria-hidden="true" />批量生成 SN</Button>}
                         {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} title="批量打印标签（P）" onClick={() => setPrintLabels(true)}><Printer size={14} aria-hidden="true" />批量打印标签</Button>}

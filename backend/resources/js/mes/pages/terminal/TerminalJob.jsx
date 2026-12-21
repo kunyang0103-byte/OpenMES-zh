@@ -502,7 +502,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 {job.mine && next?.kind === 'store_semi_finished' && <InlineAlert tone="info"
                     title={[next.material?.code, next.material?.name].filter(Boolean).join(' · ') || '半成品入库'}
                     actions={<Button disabled={busy} onClick={focusScanner}>恢复扫码</Button>}>
-                    请扫描物料库位码，完成半成品入库。
+                    请扫描半成品仓库位码，完成半成品入库。
                 </InlineAlert>}
                 {next?.kind === 'bind_final_sn' && <div className="st-subpanel st-stack">
                     <h3>绑定最终 SN</h3>

@@ -40,7 +40,7 @@ class SemiFinishedWorkbench
             'pending_units' => $pending->items(),
             'stocked_units' => $stocked->items(),
             'pagination' => ['pending' => $this->page($pending), 'stocked' => $this->page($stocked)],
-            'locations' => $this->stock->locations($actor)->orderBy('code')->get(['id', 'code', 'name']),
+            'locations' => $this->stock->locationOptions($actor),
         ];
     }
 
@@ -95,6 +95,7 @@ class SemiFinishedWorkbench
             ->join('materials as m', 'm.id', '=', 'r.material_id')->where('m.tenant_id', $actor->tenant_id)
             ->join('material_lots as lot', 'lot.id', '=', 'r.material_lot_id')->where('lot.tenant_id', $actor->tenant_id)
             ->join('stock_documents as doc', 'doc.id', '=', 'r.stock_document_id')->where('doc.tenant_id', $actor->tenant_id)
+            ->join('warehouses as w', 'w.id', '=', 'doc.warehouse_id')->where('w.tenant_id', $actor->tenant_id)
             ->join('receiving_locations as loc', 'loc.id', '=', 'r.location_id')->where('loc.tenant_id', $actor->tenant_id)
             ->leftJoin('serial_unit_components as binding', fn ($join) => $join->on('binding.component_serial_unit_id', '=', 'u.id')
                 ->where('binding.tenant_id', $actor->tenant_id)->whereNull('binding.unbound_at'))
@@ -107,6 +108,7 @@ class SemiFinishedWorkbench
                 'u.id', 'u.serial_no', 'u.psn', 'wo.id as work_order_id', 'wo.order_no', 'c.completed_at', 'r.received_at',
                 'm.id as material_id', 'm.code as material_code', 'm.name as material_name', 'lot.id as lot_id', 'lot.lot_number',
                 'doc.id as document_id', 'doc.document_no', 'loc.id as location_id', 'loc.code as location_code', 'loc.name as location_name',
+                'w.id as warehouse_id', 'w.code as warehouse_code', 'w.name as warehouse_name',
                 'binding.id as binding_id', 'parent.id as parent_id', 'parent.serial_no as parent_serial_no',
                 'parent.work_order_id as parent_order_id', 'parent.order_no as parent_order_no',
             ]);
@@ -123,6 +125,7 @@ class SemiFinishedWorkbench
             'material' => ['id' => $row->material_id, 'code' => $row->material_code, 'name' => $row->material_name],
             'lot' => ['id' => $row->lot_id, 'lot_number' => $row->lot_number],
             'document' => ['id' => $row->document_id, 'document_no' => $row->document_no],
+            'warehouse' => ['id' => $row->warehouse_id, 'code' => $row->warehouse_code, 'name' => $row->warehouse_name],
             'location' => ['id' => $row->location_id, 'code' => $row->location_code, 'name' => $row->location_name],
             'parent' => $row->parent_id ? [
                 'id' => $row->parent_id, 'serial_no' => $row->parent_serial_no,

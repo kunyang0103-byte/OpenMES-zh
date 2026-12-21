@@ -45,10 +45,23 @@ class SemiFinishedStockService
             ->where('r.stock_document_id', $receipt['document']['id'])->where('r.location_id', $receipt['location']['id'])->exists(), 404);
     }
 
-    public function locations(User $actor): Builder
+    public function locations(User $actor, bool $lock = false): Builder
     {
-        return ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->where('is_quarantine', false)
-            ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->active()->forMaterials());
+        return ReceivingLocation::where('receiving_locations.tenant_id', $actor->tenant_id)
+            ->where('receiving_locations.is_active', true)->where('receiving_locations.is_quarantine', false)
+            ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->active()->forSemiFinished()
+                ->when($lock, fn ($q) => $q->sharedLock()))
+            ->when($lock, fn ($q) => $q->lockForUpdate());
+    }
+
+    public function locationOptions(User $actor): Collection
+    {
+        return $this->locations($actor)
+            ->join('warehouses as w', 'w.id', '=', 'receiving_locations.warehouse_id')
+            ->orderByDesc('w.is_default')->orderBy('receiving_locations.code')->orderBy('receiving_locations.id')
+            ->withCasts(['warehouse_is_default' => 'boolean'])
+            ->get(['receiving_locations.id', 'receiving_locations.code', 'receiving_locations.name',
+                'w.id as warehouse_id', 'w.code as warehouse_code', 'w.name as warehouse_name', 'w.is_default as warehouse_is_default']);
     }
 
     public function resolveMaterial(WorkOrder $order, bool $lock = false): ?Material
@@ -137,8 +150,8 @@ class SemiFinishedStockService
                 ->lockForUpdate()->findOrFail($unit->id);
             $unit->setRelation('workOrder', $order);
             $card = Execution::card($unit, lock: true);
-            $location = $this->locations($actor)->where('code', trim($binCode))->lockForUpdate()->first();
-            Execution::require($location !== null, '请扫描已启用的非隔离物料库位。');
+            $location = $this->locations($actor, lock: true)->where('code', trim($binCode))->first();
+            Execution::require($location !== null, '请扫描已启用的半成品仓非隔离库位。');
             if ($receipt = $this->receipt($unit, $card)) {
                 Execution::require($receipt['location']['id'] === $location->id, '该半成品已在其他库位入库。');
 
@@ -304,10 +317,12 @@ class SemiFinishedStockService
             ->join('material_lots as l', 'l.id', '=', 'r.material_lot_id')
             ->join('materials as m', 'm.id', '=', 'r.material_id')
             ->join('receiving_locations as b', 'b.id', '=', 'r.location_id')
+            ->join('warehouses as w', 'w.id', '=', 'd.warehouse_id')->where('w.tenant_id', $unit->tenant_id)
             ->where('d.tenant_id', $unit->tenant_id)->where('l.tenant_id', $unit->tenant_id)
             ->where('m.tenant_id', $unit->tenant_id)->where('b.tenant_id', $unit->tenant_id)
             ->where('r.card_id', $card->id)->where('r.serial_unit_id', $unit->id)->where('r.tenant_key', $unit->tenant_id ?? 0)
             ->first(['r.*', 'd.document_no', 'd.status', 'l.lot_number', 'm.code as material_code', 'm.name as material_name',
+                'w.id as warehouse_id', 'w.code as warehouse_code', 'w.name as warehouse_name',
                 'b.code as bin_code', 'b.name as bin_name']);
         if (! $row) {
             return null;
@@ -318,6 +333,7 @@ class SemiFinishedStockService
             'document' => ['id' => $row->stock_document_id, 'document_no' => $row->document_no, 'status' => $row->status],
             'lot' => ['id' => $row->material_lot_id, 'lot_number' => $row->lot_number],
             'material' => ['id' => $row->material_id, 'code' => $row->material_code, 'name' => $row->material_name],
+            'warehouse' => ['id' => $row->warehouse_id, 'code' => $row->warehouse_code, 'name' => $row->warehouse_name],
             'location' => ['id' => $row->location_id, 'code' => $row->bin_code, 'name' => $row->bin_name],
             'unit' => $unit->only('id', 'serial_no', 'status', 'work_order_id'),
         ];

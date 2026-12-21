@@ -131,8 +131,8 @@ class OrderTravelerController
         $card = $unit ? Execution::card($unit) : null;
         $release = $card?->release_id ?? $order->execution_release_id;
         $plan = Execution::plan($release);
-        $semiFinished = $unit && ($plan['end_mode'] ?? null) === 'semi_finished'
-            ? app(SemiFinishedStockService::class)->canStore($unit, $card, $plan, $order) : null;
+        $semiStock = ($plan['end_mode'] ?? null) === 'semi_finished' ? app(SemiFinishedStockService::class) : null;
+        $semiFinished = $unit ? $semiStock?->canStore($unit, $card, $plan, $order) : null;
         $labelMap = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
             ->where('c.work_order_id', $order->id)->pluck('l.confirmed_at', 'c.serial_unit_id')
             ->map(fn ($confirmedAt) => $confirmedAt !== null);
@@ -255,6 +255,9 @@ class OrderTravelerController
                     && SemiFinishedStockService::authorized($actor),
             ] : null,
             'units' => $units->map($presentUnit),
+            'semi_finished_locations' => $semiStock?->locationOptions($actor)->map->only([
+                'id', 'code', 'name', 'warehouse_id', 'warehouse_code', 'warehouse_name',
+            ]) ?? [],
             'open_shortages_units' => $byUnit->count(), 'open_shortages_count' => $open->count(), 'open_shortages' => $open,
             'launch_capacity' => app(WorkOrderPlanService::class)->launchCapacity($order),
             'requires_label' => UnitLabelService::required($plan),

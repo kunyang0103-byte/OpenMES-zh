@@ -237,7 +237,7 @@ class ExecutionRequest extends FormRequest
                 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],
             'return-station' => [...$work, 'reason' => $reason],
             'semi-finished' => [...$page, 'q' => 'sometimes|nullable|'.$identifier, 'pending_page' => $page['page'], 'stocked_page' => $page['page']],
-            'semi-finished-store' => ['location_code' => $text],
+            'semi-finished-store' => ['location_code' => 'required|string|max:128'],
             'store-product' => [...$serial, 'station_id' => $optionalId, 'bin' => $text, ...$entries,
                 'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200'],
             'inspection' => ['step' => $requiredId, 'cycle' => $optionalId, 'action_id' => 'sometimes|string|max:40'],
@@ -409,7 +409,7 @@ class ExecutionRequest extends FormRequest
                 'max_rework_override_reason.*' => '超限返工原因最多 1500 个字符。',
             ],
             'trace-search' => ['type.in' => '请选择有效的追溯类型。'],
-            'semi-finished-store' => ['location_code.*' => '请扫描或输入物料库位码，最多 100 个字符。'],
+            'semi-finished-store' => ['location_code.*' => '请扫描或输入半成品库位码，最多 128 个字符。'],
             'semi-finished' => [
                 'pending_page.*' => '待入库列表页码须为正整数。',
                 'stocked_page.*' => '半成品台账页码须为正整数。',

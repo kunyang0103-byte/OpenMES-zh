@@ -509,7 +509,7 @@ class BadPartWorkflowService
         $this->requireQuantity($quantity);
         $revision = $binding ? $binding->actual_revision : $case->material_revision;
         Execution::require($this->usableLot($lot) && $revision === $this->handoff->revision($lot)
-            && $lot->warehouse()->where('tenant_id', $actor->tenant_id)->where('is_active', true)->forMaterials()->exists(),
+            && $lot->warehouse()->where('tenant_id', $actor->tenant_id)->active()->forIssuableMaterials()->exists(),
             '原批次已停用、过期、版本不符或原物料仓不可用，不能恢复库存。');
         Execution::require(BigDecimal::of($lot->quantity_available)->plus($quantity)->isLessThanOrEqualTo($lot->quantity_received),
             '复检回库数量超过原批次已领用数量。');
