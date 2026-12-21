@@ -166,6 +166,9 @@ function TerminalSettings() {
 }
 
 const permissionNames = {
+    'execution.route.edit_quality': '工艺步骤协同：质量维护（检验项/拍照/抽检频次/NG流向）',
+    'execution.route.edit_ehs': '工艺步骤协同：安环维护（PPE/安全注意事项）',
+    'execution.route.edit_tools': '工艺步骤协同：班长维护（工装工具清单）',
     'execution.engineer': '工艺路线与工程审批', 'create work orders': '创建工单', 'edit work orders': '编辑工单', 'view work orders': '查看工单',
     'receiving.receive': '收货登记', 'receiving.close': '收货结单', 'tab:warehouse': '仓库工作台',
     'warehouse.issue': '物料发放', 'warehouse.inventory': '库存管理', 'execution.quality': '过程质量审批',
@@ -387,7 +390,8 @@ function ErpStatus() {
             <p className="mes-muted tabular-nums">最近成功 {localTime(data.last_success_at)} · 最近失败 {localTime(data.failed_at)}</p>
             <ul className="grid gap-3 sm:grid-cols-3">{sources.map(([key, label]) => {
                 const snapshot = data.sources?.[key];
-                const [status, tone] = conditions[snapshot?.condition] ?? ['未知', 'neutral'];
+                const available = !Array.isArray(data.available_scopes) || data.available_scopes.includes(key);
+                const [status, tone] = available ? conditions[snapshot?.condition] ?? ['未知', 'neutral'] : ['未配置', 'neutral'];
                 return <li key={key} className="ws-stat grid gap-2 tabular-nums">
                     <div className="flex flex-wrap items-center gap-2"><strong>{label}</strong><Badge tone={tone}>{status}</Badge></div>
                     <span className="text-sm mes-muted">快照 {localTime(snapshot?.snapshot_at)}</span>

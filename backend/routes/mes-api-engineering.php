@@ -61,7 +61,7 @@ Route::prefix('api/mes/v1/engineering')
             Route::get('materials', 'materials')->middleware(EngineeringEndpoint::class.':material-read');
             Route::post('materials', 'materialStore')->middleware(EngineeringEndpoint::class.':materials');
             Route::get('templates/{template}/bom', 'index')->middleware(EngineeringEndpoint::class.':read');
-            Route::get('templates/{template}/bom/snapshots', 'snapshots')->middleware(EngineeringEndpoint::class.':route');
+            Route::get('templates/{template}/bom/snapshots', 'snapshots')->middleware(EngineeringEndpoint::class.':route-snapshot');
             Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {
                 Route::post('templates/{template}/bom', 'store');
                 Route::post('templates/{template}/bom/sync-from-snapshot', 'syncFromSnapshot');
@@ -129,29 +129,29 @@ Route::prefix('api/mes/v1/engineering')
         Route::prefix('routes/{revision}/sop-media')->controller(RouteSopMediaController::class)->group(function () {
             Route::get('/', 'index')->middleware(EngineeringEndpoint::class.':route');
             Route::post('/', 'store')->middleware(EngineeringEndpoint::class);
-            Route::get('{media}', 'show')->middleware(EngineeringEndpoint::class.':read')->name('mes.engineering.sop-media.show');
+            Route::get('{media}', 'show')->middleware(EngineeringEndpoint::class.':route-media')->name('mes.engineering.sop-media.show');
             Route::delete('{media}', 'destroy')->middleware(EngineeringEndpoint::class);
         });
 
         Route::controller(RouteVersionController::class)->group(function () {
             Route::get('routes', 'index')->middleware(EngineeringEndpoint::class.':route');
             Route::get('route-blueprints', 'blueprints')->middleware(EngineeringEndpoint::class.':read');
-            Route::post('routes/{revision}/apply-blueprint', 'applyBlueprint')->middleware(EngineeringEndpoint::class.':route');
+            Route::post('routes/{revision}/apply-blueprint', 'applyBlueprint')->middleware(EngineeringEndpoint::class);
             foreach (['routes/{revision}', 'revisions/{revision}/route'] as $path) {
                 Route::middleware(EngineeringEndpoint::class.':route')->group(function () use ($path) {
                     Route::get($path, 'show');
                     Route::get($path.'/options', 'options');
                     Route::get($path.'/inspection', 'inspection');
+                    Route::get($path.'/draft/receipts/{requestId}', 'receipt')->where('requestId', RouteRequest::REQUEST_ID);
                     Route::post($path.'/simulate', 'simulate');
                     Route::post($path.'/validate', 'validateDesign');
                 });
                 Route::middleware(EngineeringEndpoint::class)->group(function () use ($path) {
                     Route::post($path.'/draft', 'start');
-                    Route::put($path.'/draft', 'save');
                     Route::delete($path.'/draft', 'discard');
-                    Route::get($path.'/draft/receipts/{requestId}', 'receipt')->where('requestId', RouteRequest::REQUEST_ID);
                     Route::post($path.'/publish', 'publish');
                 });
+                Route::put($path.'/draft', 'save')->middleware(EngineeringEndpoint::class.':route-save');
                 Route::post($path.'/approve', 'approve')->middleware(EngineeringEndpoint::class.':quality');
             }
         });

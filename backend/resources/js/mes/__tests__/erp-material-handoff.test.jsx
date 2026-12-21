@@ -241,7 +241,7 @@ describe('发料与签收', () => {
                 request.path === prepPath + '?mode=summary' ? json(prep) : warehouse(request), '/warehouse/issues?voucher=21');
             await click('导出 ERP 备料清单');
             expect(requests.at(-1)).toMatchObject({ method: 'GET', path: prepPath + '?mode=summary' });
-            expect(container.querySelectorAll('dialog[open] a[download]')).toHaveLength(2);
+            expect(container.querySelectorAll('dialog[open] a[download]')).toHaveLength(3);
         },
     );
 
@@ -291,6 +291,7 @@ describe('发料与签收', () => {
             expect(requests.at(-1)).toMatchObject({ method: 'GET', path: prepPath + '?mode=' + mode });
             expect([...modal.querySelectorAll('a[download]')].map((a) => a.getAttribute('href'))).toEqual([
                 prepPath + '/export?format=xlsx&mode=' + mode, prepPath + '/export?format=csv&mode=' + mode,
+                prepPath + '/export?format=pdf&mode=' + mode,
             ]);
         };
         checkMode('summary');
@@ -331,7 +332,7 @@ describe('发料与签收', () => {
         expect(modal.textContent).toContain('当前无法读取备料明细');
         expect(modal.querySelector('a[download]')).toBeNull();
         await click('重试', modal);
-        expect(modal.querySelectorAll('a[download]')).toHaveLength(2);
+        expect(modal.querySelectorAll('a[download]')).toHaveLength(3);
     });
 
     it('切换模式后忽略迟到的响应，无法均分时保留汇总与原因', async () => {

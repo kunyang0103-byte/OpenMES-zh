@@ -21,6 +21,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import LotSerialSupplementModal from './LotSerialSupplementModal.jsx';
+import OutboundPrintPromptModal from './OutboundPrintPromptModal.jsx';
 
 const warehouse = `${MES_API}/warehouse`;
 const vouchers = `${warehouse}/vouchers`;
@@ -62,7 +63,7 @@ const errorText = (error) => {
 };
 const orderLink = (id) => `/orders/${id}`;
 const isOtherIssuer = (row, user) => row.issued_by == null || String(row.issued_by) !== String(user?.id);
-const canSign = (row, user) => !row.auto_signed && !row.signed_at && isOtherIssuer(row, user);
+const canSign = (row, user) => row.can_sign !== false && !row.auto_signed && !row.signed_at && isOtherIssuer(row, user);
 const primaryLot = (line, lot) => lot.material_id === line.material_id && (lot.revision ?? null) === (line.material_revision ?? null);
 const splitSerials = (text) => text.split(/\r?\n/).map((sn) => sn.trim()).filter(Boolean);
 const needsSerialCheck = (line, lot) => {
@@ -950,6 +951,7 @@ function ErpPrepListModal({ voucher, onClose, initialMode = 'summary' }) {
                     <div className="mes-button-row">
                         <a className="mes-button mes-button--primary" href={`/api/mes/v1/warehouse/vouchers/${voucher.id}/prep-list/export?format=xlsx&mode=${mode}`} download>下载 Excel (.xlsx)</a>
                         <a className="mes-button mes-button--secondary" href={`/api/mes/v1/warehouse/vouchers/${voucher.id}/prep-list/export?format=csv&mode=${mode}`} download>下载 CSV</a>
+                        <a className="mes-button mes-button--secondary" href={`${vouchers}/${voucher.id}/prep-list/export?format=pdf&mode=${mode}`} download>导出 PDF</a>
                         <Button variant="secondary" onClick={() => window.print()}>打印备料单</Button>
                     </div>
                 </>}
@@ -959,7 +961,7 @@ function ErpPrepListModal({ voucher, onClose, initialMode = 'summary' }) {
     </>;
 }
 
-function VoucherDetail({ voucher, refresh, onUpdated }) {
+function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
     const { can, hasAny, user } = useAuth();
     const canExportPrep = hasAny(['tab:warehouse', 'warehouse.issue', 'receiving.receive', 'create work orders', 'edit work orders', 'execution.material_sign']);
     const receive = can('receiving.receive');
@@ -976,6 +978,9 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const [supplementLotId, setSupplementLotId] = useState(null);
     const sync = syncLabels[voucher.erp_sync_status];
     const [notice, setNotice] = useState('');
+    const [checkedIds, setCheckedIds] = useState([]);
+    const [signing, setSigning] = useState(false);
+    const [signError, setSignError] = useState('');
     const [extraPage, setExtraPage] = useState(1);
     const [subPage, setSubPage] = useState(1);
     const cancelled = voucher.status === 'cancelled';
@@ -984,6 +989,10 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const canBatchIssue = receive && !closed && voucher.voucher_type !== 'emergency_reissue' && lines.some(batchEligible);
     const transfers = voucher.execution_transfers ?? lines.flatMap((line) => line.execution_transfers ?? []);
     const anyIssued = transfers.length > 0 || lines.some((line) => Number(line.qty_issued) > 0);
+    const pendingIds = (line) => closed || line.requires_line_sign === false ? []
+        : (line.execution_transfers ?? []).filter((row) => canSign(row, user)).map((row) => row.id);
+    const signable = lines.flatMap(pendingIds);
+    const selected = signable.filter((id) => checkedIds.includes(id));
     const extras = usePolledResource(({ signal }) => api(`${warehouse}/extra-requests?${new URLSearchParams({
         work_order_id: voucher.work_order_id, page: extraPage,
     })}`, { signal }), { deps: [voucher.work_order_id, extraPage], intervalMs: 0, enabled: tab === 'extra' });
@@ -997,16 +1006,50 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         setScan(null);
         setBatchOpen(false);
         setTask(null);
+        setCheckedIds([]);
+        setSignError('');
         setNotice(message);
+        if (Array.isArray(data?.last_issued_transfer_ids)) onPrint(data);
         if (data) onUpdated(data);
         refresh();
         extras.refresh();
         substitutes.refresh();
     }
 
+    function checkTransfers(ids, checked) {
+        setCheckedIds(checked ? [...new Set([...selected, ...ids])] : selected.filter((id) => !ids.includes(id)));
+    }
+
+    async function batchReceive(all) {
+        if (signing || !(all ? signable : selected).length) return;
+        setSigning(true);
+        setSignError('');
+        setNotice('');
+        try {
+            const { data } = await api(`${vouchers}/${voucher.id}/batch-receive`, {
+                method: 'POST', body: all ? { mode: 'all' } : { transfer_ids: selected },
+            });
+            const { signed_count: count, skipped = [] } = data.batch_result;
+            const reasons = [...new Set(skipped.map((row) => row.reason))].join('、');
+            saved(`已足量签收 ${count} 个批次${skipped.length ? `，跳过 ${skipped.length} 个批次（${reasons}）` : ''}`, data);
+        } catch (failure) {
+            setSignError(errorText(failure));
+            refresh();
+        } finally {
+            setSigning(false);
+        }
+    }
+
     const hasStep = lines.some((line) => line.step_no != null);
     const lineColumns = [
-        { key: 'line_no', label: '行号', numeric: true, nowrap: true },
+        { key: 'line_no', label: '行号', numeric: true, nowrap: true, render: (line) => {
+            const ids = pendingIds(line);
+            return <>{materialSign && !closed && <input type="checkbox" className="mes-voucher-screen"
+                aria-label={`勾选第 ${line.line_no} 行可签批次`} disabled={signing || !ids.length}
+                checked={ids.length > 0 && ids.every((id) => selected.includes(id))}
+                ref={(node) => { if (node) node.indeterminate = !node.checked && ids.some((id) => selected.includes(id)); }}
+                onChange={(event) => checkTransfers(ids, event.target.checked)} />} {line.line_no}</>;
+        } },
         { key: 'material', label: '物料 / 版本', value: (line) => line.material_code, render: (line) => <><strong>{line.material_code} {line.material_name}</strong>
             <br />{line.material_revision ?? '无版本'} <LineSignBadge line={line} />{' '}
             {line.is_consumable || line.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
@@ -1031,7 +1074,13 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         </div> },
         { key: 'transfers', label: '实发批次', sortable: false, render: (line) => (line.execution_transfers ?? []).map((row) => (
             <div className="mes-numeric" key={row.id}>
+                {materialSign && !closed && line.execution_transfers.length > 1 && !row.signed_at &&
+                    <input className="mes-voucher-screen" type="checkbox" aria-label={`勾选批次 ${row.lot}（记录 ${row.id}）`}
+                        disabled={signing || !pendingIds(line).includes(row.id)} checked={selected.includes(row.id)}
+                        onChange={(event) => checkTransfers([row.id], event.target.checked)} />}
                 {row.lot} · {formatQty(row.quantity)}
+                {materialSign && !row.signed_at && row.blocked_reason && isOtherIssuer(row, user) &&
+                    <div className="mes-muted">{row.blocked_reason}</div>}
                 {row.auto_signed && <Badge tone="ok">自动签收</Badge>}
                 {row.issued_source === 'erp' && <div className="mes-button-row">
                     <Badge tone="info">ERP 自动同步</Badge>
@@ -1045,8 +1094,8 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 <Button variant="secondary" onClick={() => setScan({ action: 'issue', line })}><ScanLine size={16} aria-hidden="true" />仓库扫码发料</Button>}
             {materialSign && !closed && (line.execution_transfers ?? []).some((row) => !row.signed_at && !row.auto_signed && !isOtherIssuer(row, user))
                 && <small className="mes-muted">本人发料不能自签，请由另一位产线人员签收。</small>}
-            {materialSign && !closed && (line.execution_transfers ?? []).some((row) => canSign(row, user)) &&
-                <Button variant="secondary" onClick={() => setScan({ action: 'receive', line })}>产线扫码核量签收</Button>}
+            {materialSign && pendingIds(line).length > 0 &&
+                <Button variant="secondary" disabled={signing} onClick={() => setScan({ action: 'receive', line })}>产线扫码核量签收</Button>}
         </div> },
     ];
     const transferColumns = [
@@ -1111,8 +1160,16 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                     </div>
                 </div>
                 <div className="mes-button-row mes-voucher-screen">
+                    {materialSign && <>
+                        <Button onClick={() => batchReceive(true)} disabled={signing || !signable.length}
+                            title={signable.length ? '按实发数量签收全部可签批次' : '暂无可签收批次'}>一键整单签收</Button>
+                        <Button variant="secondary" disabled={signing || !selected.length || selected.length > 500}
+                            onClick={() => batchReceive(false)}>批量签收已选（{selected.length}）</Button>
+                    </>}
                     <Button variant="secondary" title="打印发料单（P）" onClick={() => window.print()}><Printer size={15} aria-hidden="true" />打印发料单</Button>
                     {!cancelled && canExportPrep && <>
+                        <Button variant="secondary" disabled={!anyIssued} title={anyIssued ? '预览或下载整张发料单的出库记录' : '请先完成发料'}
+                            onClick={() => onPrint({ ...voucher, last_issued_transfer_ids: undefined })}><Printer size={15} aria-hidden="true" />打印出库单 (PDF)</Button>
                         <Button variant="secondary" onClick={() => setShowPrep('summary')}><FileText size={15} aria-hidden="true" />导出 ERP 备料清单</Button>
                         <Button variant="secondary" onClick={() => setShowPrep('by_workstation')}><ClipboardList size={15} aria-hidden="true" />按工位打印备料单</Button>
                     </>}
@@ -1125,6 +1182,12 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                         title={!canCancel ? '当前账号没有取消权限' : closed ? '单据已关闭或取消' : anyIssued ? '已有发料记录，不能取消' : undefined} onClick={() => action('cancel')}>取消</Button>
                 </div>
             </header>
+            {materialSign && <div className="mes-muted mes-voucher-screen">
+                {signable.length ? `可签 ${signable.length} 个批次，整单和勾选签收均按实发数量入账。有短缺请先逐批核量。` : '暂无可签收批次。'}
+                {selected.length > 500 && '每次最多勾选 500 个批次。'}
+            </div>}
+            {signError && <InlineAlert tone="danger" title="批量签收未完成">{signError}</InlineAlert>}
+            {notice && <div className="mes-voucher-screen"><InlineAlert tone="ok" title={notice} /></div>}
             <div className="mes-button-row">
                 <Link to={orderLink(voucher.work_order_id)}>工单 {voucher.work_order?.order_no ?? `#${voucher.work_order_id}`}</Link>
                 {voucher.line?.name && <Badge>产线 {voucher.line.name}</Badge>}
@@ -1149,7 +1212,6 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 <strong>库存单据</strong>{voucher.stock_documents.map((doc) => <Badge key={doc.id}>{doc.document_no}</Badge>)}
             </div>}
             <div className="mes-form mes-voucher-screen">
-                {notice && <InlineAlert tone="ok" title={notice} />}
                 <AnimatedTabs id="voucher-actions" tabs={detailTabs} value={tab} onChange={setTab} label="发料单后续业务" />
                 <div className="mes-form" role="tabpanel" id={`voucher-actions-panel-${tab}`} aria-labelledby={`voucher-actions-tab-${tab}`}>
                     {(tab === 'differences' || tab === 'returns') && <DataTable
@@ -1319,6 +1381,7 @@ export default function MaterialVouchersPage() {
     const [created, setCreated] = useState('');
     const [initialId, setInitialId] = useState('');
     const [localDetail, setLocalDetail] = useState(null);
+    const [printVoucher, setPrintVoucher] = useState(null);
     const list = usePolledResource(({ signal }) => api(`${vouchers}?${new URLSearchParams({
         page, ...(query && { q: query }), ...(workOrderId && { work_order_id: workOrderId }),
         ...(filter === 'urgent' ? { priority: 'urgent' } : filter !== 'all' ? { status: filter } : {}),
@@ -1465,7 +1528,7 @@ export default function MaterialVouchersPage() {
             </aside>
             <div className="mes-voucher-detail">
                 {(detail.error || lookup.error) && <InlineAlert tone="danger" title="无法读取发料单">{errorText(detail.error ?? lookup.error)}</InlineAlert>}
-                {shown ? <VoucherDetail key={shown.id} voucher={shown} onUpdated={setLocalDetail} refresh={async () => {
+                {shown ? <VoucherDetail key={shown.id} voucher={shown} onUpdated={setLocalDetail} onPrint={setPrintVoucher} refresh={async () => {
                     await Promise.all([detail.refresh(), list.refresh()]);
                 }} /> : <Card><EmptyState title={detail.loading || lookup.loading || (list.loading && !selectedId) ? '正在读取发料单…'
                     : activeLink ? '未找到指定发料单' : '选择一张发料单'}
@@ -1473,6 +1536,7 @@ export default function MaterialVouchersPage() {
             </div>
         </div>
         <ContextMenu {...menu.props} />
+        {printVoucher && <OutboundPrintPromptModal voucher={printVoucher} onClose={() => setPrintVoucher(null)} />}
         <AnimatedModal open={create && canRequest} size="lg" title="生产发起领料单" onClose={() => setCreate(false)}>
             {create && canRequest && <ProductionRequest onCreated={(data) => {
                 setCreate(false);

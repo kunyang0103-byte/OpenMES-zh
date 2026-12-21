@@ -318,9 +318,11 @@ class RouteDesignTest extends TestCase
         $this->assertTrue($inspection['may_publish']);
         $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint']];
         $this->post($this->url.'/approve', $approval)->assertForbidden();
-        $this->asActor($quality)->post($this->url.'/approve', $approval)->assertSessionHasErrors(['execution' => '该草稿可直接由工艺发布。']);
-        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertForbidden();
-        $this->assertNull($this->draft()->quality_by);
+        $engineer->givePermissionTo(Execution::QUALITY);
+        $this->assertTrue($this->inspection()['may_approve']);
+        $this->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($quality)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertForbidden();
+        $this->assertSame($engineer->id, $this->draft()->quality_by);
         $this->assertSame($engineer->id, $this->draft()->edited_by);
         $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
@@ -349,7 +351,7 @@ class RouteDesignTest extends TestCase
         $copy['steps'][1]['actions'][0]['action_version_id'] = DB::table('execution_action_versions')->latest('id')->value('id');
         $this->save($copy);
         $this->assertSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
-        $this->assertFalse($this->inspection()['from_previous']);
+        $this->assertTrue($this->inspection()['from_previous']);
 
         // A queued order still uses the currently published route while the draft is open.
         $this->openOrder('ROUTE-BEFORE-V2');

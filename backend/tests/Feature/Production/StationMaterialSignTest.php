@@ -186,7 +186,17 @@ class StationMaterialSignTest extends TestCase
             ->assertJsonPath('status', 'voucher_selected')
             ->assertJsonPath('voucher_id', $voucherA->id);
 
-        // Voucher A still unsigned because A4 forbids blind voucher sign-off.
+        // Scanning a voucher filters the queue. Only the explicit batch action signs it.
+        $this->assertSame('0.0000', $lineA->fresh()->qty_received);
+        $batchPath = '/station-terminal/material-sign/batch-sign';
+        $this->postJson($batchPath, [
+            'operation' => (string) Str::uuid(), 'voucher_id' => $voucherOther->id,
+        ], $headers)->assertNotFound();
+        $this->postJson($batchPath, [
+            'operation' => (string) Str::uuid(), 'transfer_ids' => [
+                $lineA->fresh()->linked_transfer_ids[0], $lineB->fresh()->linked_transfer_ids[1],
+            ],
+        ], $headers)->assertUnprocessable();
         $this->assertSame('0.0000', $lineA->fresh()->qty_received);
 
         // Scanning a lot from voucher B while locked to voucher A is rejected cleanly.
@@ -283,6 +293,10 @@ class StationMaterialSignTest extends TestCase
             'operation' => (string) Str::uuid(),
         ], $headers)->assertUnprocessable();
 
+        $this->postJson($batchPath, [
+            'operation' => (string) Str::uuid(), 'voucher_id' => $voucherB->id,
+        ], $headers)->assertUnprocessable();
+
         // Rescanning own badge after debounce window signs off cleanly.
         $this->travel(3)->seconds();
         $this->postJson('/station-terminal/badge', ['code' => 'SIGN-CARD-1', 'revision' => $rev1, 'intent' => 'auto'])
@@ -308,7 +322,11 @@ class StationMaterialSignTest extends TestCase
         $voucher = Voucher::where('work_order_id', $order->id)->sole();
         $line = $voucher->lines()->sole();
         app(MaterialVoucherService::class)->issueLine($voucher, $line, [
-            'lot' => $lot->lot_number, 'quantity' => 3, 'reference' => 'ISS-MODAL-1',
+            'lot' => $lot->lot_number, 'quantity' => 2, 'reference' => 'ISS-MODAL-1',
+        ], $this->fixture['users']['receiving']);
+        $extra = $this->stockLot('RCV-MODAL-02', $this->line->warehouse_id, 5);
+        app(MaterialVoucherService::class)->issueLine($voucher, $line, [
+            'lot' => $extra->lot_number, 'quantity' => 1, 'reference' => 'ISS-MODAL-2',
         ], $this->fixture['users']['receiving']);
 
         // Start an active time segment for the assembler on station A.
@@ -331,6 +349,8 @@ class StationMaterialSignTest extends TestCase
 
         // Plain operator cannot access material-sign queue/scan without delegation.
         $opHeaders = ['X-Station-Session' => $opSession];
+        $batch = ['operation' => (string) Str::uuid(), 'voucher_id' => $voucher->id];
+        $this->postJson('/station-terminal/material-sign/batch-sign', $batch, $opHeaders)->assertForbidden();
         $this->getJson('/station-terminal/material-sign/queue', $opHeaders)->assertForbidden()
             ->assertJsonPath('code', 'MATERIAL_SIGN_AUTH_REQUIRED');
 
@@ -367,6 +387,9 @@ class StationMaterialSignTest extends TestCase
         ], $delegatedHeaders)->assertOk()
             ->assertJsonPath('status', 'signed')
             ->assertJsonPath('signer.user_id', $signer->id);
+        $this->postJson('/station-terminal/material-sign/batch-sign', $batch, $delegatedHeaders)->assertOk()
+            ->assertJsonPath('batch_result.signed_count', 1)->assertJsonPath('signer.user_id', $signer->id);
+        $this->assertDatabaseHas('execution_transfers', ['material_lot_id' => $extra->id, 'signed_by' => $signer->id]);
 
         $this->assertDatabaseHas('execution_transfers', [
             'voucher_line_id' => $line->id,
@@ -376,6 +399,7 @@ class StationMaterialSignTest extends TestCase
 
         // Revoking permission, line, badge, or expiring token invalidates delegation immediately.
         $signer->revokePermissionTo(Execution::MATERIAL_SIGN);
+        $this->postJson('/station-terminal/material-sign/batch-sign', $batch, $delegatedHeaders)->assertUnauthorized();
         $this->getJson('/station-terminal/material-sign/queue', $delegatedHeaders)->assertUnauthorized()
             ->assertJsonPath('code', 'MATERIAL_SIGN_AUTH_REQUIRED');
         $signer->givePermissionTo(Execution::MATERIAL_SIGN);

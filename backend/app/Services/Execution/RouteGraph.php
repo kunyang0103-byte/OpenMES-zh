@@ -146,7 +146,7 @@ class RouteGraph
             if ($labelConfirmed) {
                 $dominated[$id] = true;
             }
-            Execution::require($step['ipqc_every'] === 0 || $labelConfirmed, $name.'的逐台巡检须安排在首次贴码回扫后。');
+            Execution::require(($step['ipqc_every'] === 0 && empty($step['ipqc_daily_first'])) || $labelConfirmed, $name.'的逐台巡检须安排在首次贴码回扫后。');
             if ($step['traveler']['pack_to_stock'] ?? false) {
                 Execution::require(! $labelHere && ! isset($conditions[$id]) && count($this->ancestors[$id]) === count($steps) - 1,
                     $name.'的包装入库须放在全部路线汇合后的独立必作末站。');

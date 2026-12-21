@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Operator\StationMaterialBatchSignRequest;
 use App\Models\StationTerminal;
 use App\Models\User;
 use App\Services\Execution\Execution;
@@ -62,14 +63,7 @@ class StationMaterialSignController extends Controller
             'operation' => ['required', 'uuid'],
         ]);
 
-        $terminal = $this->terminal($request);
-        $signer = $this->resolveSigner($request, $terminal);
-        $station = $terminal->workstation;
         $voucherId = isset($data['voucher_id']) ? (int) $data['voucher_id'] : null;
-        $identity = [
-            'worker_session' => hash('sha256', (string) $terminal->session_id),
-            'operation_id' => strtolower($data['operation']),
-        ];
         $canonical = [
             'code' => strtoupper(str_replace(' ', '', trim($data['code']))),
             'mode' => $data['mode'] ?? 'quick',
@@ -78,13 +72,45 @@ class StationMaterialSignController extends Controller
             'quantity' => array_key_exists('quantity', $data) && $data['quantity'] !== null ? (string) $data['quantity'] : null,
             'discrepancy_reason' => isset($data['discrepancy_reason']) ? trim((string) $data['discrepancy_reason']) : null,
         ];
+
+        return $this->withReceipt($request, $data['operation'], $canonical,
+            fn ($station, $signer) => $this->materialSign->scan($station, $signer, $data));
+    }
+
+    public function batchSign(StationMaterialBatchSignRequest $request): JsonResponse
+    {
+        $data = $request->validated();
+        $canonical = [
+            'voucher_id' => isset($data['voucher_id']) ? (int) $data['voucher_id'] : null,
+            'transfer_ids' => isset($data['transfer_ids']) ? array_map('intval', $data['transfer_ids']) : null,
+        ];
+
+        return $this->withReceipt($request, $data['operation'], $canonical,
+            fn ($station, $signer) => $this->materialSign->batchSign($station, $signer, $canonical));
+    }
+
+    private function withReceipt(Request $request, string $operation, array $canonical, callable $perform): JsonResponse
+    {
+        $terminal = $this->terminal($request);
+        $signer = $this->resolveSigner($request, $terminal);
+        $station = $terminal->workstation;
+        $voucherId = $canonical['voucher_id'];
+        $identity = [
+            'worker_session' => hash('sha256', (string) $terminal->session_id),
+            'operation_id' => strtolower($operation),
+        ];
         $digest = hash_hmac('sha256', Execution::json([
             'path' => $request->path(),
             'signer_id' => $signer->id,
             'body' => $canonical,
         ]), (string) config('app.key'));
 
-        [$result, $replayed] = DB::transaction(function () use ($station, $signer, $data, $voucherId, $identity, $digest) {
+        [$result, $replayed] = DB::transaction(function () use ($station, $signer, $perform, $voucherId, $identity, $digest) {
+            if (DB::getDriverName() === 'pgsql') {
+                DB::statement('select pg_advisory_xact_lock(hashtext(?))', [
+                    'station-material-sign:'.$identity['worker_session'].':'.$identity['operation_id'],
+                ]);
+            }
             $receipt = DB::table('station_terminal_work_receipts')->where($identity)->lockForUpdate()->first();
             if ($receipt) {
                 abort_unless(hash_equals($receipt->digest, $digest), 409, '此请求编号已用于其他签收操作。');
@@ -93,7 +119,7 @@ class StationMaterialSignController extends Controller
                 return [$saved + ['queue' => $this->materialSign->queue($station, $signer, $voucherId)], true];
             }
 
-            $result = $this->materialSign->scan($station, $signer, $data);
+            $result = $perform($station, $signer);
             if (($result['status'] ?? null) === 'signed') {
                 $persisted = $result;
                 unset($persisted['queue']);

@@ -877,12 +877,11 @@ class StationTerminalWork
                 'mode' => $policy['mode'] ?? null,
                 'measurement_definitions' => $canEnterManually ? $policy['measurements'] : []];
         }
-        if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
-            && ! UnitQualityService::ipqcAccepted($card, $step['number'], Execution::stepCycle($card, $step['number']))) {
+        if ($reason = IpqcRequirement::check($card, $step, Execution::stepCycle($card, $step['number']))) {
             $canInspect = Execution::can($actor, Execution::QUALITY) && $this->permanent($unit->workOrder, $actor)
                 && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null);
 
-            return ['kind' => $canInspect ? 'ipqc' : 'wait', 'name' => '等待质量员完成本台必检巡检'];
+            return ['kind' => $canInspect ? 'ipqc' : 'wait', 'name' => '等待质量员完成'.$reason];
         }
         if ($rows === []) {
             $pending = array_diff(array_column($step['traveler']['signers'] ?? [], 'key'), $tasks->where('kind', 'signer')->pluck('task_key')->all());

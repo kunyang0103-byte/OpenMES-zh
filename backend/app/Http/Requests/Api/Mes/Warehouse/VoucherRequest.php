@@ -6,6 +6,7 @@ use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialPrepListService;
 use App\Support\InspectionPermissions as Permissions;
+use Illuminate\Validation\Validator;
 
 class VoucherRequest extends WarehouseRequest
 {
@@ -15,10 +16,10 @@ class VoucherRequest extends WarehouseRequest
     public function authorize(): bool
     {
         $permissions = match ($this->route()->getActionMethod()) {
-            'prepList', 'exportPrepList' => MaterialPrepListService::VIEW_PERMISSIONS,
+            'prepList', 'exportPrepList', 'outboundPdf' => MaterialPrepListService::VIEW_PERMISSIONS,
             'index', 'show' => [...MaterialPrepListService::VIEW_PERMISSIONS, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
             'cancel' => [Permissions::RECEIVE, Execution::OPERATE, Execution::MATERIAL_SIGN],
-            'receive', 'supplement' => [Execution::MATERIAL_SIGN],
+            'receive', 'batchReceive', 'supplement' => [Execution::MATERIAL_SIGN],
             'store', 'createExtra' => [Execution::OPERATE, Execution::MATERIAL_SIGN],
             'extraRequests', 'substitutes' => [Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY, Permissions::RECEIVE],
             'approveExtra', 'revokeSubstitute' => [Execution::ENGINEER, Execution::QUALITY],
@@ -30,12 +31,45 @@ class VoucherRequest extends WarehouseRequest
         return collect($permissions)->contains(fn ($permission) => Execution::can($this->user(), $permission));
     }
 
+    protected function prepareForValidation(): void
+    {
+        if ($this->route()->getActionMethod() === 'outboundPdf' && is_string($this->query('transfer_ids'))) {
+            $this->query->set('transfer_ids', explode(',', $this->query('transfer_ids')));
+        }
+        parent::prepareForValidation();
+    }
+
+    public function after(): array
+    {
+        if ($this->route()->getActionMethod() !== 'batchReceive') {
+            return parent::after();
+        }
+
+        // A literal wildcard key must never turn a malformed selection into an all-receipt.
+        return [function (Validator $validator): void {
+            foreach (array_diff(array_keys($this->all()), ['mode', 'line_ids', 'transfer_ids', 'items']) as $field) {
+                $validator->errors()->add($field, '不允许提交此字段。');
+            }
+        }];
+    }
+
     public function messages(): array
     {
         return match ($this->route()->getActionMethod()) {
             'prepList', 'exportPrepList' => [
                 'mode.*' => '请选择有效的备料清单分组方式。',
-                'format.*' => '请选择 XLSX 或 CSV 格式。',
+                'format.*' => '请选择 XLSX、CSV 或 PDF 格式。',
+            ],
+            'batchReceive', 'outboundPdf' => [
+                'mode.*' => '整单签收请选择全部，且不要同时指定发料行或批次。',
+                'line_ids.*.*' => '发料行编号须为不重复的正整数。',
+                'line_ids.*' => '请单独选择 1 至 500 个发料行。',
+                'transfer_ids.*.*' => '出库批次编号须为不重复的正整数。',
+                'transfer_ids.*' => '请单独选择 1 至 500 个出库批次。',
+                'items.*.transfer_id.*' => '请提供有效且不重复的出库批次编号。',
+                'items.*.*' => '每条签收明细只能指定出库批次编号。',
+                'items.*' => '请提供 1 至 500 条签收明细。',
+                'disposition.*' => '请选择在线预览或下载。',
             ],
             'issue' => [
                 'serials.*.*' => '第 :position 个零件序列号不能为空，且须为不超过 100 个字符的字符串。',
@@ -73,7 +107,12 @@ class VoucherRequest extends WarehouseRequest
             ],
             'show' => [],
             'prepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation'],
-            'exportPrepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation', 'format' => 'sometimes|required|in:xlsx,csv'],
+            'exportPrepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation', 'format' => 'sometimes|required|in:xlsx,csv,pdf'],
+            'outboundPdf' => [
+                'transfer_ids' => 'sometimes|required|array|list|min:1|max:500',
+                'transfer_ids.*' => 'required|distinct|'.self::ID,
+                'disposition' => 'sometimes|required|in:inline,attachment',
+            ],
             'store' => [
                 'work_order_id' => $order, 'release_id' => 'nullable|'.self::ID,
                 'warehouse_id' => 'nullable|'.self::ID, 'source' => 'sometimes|in:production_request',
@@ -106,6 +145,16 @@ class VoucherRequest extends WarehouseRequest
                 'reference' => 'sometimes|'.$reference, 'substitute_approval_id' => 'nullable|'.self::ID,
                 'serials' => 'sometimes|array|list|max:500',
                 'serials.*' => 'required|string|max:100',
+            ],
+            'batchReceive' => [
+                'mode' => 'sometimes|required|in:all|prohibits:line_ids,transfer_ids,items',
+                'line_ids' => 'sometimes|required|array|list|min:1|max:500|prohibits:transfer_ids,items',
+                'line_ids.*' => 'required|distinct|'.self::ID,
+                'transfer_ids' => 'sometimes|required|array|list|min:1|max:500|prohibits:items',
+                'transfer_ids.*' => 'required|distinct|'.self::ID,
+                'items' => 'sometimes|required|array|list|min:1|max:500',
+                'items.*' => 'required|array:transfer_id',
+                'items.*.transfer_id' => 'required|distinct|'.self::ID,
             ],
             'receive' => [
                 'lot' => 'required|string|max:100', 'quantity' => 'required|'.self::NONNEGATIVE_QUANTITY,

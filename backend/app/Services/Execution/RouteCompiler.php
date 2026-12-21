@@ -159,6 +159,7 @@ class RouteCompiler
             'depends_on' => array_values(array_unique($step['depends_on'] ?? [])),
             'instruction' => null, 'sop' => false, 'timed' => false, 'test' => false,
             'critical' => in_array($traveler['class'], ['key', 'special'], true),
+            ...(! empty($step['ipqc_daily_first']) ? ['ipqc_daily_first' => true] : []),
             'ipqc_every' => (int) ($step['ipqc_every'] ?? 0), 'checks' => [], 'actions' => [],
             ...RouteRequirements::stepSop($step),
             ...(($step['join_mode'] ?? null) === 'any' ? ['join_mode' => 'any'] : []),
@@ -267,7 +268,7 @@ class RouteCompiler
                 $traveler['signers'][] = ['key' => $entry['id'].'_'.($i + 1), ...$task, 'station' => $station];
             }
         }
-        Execution::require($startsWithPsn || $graph || $hasLabel || $frozen['ipqc_every'] === 0, '逐台巡检须安排在首次贴码回扫后。');
+        Execution::require($startsWithPsn || $graph || $hasLabel || ($frozen['ipqc_every'] === 0 && empty($frozen['ipqc_daily_first'])), '逐台巡检须安排在首次贴码回扫后。');
         if ($traveler['pack_to_stock'] ?? false) {
             Execution::require(! $frozen['timed'] && ! $frozen['test'] && ! isset($used['material_bind']), '包装入库工序不能要求计时、设备测试或装料。');
         }
@@ -487,7 +488,7 @@ class RouteCompiler
     {
         return ! empty($step['test']) || ! empty($step['test_report']) || ! empty($step['checks'])
             || in_array(InspectionDefinition::KIND, array_column($step['actions'] ?? [], 'kind'), true)
-            || ! empty($step['ipqc_every']) || ! empty($step['critical'])
+            || ! empty($step['ipqc_every']) || ! empty($step['ipqc_daily_first']) || ! empty($step['critical'])
             || ! empty($step['traveler']['pack_to_stock']) || ! empty($step['traveler']['signers'])
             || collect($step['traveler']['stock_feeders'] ?? [])->contains(fn ($task) => ! empty($task['requires_quality']));
     }

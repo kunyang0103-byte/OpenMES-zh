@@ -23,6 +23,7 @@ class PlanningRequest extends WarehouseRequest
     {
         return match ($this->route()->getActionMethod()) {
             'options' => [],
+            'orderNoPreview' => ['revision_id' => 'sometimes|nullable|'.self::ID, 'erp_project_no' => 'sometimes|nullable|string|max:100'],
             'readinessPreview' => ['revision_id' => 'required|'.self::ID, 'quantity' => 'required|integer|min:1|max:999999',
                 'line_id' => 'sometimes|nullable|'.self::ID],
             'salesLines' => ['order_no' => 'required|string|max:80', 'revision_id' => 'nullable|'.self::ID],
@@ -31,8 +32,10 @@ class PlanningRequest extends WarehouseRequest
             'updateErpBinding' => $this->bindingRules(),
             'store' => [
                 ...$this->bindingRules(),
-                'order_no' => 'required_without:plan_ref|string|max:100',
-                'plan_ref' => 'required_without:order_no|string|max:100',
+                'order_no' => 'nullable|string|max:100',
+                'plan_ref' => 'nullable|string|max:100',
+                'auto_generate_order_no' => 'sometimes|boolean',
+                'request_key' => 'sometimes|nullable|string|max:80',
                 'revision_id' => 'required|'.self::ID,
                 'line_id' => 'required_without:splits|prohibits:splits|'.self::ID,
                 'quantity' => 'required_without:splits|prohibits:splits|integer|min:1|max:999999',

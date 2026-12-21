@@ -202,7 +202,7 @@ class IpqcQueueService
             ->join('lines as l', 'l.id', '=', 'o.line_id')
             ->whereColumn('u.work_order_id', 'o.id')->where('o.tenant_id', $actor->tenant_id)
             ->where('u.tenant_id', $actor->tenant_id)->where('p.tenant_id', $actor->tenant_id)->where('l.tenant_id', $actor->tenant_id)
-            ->select(['c.id', 'c.work_order_id', 'c.release_id', 'c.serial_unit_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles',
+            ->select(['c.id', 'c.ordinal', 'c.work_order_id', 'c.release_id', 'c.serial_unit_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles',
                 'c.fqc_at', 'c.created_at', 'c.updated_at', 'o.order_no', 'o.line_id', 'l.name as line_name', 'p.code as product_code', 'p.name as product_name',
                 'u.serial_no', 'u.psn', 'u.status as unit_status', 'u.extra_data']);
     }
@@ -271,6 +271,7 @@ class IpqcQueueService
         $concessions = $forCards('execution_holds')->whereNotNull('cleared_at')
             ->where(['kind' => ProcessInspectionService::HOLD_KIND, 'disposition_type' => 'concession'])->latest('id')->get();
         $data = [
+            'ipqc' => IpqcRequirement::load($cards, $steps),
             'plans' => $plans, 'stations' => $stations, 'users' => $users,
             'labels' => $forCards('execution_unit_labels')->get(['card_id', 'serial_no', 'confirmed_at'])->keyBy('card_id'),
             'done' => $passes->whereNotNull('finished_at')->groupBy('card_id'),
@@ -367,7 +368,9 @@ class IpqcQueueService
                 continue;
             }
             $sheets = ProcessInspectionService::sheets(StationActionSequence::actions($step));
-            if ($sheets === [] && ! $includeAllSteps) {
+            $reason = $eligible ? $data['ipqc']->reason($card, $step, $cycle) : null;
+            if ($sheets === [] && $reason === null && ! $includeAllSteps
+                && ! ($detail && (! empty($step['ipqc_every']) || ! empty($step['ipqc_daily_first'])))) {
                 continue;
             }
             $claim = $data['claims']->get($key);
@@ -378,16 +381,23 @@ class IpqcQueueService
             }
             $pass = $data['passes']->get($key);
             $stats = $this->inspectionStats($sheets, $key, $data);
+            if ($reason !== null) {
+                $stats['relevant'] = true;
+                $stats['total_ipqc']++;
+                $stats['pending_ipqc']++;
+                $stats['actionable_ipqc'] += (int) ($stationId !== null);
+            }
             if (! $detail && ! $stats['relevant']) {
                 continue;
             }
             $eligible = $eligible && $stats['relevant'];
-            $next = $eligible ? $this->nextSheet($card, $plan, $step, $key, $data, $stats['checks'], $confirmed) : null;
+            $next = $eligible && $sheets !== [] ? $this->nextSheet($card, $plan, $step, $key, $data, $stats['checks'], $confirmed) : null;
             $state = match (true) {
                 $stepFinished => 'completed',
                 $held => 'held',
                 ! $eligible => 'unavailable',
                 $stats['ng_count'] > 0 => 'ipqc_ng',
+                $reason !== null && $stationId !== null => 'ready_for_ipqc',
                 $stats['pending_ipqc'] === 0 && ! $stats['needs_mutual_sign'] => 'completed',
                 $stationId !== null && $next !== null && ($next['actionable_ipqc'] > 0
                     || ($next['needs_mutual_sign'] && ! $next['missing_items'] && ! $next['missing_ipqc'] && ! $next['missing_photos'])) => 'ready_for_ipqc',
@@ -402,9 +412,10 @@ class IpqcQueueService
                 'card_id' => $card->id, 'unit_id' => $card->serial_unit_id, 'order_id' => $card->work_order_id, 'order_no' => $card->order_no,
                 'line_id' => $card->line_id, 'line_name' => $card->line_name, 'product_code' => $card->product_code, 'product_name' => $card->product_name,
                 'serial' => $card->serial_no ?? $card->psn, 'sn' => $card->serial_no, 'psn' => $card->psn,
-                'step_no' => $number, 'step_name' => $step['name'], 'cycle' => $cycle,
+                'step_no' => $number, 'step_name' => $step['name'].($reason === null ? '' : ' · '.$reason),
+                'ipqc_reason' => $reason, 'cycle' => $cycle,
                 'station_id' => $stationId, 'station_code' => $station?->code, 'station_name' => $station?->name,
-                'reinspection' => $reinspection, 'queue_state' => $state, 'sequence_ready' => $next !== null,
+                'reinspection' => $reinspection, 'queue_state' => $state, 'sequence_ready' => $next !== null || ($reason !== null && $stationId !== null),
                 ...$stats, 'operator_name' => $data['users']->get($operator),
                 'updated_at' => max($stats['updated_at'], $hold?->created_at, $pass?->started_at, $claim?->claimed_at, $card->updated_at, $card->created_at),
             ];

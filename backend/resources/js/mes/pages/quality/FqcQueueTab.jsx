@@ -32,6 +32,14 @@ const badPartStatuses = {
 
 const dispositions = { scrapped: '报废', returned_to_supplier: '退回供应商', reinspected_ok: '复检合格回库' };
 
+function ReportPreview({ sn }) {
+    if (!sn) return null;
+    return <a className="mes-button mes-button--secondary" target="_blank" rel="noopener"
+        href={`${MES_API}/trace/factory-test-report?${new URLSearchParams({ q: sn, disposition: 'inline' })}`}>
+        出厂测试报告 PDF
+    </a>;
+}
+
 export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
     const canViewOrders = can('view work orders');
     const [status, setStatus] = useState('all');
@@ -106,6 +114,7 @@ export default function FqcQueueTab({ onChange = () => {}, can = () => true }) {
                         {!receipt.semiFinished && can('execution.ship') && <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
                             <Truck size={14} aria-hidden="true" />前往发运管理
                         </Link>}
+                        {canViewOrders && <ReportPreview sn={receipt.sn} />}
                     </div>
                 </div>
             </Card>}
@@ -178,7 +187,10 @@ function QueueRow({ row, onSelect, canViewOrders, selected, menu, items }) {
             </td>
             <td>{row.product_name ?? row.product_code ?? '—'} / {row.revision ?? '—'}</td>
             <td>{row.completed_steps ?? '—'} / {row.total_steps ?? '—'}</td>
-            <td><Button variant="secondary" onClick={() => onSelect(row)}>{row.fqc_blocked_by_shortage ? '查看欠料与证据' : '签署 FQC 放行'}</Button></td>
+            <td><div className="mes-button-row">
+                <Button variant="secondary" onClick={() => onSelect(row)}>{row.fqc_blocked_by_shortage ? '查看欠料与证据' : '签署 FQC 放行'}</Button>
+                {canViewOrders && <ReportPreview sn={row.sn} />}
+            </div></td>
         </tr>
     );
 }

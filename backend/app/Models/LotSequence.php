@@ -20,7 +20,7 @@ class LotSequence extends Model
 
     public const RESET_PERIODS = ['none', 'yearly', 'monthly', 'daily', 'hourly'];
 
-    /** Batch LOTs and serial numbers for processes, units and materials. */
+    /** Batch LOTs, serial numbers and production work order numbers. */
     public const PURPOSE_LOT = 'lot';
 
     public const PURPOSE_PROCESS_SERIAL = 'process_serial';
@@ -29,6 +29,8 @@ class LotSequence extends Model
 
     public const PURPOSE_MATERIAL_SERIAL = 'material_serial';
 
+    public const PURPOSE_WORK_ORDER = 'work_order';
+
     public const MATERIAL_PROJECT_ERROR = '原料核心件序列号规则不能使用 [project]，请移除项目号变量。';
 
     public const PURPOSES = [
@@ -36,6 +38,7 @@ class LotSequence extends Model
         self::PURPOSE_PROCESS_SERIAL,
         self::PURPOSE_UNIT_SERIAL,
         self::PURPOSE_MATERIAL_SERIAL,
+        self::PURPOSE_WORK_ORDER,
     ];
 
     protected $fillable = [
@@ -105,8 +108,16 @@ class LotSequence extends Model
             $number = ($resetKey !== null && $seq->last_reset_key !== $resetKey)
                 ? 1
                 : $seq->next_number;
+            // A global WO rule uses the selected revision's product even after reloading the locked row.
+            if ($seq->purpose === self::PURPOSE_WORK_ORDER && $seq->product_type_id === null && $this->relationLoaded('productType')) {
+                $seq->setRelation('productType', $this->productType);
+            }
             $candidate = $seq->formatLot($number, $projectCode);
-            $limit = $seq->purpose === self::PURPOSE_LOT ? 50 : UnitSerialisation::IDENTIFIER_MAX_LENGTH;
+            $limit = match ($seq->purpose) {
+                self::PURPOSE_LOT => 50,
+                self::PURPOSE_WORK_ORDER => 100,
+                default => UnitSerialisation::IDENTIFIER_MAX_LENGTH,
+            };
             if (mb_strlen($candidate) > $limit) {
                 throw ValidationException::withMessages(['pattern' => "生成的编号超过 {$limit} 个字符，请缩短发号模板或项目号。"]);
             }
@@ -126,14 +137,14 @@ class LotSequence extends Model
     /**
      * Preview the next LOT number without incrementing.
      */
-    public function previewNext(?string $projectCode = null): string
+    public function previewNext(?string $projectCode = null, int $offset = 0): string
     {
         $resetKey = $this->currentResetKey();
         $number = ($resetKey !== null && $this->last_reset_key !== $resetKey)
             ? 1
             : $this->next_number;
 
-        return $this->formatLot($number, $projectCode);
+        return $this->formatLot($number + $offset, $projectCode);
     }
 
     /**

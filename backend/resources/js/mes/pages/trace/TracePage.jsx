@@ -246,6 +246,15 @@ function logisticsFacts(shipment) {
 }
 
 const serialNumber = (unit) => unit.sn ?? unit.serial_no ?? unit.psn;
+
+function FactoryReportLink({ serial, afterSales = false }) {
+    if (!serial) return null;
+    const href = afterSales ? fileUrl('factory-test-report', serial)
+        : `${MES_API}/trace/factory-test-report?${new URLSearchParams({ q: serial })}`;
+    return <a className="mes-button mes-button--secondary" href={href} target="_blank" rel="noopener">
+        <Download size={15} aria-hidden="true" />{afterSales ? '下载出厂测试报告 PDF' : '导出出厂测试报告 (PDF)'}
+    </a>;
+}
 const bindingRow = (binding) => ({ ...binding.unit, order_no: binding.order_no ?? binding.unit.order_no, binding });
 const unitColumns = (serialLabel = '序列号', statusLabel = '状态') => [
     { key: 'sn', label: serialLabel, value: serialNumber, render: (row) => <TraceLink type="serial" value={serialNumber(row)} /> },
@@ -396,7 +405,11 @@ function UnitHeader({ result }) {
 
     return <>
         <Card title={<span className="mes-mono text-base">{serial}</span>}
-            actions={<Badge tone={semiFinished ? 'indigo' : 'teal'}>{semiFinished ? '半成品总成' : '成品整机'}</Badge>}>
+            actions={<div className="mes-button-row">
+                <Badge tone={semiFinished ? 'indigo' : 'teal'}>{semiFinished ? '半成品总成' : '成品整机'}</Badge>
+                {unit.order_id && <OrderLink id={unit.order_id}>打开生产工单</OrderLink>}
+                {serial && <FactoryReportLink serial={serial} />}
+            </div>}>
             <Facts compact fields={[
                 ['序列号', serial], ['产品', product || '未登记'],
                 ['状态', <Badge tone={unitStatusTones[unit.status]}>{translateStatus(unitStatuses, unit.status)}</Badge>],
@@ -732,7 +745,10 @@ function ShippedDossier({ data }) {
     const shipment = data.shipment ?? {};
     const serial = data.serial;
     return <div className="mes-stack">
-        <Card className="border-t-4 border-t-teal-600" title={<span className="flex items-center gap-2"><PackageCheck size={21} />{serial}</span>} actions={<Badge tone="ok">已发运</Badge>}>
+        <Card className="border-t-4 border-t-teal-600" title={<span className="flex items-center gap-2"><PackageCheck size={21} />{serial}</span>} actions={<div className="mes-button-row">
+            <Badge tone="ok">已发运</Badge>
+            <FactoryReportLink serial={serial} afterSales />
+        </div>}>
             <Facts fields={[
                 ['产品', data.product], ['版本', data.product_revision ?? data.revision_code ?? data.revision], ['生产工单', data.order],
                 ['发运时间', dateTime(data.shipped_at)],
@@ -744,9 +760,12 @@ function ShippedDossier({ data }) {
         <ProcessInspections process={process} serial={serial} />
         <TestReports tests={data.tests ?? []} serial={serial} />
         <ReworkHistory rows={data.reworks ?? []} badPartCases={data.bad_part_cases ?? []} />
-        <Card title="发运与随货单据" actions={(data.packing_list_available ?? shipment.packing_list_available) && (
-            <a className="mes-button mes-button--secondary" href={fileUrl('packing-list', serial)} target="_blank" rel="noopener"><Download size={15} aria-hidden="true" />下载出厂装箱单 PDF</a>
-        )}>
+        <Card title="发运与随货单据" actions={<div className="mes-button-row">
+            {(data.packing_list_available ?? shipment.packing_list_available) && (
+                <a className="mes-button mes-button--secondary" href={fileUrl('packing-list', serial)} target="_blank" rel="noopener"><Download size={15} aria-hidden="true" />下载出厂装箱单 PDF</a>
+            )}
+            <FactoryReportLink serial={serial} afterSales />
+        </div>}>
             <Facts fields={[
                 ['发运单号', shipment.shipment_no], ['ERP 参考号', shipment.erp_reference], ['发运确认时间', dateTime(shipment.confirmed_at)],
                 ['客户', shipment.customer_name], ['销售单号', shipment.sales_order_ref], ['销售行号', shipment.sales_order_line],

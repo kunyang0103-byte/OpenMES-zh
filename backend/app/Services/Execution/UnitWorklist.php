@@ -22,7 +22,7 @@ class UnitWorklist
             ->leftJoin('pallets as direct', 'direct.id', '=', 'u.pallet_id')
             ->leftJoin('pallets as stacked', 'stacked.id', '=', 'box.pallet_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
-            ->get(['c.id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles', 'c.fqc_at', 'c.completed_at',
+            ->get(['c.id', 'c.work_order_id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles', 'c.fqc_at', 'c.completed_at',
                 'u.serial_no', 'u.psn', 'u.packed_at', 'u.status', 'box.status as box_state', 'direct.status as direct_state', 'stacked.status as stacked_state']);
         $ids = $cards->pluck('id');
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
@@ -37,7 +37,7 @@ class UnitWorklist
         $holds = DB::table('execution_holds')->whereIn('batch_id', $cards->pluck('batch_id')->unique())->whereNull('cleared_at')->get(['card_id', 'batch_id', 'kind'])->groupBy('batch_id');
         $repairs = DB::table('execution_reworks')->whereIn('card_id', $ids)->whereNull('closed_at')->get()->keyBy('card_id');
         $tests = DB::table('execution_tests')->whereIn('card_id', $ids)->orderByDesc('tested_at')->orderByDesc('id')->get(['card_id', 'cycle', 'step_no', 'verdict'])->groupBy('card_id');
-        $ipqc = DB::table('execution_ipqc')->whereIn('card_id', $ids)->latest('id')->get(['card_id', 'cycle', 'step_no', 'passed'])->groupBy('card_id');
+        $ipqc = IpqcRequirement::load($cards, $plans->flatMap(fn ($plan) => $plan['steps']));
         $recallHolds = \App\Services\Quality\MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
             ->pluck('u.serial_unit_id')->flip();
         $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')
@@ -226,10 +226,9 @@ class UnitWorklist
                         ->whereIn('t.workstation_id', $candidates($step, true))->exists()) {
                     $add('复核测试报告', $step['name'], $node, at: $actual($step));
                 }
-                if ($quality && $step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
-                    && ! $ipqc->get($card->id, collect())->first(fn ($q) => $q->step_no === $number && $q->cycle === $cycle)?->passed
-                    && $qualifiedAt($step, true)) {
-                    $add('登记必检 IPQC', $step['name'], $node, '质量与返工', at: $actual($step));
+                if ($quality && ($reason = $ipqc->reason($card, $step, $cycle)) && $qualifiedAt($step, true)) {
+                    $add($reason === IpqcRequirement::DAILY ? '登记每日首件必检 IPQC' : '登记必检 IPQC',
+                        $step['name'], $node, '质量与返工', at: $actual($step));
                 }
                 $prerequisites = true;
                 $feedersReady = true;

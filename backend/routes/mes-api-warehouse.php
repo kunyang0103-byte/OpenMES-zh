@@ -22,6 +22,7 @@ Route::prefix('api/mes/v1')
     ->group(function () {
         Route::prefix('planning')->controller(PlanningController::class)->group(function () {
             Route::get('options', 'options');
+            Route::get('order-no-preview', 'orderNoPreview');
             Route::get('readiness-preview', 'readinessPreview');
             Route::get('sales-lines', 'salesLines');
             Route::get('orders', 'orders');
@@ -64,7 +65,9 @@ Route::prefix('api/mes/v1')
                 Route::get('material-vouchers/{voucher}', 'show');
                 Route::get('vouchers/{voucher}/prep-list', 'prepList');
                 Route::get('vouchers/{voucher}/prep-list/export', 'exportPrepList');
+                Route::get('vouchers/{voucher}/outbound-pdf', 'outboundPdf');
                 Route::post('vouchers/{voucher}/batch-issue', 'batchIssue');
+                Route::post('vouchers/{voucher}/batch-receive', 'batchReceive');
                 Route::post('vouchers/{voucher}/lines/{line}/issue', 'issue');
                 Route::post('vouchers/{voucher}/lines/{line}/receive', 'receive');
                 Route::post('vouchers/{voucher}/erp-voucher', 'stampErp');

@@ -8,6 +8,7 @@ use App\Http\Requests\Api\V1\Erp\ImportMaterialLotsRequest;
 use App\Http\Requests\Api\V1\Erp\ImportStockRequest;
 use App\Models\ExecutionErpSyncRun;
 use App\Models\Material;
+use App\Models\MaterialLot;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
@@ -15,6 +16,7 @@ use App\Models\PurchaseReceipt;
 use App\Models\Tenant;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Material\TemplateBomSyncService;
 use App\Support\TenantContext;
 use DomainException;
@@ -22,7 +24,6 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Throwable;
@@ -44,6 +45,8 @@ class ErpReadSyncService
 
     private const COUNTS = ['imported' => 0, 'updated' => 0, 'skipped' => 0, 'errors' => 0, 'received_rows' => 0];
 
+    private const RUN_FIELDS = ['id', 'trigger', 'source_scope', 'status', 'triggered_by', 'sha256', 'summary', 'error_message', 'duration_ms'];
+
     private const ADDRESS_ERROR = '请配置获准的 ERP 只读地址，或指定本地导出文件。';
 
     public function __construct(
@@ -54,12 +57,34 @@ class ErpReadSyncService
         private StockImportService $balances,
         private ErpMaterialDispatchService $dispatches,
         private ErpFinishedOutboundSyncService $outbounds,
+        private ErpDispatchBridgeService $bridge,
+        private LotSerialRegistry $serials,
     ) {}
+
+    private static function configuredFeeds(): array
+    {
+        $feeds = ['unified' => ErpDispatchBridgeService::allowedUrl(trim((string) config('execution.erp_snapshot_url')))];
+        foreach (array_keys(self::OPERATIONS) as $domain) {
+            $url = trim((string) config('execution.erp_read_feeds.'.$domain));
+            $feeds[$domain] = $domain === 'material_dispatch' && $url === ''
+                ? ErpDispatchBridgeService::readableFile((string) config('execution.erp_dispatch_read_file'))
+                : ErpDispatchBridgeService::allowedUrl($url);
+        }
+
+        return $feeds;
+    }
 
     public static function isConfigured(): bool
     {
-        return filled(config('execution.erp_snapshot_url'))
-            || collect(config('execution.erp_read_feeds', []))->contains(fn ($url) => filled($url));
+        return in_array(true, self::configuredFeeds(), true);
+    }
+
+    /** A feed pinned to one organization must not expose its export through another tenant's manual trigger. */
+    private function canReadFeed(?int $tenant): bool
+    {
+        $configured = (string) config('execution.erp_read_tenant');
+
+        return ! ctype_digit($configured) || (int) $configured === ($tenant ?? 0);
     }
 
     public static function isScheduleConfigured(): bool
@@ -94,9 +119,15 @@ class ErpReadSyncService
         Execution::require($tenant === null || Tenant::whereKey($tenant)->exists(), '组织参数无效。');
         Execution::require(in_array($scope, ExecutionErpSyncRun::SCOPES, true), '同步范围无效。');
         Execution::require(in_array($trigger, ExecutionErpSyncRun::TRIGGERS, true), '同步触发方式无效。');
+        if ($trigger === 'manual') {
+            abort_unless($this->canReadFeed($tenant), 403);
+        }
         $scope = $scope === 'stock' ? 'inventory' : $scope;
         $feeds = $file === null ? $this->feeds($scope) : ['' => $this->keys($scope)];
         Execution::require($feeds !== [], self::ADDRESS_ERROR);
+        if ($trigger === 'manual' && $file === null) {
+            Execution::require($this->available($feeds), self::ADDRESS_ERROR);
+        }
         Execution::require($sha256 === null || count($feeds) === 1, '仅单一来源可指定快照摘要。');
 
         $tenantKey = $tenant ?? 0;
@@ -120,12 +151,13 @@ class ErpReadSyncService
 
     private function execute(ExecutionErpSyncRun $run, array $feeds, ?string $file, ?string $sha256, int $start): ExecutionErpSyncRun
     {
-        $summary = $samples = $times = [];
+        $summary = $samples = $times = $lotSources = [];
         $error = null;
         try {
             $payloads = $digests = [];
             foreach ($feeds as $url => $keys) {
-                $raw = $file === null ? $this->get($url) : $this->readFile($file);
+                $raw = $url === '' ? $this->bridge->readFile($file ?? config('execution.erp_dispatch_read_file'))
+                    : $this->bridge->readUrl($url);
                 $digest = hash('sha256', $raw);
                 Execution::require($sha256 === null || hash_equals(strtolower($sha256), $digest), '快照摘要不符。');
                 $digests[] = $digest;
@@ -149,7 +181,7 @@ class ErpReadSyncService
                     foreach ($keys as $key) {
                         if (isset($payload[$key])) {
                             $summary[$domain] ??= self::COUNTS;
-                            $this->applyRows($domain, $key, $payload, $summary[$domain], $samples, $times);
+                            $this->applyRows($domain, $key, $payload, $summary[$domain], $samples, $times, $lotSources);
                         }
                     }
                 }
@@ -162,7 +194,7 @@ class ErpReadSyncService
             $error = self::errorMessage($e, '快照读取或匹配失败，请核对数据后重试。');
         }
 
-        DB::transaction(function () use ($run, $summary, $samples, $times, $error, $start) {
+        DB::transaction(function () use ($run, $summary, $samples, $times, $error, $start, $lotSources) {
             if ($run->status === 'failed') {
                 $this->health->recordFailure($run->tenant_id, $run->id, $error);
             } else {
@@ -170,6 +202,7 @@ class ErpReadSyncService
             }
             $run->fill([
                 'summary' => $summary, 'error_samples' => $samples, 'error_message' => $error,
+                'meta' => ['synced_lot_ids' => array_keys($lotSources), 'lot_sources' => $lotSources],
                 'finished_at' => now()->utc(), 'duration_ms' => (int) ((hrtime(true) - $start) / 1_000_000),
             ])->save();
         }, 3);
@@ -190,12 +223,15 @@ class ErpReadSyncService
         $unified = trim((string) config('execution.erp_snapshot_url'));
         $split = config('execution.erp_read_feeds', []);
         $feeds = [];
-        if ($unified !== '' && ($scope === 'all' || blank($split[$scope] ?? null))) {
+        // An empty key denotes a local file only. Never retry a failed URL against another source.
+        $dispatchFile = blank($split['material_dispatch'] ?? null) && filled(config('execution.erp_dispatch_read_file'));
+        $dedicated = filled($split[$scope] ?? null) || ($scope === 'material_dispatch' && $dispatchFile);
+        if ($unified !== '' && ($scope === 'all' || ! $dedicated)) {
             $feeds[$unified] = $this->keys($scope);
         }
         foreach (self::OPERATIONS as $domain => $keys) {
             $url = trim((string) ($split[$domain] ?? ''));
-            if ($url === '') {
+            if ($url === '' && ! ($domain === 'material_dispatch' && $dispatchFile)) {
                 continue;
             }
             if ($scope === 'purchase' && $domain === 'receiving' && $unified === '') {
@@ -211,44 +247,27 @@ class ErpReadSyncService
         return $feeds;
     }
 
-    private function readFile(string $path): string
+    private function available(array $feeds): bool
     {
-        Execution::require(is_file($path) && is_readable($path), '快照文件不可读。');
-        $raw = file_get_contents($path);
-        Execution::require($raw !== false, '快照文件不可读。');
-
-        return $raw;
-    }
-
-    private function get(string $url): string
-    {
-        $parts = parse_url($url);
-        $scheme = $parts['scheme'] ?? null;
-        Execution::require(! empty($parts['host']) && ! isset($parts['user']) && ! isset($parts['pass'])
-            && ($scheme === 'https' || ($scheme === 'http' && in_array($parts['host'], ['127.0.0.1', 'localhost', '[::1]'], true))),
-            self::ADDRESS_ERROR);
-
-        try {
-            $request = Http::withoutRedirecting()->acceptJson()->connectTimeout(8)->timeout(30);
-            if (filled($token = config('execution.erp_read_token'))) {
-                $request->withToken($token);
+        foreach (array_keys($feeds) as $url) {
+            $valid = $url === '' ? ErpDispatchBridgeService::readableFile((string) config('execution.erp_dispatch_read_file'))
+                : ErpDispatchBridgeService::allowedUrl($url);
+            if (! $valid) {
+                return false;
             }
-            $response = $request->get($url);
-        } catch (Throwable) {
-            throw ValidationException::withMessages(['source' => 'ERP 只读接口连接失败或超时，原生效数据已保留。']);
         }
-        Execution::require($response->successful(), 'ERP 只读请求失败（HTTP '.$response->status().'），原生效数据已保留。');
 
-        return $response->body();
+        return $feeds !== [];
     }
 
     private function decode(string $raw, array $keys): array
     {
-        $payload = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $dispatch = $keys === self::OPERATIONS['material_dispatch'];
+        $payload = $dispatch ? $this->bridge->dispatchPayload($raw) : json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
         Execution::require(is_array($payload), '快照格式无效。');
         $operational = array_intersect($keys, Arr::flatten(self::OPERATIONS));
         // A dedicated feed may return its rows directly. Unified feeds must name the business keys.
-        if (str_starts_with(ltrim($raw), '[') && $operational !== [] && ! in_array('sales', $keys, true)) {
+        if (! $dispatch && str_starts_with(ltrim($raw), '[') && $operational !== [] && ! in_array('sales', $keys, true)) {
             $key = reset($operational);
             if ($key === 'material_lots' && isset($payload[0]['quantity']) && ! isset($payload[0]['lot_number'])) {
                 $key = 'stock_balances';
@@ -418,12 +437,30 @@ class ErpReadSyncService
         return $report;
     }
 
-    private function applyRows(string $domain, string $key, array $payload, array &$counts, array &$samples, array &$times): void
+    /** Keep one entry per changed lot, including the resolved order for ERP job-number imports. */
+    public static function trackImportedLots(array &$lots, string $domain, array $results): void
+    {
+        foreach ($results as $result) {
+            if (! isset($result['material_lot_id']) || ! in_array($result['status'], ['imported', 'updated'], true)) {
+                continue;
+            }
+            $id = $result['material_lot_id'];
+            $lots[$id] ??= ['sources' => [], 'work_order_nos' => []];
+            if (! in_array($domain, $lots[$id]['sources'], true)) {
+                $lots[$id]['sources'][] = $domain;
+            }
+            if (isset($result['work_order_no']) && ! in_array($result['work_order_no'], $lots[$id]['work_order_nos'], true)) {
+                $lots[$id]['work_order_nos'][] = $result['work_order_no'];
+            }
+        }
+    }
+
+    private function applyRows(string $domain, string $key, array $payload, array &$counts, array &$samples, array &$times, array &$lotSources): void
     {
         $rows = $payload[$key];
         $counts['received_rows'] += count($rows);
         if (in_array($key, self::OPERATIONS['inventory'], true)) {
-            if ($rows === [] || $this->inventory($key, $rows, $payload['warehouse_code'] ?? null, $counts, $samples)) {
+            if ($rows === [] || $this->inventory($key, $rows, $payload['warehouse_code'] ?? null, $counts, $samples, $lotSources)) {
                 $times[$domain] = $payload['snapshot_at'];
             }
 
@@ -445,6 +482,7 @@ class ErpReadSyncService
                 foreach (['imported', 'updated', 'skipped'] as $field) {
                     $counts[$field] += $report[$field] ?? 0;
                 }
+                self::trackImportedLots($lotSources, $domain, $report['results']);
                 $accepted = true;
             } catch (Throwable $e) {
                 $ref = $row['erp_receipt_no'] ?? $row['erp_outbound_no'] ?? $row['external_reference']
@@ -461,10 +499,11 @@ class ErpReadSyncService
     {
         $data = Validator::make(['dispatches' => [$row]], (new ImportMaterialDispatchesRequest)->rules())->validate();
 
-        return $this->dispatches->import($data['dispatches']);
+        // Summarize once after all rows have committed, including any receipts for the same lot.
+        return $this->dispatches->import($data['dispatches'], includeMissingSerials: false);
     }
 
-    private function inventory(string $key, array $rows, ?string $warehouse, array &$counts, array &$samples): bool
+    private function inventory(string $key, array $rows, ?string $warehouse, array &$counts, array &$samples, array &$lotSources): bool
     {
         $lot = $key === 'material_lots';
         $field = $lot ? 'lots' : 'balances';
@@ -490,8 +529,9 @@ class ErpReadSyncService
 
         // Importers isolate row errors with savepoints and reconcile once before the batch commits.
         $report = DB::transaction(fn () => $lot
-            ? $this->lots->import($validRows, defaultWarehouseCode: $warehouse)
+            ? $this->importInventoryLots($validRows, $warehouse)
             : $this->balances->import($validRows, $warehouse), 3);
+        self::trackImportedLots($lotSources, 'inventory', $report['results'] ?? []);
         $accepted = 0;
         foreach (['imported', 'updated', 'skipped'] as $field) {
             $counts[$field] += $report[$field] ?? 0;
@@ -504,6 +544,29 @@ class ErpReadSyncService
         }
 
         return $accepted > 0;
+    }
+
+    /** The inventory importer counts identical upserts as updates and reports only failed row numbers. */
+    private function importInventoryLots(array $rows, ?string $warehouse): array
+    {
+        $numbers = array_map(fn ($row) => trim($row['lot_number']), $rows);
+        $snapshot = fn (array $numbers) => MaterialLot::where('tenant_id', $this->context->id())
+            ->whereIn('lot_number', $numbers)->orderBy('id')
+            ->get(['id', 'lot_number', 'quantity_received', 'quantity_available', 'status', 'warehouse_id',
+                'expiry_date', 'manufacturing_date', 'supplier_lot_no', 'supplier_reference', 'unit_of_measure', 'extra_data'])
+            ->mapWithKeys(fn (MaterialLot $lot) => [$lot->id => $lot->getAttributes()]);
+        $before = $snapshot($numbers);
+        $report = $this->lots->import($rows, defaultWarehouseCode: $warehouse);
+        foreach ($report['errors'] as $error) {
+            unset($numbers[$error['row'] - 1]);
+        }
+        foreach ($snapshot($numbers) as $id => $attributes) {
+            if ($before->get($id) !== $attributes) {
+                $report['results'][] = ['material_lot_id' => $id, 'status' => $before->has($id) ? 'updated' : 'imported'];
+            }
+        }
+
+        return $report;
     }
 
     private static function recordRowError(array &$counts, array &$samples, string $domain, int $row, mixed $ref, Throwable|string $error): void
@@ -530,8 +593,12 @@ class ErpReadSyncService
     {
         $text = preg_replace('~https?://\S+~iu', '[已隐藏]', $text) ?? '';
         $tenant = config('execution.erp_read_tenant');
-        $private = [config('execution.erp_read_token'), is_numeric($tenant) ? null : $tenant];
-        foreach ([config('execution.erp_snapshot_url'), ...config('execution.erp_read_feeds', [])] as $url) {
+        $private = [
+            config('execution.erp_dispatch_read_file'), config('execution.erp_read_token'), is_numeric($tenant) ? null : $tenant,
+            config('execution.erp_dispatch_push_api_key'), config('execution.erp_dispatch_push_token'),
+            ...config('execution.erp_read_allowed_http_hosts', []),
+        ];
+        foreach ([config('execution.erp_snapshot_url'), config('execution.erp_dispatch_push_url'), ...config('execution.erp_read_feeds', [])] as $url) {
             if (filled($url)) {
                 $private[] = parse_url($url, PHP_URL_HOST);
             }
@@ -547,20 +614,37 @@ class ErpReadSyncService
 
     public function presentRun(ExecutionErpSyncRun $run, bool $includeSamples = false): array
     {
-        return [
-            ...$run->only(['id', 'trigger', 'source_scope', 'status', 'triggered_by', 'sha256', 'summary', 'error_message', 'duration_ms']),
+        $result = [
+            ...$run->only(self::RUN_FIELDS),
             'snapshot_at' => $run->snapshot_at?->toIso8601String(),
             'started_at' => $run->started_at->toIso8601String(),
             'finished_at' => $run->finished_at?->toIso8601String(),
-            ...($includeSamples ? ['error_samples' => $run->error_samples ?? []] : []),
         ];
+        if ($includeSamples) {
+            $meta = $run->meta ?? [];
+            $missing = $this->serials->missingSerialSummaryForLots(
+                $run->tenant_id, $meta['synced_lot_ids'] ?? [], $meta['lot_sources'] ?? [],
+            );
+            $result['error_samples'] = $run->error_samples ?? [];
+            $result['missing_serial_lots'] = $missing;
+            $result['missing_serial_summary'] = ['lot_count' => count($missing), 'total_missing' => array_sum(array_column($missing, 'missing_count'))];
+        }
+
+        return $result;
     }
 
     public function overview(?int $tenant, bool $warehouse = false): array
     {
         $key = $tenant ?? 0;
+        $feeds = self::configuredFeeds();
+        if (! $this->canReadFeed($tenant)) {
+            $feeds = array_fill_keys(array_keys($feeds), false);
+        }
+        $configured = in_array(true, $feeds, true);
+        $scopes = $configured ? array_filter(['all', ...ErpSnapshotStatus::SOURCES], fn ($scope) => $this->available($this->feeds($scope))) : [];
         $state = DB::table('execution_erp_sync_states')->where('tenant_key', $key)->first();
-        $runs = ExecutionErpSyncRun::where('tenant_key', $key)->latest('id')->limit(10)->get()
+        $runs = ExecutionErpSyncRun::where('tenant_key', $key)->latest('id')->limit(10)
+            ->get([...self::RUN_FIELDS, 'snapshot_at', 'started_at', 'finished_at'])
             ->map(fn ($run) => $this->presentRun($run));
         $sources = [];
         foreach (ErpSnapshotStatus::SOURCES as $kind) {
@@ -580,8 +664,10 @@ class ErpReadSyncService
             'sources' => $sources,
             'last_success_at' => $state?->last_success_at ? Carbon::parse($state->last_success_at, 'UTC')->toIso8601String() : null,
             'failed_at' => $state?->failed_at ? Carbon::parse($state->failed_at, 'UTC')->toIso8601String() : null,
-            'configured' => self::isConfigured(),
-            'auto_sync_enabled' => self::isScheduleConfigured(),
+            'configured' => $configured,
+            'configured_feeds' => $feeds,
+            'available_scopes' => array_values($scopes),
+            'auto_sync_enabled' => $configured && (bool) config('execution.erp_sync_enabled', true),
             'interval_minutes' => self::intervalMinutes(),
             'max_age_hours' => max(1, (int) config('execution.erp_snapshot_max_age_hours', 24)),
             'last_error' => $state?->last_error, 'latest_job' => $runs->first(), 'recent_runs' => $runs,

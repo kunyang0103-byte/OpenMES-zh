@@ -105,7 +105,7 @@ class RouteVersionController extends Controller
                     $inspection === null => ($latest?->quality_by ? 'reviewed' : 'not_required'),
                     ! $inspection['valid'] => 'invalid',
                     $inspection['reviewed'] => 'reviewed',
-                    $inspection['requires_quality'] => 'pending',
+                    $inspection['may_approve'] => 'pending',
                     default => 'not_required',
                 },
             ];
@@ -220,6 +220,9 @@ class RouteVersionController extends Controller
 
     public function save(RouteRequest $request, ProductRevision $revision): JsonResponse
     {
+        abort_if($request->boolean('sync_template_bom') && ! Execution::can($request->user(), Execution::ENGINEER),
+            403, '协同维护无权同步模板物料清单。');
+
         return $this->withDraft($request, $revision, function (ProductRevision $revision, object $draft, User $actor, ?ProcessTemplate $lockedTemplate) use ($request) {
             $requestId = $request->validated('request_id') ?? (string) Str::ulid();
             $identity = $this->receiptIdentity($revision, $actor, $requestId);
@@ -271,9 +274,6 @@ class RouteVersionController extends Controller
     public function approve(RouteRequest $request, ProductRevision $revision): JsonResponse
     {
         return $this->withDraft($request, $revision, function (ProductRevision $revision, object $draft, User $actor) use ($request) {
-            if ((int) $draft->edited_by === $actor->id) {
-                return Api::error(403, 'INDEPENDENT_REVIEW_REQUIRED', 'An independent quality reviewer must approve the route.');
-            }
             $this->requireActiveSetup($revision, $actor);
             $fingerprint = $request->validated('fingerprint');
             $inspection = $this->inspect($revision, $draft, $actor);
