@@ -210,6 +210,11 @@ export function canAddAction(kind, step, design, actions = []) {
     return '';
 }
 
+export function materialOptionLabel(material) {
+    if (!material.is_manufactured) return material.code;
+    return [material.code, '自制半成品', material.producing_revision].filter(Boolean).join(' · ');
+}
+
 export function resolvedBomRows(design, data) {
     // 已发布版本使用冻结的物料行和安装工序，不能按当前 ERP 快照重新分配。
     const published = data?.selected_version > 0 ? data.published ?? data.inspection?.frozen : null;
@@ -241,6 +246,7 @@ export function resolvedBomRows(design, data) {
         const effectiveCaptureMode = captureMode ?? materialTrackingType;
         // 冻结行省略供料方式表示逐台绑定，即使主数据后来发生了变化。
         const mode = entry.supply_mode ?? row.supply_mode ?? (frozen ? 'factory_bind' : defaultSupplyMode(effectiveCaptureMode));
+        const signRequired = !frozen && Boolean(mat?.is_manufactured) && mode === 'factory_bind' && effectiveCaptureMode === 'serial';
         const resolvedStepId = entry.step_id ?? stepIds?.get(Number(row.step)) ?? null;
         const rawIssueStepId = entry.issue_step_id
             ?? (row.issue_step != null ? stepIds?.get(Number(row.issue_step)) ?? null : null);
@@ -251,6 +257,7 @@ export function resolvedBomRows(design, data) {
             source,
             key: row.key ?? null,
             materialId,
+            manufactured: Boolean(mat?.is_manufactured),
             code: row.code ?? mat?.code ?? reference?.code ?? '',
             name: row.name ?? mat?.name ?? reference?.name ?? row.code ?? (row.id ? `物料 #${row.id}` : '未选择物料'),
             revision: row.revision ?? '',
@@ -264,7 +271,8 @@ export function resolvedBomRows(design, data) {
             published: Boolean(frozen),
             preset,
             mode,
-            sign: entry.requires_line_sign !== false,
+            signRequired,
+            sign: signRequired || entry.requires_line_sign !== false,
             stepId: resolvedStepId,
             issueStepId,
             entry,

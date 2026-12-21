@@ -24,6 +24,7 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\RouteSopMedia;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
@@ -106,6 +107,14 @@ class OrderTravelerController
         ));
     }
 
+    public function semiFinishedStore(ExecutionRequest $request, int $serialUnit, SemiFinishedStockService $stock)
+    {
+        $actor = $request->user();
+        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($serialUnit);
+
+        return ExecutionJson::success($stock->store($unit, $request->validated('location_code'), $actor));
+    }
+
     public function traveler(ExecutionRequest $request, int $workOrder)
     {
         $actor = $request->user();
@@ -122,6 +131,8 @@ class OrderTravelerController
         $card = $unit ? Execution::card($unit) : null;
         $release = $card?->release_id ?? $order->execution_release_id;
         $plan = Execution::plan($release);
+        $semiStock = ($plan['end_mode'] ?? null) === 'semi_finished' ? app(SemiFinishedStockService::class) : null;
+        $semiFinished = $unit ? $semiStock?->canStore($unit, $card, $plan, $order) : null;
         $labelMap = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
             ->where('c.work_order_id', $order->id)->pluck('l.confirmed_at', 'c.serial_unit_id')
             ->map(fn ($confirmedAt) => $confirmedAt !== null);
@@ -235,8 +246,18 @@ class OrderTravelerController
                     'id', 'order_no', 'line', 'productType', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id', 'erp_project_no',
                 ]),
                 'erp_job_nos' => $order->erpJobs->pluck('erp_job_no')->all(),
+                'is_preassembly_branch' => PreassemblyInventory::isBranchOrder($order->id),
             ],
-            'unit' => $unit ? $presentUnit($unit) : null, 'units' => $units->map($presentUnit),
+            'unit' => $unit ? $presentUnit($unit) + [
+                'semi_finished_stock' => $semiFinished['receipt'] ?? null,
+                'semi_finished_stock_reason' => $semiFinished['reason'] ?? null,
+                'can_store_semi_finished' => ($semiFinished['eligible'] ?? false) && ! $semiFinished['stored']
+                    && SemiFinishedStockService::authorized($actor),
+            ] : null,
+            'units' => $units->map($presentUnit),
+            'semi_finished_locations' => $semiStock?->locationOptions($actor)->map->only([
+                'id', 'code', 'name', 'warehouse_id', 'warehouse_code', 'warehouse_name',
+            ]) ?? [],
             'open_shortages_units' => $byUnit->count(), 'open_shortages_count' => $open->count(), 'open_shortages' => $open,
             'launch_capacity' => app(WorkOrderPlanService::class)->launchCapacity($order),
             'requires_label' => UnitLabelService::required($plan),

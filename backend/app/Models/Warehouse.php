@@ -23,6 +23,8 @@ class Warehouse extends Model
 
     public const KIND_RAW_MATERIAL = 'raw_material';
 
+    public const KIND_SEMI_FINISHED = 'semi_finished';
+
     public const KIND_FINISHED_GOODS = 'finished_goods';
 
     /** Holds both materials and finished product — the default. */
@@ -30,9 +32,12 @@ class Warehouse extends Model
 
     public const KINDS = [
         self::KIND_RAW_MATERIAL,
+        self::KIND_SEMI_FINISHED,
         self::KIND_FINISHED_GOODS,
         self::KIND_MIXED,
     ];
+
+    public const ISSUABLE_MATERIAL_KINDS = [self::KIND_RAW_MATERIAL, self::KIND_SEMI_FINISHED, self::KIND_MIXED];
 
     protected $fillable = [
         'code',
@@ -83,10 +88,20 @@ class Warehouse extends Model
         return $query->where('is_active', true);
     }
 
-    /** Warehouses that may hold materials (raw-material or mixed). */
+    /** Raw receiving, opening stock and quarantine stay separate from subassembly putaway. */
     public function scopeForMaterials(Builder $query): Builder
     {
         return $query->whereIn('kind', [self::KIND_RAW_MATERIAL, self::KIND_MIXED]);
+    }
+
+    public function scopeForSemiFinished(Builder $query): Builder
+    {
+        return $query->where('kind', self::KIND_SEMI_FINISHED);
+    }
+
+    public function scopeForIssuableMaterials(Builder $query): Builder
+    {
+        return $query->whereIn('kind', self::ISSUABLE_MATERIAL_KINDS);
     }
 
     /** Warehouses that may hold finished product (finished-goods or mixed). */
@@ -100,6 +115,16 @@ class Warehouse extends Model
         return in_array($this->kind, [self::KIND_RAW_MATERIAL, self::KIND_MIXED], true);
     }
 
+    public function acceptsSemiFinished(): bool
+    {
+        return $this->kind === self::KIND_SEMI_FINISHED;
+    }
+
+    public function acceptsIssuableMaterials(): bool
+    {
+        return in_array($this->kind, self::ISSUABLE_MATERIAL_KINDS, true);
+    }
+
     public function acceptsProducts(): bool
     {
         return in_array($this->kind, [self::KIND_FINISHED_GOODS, self::KIND_MIXED], true);
@@ -107,14 +132,15 @@ class Warehouse extends Model
 
     /**
      * Resolve the warehouse an import or auto-generated document should use when
-     * none was named: the default for that kind, else the default mixed one,
-     * else any active warehouse able to hold the item.
+     * none was named. Only raw materials and finished goods can fall back to mixed.
      */
     public static function resolveDefault(string $kind): ?self
     {
-        $usable = $kind === self::KIND_FINISHED_GOODS
-            ? [self::KIND_FINISHED_GOODS, self::KIND_MIXED]
-            : [self::KIND_RAW_MATERIAL, self::KIND_MIXED];
+        $usable = match ($kind) {
+            self::KIND_SEMI_FINISHED => [self::KIND_SEMI_FINISHED],
+            self::KIND_FINISHED_GOODS => [self::KIND_FINISHED_GOODS, self::KIND_MIXED],
+            default => [self::KIND_RAW_MATERIAL, self::KIND_MIXED],
+        };
 
         return static::query()
             ->active()
@@ -137,6 +163,7 @@ class Warehouse extends Model
     {
         DB::transaction(function (): void {
             static::query()
+                ->where('tenant_id', $this->tenant_id)
                 ->where('kind', $this->kind)
                 ->whereKeyNot($this->getKey())
                 ->where('is_default', true)

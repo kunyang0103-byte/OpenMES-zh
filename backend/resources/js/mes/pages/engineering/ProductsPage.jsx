@@ -47,6 +47,17 @@ const editorTitles = {
     template: ['新建工艺模板', '编辑工艺模板'],
 };
 
+function ProductKindField({ initialKind }) {
+    const [kind, setKind] = useState(initialKind ?? 'finished');
+    return (
+        <Select label="产品属性" name="product_kind" value={kind} onChange={(event) => setKind(event.target.value)}
+            hint={kind === 'semi_finished' ? '自动同步同编码的自制物料。新物料按 SN 追溯，新路线默认半成品完工。' : undefined}>
+            <option value="finished">成品</option>
+            <option value="semi_finished">半成品（子总成）</option>
+        </Select>
+    );
+}
+
 function ProductEditor({ editor, templates, knownUnits, mutation, onClose, onSave }) {
     const { kind, row } = editor;
     const activeTemplates = templates.filter((template) => template.is_active);
@@ -66,6 +77,7 @@ function ProductEditor({ editor, templates, knownUnits, mutation, onClose, onSav
             <fieldset className="mes-form" disabled={mutation.busy}>
                 {kind === 'product' && <>
                     <CodeNameFields record={row} />
+                    <ProductKindField initialKind={row?.product_kind} />
                     <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue={row?.unit_of_measure ?? 'pcs'} units={knownUnits} maxLength={20} />
                     <Input label="产品说明" name="description" defaultValue={row?.description} />
                 </>}
@@ -153,6 +165,7 @@ function QuickStartModal({ open, products, knownUnits, onClose, onCreated }) {
             ...(!reuse && {
                 name: String(form.get('name') ?? '').trim(),
                 unit_of_measure: String(form.get('unit_of_measure') ?? '').trim() || 'pcs',
+                ...(form.get('product_kind') === 'semi_finished' && { product_kind: 'semi_finished' }),
             }),
             reuse_existing_product: reuse,
         };
@@ -194,12 +207,17 @@ function QuickStartModal({ open, products, knownUnits, onClose, onCreated }) {
                     {reuse && activeProducts.length > 0 ? (
                         <Select label="已有产品编码" name="code" required options={[
                             { value: '', label: '请选择已有产品' },
-                            ...activeProducts.map((item) => ({ value: item.code, label: `${item.code} · ${item.name}` })),
+                            ...activeProducts.map((item) => ({
+                                value: item.code, label: `${item.code} · ${item.name}${item.product_kind === 'semi_finished' ? '（半成品）' : ''}`,
+                            })),
                         ]} />
                     ) : (
                         <Input label="产品编码" name="code" maxLength={50} placeholder="如 CDU-300" required />
                     )}
-                    {!reuse && <Input label="产品名称" name="name" maxLength={255} placeholder="如 3.0MW 液冷 CDU" required />}
+                    {!reuse && <>
+                        <Input label="产品名称" name="name" maxLength={255} placeholder="如 3.0MW 液冷 CDU" required />
+                        <ProductKindField />
+                    </>}
                     <div className="grid grid-cols-2 gap-3">
                         <Input label="版本编码" name="revision_code" defaultValue="A0" maxLength={50} pattern="[A-Za-z0-9.\-]+" required />
                         {!reuse && <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue="pcs" units={knownUnits} maxLength={20} />}
@@ -613,6 +631,7 @@ export function ProductsPage() {
                                     onKeyDown={menu.keyboard(productMenu(product))}>
                                     <span className="nm min-w-0 break-words"><strong className="block truncate">{product.name}</strong>
                                         <small className="mes-muted mes-mono block truncate">{product.code}</small></span>
+                                    {product.product_kind === 'semi_finished' && <Badge tone="info" className="shrink-0">半成品</Badge>}
                                     <ActiveBadge active={product.is_active} className="shrink-0" />
                                 </button>
                             </li>
@@ -627,6 +646,10 @@ export function ProductsPage() {
                         <Card title={selected.name} actions={<ActiveBadge active={selected.is_active} />}>
                             <p className="mes-muted"><span className="mes-mono">{selected.code}</span> · {selected.unit_of_measure ?? '—'}</p>
                             {selected.description && <p className="mt-1 break-words">{selected.description}</p>}
+                            {selected.product_kind === 'semi_finished' && selected.manufactured_material
+                                && selected.manufactured_material.tracking_type !== 'serial' && (
+                                <InlineAlert tone="warning">同编码物料尚未按 SN 追溯。办理半成品入库前，请在物料主数据中确认并改为序列号追溯。</InlineAlert>
+                            )}
                             <div className="mes-button-row mt-3">
                                 <Button variant="secondary" disabled={!permissions.configure || busy}
                                     title={noConfigure}

@@ -5,14 +5,14 @@ import {
     MoreHorizontal, Package, Plus, RotateCcw, ScanLine, Search, Sparkles, Trash2, User,
     Users, X, Zap,
 } from 'lucide-react';
-import { CaptureModeSelect } from './BomWorkspaceV2.jsx';
+import { CaptureModeSelect, LineSignSwitch } from './BomWorkspaceV2.jsx';
 import ConsumableCombobox from './ConsumableCombobox.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
 import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
 import {
     ACTION_CATALOG, ACTION_GROUPS, ACTION_SCENES, CERT_PRESETS, PPE_PRESETS, STEP_CLASSES,
     SUPPLY_MODE_SHORT, TRACKING_META, canAddAction, canRouteFailure, createActionEntry,
-    latestActionVersionForKind, orderPinnedActions, resolveActionKind,
+    latestActionVersionForKind, materialOptionLabel, orderPinnedActions, resolveActionKind,
     resolveActionMeta, resolvedBomRows, validIssueSteps, validNgTargets, versionsForKind,
 } from './routeCatalog.js';
 import { connectionProblem, upstreamSteps } from '../routeGraphHelper.js';
@@ -334,6 +334,13 @@ export default function StepStudioDrawer({
 
     const isOpen = Boolean(propStep);
     const step = propStep ?? closingStep;
+    const inspAct = step?.actions?.find((a) => a.id === inspModalActId);
+    // The sheet resets on a new initial value. Toast updates must not discard an unsaved preset.
+    const inspActParams = useMemo(() => {
+        if (!inspAct) return null;
+        return frozen?.actions?.find((x) => x.id === inspAct.id)?.parameters
+            ?? { ...(catalogMap.get(inspAct.action_version_id)?.parameters ?? {}), ...(inspAct.parameters ?? {}) };
+    }, [inspAct, frozen, catalogMap]);
 
     if (!step) {
         return (
@@ -598,7 +605,7 @@ export default function StepStudioDrawer({
             (data?.materials ?? []).filter((m) => !existingIds.has(Number(m.id))).forEach((m) => {
                 items.push({
                     v: `mat:${m.id}`, g: 'BOM 外物料（新增到试制 BOM）', main: m.name,
-                    sub: m.code, badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
+                    sub: materialOptionLabel(m), badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
                     q: `${m.code} ${m.name}`, av: <MatAvatar track={m.tracking_type ?? 'none'} />,
                 });
             });
@@ -696,12 +703,6 @@ export default function StepStudioDrawer({
             ],
         });
     }
-
-    const inspAct = stepActions.find((a) => a.id === inspModalActId);
-    const inspActParams = inspAct
-        ? (frozen?.actions?.find((x) => x.id === inspAct.id)?.parameters
-            ?? { ...(catalogMap.get(inspAct.action_version_id)?.parameters ?? {}), ...(inspAct.parameters ?? {}) })
-        : null;
 
     const missingBind = !readOnly && bindBom.length > 0 && !stepActions.some((a) => resolveActionKind(a, catalogMap) === 'material_bind');
     const inSteps = edges.filter((e) => e.to === step.id).map((e) => steps.find((s) => s.id === e.from)).filter(Boolean).sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
@@ -1433,16 +1434,7 @@ export default function StepStudioDrawer({
                                                         </select>
                                                     </td>
                                                     <td>
-                                                        {b.mode === 'supplier_provided' ? (
-                                                            <span className="rd2-faint">—</span>
-                                                        ) : (
-                                                            <button
-                                                                type="button"
-                                                                className={`rd2-switch sm ${b.sign ? 'on' : ''}`}
-                                                                disabled={readOnly}
-                                                                onClick={() => onUpdateBom?.('patch', { uid: b.uid, changes: { requires_line_sign: b.sign ? false : undefined } })}
-                                                            />
-                                                        )}
+                                                        <LineSignSwitch row={b} readOnly={readOnly} onUpdateBom={onUpdateBom} />
                                                     </td>
                                                     {!readOnly && (
                                                         <td style={{ borderRight: 0 }}>

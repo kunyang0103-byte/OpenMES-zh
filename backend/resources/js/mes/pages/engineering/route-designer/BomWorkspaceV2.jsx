@@ -4,7 +4,7 @@ import {
     MoreHorizontal, Plus, ScanLine, Search, Sparkles, Trash2, Users, Workflow, X,
 } from 'lucide-react';
 import { ContextMenu, HighlightText, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
-import { CAPTURE_MODE_LABELS, SUPPLY_MODE_SHORT, TRACKING_META, TRACKING_RANK, resolvedBomRows, validIssueSteps } from './routeCatalog.js';
+import { CAPTURE_MODE_LABELS, SUPPLY_MODE_SHORT, TRACKING_META, TRACKING_RANK, materialOptionLabel, resolvedBomRows, validIssueSteps } from './routeCatalog.js';
 
 function MatAvatar({ track }) {
     const m = TRACKING_META[track] ?? TRACKING_META.none;
@@ -15,6 +15,21 @@ function MatAvatar({ track }) {
 function TrackBadge({ track }) {
     const m = TRACKING_META[track] ?? TRACKING_META.none;
     return <span className={`rd2-badge ${m.cls}`}>{m.short}</span>;
+}
+
+export function LineSignSwitch({ row, readOnly, onUpdateBom }) {
+    if (row.mode === 'supplier_provided') return <span className="rd2-faint">—</span>;
+    return (
+        <button
+            type="button"
+            className={`rd2-switch sm ${row.sign ? 'on' : ''}`}
+            disabled={readOnly || row.signRequired}
+            title={row.signRequired ? '自制半成品按 SN 绑码前必须完成产线签收，不能关闭。' : undefined}
+            aria-label={`${row.name} 产线签收`}
+            aria-pressed={row.sign}
+            onClick={() => onUpdateBom?.('patch', { uid: row.uid, changes: { requires_line_sign: row.sign ? false : undefined } })}
+        />
+    );
 }
 
 export function CaptureModeSelect({ row, readOnly, onUpdateBom }) {
@@ -152,6 +167,16 @@ export default function BomWorkspaceV2({
     const trackCount = (t) => rows.filter((b) => t === 'all' || b.trackingType === t).length;
     const allSel = filtered.length > 0 && filtered.every((r) => selected.has(r.uid));
     const someSel = filtered.some((r) => selected.has(r.uid));
+    const signRows = rows.filter((r) => selected.has(r.uid) && !r.signRequired && r.mode !== 'supplier_provided');
+
+    function batchSign(on) {
+        const uids = signRows.filter((row) => row.sign !== on).map((row) => row.uid);
+        if (!uids.length) return;
+        onUpdateBom?.('batchSign', { uids, on });
+        const skipped = selected.size - uids.length;
+        setSelected(new Set());
+        onToast?.(`已${on ? '开启' : '关闭'} ${uids.length} 项的产线签收${skipped ? `，${skipped} 项未变更` : ''}`, 'ok', true);
+    }
 
     function flash(uids) {
         setFlashIds(new Set(uids));
@@ -206,7 +231,7 @@ export default function BomWorkspaceV2({
                 v: m.id,
                 g: '物料主数据',
                 main: m.name,
-                sub: `${m.code}${inBom ? ` · 已在 BOM（${inBom.stepId ? `工序 ${stepById.get(inBom.stepId)?.number ?? ''}` : '未分配'}）` : ''}`,
+                sub: `${materialOptionLabel(m)}${inBom ? ` · 已在 BOM（${inBom.stepId ? `工序 ${stepById.get(inBom.stepId)?.number ?? ''}` : '未分配'}）` : ''}`,
                 badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
                 q: `${m.code} ${m.name}`,
                 av: <MatAvatar track={m.tracking_type ?? 'none'} />,
@@ -235,7 +260,7 @@ export default function BomWorkspaceV2({
                 v: m.id,
                 g: '更换物料',
                 main: m.name,
-                sub: `${m.code}${other ? ` · 已在 BOM（${other.stepId ? `工序 ${stepById.get(other.stepId)?.number ?? ''}` : '未分配'}）` : ''}`,
+                sub: `${materialOptionLabel(m)}${other ? ` · 已在 BOM（${other.stepId ? `工序 ${stepById.get(other.stepId)?.number ?? ''}` : '未分配'}）` : ''}`,
                 badge: <TrackBadge track={m.tracking_type ?? 'none'} />,
                 q: `${m.code} ${m.name}`,
                 av: <MatAvatar track={m.tracking_type ?? 'none'} />,
@@ -580,6 +605,7 @@ export default function BomWorkspaceV2({
                                                             {b.preset && ` · 模板预设：${SUPPLY_MODE_SHORT[b.preset] ?? b.preset}`}
                                                         </span>
                                                     </div>
+                                                    {b.manufactured && <span className="rd2-badge rd2-b-teal">自制半成品</span>}
                                                 </div>
                                             </td>
                                             <td>
@@ -592,6 +618,7 @@ export default function BomWorkspaceV2({
                                                         style={{ width: 64 }}
                                                         disabled={readOnly}
                                                         maxLength={80}
+                                                        aria-label={`${b.name} 物料版本`}
                                                         placeholder="—"
                                                         value={b.revision}
                                                         onChange={(e) => onUpdateBom?.('patch', { uid: b.uid, changes: { revision: e.target.value } })}
@@ -649,17 +676,7 @@ export default function BomWorkspaceV2({
                                                 </select>
                                             </td>
                                             <td>
-                                                {b.mode === 'supplier_provided' ? (
-                                                    <span className="rd2-faint">—</span>
-                                                ) : (
-                                                    <button
-                                                        type="button"
-                                                        className={`rd2-switch sm ${b.sign ? 'on' : ''}`}
-                                                        disabled={readOnly}
-                                                        aria-label={`${b.name} 产线签收`}
-                                                        onClick={() => onUpdateBom?.('patch', { uid: b.uid, changes: { requires_line_sign: b.sign ? false : undefined } })}
-                                                    />
-                                                )}
+                                                <LineSignSwitch row={b} readOnly={readOnly} onUpdateBom={onUpdateBom} />
                                             </td>
                                             <td>
                                                 <button
@@ -721,20 +738,10 @@ export default function BomWorkspaceV2({
                         <button type="button" className="rd2-btn rd2-btn-sm" onClick={(e) => openBatchSupplyMenu(e.currentTarget)}>
                             <ScanLine size={14} />供料方式
                         </button>
-                        <button type="button" className="rd2-btn rd2-btn-sm" onClick={() => {
-                            const uids = [...selected];
-                            onUpdateBom?.('batchSign', { uids, on: true });
-                            setSelected(new Set());
-                            onToast?.(`已开启 ${uids.length} 项的产线签收`, 'ok', true);
-                        }}>
+                        <button type="button" className="rd2-btn rd2-btn-sm" disabled={!signRows.some((r) => !r.sign)} onClick={() => batchSign(true)}>
                             <Users size={14} />开启签收
                         </button>
-                        <button type="button" className="rd2-btn rd2-btn-sm" onClick={() => {
-                            const uids = [...selected];
-                            onUpdateBom?.('batchSign', { uids, on: false });
-                            setSelected(new Set());
-                            onToast?.(`已关闭 ${uids.length} 项的产线签收`, 'ok', true);
-                        }}>
+                        <button type="button" className="rd2-btn rd2-btn-sm" disabled={!signRows.some((r) => r.sign)} onClick={() => batchSign(false)}>
                             关闭签收
                         </button>
                         {design.source === 'trial' && (

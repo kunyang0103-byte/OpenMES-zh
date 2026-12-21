@@ -17,6 +17,14 @@ class ProductType extends Model
     use HasCustomFields, HasFactory, HasTenant;
     use SoftDeletesWithAudit;
 
+    public const KIND_FINISHED = 'finished';
+
+    public const KIND_SEMI_FINISHED = 'semi_finished';
+
+    public const KINDS = [self::KIND_FINISHED, self::KIND_SEMI_FINISHED];
+
+    protected $attributes = ['product_kind' => self::KIND_FINISHED];
+
     /**
      * `image_path` / `image_mime` are deliberately NOT fillable — they are
      * written only by the controller after ImageSanitizer has re-encoded the
@@ -25,6 +33,7 @@ class ProductType extends Model
     protected $fillable = [
         'code',
         'name',
+        'product_kind',
         'description',
         // ERP classification + source identity (#212), filled by an ERP import.
         'category',
@@ -54,6 +63,11 @@ class ProductType extends Model
         $unit = mb_strtolower(trim((string) $this->unit_of_measure));
 
         return $unit === '' || in_array($unit, self::COUNTED_UNITS, true);
+    }
+
+    public function isSemiFinished(): bool
+    {
+        return $this->product_kind === self::KIND_SEMI_FINISHED;
     }
 
     protected static function booted(): void

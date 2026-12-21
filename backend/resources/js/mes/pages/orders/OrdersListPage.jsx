@@ -194,7 +194,7 @@ function OrdersWorkspace({ auth }) {
         canViewChanges && { id: 'orders:changes', group: '生产工单', title: '打开变更审批队列', icon: ArrowLeftRight, shortcut: 'c',
             run: () => setChangeDrawerOpen(true) },
         canIssues && { id: 'orders:issues', group: '生产工单', title: '前往领退料签收', icon: PackageCheck, run: () => navigate('/warehouse/issues') },
-        canPreassembly && { id: 'orders:preassembly', group: '生产工单', title: '前往预装作业', icon: Wrench, run: () => navigate('/preassembly') },
+        canPreassembly && { id: 'orders:preassembly', group: '生产工单', title: `前往${pages.preassembly.title}`, icon: Wrench, run: () => navigate(pages.preassembly.path) },
     ]);
 
     return (
@@ -205,7 +205,7 @@ function OrdersWorkspace({ auth }) {
             actions={<>
                 {canViewChanges && <Button variant="secondary" title="变更审批队列（C）" onClick={() => setChangeDrawerOpen(true)}>变更审批队列</Button>}
                 {canIssues && <Link className="mes-button mes-button--secondary" to="/warehouse/issues"><PackageCheck size={14} aria-hidden="true" />领退料签收</Link>}
-                {canPreassembly && <Link className="mes-button mes-button--secondary" to="/preassembly"><Wrench size={14} aria-hidden="true" />预装作业</Link>}
+                {canPreassembly && <Link className="mes-button mes-button--secondary" to={pages.preassembly.path}><Wrench size={14} aria-hidden="true" />半成品与预装</Link>}
                 {canRelease && <Button onClick={goToPlanning}><Plus size={15} aria-hidden="true" />下达生产工单</Button>}
             </>}
             bodyClassName="mes-numeric"

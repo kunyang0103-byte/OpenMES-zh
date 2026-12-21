@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
-    ArrowLeftRight, Layers, Link2, PackageOpen, Plus, Printer, RefreshCw, ScanLine, ShieldCheck, Tag, Undo2, Unlink, Wrench,
+    ArrowLeftRight, Layers, Link2, PackageCheck, PackageOpen, Plus, Printer, RefreshCw, ScanLine, ShieldCheck, Tag, Undo2, Unlink, Wrench,
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth.jsx';
 import { formatDateTime } from '../../lib/format.js';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { pages } from '../../lib/navigation.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { AnimatedDrawer, AnimatedProgressBar, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
 import ContextMenu, { useContextMenu } from '../../components/workbench/ContextMenu.jsx';
@@ -19,10 +20,12 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
+import SemiFinishedLedger from './SemiFinishedLedger.jsx';
 
 const base = `${MES_API}/preassembly`;
 const tabs = [
-    { value: 'batches', label: '预装批次', icon: Layers },
+    { value: 'semi_finished', label: '半成品入库与库存台账', icon: PackageCheck },
+    { value: 'batches', label: '预装批次 PA-B-*', icon: Layers },
     { value: 'parts', label: '预装单件 PA-U-*', icon: Tag },
     { value: 'allocations', label: '工单预留分配', icon: Link2 },
 ];
@@ -253,7 +256,8 @@ export default function PreassemblyPage() {
         create: plan && can('create work orders'), allocate: plan, release: plan,
         receive: can('execution.operate'), inspect: can('execution.quality'), detach: can('execution.operate'),
     };
-    const [tab, setTab] = useState('batches');
+    const [params, setParams] = useSearchParams();
+    const tab = tabs.find((item) => item.value === params.get('tab'))?.value ?? 'semi_finished';
     const [search, setSearch] = useState('');
     const [status, setStatus] = useState('');
     const [page, setPage] = useState(1);
@@ -266,6 +270,7 @@ export default function PreassemblyPage() {
     const searchText = search.trim();
 
     useEffect(() => {
+        if (tab === 'semi_finished') return;
         const controller = new AbortController();
         const { signal } = controller;
         setResult(null);
@@ -315,10 +320,9 @@ export default function PreassemblyPage() {
         setAction(null);
         setRefresh((value) => value + 1);
         if (action.kind === 'create') {
-            setTab('batches');
+            selectTab('batches');
             setSearch('');
             setStatus('');
-            setPage(1);
         }
     }
 
@@ -327,15 +331,18 @@ export default function PreassemblyPage() {
     const reload = () => setRefresh((value) => value + 1);
 
     function selectTab(value) {
-        setTab(value);
+        const next = new URLSearchParams(params);
+        next.set('tab', value);
+        setParams(next, { replace: true });
         setExpanded(null);
         setPage(1);
     }
 
     useWorkbenchCommands([
-        allowed.create && { id: 'preassembly:create', group: '预装作业', title: actions.create, icon: Plus, shortcut: 'n',
+        allowed.create && { id: 'preassembly:create', group: pages.preassembly.title, title: actions.create, icon: Plus, shortcut: 'n',
             run: () => setAction({ kind: 'create' }) },
-        { id: 'preassembly:refresh', group: '预装作业', title: '刷新预装台账', icon: RefreshCw, shortcut: 'r', run: reload },
+        { id: 'preassembly:refresh', group: pages.preassembly.title, title: tab === 'semi_finished' ? '刷新半成品台账' : '刷新预装台账',
+            icon: RefreshCw, shortcut: 'r', run: reload },
     ]);
 
     function batchMenu(batch) {
@@ -377,23 +384,8 @@ export default function PreassemblyPage() {
     const total = tab === 'batches' ? result?.rows.length : tab === 'parts' ? parts.length : reservations.length;
     const filtered = Boolean(searchText || status);
 
-    return (
-        <Workbench
-            icon={Wrench}
-            tone="amber"
-            title="预装作业"
-            subtitle="离线预装批次、PA-U 单件台账与主工单预留分配"
-            views={tabs}
-            view={tab}
-            viewsId="preassembly"
-            viewsLabel="预装台账"
-            onViewChange={selectTab}
-            live={busy ? { state: 'busy', label: '正在提交…' } : undefined}
-            actions={allowed.create && (
-                <Button title="新建通用预装批次（N）" onClick={() => setAction({ kind: 'create' })}><Plus size={15} aria-hidden="true" />新建通用预装批次</Button>
-            )}
-            bodyClassName="mes-numeric"
-        >
+    const content = tab === 'semi_finished' ? <SemiFinishedLedger refresh={refresh} reload={reload} /> : (
+        <>
             <section className="mes-card">
                 <div className="ws-toolbar">
                     <Input label={tab === 'batches' ? '搜索批次号' : tab === 'parts' ? '搜索 PA-U / SN / PSN' : '搜索批次、主工单号或需求项'} type="search" value={search} maxLength={tab === 'parts' ? UNIT_IDENTIFIER_MAX_LENGTH : 120}
@@ -483,6 +475,27 @@ export default function PreassemblyPage() {
                 </nav>
             )}
             <ContextMenu {...menu.props} />
+        </>
+    );
+
+    return (
+        <Workbench
+            icon={Wrench}
+            tone="amber"
+            title={pages.preassembly.title}
+            subtitle="半成品按原 SN 入库与领用，预装件按批次接收与分配"
+            views={tabs}
+            view={tab}
+            viewsId="preassembly"
+            viewsLabel="半成品与预装台账"
+            onViewChange={selectTab}
+            live={busy ? { state: 'busy', label: '正在提交…' } : undefined}
+            actions={allowed.create && (
+                <Button title="新建通用预装批次（N）" onClick={() => setAction({ kind: 'create' })}><Plus size={15} aria-hidden="true" />新建通用预装批次</Button>
+            )}
+            bodyClassName="mes-numeric"
+        >
+            {content}
             <AnimatedDrawer open={Boolean(action && allowed[action.kind])} title={actions[action?.kind]} onClose={() => { if (!busy) setAction(null); }}>
                 {action && allowed[action.kind] && <BatchForm action={action} setBusy={setBusy} onDone={finish} />}
             </AnimatedDrawer>

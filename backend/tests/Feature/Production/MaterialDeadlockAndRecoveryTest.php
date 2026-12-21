@@ -216,8 +216,12 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->invalid(fn () => $this->trace->bindComponent($unit, $part->serial_no, $operator, $context), '请勿重复扫描');
         $this->assertThrows(fn () => $this->trace->bindComponent($other, $part->serial_no, $operator, $context),
             BindingException::class, $unit->display_id);
+        $part->update(['status' => SerialUnit::STATUS_BLOCKED]);
+        $this->invalid(fn () => $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true), '已冻结');
+        $this->assertNull($binding->fresh()->unbound_at);
         $this->assertSame(1.0, $this->handoff->used($order->id, $lot->id));
 
+        $part->update(['status' => SerialUnit::STATUS_COMPLETED]);
         $this->trace->unbindComponent($binding, $operator, '误扫', $station, restoreQuota: true);
         $this->assertNotNull($binding->refresh()->unbound_at);
         $this->assertTrue($binding->restores_lot_quota);
@@ -225,6 +229,7 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->assertSame(0.0, $this->handoff->used($order->id, $lot->id));
 
         $physical = $this->trace->bindComponent($other, $part->serial_no, $operator, $context);
+        $this->assertNotSame($binding->id, $physical->id);
         $this->trace->unbindComponent($physical, $operator, '实物拆除', $station);
         $this->assertNotNull($physical->refresh()->unbound_at);
         $this->assertFalse($physical->restores_lot_quota);

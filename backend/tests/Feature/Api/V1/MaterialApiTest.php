@@ -56,6 +56,8 @@ class MaterialApiTest extends TestCase
         $material = Material::factory()->create(['tracking_type' => 'batch']);
         MaterialLot::factory()->create(['material_id' => $material->id]);
         $url = '/api/v1/materials/'.$material->id;
+        $this->patchJson($url, ['tracking_type' => 'serial'])->assertUnprocessable()
+            ->assertJsonValidationErrors('confirm_impact')->assertJsonMissingValidationErrors('tracking_reason');
         $this->patchJson($url, ['tracking_type' => 'serial', 'tracking_reason' => str_repeat('件', 501)])
             ->assertUnprocessable()->assertJsonValidationErrors('tracking_reason');
         $payload = ['tracking_type' => 'serial', 'name' => '关键件'];

@@ -65,7 +65,7 @@ class ProductionContainmentController extends Controller
             'quality' => $quality, 'operate' => $operate, 'query' => $query, 'impact' => $impact,
             'stop' => $stop, 'stopHistory' => $stopHistory,
             'unit' => $unit?->only('id', 'serial_no', 'psn', 'status'),
-            'unitParts' => $quality && $unit ? $serialTrace->materials($unit) : [],
+            'unitParts' => $quality && $unit ? $serialTrace->materials($unit, $actor) : [],
             'recoveries' => $recoveries, 'workRecords' => $records, 'corrections' => $corrections,
             'issueTypes' => $unit ? IssueType::where('tenant_id', $actor->tenant_id)->active()->orderBy('name')->get(['id', 'name']) : [],
             'queue' => $areas !== [] ? $issues->queue($actor)->withQueryString() : null,

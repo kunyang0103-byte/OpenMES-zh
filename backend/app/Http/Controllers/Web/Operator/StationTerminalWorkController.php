@@ -16,6 +16,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\RouteSopMedia;
+use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationBadgeAccess;
@@ -314,6 +315,9 @@ class StationTerminalWorkController
             return;
         }
         $card = Execution::card($unit);
+        if (isset($result['semi_finished_stock'])) {
+            SemiFinishedStockService::assertCurrentReceipt($actor, $unit->id, $result['semi_finished_stock']);
+        }
         $legacyFocus = ! isset($focus['step']);
         if ($legacyFocus) {
             $focus = $this->legacyReplayFocus($request, $data, $unit, $card, $status, $recordedAt);

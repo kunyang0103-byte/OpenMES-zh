@@ -3,7 +3,7 @@ import {
     Download, Factory, ImageOff, PackageCheck, RefreshCw, ScanBarcode, Search, ShieldCheck, ZoomIn,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import Workbench from '../../components/workbench/Workbench.jsx';
 import { useWorkbenchCommands } from '../../components/workbench/WorkbenchContext.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -22,6 +22,7 @@ import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { tracePermissions } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import MaterialTreeView from './MaterialTreeView.jsx';
+import { OrderConsumableBatches, signedAtColumn, TraceLink } from './TraceLinks.jsx';
 
 const tabs = [
     { value: 'internal', label: '内部全链路追溯', icon: Factory },
@@ -179,6 +180,8 @@ const historyEvents = {
     unpacked: '移出容器',
     finished_stock_received: '成品入库',
     finished_receipt_reversed: '成品入库冲销',
+    semi_finished_stock_received: '半成品入库',
+    semi_finished_receipt_reversed: '半成品入库冲销',
     shipped: '发运出库',
 
     // 报废补投、异常处置、更正与工程变更
@@ -214,10 +217,11 @@ function displayValue(value) {
     return String(value);
 }
 
-function Facts({ fields }) {
-    return <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-3 tabular-nums">
-        {fields.map(([label, value]) => <div key={label} className="min-w-0 rounded-md bg-slate-50 p-3">
-            <dt className="text-sm mes-muted">{label}</dt><dd className="mt-1 break-words font-semibold">{displayValue(value)}</dd>
+function Facts({ fields, compact = false }) {
+    return <dl className={`grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] tabular-nums ${compact ? 'gap-2 text-sm' : 'gap-3'}`}>
+        {fields.map(([label, value]) => <div key={label} className={`min-w-0 rounded-md bg-slate-50 ${compact ? 'px-3 py-2' : 'p-3'}`}>
+            <dt className={`mes-muted ${compact ? 'text-xs' : 'text-sm'}`}>{label}</dt>
+            <dd className="mt-1 break-words font-semibold">{displayValue(value)}</dd>
         </div>)}
     </dl>;
 }
@@ -241,12 +245,6 @@ function logisticsFacts(shipment) {
     ];
 }
 
-function TraceLink({ type, value }) {
-    if (!value) return '—';
-    const query = new URLSearchParams({ view: 'internal', q: value, type });
-    return <Link to={`/trace?${query}`} className="font-semibold text-teal-800 underline">{value}</Link>;
-}
-
 const serialNumber = (unit) => unit.sn ?? unit.serial_no ?? unit.psn;
 const bindingRow = (binding) => ({ ...binding.unit, order_no: binding.order_no ?? binding.unit.order_no, binding });
 const unitColumns = (serialLabel = '序列号', statusLabel = '状态') => [
@@ -260,35 +258,12 @@ const bindingTimes = [
     { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.binding.bound_at) },
     { key: 'unbound_at', label: '解绑时间', value: (row) => dateTime(row.binding.unbound_at) },
 ];
-const signedAtColumn = { key: 'signed_at', label: '签收时间', value: (row) => row.signed_at ? dateTime(row.signed_at) : '待签收' };
 const issueModes = {
     factory_bind: { label: '核心件 · 需绑 SN', tone: 'teal' },
     factory_consumable: { label: '一般件 · 免绑码', tone: 'neutral' },
     supplier_provided: { label: '供应商随件 · 免发料', tone: 'info' },
 };
 const issueMode = (row) => issueModes[row.supply_mode] ?? issueModes.factory_bind;
-
-function OrderConsumableBatches({ batches, internal = false }) {
-    if (!batches?.length) return null;
-    const title = '本工单已签收一般物料批次（工单级参考）';
-    const columns = [
-        { key: 'material_code', label: '物料编码' },
-        { key: 'material_name', label: '物料名称' },
-        { key: 'lot_number', label: '内部批次', render: (row) => internal
-            ? <TraceLink type="lot" value={row.lot_number} /> : displayValue(row.lot_number) },
-        { key: 'supplier_lot', label: '供应商批次' },
-        { key: 'step_no', label: '工序', numeric: true },
-        { key: 'qty_received', label: '实收 / 净领数量', numeric: true, value: (row) => (
-            `${displayValue(row.qty_received)} / ${displayValue(row.net_qty)}${row.uom ? ` ${row.uom}` : ''}`
-        ) },
-        ...(internal ? [{ key: 'voucher_no', label: '发料单号' }, { key: 'signed_by_name', label: '签收人' }] : []),
-        signedAtColumn,
-    ];
-    return <Card title={title} className="grid grid-cols-1 gap-3">
-        <InlineAlert>一般物料按发料单全量签收至工单/产线，不在工位逐台绑码；此处列出该工单已签收批次供追溯参考。</InlineAlert>
-        <DataTable label={title} columns={columns} rows={batches} rowKey={(row) => row.transfer_id} />
-    </Card>;
-}
 
 function LotUsage({ result }) {
     const issues = result.order_issues ?? [];
@@ -358,17 +333,135 @@ function ComponentResult({ component, bindings = [] }) {
     </div>;
 }
 
-function InternalResult({ result }) {
-    const { type, unit, order, lot, pallet, part, shipment, packing } = result;
-    if (type === 'component_sn') return <ComponentResult component={result.component} bindings={result.bindings} />;
-    const historyColumns = [
-        { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
-        { key: 'step', label: '工序 / 事件', value: (row) => row.parameters?.event === 'component_unbound' && row.parameters.restore_quota
-            ? '撤销误绑' : row.batch_step?.name ?? historyEventLabel(row.parameters?.event) },
-        { key: 'workstation', label: '工位', value: (row) => row.workstation?.name },
-        { key: 'operator', label: '操作人', value: (row) => row.operator?.name },
-        { key: 'result', label: '结果', render: (row) => <Verdict value={row.result} /> },
+const milestoneEvents = new Set([
+    'unit_launched', 'started', 'issued', 'unit_started', 'process_serial_rebound', 'subassembly_registered',
+    'step_finished', 'unit_step_completed', 'preassembly_completed', 'stock_preassembly_received',
+    'finished_stock_received', 'finished_receipt_reversed', 'semi_finished_stock_received', 'semi_finished_receipt_reversed',
+    'packed', 'palletised', 'unpacked', 'shipped', 'terminal_label_reprint', 'replacement_launched',
+    'blocked', 'unblocked', 'hold_cleared', 'scrapped', 'process_inspection_hold', 'process_inspection_hold_cleared',
+    'process_inspection_release_reopened', 'ipqc_hold_cleared', 'concession_released', 'serial_rework_open',
+]);
+const bindingEvents = new Set([
+    'material_bound', 'material_unbound', 'component_bound', 'component_unbound', 'stock_preassembly_bound', 'stock_preassembly_removed',
+]);
+const historyFilters = [
+    { label: '关键节点', matches: (key) => milestoneEvents.has(key) || /^(unit_label|label|final_sn|fqc|bad_part|rework)_/.test(key) },
+    { label: '绑料记录', matches: (key) => bindingEvents.has(key) },
+    { label: '检验与工时', matches: (key) => /^(production_time|crew|inspection|process_inspection|ipqc|fqc|test|unused_test)(_|$)/.test(key) },
+    { label: '全部事件' },
+];
+const historyColumns = [
+    { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
+    { key: 'step', label: '工序 / 事件', value: (row) => {
+        if (row.parameters?.event === 'component_unbound' && row.parameters.restore_quota) return '撤销误绑';
+        return row.parameters?.event ? historyEventLabel(row.parameters.event) : row.batch_step?.name;
+    } },
+    { key: 'summary', label: '摘要', value: (row) => row.summary ?? (row.parameters?.event ? row.batch_step?.name : null) },
+    { key: 'workstation', label: '工位', value: (row) => row.workstation?.name },
+    { key: 'operator', label: '操作人', value: (row) => row.operator?.name },
+    { key: 'result', label: '结果', render: (row) => <Verdict value={row.result} /> },
+];
+
+function ProductionHistory({ history }) {
+    const [filter, setFilter] = useState(historyFilters[0]);
+    const rows = filter.matches ? history.filter((row) => filter.matches(String(row.parameters?.event ?? '').trim().toLowerCase())) : history;
+    return <Card title="生产履历" className="grid grid-cols-1 gap-3">
+        <div className="flex flex-wrap gap-2" role="group" aria-label="履历事件类别">
+            {historyFilters.map((option) => <button key={option.label} className="ws-chip" type="button" aria-pressed={option === filter}
+                onClick={() => setFilter(option)}>{option.label}</button>)}
+        </div>
+        <DataTable label="生产过程" columns={historyColumns} rows={rows} emptyTitle="暂无此类事件"
+            emptyDescription={filter.matches && history.length ? '切换到「全部事件」查看完整生产履历。' : undefined} />
+    </Card>;
+}
+
+const unitStatusTones = { completed: 'ok', shipped: 'ok', blocked: 'danger', scrapped: 'danger', rework: 'warning', in_production: 'info' };
+const populated = ([, value]) => value != null && value !== '';
+
+function UnitHeader({ result }) {
+    const { unit, packing, shipment, semi_finished_stock: stock, installed_in: parent } = result;
+    const serial = serialNumber(unit);
+    const aliases = [...new Set(result.aliases ?? [])].filter((value) => value && ![serial, unit.psn, unit.serial_no].includes(value));
+    const product = [unit.product_code, unit.product_name, unit.revision_code].filter(Boolean).join(' · ');
+    const pallet = packing?.pallet ?? shipment?.pallet_code;
+    const shipped = packing?.shipped_at ?? shipment?.confirmed_at;
+    const semiFinished = unit.product_kind === 'semi_finished';
+    const shipmentFields = shipment ? [
+        ['发运单号', shipment.shipment_no], ['发运状态', shipment.status && translateStatus(shipmentStatuses, shipment.status)],
+        ['ERP 销售单号', shipment.sales_order_ref ?? shipment.erp_reference], ['销售行号', shipment.sales_order_line],
+        ['客户', shipment.customer_name], ['目的地', shipment.destination], ...logisticsFacts(shipment),
+        ['MES 出库单号', shipment.issue_document_no],
+        ['发运确认时间', shipment.confirmed_at && shipment.confirmed_at !== shipped ? dateTime(shipment.confirmed_at) : null],
+    ].filter(populated) : [];
+
+    return <>
+        <Card title={<span className="mes-mono text-base">{serial}</span>}
+            actions={<Badge tone={semiFinished ? 'indigo' : 'teal'}>{semiFinished ? '半成品总成' : '成品整机'}</Badge>}>
+            <Facts compact fields={[
+                ['序列号', serial], ['产品', product || '未登记'],
+                ['状态', <Badge tone={unitStatusTones[unit.status]}>{translateStatus(unitStatuses, unit.status)}</Badge>],
+                ['生产工单', <OrderLink id={unit.order_id}>{unit.order_no}</OrderLink>],
+                ['过程序列号', unit.psn !== serial ? unit.psn : null], ['序列号别名', aliases.join(' · ')],
+                ...(stock ? [
+                    ['半成品仓', stock.warehouse_name ?? stock.warehouse_code], ['半成品库位', stock.bin_code],
+                    ['入库批次', stock.lot_number && <TraceLink type="lot" value={stock.lot_number} />],
+                    ['入库单号', stock.document_no], ['入库时间', stock.received_at && dateTime(stock.received_at)],
+                ] : []),
+                ['已装入整机', parent && <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <TraceLink type="serial" value={parent.serial_no} />
+                    <OrderLink id={parent.work_order_id}>{parent.order_no}</OrderLink>
+                    {parent.step_no != null && <span>工序 {parent.step_no}</span>}
+                </span>],
+                ['箱码', packing?.carton ?? shipment?.carton_code], ['托盘码', pallet && <TraceLink type="pallet" value={pallet} />],
+                ['装箱时间', packing?.packed_at && dateTime(packing.packed_at)], ['成品库位', packing?.fg_bin_code ?? shipment?.fg_bin_code],
+                ['MES 入库单号', packing?.receipt_document_no ?? shipment?.receipt_document_no],
+                ['成品入库时间', packing?.posted_at && dateTime(packing.posted_at)], ['发运时间', shipped && dateTime(shipped)],
+            ].filter(populated)} />
+        </Card>
+        {shipmentFields.length > 0 && <Card title="发运与物流追踪"><Facts compact fields={shipmentFields} /></Card>}
+    </>;
+}
+
+function UnitResult({ result }) {
+    const [section, setSection] = useState('materials');
+    const id = useId();
+    const serial = serialNumber(result.unit);
+    const materials = result.materials ?? [];
+    const tree = result.material_tree ?? [];
+    const batches = result.order_consumable_batches ?? [];
+    const process = result.process_inspections ?? {};
+    const tests = result.tests ?? [];
+    const reworks = result.reworks ?? [];
+    const cases = result.bad_part_cases ?? [];
+    const history = result.history ?? [];
+    const groups = traceGroups(process);
+    const inspections = groups.length + (process.concessions?.length ?? 0) + Number(Boolean(process.fqc_at));
+    const caseCount = new Set([...cases, ...reworks.flatMap(reworkCases)].map(caseKey)).size;
+    const sections = [
+        { value: 'materials', label: '物料追溯', count: (materials.length || tree.length) + batches.length, title: '绑定明细与工单级一般料批次合计' },
+        { value: 'inspections', label: '过程检验与原图', count: inspections, title: '工序循环、让步放行与终检记录合计' },
+        { value: 'tests', label: '测试报告', count: tests.length },
+        { value: 'reworks', label: '返工与坏件', count: reworks.length + caseCount },
+        { value: 'history', label: '生产履历', count: history.length },
     ];
+
+    return <div className="mes-stack">
+        <UnitHeader result={result} />
+        <AnimatedTabs id={id} label="单件追溯详情" tabs={sections} value={section} onChange={setSection} />
+        <div role="tabpanel" id={`${id}-panel-${section}`} aria-labelledby={`${id}-tab-${section}`}>
+            {section === 'materials' && <MaterialTreeView serial={serial} materials={materials} tree={tree} consumableBatches={batches} internal />}
+            {section === 'inspections' && <ProcessInspections process={process} groups={groups} serial={serial} internal />}
+            {section === 'tests' && <TestReports tests={tests} serial={serial} internal />}
+            {section === 'reworks' && <ReworkHistory rows={reworks} badPartCases={cases} />}
+            {section === 'history' && <ProductionHistory history={history} />}
+        </div>
+    </div>;
+}
+
+function InternalResult({ result }) {
+    const { type, unit, order, lot, pallet, part } = result;
+    if (type === 'component_sn') return <ComponentResult component={result.component} bindings={result.bindings} />;
+    if (unit) return <UnitResult result={result} />;
     const bindingColumns = [
         { key: 'serial_no', label: '绑定整机', render: (row) => <TraceLink type="serial" value={serialNumber(row)} /> },
         { key: 'order_no', label: '生产工单', render: (row) => <OrderLink id={row.order_id}>{row.order_no}</OrderLink> },
@@ -378,17 +471,8 @@ function InternalResult({ result }) {
     ];
 
     return <div className="mes-stack">
-        <Card title={unit?.sn ?? unit?.psn ?? order?.order_no ?? lot?.lot_number ?? pallet?.pallet_no ?? part?.code} actions={
-            (order?.id || unit?.order_id) ? <OrderLink id={order?.id ?? unit?.order_id}>打开生产工单</OrderLink> : null
-        }>
-            {unit && <Facts fields={[
-                ['序列号', unit.sn ?? unit.serial_no], ['过程序列号', unit.psn], ['状态', translateStatus(unitStatuses, unit.status)],
-                ['序列号别名', result.aliases?.join(' · ')], ['生产工单', <OrderLink id={unit.order_id}>{unit.order_no}</OrderLink>],
-                ['箱码', packing?.carton ?? shipment?.carton_code], ['托盘码', <TraceLink type="pallet" value={packing?.pallet ?? shipment?.pallet_code} />],
-                ['装箱时间', dateTime(packing?.packed_at)], ['成品库位', packing?.fg_bin_code ?? shipment?.fg_bin_code],
-                ['MES 入库单号', packing?.receipt_document_no ?? shipment?.receipt_document_no], ['入库时间', dateTime(packing?.posted_at)],
-                ['发运时间', dateTime(packing?.shipped_at ?? shipment?.confirmed_at)],
-            ]} />}
+        <Card title={order?.order_no ?? lot?.lot_number ?? pallet?.pallet_no ?? part?.code}
+            actions={order?.id ? <OrderLink id={order.id}>打开生产工单</OrderLink> : null}>
             {order && <Facts fields={[['工单号', order.order_no], ['状态', translateStatus(orderStatuses, order.status)], ['产线', [order.line_code, order.line_name].filter(Boolean).join(' · ')]]} />}
             {lot && <Facts fields={[
                 ['物料编码', lot.material_code], ['物料名称', lot.material_name], ['物料当前追溯方式', trackingTypes[lot.tracking_type]],
@@ -404,22 +488,6 @@ function InternalResult({ result }) {
         {type === 'lot' && <LotUsage result={result} />}
         {['work_order', 'pallet'].includes(type) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns()} rows={result.units ?? []} /></Card>}
         {type === 'preassembly' && <Card title="预装绑定记录"><DataTable label="预装绑定记录" columns={bindingColumns} rows={result.bindings ?? []} /></Card>}
-        {unit && <>
-            {shipment && <Card title="发运与物流追踪">
-                <Facts fields={[
-                    ['发运单号', shipment.shipment_no], ['发运状态', translateStatus(shipmentStatuses, shipment.status)],
-                    ['ERP 销售单号', shipment.sales_order_ref ?? shipment.erp_reference], ['销售行号', shipment.sales_order_line],
-                    ['客户', shipment.customer_name], ['目的地', shipment.destination], ...logisticsFacts(shipment),
-                    ['MES 出库单号', shipment.issue_document_no], ['发运确认时间', dateTime(shipment.confirmed_at)],
-                ]} />
-            </Card>}
-            <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} />
-            <OrderConsumableBatches batches={result.order_consumable_batches} internal />
-            {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
-            <TestReports tests={result.tests ?? []} serial={serialNumber(unit)} internal />
-            <ReworkHistory rows={result.reworks ?? []} badPartCases={result.bad_part_cases ?? []} />
-            <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
-        </>}
     </div>;
 }
 
@@ -533,8 +601,7 @@ function CheckAnswers({ checks }) {
     </dl>;
 }
 
-function ProcessInspections({ process, serial, internal = false }) {
-    const groups = traceGroups(process);
+function ProcessInspections({ process, serial, internal = false, groups = traceGroups(process) }) {
     const concessions = process.concessions ?? [];
     const [expanded, setExpanded] = useState(() => groups.find((group) => group.photos.length)?.id ?? groups[0]?.id);
     const [photo, setPhoto] = useState(null);
@@ -542,7 +609,7 @@ function ProcessInspections({ process, serial, internal = false }) {
     const id = useId();
 
     return <Card title="过程检验与原图画廊" className="grid gap-3">
-        {!groups.length && !concessions.length && <EmptyState title="暂无过程检验记录" />}
+        {!groups.length && !concessions.length && !process.fqc_at && <EmptyState title="暂无过程检验记录" />}
         {groups.map((group) => {
             const open = expanded === group.id;
             const panel = `${id}-step-${group.id}`;
@@ -640,8 +707,9 @@ function BadPartCase({ item }) {
     </div>;
 }
 
+const caseKey = (item) => item.case_no ?? item.id;
+
 function ReworkHistory({ rows, badPartCases }) {
-    const caseKey = (item) => item.case_no ?? item.id;
     const linked = new Set(rows.flatMap(reworkCases).map(caseKey));
     const standalone = badPartCases.filter((item) => !linked.has(caseKey(item)));
 
@@ -749,6 +817,9 @@ export default function TracePage() {
         <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
         {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
             {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
+            {internal && type === 'serial' && lookup.error.status === 404 && (
+                <Link className="underline" to={`/trace?type=component_sn&q=${encodeURIComponent(term)}`}>按关键件 SN 查询</Link>
+            )}
         </InlineAlert>}
         {!term && <section className="mes-card"><EmptyState icon={ScanBarcode}
             title={internal ? '扫描或输入追溯标识开始查询' : '扫描或输入整机出厂 SN 开始查询'}

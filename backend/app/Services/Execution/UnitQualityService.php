@@ -730,19 +730,37 @@ class UnitQualityService
             || Execution::holds($card)->exists() || Execution::openRework($card)) {
             return;
         }
-        $unit->update(['status' => $unit->packed_at ? SerialUnit::STATUS_COMPLETED : SerialUnit::STATUS_IN_PRODUCTION]);
+        $unit->update(['status' => self::statusAfterRelease($unit, $card)]);
+    }
+
+    public static function statusAfterRelease(SerialUnit $unit, ?object $card): string
+    {
+        // A hold invalidates the prior FQC. Keep a received serial out of the
+        // available pool until its route's release has been signed again.
+        $complete = $card && SemiFinishedStockService::stored($card->id)
+            ? $card->fqc_at || ! self::requiresFqc(Execution::plan($card->release_id))
+            : $unit->packed_at;
+
+        return $complete ? SerialUnit::STATUS_COMPLETED : SerialUnit::STATUS_IN_PRODUCTION;
+    }
+
+    public static function requiresFqc(array $plan): bool
+    {
+        // Legacy branch plans use route_type, independent subassemblies use end_mode.
+        return ($plan['end_mode'] ?? null) === 'semi_finished'
+            ? ! empty($plan['fqc'])
+            : ($plan['route_type'] ?? 'main') !== 'semi_finished';
     }
 
     private function assertFinalRoute(object $card, array $plan): void
     {
-        Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id)
-            && ($plan['route_type'] ?? 'main') !== 'semi_finished' && ($plan['end_mode'] ?? null) !== 'semi_finished',
-            '预装支线或半成品工单不走成品 FQC 放行。');
+        Execution::require(self::requiresFqc($plan) && ! PreassemblyInventory::isBranchOrder($card->work_order_id),
+            '预装支线或未配置终检的半成品无需 FQC 放行。');
     }
 
     public static function awaitingFqc(object $card, array $plan): bool
     {
-        if (! self::routeReadyForFqc($card, $plan)) {
+        if (! self::routeReadyForFqc($card, $plan) || PreassemblyInventory::isBranchOrder($card->work_order_id)) {
             return false;
         }
         $unit = SerialUnit::where('work_order_id', $card->work_order_id)->findOrFail($card->serial_unit_id);
@@ -758,7 +776,7 @@ class UnitQualityService
 
     public static function routeReadyForFqc(object $card, array $plan): bool
     {
-        if ($card->fqc_at || ($plan['route_type'] ?? 'main') === 'semi_finished' || ($plan['end_mode'] ?? null) === 'semi_finished') {
+        if ($card->fqc_at || ! self::requiresFqc($plan)) {
             return false;
         }
         $pending = array_column(Execution::pendingSteps($card, $plan), 'number');
@@ -785,6 +803,7 @@ class UnitQualityService
             Execution::require(! in_array($order->status, WorkOrder::HELD_STATUSES, true)
                 && $unit->serial_no && ! $unit->packed_at && ! $unit->carton_id && ! $unit->pallet_id
                 && ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists()
+                && ! SemiFinishedStockService::stored($card->id)
                 && self::awaitingFqc($card, $plan), '仅待成品检验且未包装入库的设备可退回返工。');
             Execution::require(trim($reason) !== '', '请填写成品检验退回原因。');
             $retestStep ??= $targetStep;
@@ -904,6 +923,7 @@ class UnitQualityService
             if ($disposition === null && ! $inspectionHold && collect($plan['steps'])->contains(fn (array $step) => ! empty($step['quality_disposition']))) {
                 QualityDispositionService::assertManualReworkAllowed($card, $plan);
             }
+            Execution::require(! SemiFinishedStockService::stored($card->id), '返工前须先撤销半成品入库。');
             Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && ! $unit->packed_at
                 && ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists(), '返工前须撤销成品入库并移出包装。');
             Execution::require(($test['test'] || $inspectionHold) && in_array($retest, Execution::downstreamNumbers($plan, $target), true)
@@ -1313,6 +1333,9 @@ class UnitQualityService
         }
         Execution::require(! array_diff($plan['fqc'], $checks) && ! array_diff($checks, $plan['fqc']), '须逐项确认本版本成品检验要求。');
         DB::table('execution_cards')->where('id', $card->id)->update(['fqc_at' => now(), 'fqc_by' => $actor->id, 'fqc_results' => Execution::json($checks), 'updated_at' => now()]);
+        if (($plan['end_mode'] ?? null) === 'semi_finished' && SemiFinishedStockService::stored($card->id)) {
+            $unit->update(['status' => SerialUnit::STATUS_COMPLETED]);
+        }
         if ($last = RouteRequirements::inspectionStep($plan)) {
             StationAssignments::releaseTerminalWork([$card->id], [$last['number']], Execution::stepCycle($card, $last['number']));
         }

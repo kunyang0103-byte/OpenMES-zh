@@ -659,6 +659,54 @@ describe('工程主数据', () => {
         expect(rows.textContent).not.toContain(packing.name);
     });
 
+    it('产品新建与编辑保留半成品属性，标识同步物料的追溯限制', async () => {
+        let component;
+        const create = vi.fn(({ body }) => {
+            component = { ...subProduct, ...JSON.parse(body), manufactured_material: { tracking_type: 'batch' } };
+            return component;
+        });
+        const edit = vi.fn(({ body }) => {
+            component = { ...component, ...JSON.parse(body) };
+            return component;
+        });
+        await mount(ProductsPage, {
+            'GET /products': () => component ? [product, component] : [product],
+            'POST /products': create, 'PATCH /products/3': edit,
+        });
+        await click('新建产品');
+        const drawer = await dialog('新建产品');
+        expect(drawer.querySelector('[name="product_kind"]').value).toBe('finished');
+        await select(drawer, '产品属性', 'semi_finished');
+        expect(drawer.textContent).toContain('自动同步同编码的自制物料');
+        await submit(drawer, { code: subProduct.code, name: subProduct.name });
+        expect(JSON.parse(create.mock.calls[0][0].body).product_kind).toBe('semi_finished');
+        await find(() => container.querySelector('ul[aria-label="产品列表"] [aria-current="true"]')?.textContent.includes('半成品'), '半成品标签');
+        expect(container.textContent).toContain('同编码物料尚未按 SN 追溯');
+
+        await click('编辑产品');
+        const editing = await dialog('编辑产品');
+        expect(editing.querySelector('[name="product_kind"]').value).toBe('semi_finished');
+        await select(editing, '产品属性', 'finished');
+        expect(editing.textContent).not.toContain('自动同步同编码的自制物料');
+        await submit(editing, {});
+        expect(JSON.parse(edit.mock.calls[0][0].body).product_kind).toBe('finished');
+        expect(container.querySelector('ul[aria-label="产品列表"]').textContent).not.toContain('半成品');
+    });
+
+    it('一键向导创建半成品并跳转到工艺草稿', async () => {
+        const quickStart = vi.fn(() => ({ route_revision_id: 42 }));
+        await mount(ProductsPage, { 'GET /route-blueprints': [], 'POST /products/quick-start': quickStart });
+        await click('新产品一键向导');
+        const modal = await dialog('新产品一键向导');
+        await select(modal, '产品属性', 'semi_finished');
+        expect(modal.textContent).toContain('新物料按 SN 追溯');
+        await submit(modal, { code: 'BOX', name: '控制箱' });
+        expect(JSON.parse(quickStart.mock.calls[0][0].body)).toMatchObject({
+            code: 'BOX', name: '控制箱', product_kind: 'semi_finished', reuse_existing_product: false,
+        });
+        await heading('版本 B.1 工艺路线');
+    });
+
     it('复用已有产品时无需名称和单位，关闭重开向导后恢复默认值', async () => {
         await mount(ProductsPage, {
             'GET /route-blueprints': [{ id: 'cdu_125_full', name: '项目蓝图', step_count: 18 }],
@@ -670,6 +718,7 @@ describe('工程主数据', () => {
         await act(async () => modal.querySelector('input[type="checkbox"]').click());
         expect(modal.querySelector('[name="name"]')).toBeNull();
         expect(modal.querySelector('[name="unit_of_measure"]')).toBeNull();
+        expect(modal.querySelector('[name="product_kind"]')).toBeNull();
         await act(async () => textButton('取消', modal).click());
         await click('新产品一键向导');
         const fresh = await dialog('新产品一键向导');

@@ -20,6 +20,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -331,16 +332,29 @@ class EnrichedAfterSalesTraceTest extends TestCase
     {
         $this->actingAs($this->actor);
         $unit = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
-        $child = SerialUnit::factory()->create();
-        foreach ([[$unit, $child], [$child, $unit]] as [$parent, $component]) {
-            SerialUnitComponent::create([
-                'serial_unit_id' => $parent->id, 'component_serial_unit_id' => $component->id, 'identifier' => $component->serial_no, 'bound_at' => now(),
-            ]);
+        $child = SerialUnit::factory()->for($this->order)->create();
+        SerialUnitComponent::create([
+            'serial_unit_id' => $unit->id, 'component_serial_unit_id' => $child->id, 'identifier' => $child->serial_no, 'bound_at' => now(),
+        ]);
+        $backEdge = [
+            'serial_unit_id' => $child->id, 'component_serial_unit_id' => $unit->id, 'identifier' => $unit->serial_no, 'bound_at' => now()->subMinutes(2),
+        ];
+        // SQLite can represent a legacy active cycle. PostgreSQL permits only the historical reverse binding.
+        $postgres = DB::getDriverName() === 'pgsql';
+        if ($postgres) {
+            $this->assertThrows(fn () => DB::transaction(fn () => SerialUnitComponent::create($backEdge)),
+                fn (QueryException $e) => $e->getCode() === '23514' && str_contains($e->getMessage(), 'containment cycle'));
+            $backEdge['unbound_at'] = now()->subMinute();
         }
+        SerialUnitComponent::create($backEdge);
+
         $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()->assertInertia(fn (Assert $page) => $page
             ->has('trace.materials', 2)->has('trace.material_tree', 1)
             ->where('trace.material_tree.0.component_sn', $child->serial_no)
+            ->where('trace.material_tree.0.is_subassembly', true)
+            ->where('trace.material_tree.0.child_order_no', $this->order->order_no)
             ->where('trace.material_tree.0.children.0.component_sn', $unit->serial_no)
+            ->where('trace.material_tree.0.children.0.removed', $postgres)
             ->where('trace.material_tree.0.children.0.children', []));
     }
 

@@ -72,7 +72,7 @@ export default function SecondarySignModal({ kind, job, sheet, pendingIpqc = [],
     }
 
     return <StationModal open title={titles[kind]} onClose={close}>
-        <p>{job.serial} · {sheet?.title ?? '成品终检'}</p>
+        <p>{job.serial} · {sheet?.title ?? (job.end_mode === 'semi_finished' ? '半成品终检' : '成品终检')}</p>
         {!challenge ? <form className="mes-form" onSubmit={identify}>
             {kind !== 'supervisor' && <div className="mes-button-row">
                 {['badge', 'username'].map((value) => <Button key={value} disabled={busy}

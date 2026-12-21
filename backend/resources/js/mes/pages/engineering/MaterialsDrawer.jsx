@@ -12,7 +12,9 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import UnitCombobox, { useKnownUnits } from '../../components/ui/UnitCombobox.jsx';
-import { MaterialEditForm, MaterialTypesPanel, TrackingHistory, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
+import {
+    ManufacturedMaterialFields, MaterialEditForm, MaterialTypesPanel, TrackingHistory, UnitAliasesPanel, materialFormFields,
+} from './MaterialMasterTabs.jsx';
 
 export const ENGINEERING_API = `${MES_API}/engineering`;
 
@@ -165,6 +167,10 @@ export function TrackingBadge({ type }) {
     return trackingLabels[type] ? <Badge tone={type === 'serial' ? 'teal' : 'neutral'}>{trackingLabels[type]}</Badge> : null;
 }
 
+export function ManufacturedBadge({ material }) {
+    return material.is_manufactured ? <Badge tone="info">自制半成品</Badge> : null;
+}
+
 export function IntakeModeBadge({ mode }) {
     return <Badge tone={mode === 'quality' ? 'warning' : mode === 'ordinary' ? 'info' : 'neutral'}>{intakeModeLabel(mode)}</Badge>;
 }
@@ -210,6 +216,7 @@ function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }
     const materials = useEngineeringData('/materials', { list: true });
     const types = useEngineeringData('/material-types', { list: true });
     const [notice, setNotice] = useState('');
+    const [createKey, setCreateKey] = useState(0);
     const [editing, setEditing] = useState(null);
     const [historyId, setHistoryId] = useState(null);
     const [deleting, setDeleting] = useState(null);
@@ -226,16 +233,12 @@ function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }
     function save(event) {
         event.preventDefault();
         if (!canWrite || editing) return;
-        const form = event.currentTarget;
-        const fields = Object.fromEntries(new FormData(form));
-        fields.default_intake_mode = fields.default_intake_mode || null;
-        if (fields.material_type_id) fields.material_type_id = Number(fields.material_type_id);
-        else delete fields.material_type_id;
+        const fields = materialFormFields(event.currentTarget);
         setNotice('');
         mutation.run(async () => {
             const { data } = await api(`${ENGINEERING_API}/materials`, { method: 'POST', body: fields });
             onUnitUsed?.(data?.unit_of_measure);
-            form.reset();
+            setCreateKey((key) => key + 1);
             refresh(`已创建 ${data.code} · ${data.name}，可在模板 BOM 中选择。`);
         });
     }
@@ -269,7 +272,7 @@ function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }
             {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
             {!editing && !deleting && <EngineeringError error={mutation.error} title="物料操作失败" />}
             {canWrite && (
-                <form className="mes-form" onSubmit={save} aria-label="快速创建物料">
+                <form key={createKey} className="mes-form" onSubmit={save} aria-label="快速创建物料">
                     <h3 className="font-semibold">快速创建物料</h3>
                     <fieldset className="mes-form" disabled={mutation.busy || Boolean(editing)}>
                         <CodeNameFields />
@@ -279,6 +282,7 @@ function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }
                         </Select>
                         <UnitCombobox label="计量单位" name="unit_of_measure" defaultValue="pcs" units={knownUnits} maxLength={20} />
                         <Select label="追溯方式" name="tracking_type" options={trackingOptions} defaultValue="none" />
+                        <ManufacturedMaterialFields />
                         <Select label="默认来料质检" name="default_intake_mode" options={intakeModeOptions} defaultValue="" />
                         <Input label="说明" name="description" />
                     </fieldset>
@@ -298,6 +302,7 @@ function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }
                                         {material.unit_of_measure} · {material.material_type_id == null ? '未分类'
                                             : typeNames.get(material.material_type_id) ?? `分类 #${material.material_type_id}`}
                                     </small></span>
+                                    <ManufacturedBadge material={material} />
                                     <TrackingBadge type={material.tracking_type ?? 'none'} />
                                     <IntakeModeBadge mode={material.default_intake_mode} />
                                     <ActiveBadge active={material.is_active} />

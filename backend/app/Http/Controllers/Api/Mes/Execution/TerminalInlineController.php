@@ -676,6 +676,7 @@ class TerminalInlineController
 
         return ExecutionJson::success([
             'finished_goods' => $rows->filter(fn ($bin) => ! $bin->is_quarantine && $bin->warehouse->acceptsProducts())->values()->map->only(['id', 'code', 'name']),
+            'semi_finished' => $rows->filter(fn ($bin) => ! $bin->is_quarantine && $bin->warehouse->acceptsSemiFinished())->values()->map->only(['id', 'code', 'name']),
             'quarantine' => $rows->filter(fn ($bin) => $bin->is_quarantine && $bin->warehouse->acceptsMaterials())->values()->map->only(['id', 'code', 'name']),
         ]);
     }
