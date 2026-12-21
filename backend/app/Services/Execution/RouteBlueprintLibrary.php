@@ -226,6 +226,7 @@ class RouteBlueprintLibrary
             ]],
             'record_field' => ['label' => '留存过程记录'],
             'check_item' => ['label' => '复核作业结果'],
+            UnitProductionService::BIND_FINAL_SN => ['rescan' => true],
             'pack_to_stock' => [],
             'finish_step' => [],
         ];
