@@ -164,7 +164,12 @@ describe('工程主数据', () => {
         expect((await bySelector('table[aria-label="工艺模板"] tbody tr')).textContent).toContain(template.name);
         expect((await bySelector('a[href="/mes/settings?tab=lot-sequences&product_id=2"]')).textContent.trim()).toBe('发号规则');
         expect(fetch.mock.calls.some(([url]) => url.includes('/settings/lot-sequences'))).toBe(false);
-        const link = await bySelector('a[href="/mes/engineering/routes/42"]');
+        const treeCta = await find(
+            () => [...container.querySelectorAll('a[href="/mes/engineering/routes/42"]')].find((el) => el.textContent.trim() === '前往设计工艺路线'),
+            'subassembly tree route CTA',
+        );
+        expect(treeCta.textContent.trim()).toBe('前往设计工艺路线');
+        const link = await bySelector('table[aria-label="产品版本"] a[href="/mes/engineering/routes/42"]');
         expect(link.textContent).toBe('设计工艺路线 →');
         await act(async () => link.click());
         expect((await heading('版本 B.1 工艺路线')).textContent).toContain('B.1');

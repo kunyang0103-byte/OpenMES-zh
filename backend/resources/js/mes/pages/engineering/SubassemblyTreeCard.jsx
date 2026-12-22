@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
     AlertTriangle, ArrowUpRight, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
     GitBranch, Layers, Link2, Package, Workflow,
@@ -17,6 +18,22 @@ const routeStatusConfig = {
     draft: { tone: 'warning', label: () => '工艺路线草稿' },
     none: { tone: 'neutral', label: () => '未配置路线' },
 };
+
+const revisionLifecycleLabels = {
+    released: '已发布',
+    draft: '草稿',
+    obsolete: '已作废',
+};
+
+function formatRevisionOptionLabel(rev) {
+    const routeLabel = rev.route_status === 'published' && rev.published_route_version != null
+        ? `工艺路线 V${rev.published_route_version}`
+        : rev.route_status === 'draft'
+            ? '工艺路线草稿'
+            : '未配置路线';
+    const lifecycleLabel = revisionLifecycleLabels[rev.lifecycle_status] ?? rev.lifecycle_status;
+    return lifecycleLabel ? `${rev.code} · ${routeLabel}（${lifecycleLabel}）` : `${rev.code} · ${routeLabel}`;
+}
 
 function collectExpandableKeys(nodes) {
     const keys = [];
@@ -46,9 +63,11 @@ function SubassemblyNode({ node, collapsed, onToggle, onSelectProduct }) {
     const hasChildren = Boolean(node.children?.length);
     const expanded = hasChildren && !collapsed.has(node.key);
     const navigable = Boolean(node.product_id && onSelectProduct);
-    const stepText = node.step_number != null || node.step_name
-        ? [node.step_number != null && `工序 ${node.step_number}`, node.step_name].filter(Boolean).join(' · ')
-        : null;
+    const stepText = node.step_labels?.length
+        ? node.step_labels.join('、')
+        : (node.step_summary || (node.step_number != null || node.step_name
+            ? [node.step_number != null && `工序 ${node.step_number}`, node.step_name].filter(Boolean).join(' · ')
+            : null));
     const unit = node.unit_of_measure || 'pcs';
     const qtyText = `${formatQty(node.quantity_per_unit)} ${unit}`;
     const showCumulative = node.depth > 1
@@ -100,7 +119,7 @@ function SubassemblyNode({ node, collapsed, onToggle, onSelectProduct }) {
                         )}
                     </div>
                     <div className="mes-sub-tree__qty-group">
-                        <span className="mes-sub-tree__qty" title="单台父级所需用量">
+                        <span className="mes-sub-tree__qty" title={node.step_labels?.length > 1 ? `已汇总 ${node.step_labels.length} 道工序的单台父级用量` : '单台父级所需用量'}>
                             单台 <strong>{qtyText}</strong>
                         </span>
                         {showCumulative && (
@@ -121,7 +140,7 @@ function SubassemblyNode({ node, collapsed, onToggle, onSelectProduct }) {
                         </span>
                     )}
                     {stepText && (
-                        <span className="mes-sub-tree__meta-chip">
+                        <span className="mes-sub-tree__meta-chip" title={stepText}>
                             <GitBranch size={12} aria-hidden="true" />
                             {stepText}
                         </span>
@@ -161,20 +180,25 @@ function SubassemblyNode({ node, collapsed, onToggle, onSelectProduct }) {
 export default function SubassemblyTreeCard({
     product,
     treeState,
-    activeTemplate,
+    revisions = [],
+    canReadRoute = false,
+    requestedRevisionId = null,
     onSelectProduct,
-    onOpenBom,
+    onSelectRevision,
+    onRetry,
 }) {
     const [collapsed, setCollapsed] = useState(() => new Set());
     const data = treeState?.data ?? null;
     const children = data?.children ?? [];
     const usedInParents = data?.used_in_parents ?? [];
+    const selectedRevision = data?.selected_revision ?? null;
+    const availableRevisions = data?.available_revisions ?? [];
     const summary = data?.summary ?? { direct_count: 0, total_count: 0, unique_count: 0, max_depth: 0, has_cycle: false };
     const isSemiFinished = product?.product_kind === 'semi_finished';
 
     useEffect(() => {
         setCollapsed(new Set());
-    }, [product?.id]);
+    }, [product?.id, selectedRevision?.id]);
 
     const expandableKeys = useMemo(() => collectExpandableKeys(children), [children]);
     const allCollapsed = expandableKeys.length > 0 && expandableKeys.every((key) => collapsed.has(key));
@@ -196,15 +220,47 @@ export default function SubassemblyTreeCard({
         setCollapsed(new Set(expandableKeys));
     }
 
-    const showTreeCard = !isSemiFinished || children.length > 0 || Boolean(treeState?.error);
+    const showTreeCard = !isSemiFinished
+        || children.length > 0
+        || availableRevisions.length > 1
+        || Boolean(selectedRevision && !selectedRevision.is_default)
+        || Boolean(treeState?.error);
     const showParentCard = isSemiFinished && usedInParents.length > 0;
 
     if (!showTreeCard && !showParentCard) {
         return null;
     }
 
+    const sourceRevisionCode = data?.root?.source_revision_code ?? selectedRevision?.code ?? data?.root?.latest_revision_code ?? null;
+    const sourceRouteVersion = data?.root?.source_route_version ?? data?.root?.published_route_version ?? null;
+    const sourceRouteIsDraft = Boolean(data?.root?.source_route_is_draft)
+        || (data?.root?.route_status === 'draft' && sourceRouteVersion === null);
+    const targetRevisionId = selectedRevision?.id ?? data?.root?.latest_revision_id ?? revisions[0]?.id ?? null;
+    const selectValue = requestedRevisionId ?? selectedRevision?.id ?? '';
+
     const headerActions = (
         <div className="mes-button-row">
+            {availableRevisions.length > 1 && onSelectRevision && (
+                <div className="mes-select mes-sub-tree__rev-select-wrap">
+                    <select
+                        aria-label="切换产品版本"
+                        aria-busy={Boolean(treeState?.loading)}
+                        className="mes-input mes-sub-tree__rev-select"
+                        value={selectValue}
+                        onChange={(event) => onSelectRevision(event.target.value ? Number(event.target.value) : null)}
+                    >
+                        {availableRevisions.map((rev) => (
+                            <option key={rev.id} value={rev.id}>
+                                {formatRevisionOptionLabel(rev)}
+                            </option>
+                        ))}
+                    </select>
+                    <ChevronDown size={14} aria-hidden="true" />
+                </div>
+            )}
+            {treeState?.loading && data && (
+                <span className="mes-muted text-xs" role="status">正在切换版本…</span>
+            )}
             {children.length > 0 && (
                 <span className="mes-muted text-xs">
                     直接 {summary.direct_count} · 总计 {summary.total_count} · {summary.max_depth} 层
@@ -232,17 +288,17 @@ export default function SubassemblyTreeCard({
                     title={isSemiFinished ? '下级半成品结构树' : '关联半成品结构树'}
                     actions={headerActions}
                 >
-                    <EngineeringError error={treeState?.error} title="读取关联半成品结构树" onRetry={treeState?.reload} />
+                    <EngineeringError error={treeState?.error} title="读取关联半成品结构树" onRetry={onRetry ?? treeState?.reload} />
                     {treeState?.loading && !data && (
                         <p className="mes-muted text-sm" role="status">正在加载关联半成品结构树…</p>
                     )}
                     {summary.has_cycle && (
-                        <InlineAlert tone="warning" title="检测到 BOM 循环引用">
-                            部分半成品存在循环引用，已在树结构中自动拦截以防递归死循环，请核查对应模板 BOM 或物料生产模板配置。
+                        <InlineAlert tone="warning" title="检测到工艺路线循环引用">
+                            部分半成品存在循环引用，已在树结构中自动拦截以防递归死循环，请核查对应工艺路线的物料分配或并行预装配置。
                         </InlineAlert>
                     )}
                     {data && children.length > 0 && (
-                        <div className="mes-sub-tree" aria-label="关联半成品结构树">
+                        <div className="mes-sub-tree" aria-label="关联半成品结构树" aria-busy={Boolean(treeState?.loading)}>
                             <div className="mes-sub-tree__root">
                                 <span className="mes-sub-tree__root-icon" aria-hidden="true">
                                     {isSemiFinished ? <Package size={16} /> : <Boxes size={16} />}
@@ -259,10 +315,17 @@ export default function SubassemblyTreeCard({
                                             version={data.root?.published_route_version}
                                         />
                                     </div>
-                                    <p className="mes-muted mt-0.5 text-xs">
-                                        {data.root?.template_name
-                                            ? `主模板：${data.root.template_name} V${data.root.template_version}`
-                                            : '点击任意半成品节点可直接切换查看其产品主数据与工艺路线'}
+                                    <p className="mes-sub-tree__source-line mes-muted mt-1 text-xs">
+                                        {sourceRevisionCode && sourceRouteIsDraft ? (
+                                            <>
+                                                <Badge tone="warning">草稿</Badge>
+                                                <span>数据来源：版本 {sourceRevisionCode} · 工艺路线草稿</span>
+                                            </>
+                                        ) : sourceRevisionCode && sourceRouteVersion != null && sourceRouteVersion > 0 ? (
+                                            <span>数据来源：版本 {sourceRevisionCode} · 工艺路线 V{sourceRouteVersion}</span>
+                                        ) : (
+                                            <span>点击任意半成品节点可直接切换查看其产品主数据与工艺路线</span>
+                                        )}
                                     </p>
                                 </div>
                             </div>
@@ -283,11 +346,16 @@ export default function SubassemblyTreeCard({
                         <EmptyState
                             icon={Layers}
                             title="暂未关联半成品"
-                            description="在工艺模板的「管理 BOM」中添加自制半成品物料或子产品（或在工艺路线 BOM 中引用半成品物料）后，此处将自动以树状结构展示关联的各级半成品。"
-                            actions={activeTemplate && onOpenBom && (
-                                <Button variant="secondary" onClick={() => onOpenBom(activeTemplate)}>
-                                    前往管理 BOM
-                                </Button>
+                            description={targetRevisionId
+                                ? '在工艺路线设计器的物料分配中添加自制半成品或配置并行预装后，此处将自动展示关联半成品树。'
+                                : '在工艺路线设计器的物料分配中添加自制半成品或配置并行预装后，此处将自动展示关联半成品树。请先在下方「产品版本」中新建产品版本。'}
+                            actions={targetRevisionId && canReadRoute && (
+                                <Link
+                                    className="mes-button mes-button--secondary"
+                                    to={`/engineering/routes/${targetRevisionId}`}
+                                >
+                                    前往设计工艺路线
+                                </Link>
                             )}
                         />
                     )}
