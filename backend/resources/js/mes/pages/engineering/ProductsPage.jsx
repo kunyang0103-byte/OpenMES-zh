@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
     Ban, Boxes, FileBox, GitBranch, Hash, Layers, Link2, Package, Pencil, Plus, Power, RefreshCw, Rocket, Trash2,
@@ -23,6 +23,8 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import UnitCombobox, { useKnownUnits } from '../../components/ui/UnitCombobox.jsx';
 import BomManagerDrawer from './BomManagerDrawer.jsx';
+import SubassemblyTreeCard from './SubassemblyTreeCard.jsx';
+import { useResizableSidebar } from './sidebarResize.js';
 import {
     ActiveBadge, CodeNameFields, ENGINEERING_API, EngineeringError, SaveActions,
     useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
@@ -38,6 +40,12 @@ const activeOptions = [
     { value: '', label: '全部状态' },
     { value: 'active', label: '启用' },
     { value: 'inactive', label: '停用' },
+];
+
+const kindOptions = [
+    { value: '', label: '全部类型' },
+    { value: 'finished', label: '成品' },
+    { value: 'semi_finished', label: '半成品' },
 ];
 
 const editorTitles = {
@@ -251,6 +259,7 @@ export function ProductsPage() {
     const mutation = useEngineeringMutation();
     const [query, setQuery] = useState('');
     const [activeFilter, setActiveFilter] = useState('');
+    const [kindFilter, setKindFilter] = useState('');
     const [selectedId, setSelectedId] = useState(null);
     const [editor, setEditor] = useState(null);
     const [docsTarget, setDocsTarget] = useState(null);
@@ -259,23 +268,29 @@ export function ProductsPage() {
     const [bomOpen, setBomOpen] = useState(false);
     const [quickStartOpen, setQuickStartOpen] = useState(false);
     const [quickStartNotice, setQuickStartNotice] = useState('');
+    const railListRef = useRef(null);
+    const sidebar = useResizableSidebar();
     const navigate = useNavigate();
     const menu = useContextMenu();
     const knownUnits = useKnownUnits({ enabled: permissions.materialRead && (editor?.kind === 'product' || quickStartOpen) });
 
     const term = query.trim().toLowerCase();
-    const visibleProducts = (products.data ?? []).filter((product) => (
-        [product.code, product.name].some((value) => value.toLowerCase().includes(term))
-        && (!activeFilter || Boolean(product.is_active) === (activeFilter === 'active'))
-    ));
+    const visibleProducts = (products.data ?? []).filter((product) => {
+        const kind = product.product_kind ?? 'finished';
+        return [product.code, product.name].some((value) => value.toLowerCase().includes(term))
+            && (!activeFilter || Boolean(product.is_active) === (activeFilter === 'active'))
+            && (!kindFilter || kind === kindFilter);
+    });
     const selected = visibleProducts.find(({ id }) => id === selectedId) ?? visibleProducts[0];
     const productPath = selected ? `/products/${selected.id}` : null;
     const revisions = useEngineeringData(productPath && `${productPath}/revisions`, { list: true });
     const templates = useEngineeringData(productPath && `${productPath}/templates`, { list: true });
+    const subassemblyTree = useEngineeringData(productPath && `${productPath}/subassembly-tree`);
     const templateRows = templates.data ?? [];
-    const refreshing = [products, revisions, templates].some(({ loading, data }) => loading && data);
+    const refreshing = [products, revisions, templates, subassemblyTree].some(({ loading, data }) => loading && data);
     const busy = mutation.busy || refreshing;
     const hasActiveTemplate = templateRows.some((template) => template.is_active);
+    const primaryActiveTemplate = templateRows.find((template) => template.is_active) ?? templateRows[0] ?? null;
 
     function openEditor(kind, row) {
         mutation.clearError();
@@ -310,13 +325,21 @@ export function ProductsPage() {
             if (kind === 'product' && !row) {
                 setQuery('');
                 setActiveFilter('');
+                setKindFilter('');
                 setSelectedId(data.id);
             }
-            if (kind === 'revision' || kind === 'association') revisions.reload();
-            if (kind === 'template') templates.reload();
+            if (kind === 'revision' || kind === 'association') {
+                revisions.reload();
+                subassemblyTree.reload();
+            }
+            if (kind === 'template') {
+                templates.reload();
+                subassemblyTree.reload();
+            }
             if (kind === 'product') {
                 knownUnits.remember(data?.unit_of_measure);
                 products.reload();
+                subassemblyTree.reload();
             }
         });
     }
@@ -371,11 +394,30 @@ export function ProductsPage() {
         setSelectedId(product.id);
     }
 
+    function jumpToProduct(productId) {
+        if (!productId) return;
+        mutation.clearError();
+        const target = (products.data ?? []).find(({ id }) => id === productId);
+        if (target) {
+            const targetKind = target.product_kind ?? 'finished';
+            if (kindFilter && targetKind !== kindFilter) setKindFilter('');
+            if (activeFilter && Boolean(target.is_active) !== (activeFilter === 'active')) setActiveFilter('');
+            if (term && ![target.code, target.name].some((value) => value.toLowerCase().includes(term))) setQuery('');
+        }
+        setSelectedId(productId);
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(() => {
+                railListRef.current?.querySelector(`[data-product-id="${productId}"]`)?.scrollIntoView?.({ block: 'nearest' });
+            });
+        }
+    }
+
     function refreshAll() {
         products.reload();
         if (productPath) {
             revisions.reload();
             templates.reload();
+            subassemblyTree.reload();
         }
     }
 
@@ -560,15 +602,19 @@ export function ProductsPage() {
             <EngineeringError error={mutation.error} title="操作失败" />
         </ConfirmDialog>
         {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={templateRows.find(({ id }) => id === bomTemplate.id) ?? bomTemplate} products={products.data ?? []}
-            onClose={() => setBomOpen(false)} />}
+            onClose={() => { setBomOpen(false); subassemblyTree.reload(); }} />}
         <QuickStartModal open={quickStartOpen} products={products.data ?? []} knownUnits={knownUnits.units} onClose={() => setQuickStartOpen(false)}
             onCreated={({ product, revision }) => {
                 knownUnits.remember(product?.unit_of_measure);
                 setQuickStartNotice(`已创建 ${product.code} · ${revision.revision_code} 和工艺路线草稿。`);
+                setQuery('');
+                setActiveFilter('');
+                setKindFilter('');
                 setSelectedId(product.id);
                 products.reload();
                 revisions.reload();
                 templates.reload();
+                subassemblyTree.reload();
             }} />
         <ContextMenu {...menu.props} />
     </>;
@@ -598,7 +644,11 @@ export function ProductsPage() {
             layout="flush"
             bodyClassName="mes-numeric"
         >
-            <div className="ws-split">
+            <div
+                ref={sidebar.containerRef}
+                className={`ws-split ws-split--resizable${sidebar.isResizing ? ' ws-split--resizing' : ''}`}
+                style={{ '--ws-rail-w': `${sidebar.width}px` }}
+            >
                 <aside className="ws-rail" aria-label="产品目录">
                     <div className="ws-rail-h">
                         <div className="flex items-center justify-between gap-2">
@@ -613,18 +663,24 @@ export function ProductsPage() {
                     <div className="grid gap-2 px-3 pb-2">
                         <Input type="search" aria-label="搜索产品" placeholder="搜索产品编码或名称" value={query}
                             onChange={(event) => setQuery(event.target.value)} />
-                        <Select aria-label="产品状态筛选" value={activeFilter} options={activeOptions}
-                            onChange={(event) => setActiveFilter(event.target.value)} />
+                        <div className="grid grid-cols-2 gap-2">
+                            <Select aria-label="产品状态筛选" value={activeFilter} options={activeOptions}
+                                onChange={(event) => setActiveFilter(event.target.value)} />
+                            <Select aria-label="产品类型筛选" value={kindFilter} options={kindOptions}
+                                onChange={(event) => setKindFilter(event.target.value)} />
+                        </div>
                         <EngineeringError error={products.error} title="读取产品列表" onRetry={products.reload} />
                         {products.loading && <p className="mes-muted text-xs" role="status">正在加载产品…</p>}
                         {products.data && !visibleProducts.length && <EmptyState title="暂无匹配产品"
-                            description={term || activeFilter ? '调整搜索或状态筛选后再试。' : '点击「新建产品」或使用一键向导建档。'} />}
+                            description={term || activeFilter || kindFilter ? '调整搜索或筛选条件后再试。' : '点击「新建产品」或使用一键向导建档。'} />}
                     </div>
-                    <ul aria-label="产品列表" className="ws-rail-list grid content-start auto-rows-max gap-0.5">
+                    <ul ref={railListRef} aria-label="产品列表" className="ws-rail-list grid content-start auto-rows-max gap-0.5">
                         {visibleProducts.map((product) => (
                             <li key={product.id}>
-                                <button type="button" aria-current={selected?.id === product.id ? 'true' : undefined}
+                                <button type="button" data-product-id={product.id}
+                                    aria-current={selected?.id === product.id ? 'true' : undefined}
                                     disabled={mutation.busy}
+                                    title={`${product.name} (${product.code})`}
                                     className="ws-rail-item"
                                     onClick={() => selectProduct(product)}
                                     onContextMenu={(event) => { selectProduct(product); menu.open(event, productMenu(product)); }}
@@ -637,13 +693,22 @@ export function ProductsPage() {
                             </li>
                         ))}
                     </ul>
+                    <div
+                        className={`ws-rail-resizer${sidebar.isResizing ? ' is-active' : ''}`}
+                        {...sidebar.handleProps}
+                    />
                 </aside>
                 <div className="ws-body">
                     <InlineAlert title="新产品投产流程">
                         1. 建产品与版本 → 2. 关联模板并维护 BOM → 3. 发布版本 → 4. 进入可视化画布设计并发布工艺路线 → 5. 在产线与工位映射能力 → 6. 配置成品 SN / 过程码发号规则
                     </InlineAlert>
                     {selected ? <>
-                        <Card title={selected.name} actions={<ActiveBadge active={selected.is_active} />}>
+                        <Card title={selected.name} actions={<div className="mes-button-row">
+                            <Badge tone={selected.product_kind === 'semi_finished' ? 'info' : 'teal'}>
+                                {selected.product_kind === 'semi_finished' ? '半成品' : '成品'}
+                            </Badge>
+                            <ActiveBadge active={selected.is_active} />
+                        </div>}>
                             <p className="mes-muted"><span className="mes-mono">{selected.code}</span> · {selected.unit_of_measure ?? '—'}</p>
                             {selected.description && <p className="mt-1 break-words">{selected.description}</p>}
                             {selected.product_kind === 'semi_finished' && selected.manufactured_material
@@ -679,6 +744,13 @@ export function ProductsPage() {
                             <WorkbenchStat label="待关联模板" value={revisions.data ? revisionRows.filter(({ process_template_id: id }) => !id).length : '—'}
                                 hint="草稿版本发布前需关联" tone={revisionRows.some(({ process_template_id: id }) => !id) ? 'warning' : undefined} />
                         </div>
+                        <SubassemblyTreeCard
+                            product={selected}
+                            treeState={subassemblyTree}
+                            activeTemplate={primaryActiveTemplate}
+                            onSelectProduct={jumpToProduct}
+                            onOpenBom={openBom}
+                        />
                         <Card title="产品版本" actions={
                             <Button disabled={!permissions.productEngineering || !selected.is_active || busy}
                                 title={!permissions.productEngineering ? '需要产品工程配置权限' : !selected.is_active ? '请先启用产品' : undefined}
