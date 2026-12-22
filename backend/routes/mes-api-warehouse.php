@@ -71,6 +71,9 @@ Route::prefix('api/mes/v1')
                 Route::post('vouchers/{voucher}/lines/{line}/issue', 'issue');
                 Route::post('vouchers/{voucher}/lines/{line}/receive', 'receive');
                 Route::post('vouchers/{voucher}/erp-voucher', 'stampErp');
+                Route::get('vouchers/{voucher}/erp-dispatches', 'erpDispatches');
+                Route::post('vouchers/{voucher}/erp-dispatches/sync', 'syncErpDispatches');
+                Route::post('vouchers/{voucher}/erp-dispatches/rollback', 'rollbackErpDispatches');
                 Route::post('vouchers/{voucher}/close', 'close');
                 Route::post('vouchers/{voucher}/cancel', 'cancel');
                 Route::post('transfers/{transfer}/supplement', 'supplement');

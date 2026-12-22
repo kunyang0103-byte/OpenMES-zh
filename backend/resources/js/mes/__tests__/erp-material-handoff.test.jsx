@@ -239,7 +239,8 @@ describe('发料与签收', () => {
             expect(canAccessRoute(pages.issues, { hasAny: (permissions) => permissions.includes(permission) }, '?voucher=21')).toBe(true);
             await mount(<MaterialVouchersPage />, [permission], (request) =>
                 request.path === prepPath + '?mode=summary' ? json(prep) : warehouse(request), '/warehouse/issues?voucher=21');
-            await click('导出 ERP 备料清单');
+            await click('打印 / 导出');
+            await click('导出 / 打印备料清单');
             expect(requests.at(-1)).toMatchObject({ method: 'GET', path: prepPath + '?mode=summary' });
             expect(container.querySelectorAll('dialog[open] a[download]')).toHaveLength(3);
         },
@@ -248,8 +249,9 @@ describe('发料与签收', () => {
     it.each(['execution.operate', 'execution.engineer', 'execution.quality'])(
         '仅有 %s 权限可查看发料单但不显示备料导出', async (permission) => {
             await mount(<MaterialVouchersPage />, [permission], warehouse);
-            expect(button('打印发料单')).toBeDefined();
-            expect(button('导出 ERP 备料清单')).toBeUndefined();
+            expect(button('打印 / 导出')).toBeUndefined();
+            expect(button('打印发料单（网页）')).toBeDefined();
+            expect(button('导出 / 打印备料清单')).toBeUndefined();
         },
     );
 
@@ -285,7 +287,8 @@ describe('发料与签收', () => {
         for (const text of ['ERP 项目号 PRJ-DEMO-01', 'ERP 任务号 JOB-DEMO-003', 'ERP 已入账', 'ERP 凭证 ERP-DEMO-01', '已出库']) {
             expect(container.textContent).toContain(text);
         }
-        await click('导出 ERP 备料清单');
+        await click('打印 / 导出');
+        await click('导出 / 打印备料清单');
         const modal = container.querySelector('dialog[open]');
         const checkMode = (mode) => {
             expect(requests.at(-1)).toMatchObject({ method: 'GET', path: prepPath + '?mode=' + mode });
@@ -327,7 +330,8 @@ describe('发料与签收', () => {
             failed = true;
             return Response.json({ message: '当前无法读取备料明细' }, { status: 500 });
         });
-        await click('导出 ERP 备料清单');
+        await click('打印 / 导出');
+        await click('导出 / 打印备料清单');
         const modal = container.querySelector('dialog[open]');
         expect(modal.textContent).toContain('当前无法读取备料明细');
         expect(modal.querySelector('a[download]')).toBeNull();
@@ -342,7 +346,8 @@ describe('发料与签收', () => {
             if (request.path === prepPath + '?mode=by_job') return json({ ...prep, split_notice: '用量不可均分，已按整单汇总输出。' });
             return warehouse(request);
         });
-        await click('导出 ERP 备料清单');
+        await click('打印 / 导出');
+        await click('导出 / 打印备料清单');
         await click('按 ERP 任务号展开');
         await act(async () => finishSummary(json(prep)));
         const modal = container.querySelector('dialog[open]');
@@ -372,7 +377,9 @@ describe('发料与签收', () => {
         await mount(<MaterialVouchersPage />, ['execution.material_sign'], (request) =>
             warehouse(request, { ...voucher, status: 'cancelled' }));
         expect(container.textContent).toContain('已取消');
-        expect(button('导出 ERP 备料清单')).toBeUndefined();
+        expect(button('打印 / 导出')).toBeUndefined();
+        expect(button('打印发料单（网页）')).toBeDefined();
+        expect(button('导出 / 打印备料清单')).toBeUndefined();
         expect(button('产线扫码核量签收')).toBeUndefined();
     });
 

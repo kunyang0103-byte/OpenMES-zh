@@ -404,6 +404,47 @@ class LotSerialRegistry
         }
     }
 
+    /** Only units created by these dispatches belong to the reversal. Receipts and later supplements stay intact. */
+    public function rollbackErpSerials(MaterialLot $lot, Collection $transfers, bool $apply = false): void
+    {
+        Execution::require(! $apply || DB::transactionLevel() > 0, '零件序列号只能随发料批次一起回退。');
+        Execution::require($transfers->isNotEmpty() && $transfers->every(fn ($t) => $t->material_lot_id === $lot->id
+            && $t->issued_source === 'erp' && $t->erp_sync_batch_id && filled($t->erp_external_key)), '发料批次与零件序列号来源不符。');
+        $units = SerialUnit::where('tenant_id', $lot->tenant_id)
+            ->whereIn('extra_data->received_lot_id', [$lot->id, (string) $lot->id])
+            ->whereIn('extra_data->erp_external_key', $transfers->pluck('erp_external_key')->uniqueStrict())
+            ->orderBy('id')->when($apply, fn ($q) => $q->lockForUpdate())->get();
+        $message = '本批同步的零件 SN 已被整机绑定或占用，请先撤销误绑后再回退。';
+        if ($units->isNotEmpty()) {
+            $ids = $units->modelKeys();
+            Execution::require(($lot->extra_data['source'] ?? null) !== SemiFinishedStockService::SOURCE
+                && $units->every(fn ($u) => $u->material_id === $lot->material_id && $u->status === SerialUnit::STATUS_COMPLETED
+                    && ! $u->work_order_id && ! $u->batch_id && ! $u->carton_id && ! $u->pallet_id
+                    && empty($u->extra_data['semi_finished_location_id'])), $message);
+            // Recoveries reference bindings, including historical, unbound components.
+            Execution::require(! DB::table('serial_unit_components')->whereIntegerInRaw('serial_unit_id', $ids)
+                ->orWhereIntegerInRaw('component_serial_unit_id', $ids)->exists(), $message);
+            foreach (['execution_cards', 'execution_lot_stop_units', SemiFinishedStockService::RECEIPTS] as $table) {
+                Execution::require(! DB::table($table)->whereIntegerInRaw('serial_unit_id', $ids)->exists(), $message);
+            }
+            Execution::require(! ExecutionBadPartCase::withTrashed()->where('tenant_id', $lot->tenant_id)
+                ->where(fn ($q) => $q->whereIntegerInRaw('serial_unit_id', $ids)
+                    ->orWhere(fn ($q) => $q->where('material_lot_id', $lot->id)
+                        ->whereIn('defective_identifier', $units->pluck('serial_no'))))->exists(), $message);
+            if ($apply) {
+                DB::table('execution_identifiers')->where('tenant_key', $lot->tenant_id ?? 0)->whereIntegerInRaw('serial_unit_id', $ids)->delete();
+                SerialUnit::where('tenant_id', $lot->tenant_id)->whereIntegerInRaw('id', $ids)->delete();
+            }
+        }
+        if ($apply && isset($lot->extra_data['erp_serial_digests'])) {
+            $extra = $lot->extra_data;
+            foreach ($transfers as $transfer) {
+                unset($extra['erp_serial_digests']['dispatch:'.$transfer->id]);
+            }
+            $lot->update(['extra_data' => $extra]);
+        }
+    }
+
     public function assertErpReplayMatches(MaterialLot $lot, string $documentKey, array $serials): void
     {
         $saved = $lot->extra_data['erp_serial_digests'][$documentKey] ?? null;

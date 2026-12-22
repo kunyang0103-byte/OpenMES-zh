@@ -1202,6 +1202,205 @@ describe('固定工位常驻作业区与扫码流程', () => {
     ];
     const picture = () => new Response('图片', { headers: { 'Content-Type': 'image/png' } });
     const poll = () => act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    const pressKey = (key, target = window) => act(async () =>
+        target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+
+    it('全屏原位复用预览和缩略图，高清图就绪后替换，退出恢复焦点和窄栏预览', async () => {
+        const path = '/station-terminal/sop-media/1';
+        const job = { ...jobBase, sop_media: media, doc_code: 'SOP-01', doc_revision: 'B', safety_notes: '先断电', ppe: ['护目镜'] };
+        let ready;
+        const original = new Promise((resolve) => { ready = resolve; });
+        let sequence = 0;
+        vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:photo-' + ++sequence);
+        await mountTerminal({ job }, (path, options, url) => url.searchParams.has('thumb') ? picture() : original);
+        const dock = container.querySelector('.st-sop-dock');
+        const toggle = await button('全屏展开');
+        const preview = dock.querySelector('.st-sop-preview img');
+        const thumb = preview.src;
+        const strip = dock.querySelector('.st-sop-strip');
+        const overflow = document.body.style.overflow;
+        expect(toggle.getAttribute('aria-expanded')).toBe('false');
+        expect(calls(path).map(([url]) => url)).toEqual([media[0].url + '&thumb=1']);
+        await click('全屏展开');
+        expect(container.querySelector('aside[role="dialog"][aria-modal="true"][data-fullscreen="true"]')).toBe(dock);
+        expect(dock.getAttribute('aria-label')).toBe('作业指导');
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+        expect(dock.querySelector('.st-sop-toggle')).toBeNull();
+        expect(dock.querySelector('.st-heading').textContent).toContain(job.step_name);
+        expect(dock.querySelector('.st-heading').textContent).toContain('工艺文件 SOP-01 · B');
+        expect(dock.querySelector('.st-sop-info').textContent).toContain('先断电');
+        expect(dock.querySelector('.st-sop-info').textContent).toContain('护目镜');
+        expect(document.body.style.overflow).toBe('hidden');
+        expect(calls(path).map(([url]) => url)).toEqual([media[0].url + '&thumb=1', media[0].url]);
+        expect(calls('/station-terminal/sop-media/2')).toHaveLength(1);
+        expect(dock.querySelectorAll('.st-sop-preview img')).toHaveLength(1);
+        expect(dock.querySelector('.st-sop-strip')).toBe(strip);
+        expect(dock.querySelectorAll('.st-sop-strip img')).toHaveLength(2);
+        expect(preview.src).toBe(thumb);
+        await act(async () => ready(picture()));
+        expect(preview.src).toBe('blob:photo-3');
+        await click('退出全屏');
+        expect(dock.hasAttribute('data-fullscreen')).toBe(false);
+        expect(dock.hasAttribute('role')).toBe(false);
+        expect(dock.hasAttribute('aria-modal')).toBe(false);
+        expect(document.body.style.overflow).toBe(overflow);
+        expect(document.activeElement).toBe(toggle);
+        expect(toggle.textContent).toBe('全屏展开');
+        expect(dock.querySelector('.st-sop-preview img')).toBe(preview);
+        expect(preview.src).toBe(thumb);
+        expect(calls(path)).toHaveLength(2);
+    });
+
+    it('全屏方向键切图且不拦截输入控件，灯箱命中原图缓存，Esc 逐层退出', async () => {
+        await mountTerminal({ job: { ...jobBase, sop_media: media } }, picture);
+        const toggle = await button('全屏展开');
+        await click('全屏展开');
+        const dock = container.querySelector('.st-sop-dock');
+        const preview = dock.querySelector('.st-sop-preview');
+        expect(dock.querySelector('.st-sop-info')).toBeNull();
+        expect(document.activeElement).toBe(toggle);
+        const lastThumb = dock.querySelector('.st-thumbnail:last-child');
+        await act(async () => lastThumb.focus());
+        await pressKey('Tab', lastThumb);
+        expect(document.activeElement).toBe(toggle);
+        await act(async () => container.querySelector('#st-scan').focus());
+        expect(document.activeElement).toBe(toggle);
+        await pressKey('ArrowRight', container.querySelector('#st-scan'));
+        expect(preview.querySelector('img').alt).toBe('定位图');
+        await pressKey('ArrowRight');
+        expect(preview.querySelector('img').alt).toBe('接线图');
+        await pressKey('ArrowLeft');
+        expect(preview.querySelector('img').alt).toBe('定位图');
+        await act(async () => { preview.focus(); preview.click(); });
+        expect(container.querySelector('.st-lightbox[open] img').src).toBe(preview.querySelector('img').src);
+        expect(calls('/station-terminal/sop-media/1')).toHaveLength(2);
+        expect(calls('/station-terminal/sop-media/2')).toHaveLength(2);
+        await pressKey('Escape');
+        expect(container.querySelector('.st-lightbox')).toBeNull();
+        expect(document.activeElement).toBe(preview);
+        expect(dock.dataset.fullscreen).toBe('true');
+        expect(document.body.style.overflow).toBe('hidden');
+        await pressKey('Escape');
+        expect(dock.dataset.fullscreen).toBeUndefined();
+        expect(document.activeElement).toBe(toggle);
+    });
+
+    it('轮询更新工序内容时保持全屏，开关全屏与轮询均保留本站检验输入框和草稿', async () => {
+        const state = { job: { ...jobBase, step_no: 4, inspection: sheet(), sop_media: media, sop: '按对角顺序拧紧' } };
+        await mountTerminal(state, picture);
+        const selector = '.st-work input[aria-label="螺钉 1 扭矩"]';
+        const field = await write(selector, '19.60');
+        const dock = container.querySelector('.st-sop-dock');
+        await click('全屏展开');
+        expect(container.querySelector(selector)).toBe(field);
+        state.job = { ...state.job, sop: '按对角顺序拧紧并复核' };
+        await poll();
+        expect(dock.textContent).toContain(state.job.sop);
+        expect(dock.dataset.fullscreen).toBe('true');
+        expect(container.querySelector(selector)).toBe(field);
+        expect(field.value).toBe('19.60');
+        await click('退出全屏');
+        expect(container.querySelector(selector)).toBe(field);
+        expect(field.value).toBe('19.60');
+        expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
+    });
+
+    it.each([['step_no', 5], ['release', 42], ['order_no', 'WO-21']])('切换 %s 自动退出全屏，新作业只请求缩略图', async (key, value) => {
+        const state = { job: { ...jobBase, step_no: 4, sop_media: [media[0]] } };
+        const overflow = document.body.style.overflow;
+        await mountTerminal(state, picture);
+        await click('全屏展开');
+        expect(container.querySelector('.st-sop-dock').dataset.fullscreen).toBe('true');
+        state.job = { ...state.job, [key]: value, sop_media: [media[1]] };
+        await poll();
+        expect(container.querySelector('.st-sop-dock').dataset.fullscreen).toBeUndefined();
+        expect(document.body.style.overflow).toBe(overflow);
+        expect(calls('/station-terminal/sop-media/2').map(([url]) => url)).toEqual([media[1].url + '&thumb=1']);
+    });
+
+    it('纯文字工序全屏始终展示要点，退出恢复原折叠状态，卸载恢复原滚动设置', async () => {
+        const state = { job: { ...jobBase, sop: '先定位再锁紧' } };
+        await mountTerminal(state);
+        const dock = container.querySelector('.st-sop-dock');
+        const details = dock.querySelector('.st-sop-details');
+        await act(async () => details.querySelector('summary').click());
+        expect(details.open).toBe(false);
+        await click('全屏展开');
+        expect(dock.querySelector('.st-sop-visual')).toBeNull();
+        expect(dock.querySelector('.st-sop-info').textContent).toContain(state.job.sop);
+        expect(details.open).toBe(true);
+        await act(async () => details.querySelector('summary').click());
+        expect(details.open).toBe(true);
+        await click('退出全屏');
+        expect(details.open).toBe(false);
+        const overflow = document.body.style.overflow;
+        try {
+            document.body.style.overflow = 'scroll';
+            await click('全屏展开');
+            state.job = null;
+            await poll();
+            expect(container.querySelector('.st-sop-dock')).toBeNull();
+            expect(document.body.style.overflow).toBe('scroll');
+        } finally {
+            document.body.style.overflow = overflow;
+        }
+    });
+
+    it('小屏收起态可直达全屏，缩略图仅切图，返回窄栏后点缩略图仍打开灯箱', async () => {
+        vi.stubGlobal('matchMedia', (query) => ({
+            matches: query === '(max-width: 1023px)', addListener() {}, removeListener() {},
+            addEventListener() {}, removeEventListener() {},
+        }));
+        await mountTerminal({ job: { ...jobBase, sop_media: media } }, picture);
+        const dock = container.querySelector('.st-sop-dock');
+        expect(dock.dataset.expanded).toBe('false');
+        await click('全屏展开');
+        expect(dock.dataset.expanded).toBe('true');
+        expect(dock.dataset.fullscreen).toBe('true');
+        const thumbs = dock.querySelectorAll('.st-thumbnail');
+        await act(async () => { thumbs[1].focus(); thumbs[1].click(); });
+        expect(dock.querySelector('.st-sop-preview img').alt).toBe('接线图');
+        expect(thumbs[1].getAttribute('aria-pressed')).toBe('true');
+        expect(document.activeElement).toBe(thumbs[1]);
+        expect(container.querySelector('.st-lightbox')).toBeNull();
+        await click('退出全屏');
+        await act(async () => thumbs[0].click());
+        expect(container.querySelector('.st-lightbox[open] img').alt).toBe('定位图');
+    });
+
+    it('同工序轮询移除最后一张图时关闭灯箱，文字指导仍可用 Esc 退出全屏', async () => {
+        const state = { job: { ...jobBase, sop: '核对定位孔', sop_media: [media[0]] } };
+        await mountTerminal(state, picture);
+        await click('全屏展开');
+        const dock = container.querySelector('.st-sop-dock');
+        await act(async () => dock.querySelector('.st-sop-preview').click());
+        expect(dock.querySelector('.st-lightbox[open]')).toBeTruthy();
+        state.job.sop_media = [];
+        await poll();
+        expect(dock.querySelector('.st-lightbox')).toBeNull();
+        expect(dock.dataset.fullscreen).toBe('true');
+        await pressKey('Escape');
+        expect(dock.dataset.fullscreen).toBeUndefined();
+    });
+
+    it('全屏原图加载失败时保留缩略图，点击主图重试后与灯箱共用原图', async () => {
+        let failed = false;
+        let sequence = 0;
+        vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:photo-' + ++sequence);
+        await mountTerminal({ job: { ...jobBase, sop_media: [media[0]] } }, (path, options, url) => {
+            if (url.searchParams.has('thumb') || failed) return picture();
+            failed = true;
+            return new Response(null, { status: 503 });
+        });
+        await click('全屏展开');
+        const preview = container.querySelector('.st-sop-preview');
+        expect(preview.textContent).toContain('原图加载失败，点击重试');
+        expect(preview.querySelector('img').src).toBe('blob:photo-1');
+        await act(async () => preview.click());
+        expect(container.querySelector('.st-lightbox[open] img').src).toBe('blob:photo-2');
+        expect(preview.querySelector('img').src).toBe('blob:photo-2');
+        expect(calls('/station-terminal/sop-media/1')).toHaveLength(3);
+    });
 
     it('并发缩略图去重，灯箱切图缩放后还原焦点，轮询保留草稿，离岗释放图片', async () => {
         const station = { ...session };

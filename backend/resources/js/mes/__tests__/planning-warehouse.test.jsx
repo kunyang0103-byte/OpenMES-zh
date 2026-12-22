@@ -87,6 +87,14 @@ async function click(label, scope = container) {
     await act(async () => button(label, scope).click());
 }
 
+async function checkVoucherCancellation(blockedReason) {
+    await click('更多');
+    const item = button('取消发料单', container.querySelector('[role="menu"][aria-label="更多"]'));
+    expect(item.disabled).toBe(Boolean(blockedReason));
+    if (blockedReason) expect(item.title).toBe(blockedReason);
+    await click('更多');
+}
+
 async function change(label, value, scope = container) {
     const element = field(label, scope);
     const prototype = Object.getPrototypeOf(element);
@@ -331,7 +339,7 @@ describe('生产计划与仓库', () => {
         expect(button('全部 4')).toBeTruthy();
         expect(button('紧急补发 2')).toBeTruthy();
         expect(button('待备料 3')).toBeTruthy();
-        expect(button('取消').disabled).toBe(false);
+        await checkVoucherCancellation();
         expect(container.querySelector('table[aria-label="发料单明细"]').textContent).toContain('工序 2');
         await click('仓库扫码发料');
         const issue = container.querySelector('dialog[open]');
@@ -341,7 +349,7 @@ describe('生产计划与仓库', () => {
         expect(issue.textContent).not.toContain('未匹配到本行可发料批次');
         await change('本次发料数量', '10', issue);
         await click('确认仓库发料', issue);
-        expect(button('取消').disabled).toBe(true);
+        await checkVoucherCancellation('已有发料记录，不能取消');
         expect(button('待产线签收 1')).toBeTruthy();
 
         await click('产线扫码核量签收');
@@ -354,7 +362,7 @@ describe('生产计划与仓库', () => {
         await click('确认产线签收', receive);
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('少一件');
         expect(button('差异待核 1')).toBeTruthy();
-        expect(button('取消').disabled).toBe(true);
+        await checkVoucherCancellation('已有发料记录，不能取消');
     });
 
     it.each(['execution.operate', 'execution.material_sign'])('%s 不能取消未发料的工单下达自动发料单', async (permission) => {
@@ -363,7 +371,10 @@ describe('生产计划与仓库', () => {
             if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
             if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
         }, { path: '/warehouse/issues?voucher=31' });
-        expect(button('取消').disabled).toBe(true);
+        const actions = [...container.querySelectorAll('.mes-voucher-document button')].map((node) => node.textContent.trim());
+        expect(actions).toContain(permission === 'execution.material_sign' ? '打印 / 导出' : '打印发料单（网页）');
+        expect(actions).not.toContain('更多');
+        expect(actions).not.toContain('取消发料单');
     });
 
     it.each([
@@ -386,13 +397,14 @@ describe('生产计划与仓库', () => {
                 return json(voucher);
             }
         }, { path: '/warehouse/issues?voucher=31' });
-        expect(button('取消').disabled).toBe(false);
-        await click('取消');
+        await click('更多');
+        expect(button('取消发料单').disabled).toBe(false);
+        await click('取消发料单');
         const modal = container.querySelector('dialog[open]');
         await change('原因', '重复领料', modal);
         await click('确认', modal);
         expect(submitted).toEqual({ reason: '重复领料' });
-        expect(button('取消').disabled).toBe(true);
+        await checkVoucherCancellation('单据已关闭或取消');
     });
 
     it('多台工单可按单台或剩余数量填入发料数量，且不超过所选批次库存', async () => {
@@ -473,7 +485,7 @@ describe('生产计划与仓库', () => {
             if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
             if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
         }, { path: '/warehouse/issues?voucher=31' });
-        expect(button('取消').disabled).toBe(true);
+        await checkVoucherCancellation('已有发料记录，不能取消');
         expect(container.textContent.includes('单台 1 件')).toBe(voucher_type !== 'emergency_reissue');
         await click('仓库扫码发料');
         await click('LOT-9 · 12.000');
@@ -654,7 +666,7 @@ describe('生产计划与仓库', () => {
         await change('领料备注（选填）', '试产补料', modal);
         await click('确认发起领料', modal);
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('ISS-202612-PROD');
-        expect(button('取消').disabled).toBe(false);
+        await checkVoucherCancellation();
     });
 
     it('仅含供应商随件的工单不显示领料表单', async () => {
