@@ -647,7 +647,7 @@ class MaterialVoucherService
         return ['vouchers' => $vouchers, 'counts' => $counts];
     }
 
-    private function lockVoucher(Voucher $voucher, User $actor): array
+    public function lockVoucher(Voucher $voucher, User $actor): array
     {
         $order = Execution::order($voucher->work_order_id, $actor);
         $voucher = Voucher::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($voucher->id);

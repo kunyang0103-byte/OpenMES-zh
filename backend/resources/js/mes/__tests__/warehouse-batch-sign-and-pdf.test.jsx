@@ -97,7 +97,7 @@ async function click(target) {
 describe('发料单签收与出库单', () => {
     it('勾选整行后可取消单个批次，跳过受阻行并刷新详情和队列', async () => {
         await mount(['execution.material_sign'], () => json({ ...voucher, batch_result: { signed_count: 1, skipped: [] } }));
-        expect(button('批量签收已选（0）').disabled).toBe(true);
+        expect(button('批量签收已选（0）')).toBeUndefined();
         expect(button('产线扫码核量签收')).toBeDefined();
         expect(container.querySelector('[aria-label="勾选第 2 行可签批次"]').disabled).toBe(true);
         expect(container.textContent).toContain('批次已停用');
@@ -126,11 +126,11 @@ describe('发料单签收与出库单', () => {
         expect(container.textContent).toContain('已足量签收 2 个批次，跳过 1 个批次（已冻结）');
     });
 
-    it('本人发料或已自动签收时禁用整单签收', async () => {
+    it('本人发料或已自动签收时隐藏整单签收并提示', async () => {
         await mount(['execution.material_sign'], null, { ...voucher, lines: [{ ...line, execution_transfers: [
             { id: 41, issued_by: 7 }, { id: 42, auto_signed: true },
         ] }] });
-        expect(button('一键整单签收').disabled).toBe(true);
+        expect(button('一键整单签收')).toBeUndefined();
         expect(button('产线扫码核量签收')).toBeUndefined();
         expect(container.textContent).toContain('暂无可签收批次');
     });
@@ -177,6 +177,8 @@ describe('发料单签收与出库单', () => {
         expect(modal.querySelector('a[download]').getAttribute('href')).toBe(pdf + 'disposition=attachment');
         await click('稍后打印');
         expect(container.querySelector('iframe')).toBeNull();
+        expect(button('打印出库单 (PDF)')).toBeUndefined();
+        await click('打印 / 导出');
         await click('打印出库单 (PDF)');
         expect(container.querySelector('iframe').getAttribute('src')).toBe(pdf + 'disposition=inline');
         expect(button('仅本次出库')).toBeUndefined();

@@ -14,6 +14,7 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Services\Erp\VoucherErpDispatchSyncService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialHandoffService;
@@ -43,6 +44,7 @@ class MaterialVoucherController extends Controller
         private SubstituteApprovals $approvals,
         private MaterialPrepListService $prepLists,
         private MaterialVoucherPdfService $pdf,
+        private VoucherErpDispatchSyncService $erpDispatch,
     ) {}
 
     public function index(VoucherRequest $request): JsonResponse
@@ -235,6 +237,33 @@ class MaterialVoucherController extends Controller
         $this->vouchers->receiveLine($voucher, $line, $input, $actor);
 
         return Json::success($this->detail($voucher->refresh(), $actor));
+    }
+
+    public function erpDispatches(VoucherRequest $request, string $voucher): JsonResponse
+    {
+        $actor = $request->user();
+        $record = $this->query($actor)->findOrFail($voucher);
+
+        return Json::success($this->erpDispatch->candidates($record, $actor, $request->validated('q')));
+    }
+
+    public function syncErpDispatches(VoucherRequest $request, string $voucher): JsonResponse
+    {
+        $actor = $request->user();
+        $record = $this->query($actor)->findOrFail($voucher);
+        $result = $this->erpDispatch->sync($record, $actor, $request->validated());
+        $detail = $this->detail($record->refresh(), $actor);
+
+        return Json::success([...$detail, ...$result, 'sync_batch' => collect($detail['erp_sync_batches'])->firstWhere('id', $result['sync_batch_id'])]);
+    }
+
+    public function rollbackErpDispatches(VoucherRequest $request, string $voucher): JsonResponse
+    {
+        $actor = $request->user();
+        $record = $this->query($actor)->findOrFail($voucher);
+        $this->erpDispatch->rollback($record, $actor, $request->validated('batch_id'), $request->validated('reason'));
+
+        return Json::success($this->detail($record->refresh(), $actor));
     }
 
     public function stampErp(VoucherRequest $request, string $voucher): JsonResponse
@@ -554,6 +583,7 @@ class MaterialVoucherController extends Controller
 
         return [
             ...$header, 'lines_count' => $lines->count(), 'bad_part_case' => $badPart,
+            'erp_sync_batches' => $this->erpDispatch->history($voucher, $actor),
             'approval_names' => $approvals->pluck('label', 'id'),
             'lines' => $lines->map(function ($line) use ($trackingTypes, $locations, $unknownLocation, $perUnit, $writtenOff, $lots, $byLine) {
                 $deliveryStepNo = $line->issue_step_no ?? $line->step_no;

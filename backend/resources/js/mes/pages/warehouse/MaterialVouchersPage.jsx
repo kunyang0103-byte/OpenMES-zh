@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
-    ArrowDown, ArrowUp, ClipboardList, ExternalLink, FileText, PackageMinus, Plus, Printer, RefreshCw, ScanLine, Search, X,
+    ArrowDown, ArrowUp, ChevronDown, ClipboardList, ExternalLink, FileText, PackageMinus, Plus, Printer, RefreshCw, ScanLine, Search, X,
 } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
@@ -22,6 +22,7 @@ import Select from '../../components/ui/Select.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import LotSerialSupplementModal from './LotSerialSupplementModal.jsx';
 import OutboundPrintPromptModal from './OutboundPrintPromptModal.jsx';
+import VoucherErpSyncModal, { VoucherErpHistoryModal, VoucherMissingSerialModal } from './VoucherErpSyncModal.jsx';
 
 const warehouse = `${MES_API}/warehouse`;
 const vouchers = `${warehouse}/vouchers`;
@@ -961,6 +962,78 @@ function ErpPrepListModal({ voucher, onClose, initialMode = 'summary' }) {
     </>;
 }
 
+function VoucherMenu({ label, items }) {
+    const [open, setOpen] = useState(false);
+    const root = useRef(null);
+    const trigger = useRef(null);
+    const menu = useRef(null);
+    const menuId = useId();
+
+    useLayoutEffect(() => {
+        if (!open) return;
+        function align() {
+            const { left, right } = trigger.current.getBoundingClientRect();
+            const width = menu.current.offsetWidth || 260;
+            const alignLeft = right - width < 8;
+            // On a wrapped row even the left-aligned menu can reach beyond the opposite edge.
+            menu.current.style.left = alignLeft ? `${Math.min(0, window.innerWidth - left - width - 8)}px` : 'auto';
+            menu.current.style.right = alignLeft ? 'auto' : '0px';
+        }
+        align();
+        window.addEventListener('resize', align);
+        return () => window.removeEventListener('resize', align);
+    }, [open]);
+
+    useEffect(() => {
+        if (!open) return;
+        const dismiss = (event) => {
+            if (!root.current?.contains(event.target)) setOpen(false);
+        };
+        const escape = (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                setOpen(false);
+                trigger.current?.focus();
+            }
+        };
+        root.current.querySelector('[role="menuitem"]:not(:disabled)')?.focus();
+        document.addEventListener('pointerdown', dismiss);
+        document.addEventListener('click', dismiss);
+        document.addEventListener('focusin', dismiss);
+        document.addEventListener('keydown', escape);
+        return () => {
+            document.removeEventListener('pointerdown', dismiss);
+            document.removeEventListener('click', dismiss);
+            document.removeEventListener('focusin', dismiss);
+            document.removeEventListener('keydown', escape);
+        };
+    }, [open]);
+
+    function navigate(event) {
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const options = [...event.currentTarget.querySelectorAll('button:not(:disabled)')];
+        const next = options.indexOf(document.activeElement) + (event.key === 'ArrowUp' ? -1 : 1);
+        const index = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : (next + options.length) % options.length;
+        options[index]?.focus();
+    }
+
+    return <div ref={root} className="mes-voucher-menu">
+        <Button ref={trigger} variant="secondary" aria-haspopup="menu" aria-controls={open ? menuId : undefined}
+            aria-expanded={open} onClick={() => setOpen(!open)} onKeyDown={(event) => {
+                if (event.key === 'ArrowDown') { event.preventDefault(); setOpen(true); }
+            }}>{label}<ChevronDown size={15} aria-hidden="true" /></Button>
+        {open && <div ref={menu} className="ws-pop ws-menu" role="menu" id={menuId} aria-label={label} onKeyDown={navigate}>
+            {items.filter(Boolean).map(({ text, icon: Icon, disabled, title, run, danger, count }) => <button type="button"
+                key={text} role="menuitem" className={`ws-menu-item${danger ? ' danger' : ''}`}
+                disabled={disabled} title={title} onClick={() => { setOpen(false); trigger.current?.focus(); run(); }}>
+                {Icon && <Icon size={15} aria-hidden="true" />}{text}
+                {count > 0 && <Badge tone="info">{count}</Badge>}
+            </button>)}
+        </div>}
+    </div>;
+}
+
 function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
     const { can, hasAny, user } = useAuth();
     const canExportPrep = hasAny(['tab:warehouse', 'warehouse.issue', 'receiving.receive', 'create work orders', 'edit work orders', 'execution.material_sign']);
@@ -976,6 +1049,13 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
     const [showPrep, setShowPrep] = useState(null);
     const [batchOpen, setBatchOpen] = useState(false);
     const [supplementLotId, setSupplementLotId] = useState(null);
+    const [erpDialog, setErpDialog] = useState(null);
+    const [lastBatchId, setLastBatchId] = useState(null);
+    const [missingLots, setMissingLots] = useState([]);
+    const batches = voucher.erp_sync_batches ?? [];
+    const activeBatches = batches.filter((batch) => !batch.rolled_back_at);
+    const lastBatch = activeBatches.find((batch) => batch.id === lastBatchId);
+    const showHistory = (batch) => setErpDialog({ kind: 'history', batch });
     const sync = syncLabels[voucher.erp_sync_status];
     const [notice, setNotice] = useState('');
     const [checkedIds, setCheckedIds] = useState([]);
@@ -992,6 +1072,7 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
     const pendingIds = (line) => closed || line.requires_line_sign === false ? []
         : (line.execution_transfers ?? []).filter((row) => canSign(row, user)).map((row) => row.id);
     const signable = lines.flatMap(pendingIds);
+    const canBatchSign = materialSign && !closed && signable.length > 0;
     const selected = signable.filter((id) => checkedIds.includes(id));
     const extras = usePolledResource(({ signal }) => api(`${warehouse}/extra-requests?${new URLSearchParams({
         work_order_id: voucher.work_order_id, page: extraPage,
@@ -1003,6 +1084,9 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
     const action = (kind, props = {}) => setTask({ kind, ...props });
 
     function saved(message, data) {
+        setErpDialog(null);
+        setLastBatchId(null);
+        setMissingLots([]);
         setScan(null);
         setBatchOpen(false);
         setTask(null);
@@ -1014,6 +1098,13 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
         refresh();
         extras.refresh();
         substitutes.refresh();
+    }
+
+    function synced(data) {
+        saved(data.sync_batch.mode === 'reconcile' ? 'ERP 凭证已关联，未重复发料' : 'ERP 发料已同步到本单', data);
+        setLastBatchId(data.sync_batch.id);
+        setMissingLots(data.missing_serial_lots ?? []);
+        if (data.missing_serial_lots?.length) setErpDialog({ kind: 'missing' });
     }
 
     function checkTransfers(ids, checked) {
@@ -1160,26 +1251,31 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
                     </div>
                 </div>
                 <div className="mes-button-row mes-voucher-screen">
-                    {materialSign && <>
-                        <Button onClick={() => batchReceive(true)} disabled={signing || !signable.length}
-                            title={signable.length ? '按实发数量签收全部可签批次' : '暂无可签收批次'}>一键整单签收</Button>
-                        <Button variant="secondary" disabled={signing || !selected.length || selected.length > 500}
-                            onClick={() => batchReceive(false)}>批量签收已选（{selected.length}）</Button>
+                    {canBatchSign && <>
+                        <Button variant="primary" onClick={() => batchReceive(true)} disabled={signing} title="按实发数量签收全部可签批次">一键整单签收</Button>
+                        {selected.length > 0 && <Button variant="secondary" disabled={signing || selected.length > 500}
+                            onClick={() => batchReceive(false)}>批量签收已选（{selected.length}）</Button>}
                     </>}
-                    <Button variant="secondary" title="打印发料单（P）" onClick={() => window.print()}><Printer size={15} aria-hidden="true" />打印发料单</Button>
-                    {!cancelled && canExportPrep && <>
-                        <Button variant="secondary" disabled={!anyIssued} title={anyIssued ? '预览或下载整张发料单的出库记录' : '请先完成发料'}
-                            onClick={() => onPrint({ ...voucher, last_issued_transfer_ids: undefined })}><Printer size={15} aria-hidden="true" />打印出库单 (PDF)</Button>
-                        <Button variant="secondary" onClick={() => setShowPrep('summary')}><FileText size={15} aria-hidden="true" />导出 ERP 备料清单</Button>
-                        <Button variant="secondary" onClick={() => setShowPrep('by_workstation')}><ClipboardList size={15} aria-hidden="true" />按工位打印备料单</Button>
-                    </>}
-                    {canBatchIssue && <Button onClick={() => setBatchOpen(true)}><ScanLine size={15} aria-hidden="true" />按 N 台套批量发料</Button>}
-                    {receive && <>
-                        <Button variant="secondary" disabled={cancelled} title={cancelled ? '已取消的发料单不能登记凭证' : undefined} onClick={() => action('erp')}>登记 ERP 凭证号</Button>
-                        <Button variant="secondary" disabled={closed || !anyIssued} title={closed ? '单据已关闭或取消' : !anyIssued ? '请先完成发料' : undefined} onClick={() => action('close')}>关闭</Button>
-                    </>}
-                    <Button variant="secondary" disabled={!canCancel || anyIssued || closed}
-                        title={!canCancel ? '当前账号没有取消权限' : closed ? '单据已关闭或取消' : anyIssued ? '已有发料记录，不能取消' : undefined} onClick={() => action('cancel')}>取消</Button>
+                    {canBatchIssue && <Button variant={canBatchSign ? 'secondary' : 'primary'}
+                        onClick={() => setBatchOpen(true)}><ScanLine size={15} aria-hidden="true" />按 N 台套批量发料</Button>}
+                    {receive && !closed && <Button variant={canBatchSign || canBatchIssue ? 'secondary' : 'primary'}
+                        onClick={() => setErpDialog({ kind: 'sync' })}><RefreshCw size={15} aria-hidden="true" />同步 ERP 已发料</Button>}
+                    {!cancelled && canExportPrep ? <VoucherMenu label="打印 / 导出" items={[
+                        { text: '打印出库单 (PDF)', icon: Printer, disabled: !anyIssued,
+                            title: anyIssued ? '预览或下载整张发料单的出库记录' : '请先完成发料',
+                            run: () => onPrint({ ...voucher, last_issued_transfer_ids: undefined }) },
+                        { text: '导出 / 打印备料清单', icon: FileText, run: () => setShowPrep('summary') },
+                        { text: '按工位打印备料单', icon: ClipboardList, run: () => setShowPrep('by_workstation') },
+                        { text: '打印发料单（网页）', icon: Printer, run: () => window.print() },
+                    ]} /> : <Button variant="secondary" onClick={() => window.print()}><Printer size={15} aria-hidden="true" />打印发料单（网页）</Button>}
+                    {(receive || canCancel) && <VoucherMenu label="更多" items={[
+                        receive && batches.length > 0 && { text: 'ERP 同步记录 / 挂错回退', count: activeBatches.length, run: () => showHistory() },
+                        receive && !cancelled && { text: '登记 ERP 凭证号（手工）', run: () => action('erp') },
+                        receive && { text: '关闭发料单', disabled: closed || !anyIssued, run: () => action('close'),
+                            title: closed ? '单据已关闭或取消' : !anyIssued ? '请先完成发料' : undefined },
+                        canCancel && { text: '取消发料单', disabled: anyIssued || closed, danger: true, run: () => action('cancel'),
+                            title: closed ? '单据已关闭或取消' : anyIssued ? '已有发料记录，不能取消' : undefined },
+                    ]} />}
                 </div>
             </header>
             {materialSign && <div className="mes-muted mes-voucher-screen">
@@ -1187,7 +1283,11 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
                 {selected.length > 500 && '每次最多勾选 500 个批次。'}
             </div>}
             {signError && <InlineAlert tone="danger" title="批量签收未完成">{signError}</InlineAlert>}
-            {notice && <div className="mes-voucher-screen"><InlineAlert tone="ok" title={notice} /></div>}
+            {notice && <div className="mes-voucher-screen"><InlineAlert tone="ok" title={notice}
+                actions={lastBatch && receive && <div className="mes-button-row">
+                    <Button variant="secondary" onClick={() => showHistory(lastBatch)}>挂错了？一键回退</Button>
+                    {missingLots.length > 0 && <Button variant="secondary" onClick={() => setErpDialog({ kind: 'missing' })}>查看缺 SN 批次（{missingLots.length} 批）</Button>}
+                </div>} /></div>}
             <div className="mes-button-row">
                 <Link to={orderLink(voucher.work_order_id)}>工单 {voucher.work_order?.order_no ?? `#${voucher.work_order_id}`}</Link>
                 {voucher.line?.name && <Badge>产线 {voucher.line.name}</Badge>}
@@ -1198,6 +1298,8 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
                 <ErpOrderBadges order={voucher.work_order} />
                 {sync && <Badge tone={sync[0]}>{sync[1]}</Badge>}
                 {voucher.erp_voucher_no && <Badge>ERP 凭证 {voucher.erp_voucher_no}</Badge>}
+                {receive && !lastBatch && activeBatches.some((item) => item.can_rollback) &&
+                    <Button className="mes-voucher-screen" variant="ghost" onClick={() => showHistory()}>查看 ERP 同步记录与回退</Button>}
             </div>
             {voucher.erp_notes && <p>ERP 备注：{voucher.erp_notes}</p>}
             <div className="mes-button-row mes-numeric">
@@ -1235,6 +1337,12 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
             </div>
         </div>
         {prepOpen && <ErpPrepListModal voucher={voucher} initialMode={showPrep} onClose={() => setShowPrep(null)} />}
+        {receive && erpDialog?.kind === 'sync' && <VoucherErpSyncModal voucher={voucher} onClose={() => setErpDialog(null)}
+            onManual={() => { setErpDialog(null); action('erp'); }} onSaved={synced} />}
+        {receive && erpDialog?.kind === 'history' && <VoucherErpHistoryModal voucher={voucher} initialBatch={erpDialog.batch}
+            onClose={() => setErpDialog(null)} refresh={refresh} onSaved={(data) => saved('回退成功，ERP 发料凭据可重新认领', data)} />}
+        {receive && erpDialog?.kind === 'missing' && <VoucherMissingSerialModal lots={missingLots} onChange={setMissingLots}
+            refresh={refresh} onClose={() => setErpDialog(null)} />}
         <AnimatedDrawer open={batchOpen && canBatchIssue} size="lg" onClose={() => setBatchOpen(false)} title="按台套批量扫码发料">
             {batchOpen && canBatchIssue && <BatchIssueForm voucher={voucher} approvalNames={approvalNames} onSaved={saved} onSupplement={setSupplementLotId} />}
         </AnimatedDrawer>
@@ -1265,6 +1373,11 @@ const queueStyles = `
 .mes-voucher-queue .mes-button > span { color: var(--rd-ink-3); font-size: 12px; }
 .mes-voucher-pager { display: flex; align-items: center; justify-content: space-between; gap: .375rem; padding: .5rem .75rem; border-top: 1px solid var(--rd-line); font-size: 12px; }
 .mes-voucher-document { min-width: 0; overflow-wrap: anywhere; }
+.mes-voucher-menu { position: relative; }
+.mes-voucher-menu .ws-menu { position: absolute; top: calc(100% + .3rem); width: max-content; min-width: min(13.5rem, 100vw - 2rem); max-width: calc(100vw - 2rem); }
+.mes-erp-candidates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .5rem; max-height: 14rem; overflow: auto; padding: .2rem; }
+.mes-erp-candidates .mes-button { flex-wrap: wrap; justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; height: auto; padding: .65rem; }
+.mes-erp-candidates .mes-button[aria-pressed="true"] { border-color: var(--rd-brand); background: var(--rd-brand-50); color: var(--rd-brand-700); }
 .mes-voucher-detail { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 1rem; min-height: 35rem; min-width: 0; padding: 1rem 1.25rem 2.5rem; }
 .mes-voucher-document .mes-form, .mes-voucher-document .mes-page-heading > *, .mes-voucher-queue .mes-button > * { min-width: 0; max-width: 100%; }
 .mes-voucher-queue .mes-button, .mes-voucher-document .break-all { white-space: normal; word-break: break-all; }

@@ -2,6 +2,7 @@
 
 namespace App\Services\Erp;
 
+use App\Models\ExecutionErpVoucherSyncBatch as SyncBatch;
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\ExecutionMaterialVoucherLine as VoucherLine;
 use App\Models\Material;
@@ -81,7 +82,70 @@ class ErpMaterialDispatchService
         return $report;
     }
 
-    private function dispatch(WorkOrder $order, array $row, UnitNormalizer $units): array
+    /** The unique insert is the arbiter across orders, even when neither transaction saw a prior claim. */
+    public function claim(WorkOrder $order, string $reference, ?SyncBatch $batch = null): bool
+    {
+        $key = ['tenant_key' => $order->tenant_id ?? 0, 'erp_external_key' => $reference];
+        $inserted = DB::table('execution_erp_dispatch_claims')->insertOrIgnore([
+            ...$key, 'tenant_id' => $order->tenant_id, 'work_order_id' => $order->id,
+            'voucher_id' => $batch?->voucher_id, 'sync_batch_id' => $batch?->id, 'created_at' => now(),
+        ]);
+        if (! $inserted) {
+            $owner = DB::table('execution_erp_dispatch_claims')->where($key)->lockForUpdate()->value('work_order_id');
+            Execution::require(! $batch && $owner === $order->id, $batch
+                ? "ERP 发料凭据 {$reference} 已被其他工单认领，请刷新后重试。" : '该 ERP 发料凭据已被其他工单认领。');
+        }
+
+        return (bool) $inserted;
+    }
+
+    /** Preview and posting must allocate a material's lots to the same lines in the same order. */
+    public static function orderedVoucherRows(array $rows): array
+    {
+        usort($rows, fn ($a, $b) => strcmp($a['lot_number'], $b['lot_number'])
+            ?: strcmp($a['external_reference'], $b['external_reference']));
+
+        return $rows;
+    }
+
+    /** The caller has locked the order and voucher and reserved every reference in this transaction. */
+    public function dispatchToVoucher(WorkOrder $order, Voucher $voucher, SyncBatch $batch, array $rows): array
+    {
+        // Lock existing lots in the same order as rollback. Competing inserts follow lot number order.
+        MaterialLot::where('tenant_id', $order->tenant_id)->whereIn('lot_number', array_column($rows, 'lot_number'))
+            ->orderBy('id')->lockForUpdate()->get(['id']);
+        $units = UnitNormalizer::forCurrentTenant();
+        $results = [];
+        $revisions = [];
+        foreach (self::orderedVoucherRows($rows) as $row) {
+            $result = $this->dispatch($order, $row, $units, $voucher);
+            if (isset($result['assigned_revision'])) {
+                $revisions[$result['material_lot_id']] = $result['assigned_revision'];
+            }
+            $results[] = $result;
+        }
+        $this->linkTransfers($batch, array_merge(...array_column($results, 'transfer_ids')), $revisions);
+
+        return $results;
+    }
+
+    private function linkTransfers(SyncBatch $batch, array $ids, array $revisions): void
+    {
+        $transfers = DB::table('execution_transfers')->where('work_order_id', $batch->work_order_id)->whereIn('id', $ids);
+        $transfers->update(['erp_sync_batch_id' => $batch->id]);
+        $batch->update(['transfer_ids' => $ids, 'stock_document_ids' => $transfers->orderBy('id')->pluck('stock_document_id')->all(),
+            'previous_voucher_erp_state' => [...$batch->previous_voucher_erp_state, 'lot_revisions' => $revisions]]);
+    }
+
+    public function pendingQuantities(Voucher $voucher, Collection $lines): Collection
+    {
+        $writtenOff = $this->vouchers->writtenOffQuantities($voucher);
+
+        return $lines->mapWithKeys(fn ($line) => [$line->id => BigDecimal::max(0, BigDecimal::of($line->qty_requested)
+            ->minus($line->qty_issued)->plus($line->qty_returned)->plus($writtenOff->get($line->id, 0)))]);
+    }
+
+    private function dispatch(WorkOrder $order, array $row, UnitNormalizer $units, ?Voucher $target = null): array
     {
         $quantity = BigDecimal::of((string) $row['quantity']);
         Execution::require($quantity->isPositive() && $quantity->isLessThanOrEqualTo('99999999999.9999'), '发料数量超出允许范围。');
@@ -101,6 +165,8 @@ class ErpMaterialDispatchService
             ->where('l.tenant_id', $order->tenant_id)->orderBy('t.id')
             ->get(['t.id', 't.material_lot_id', 't.quantity', 't.actual_revision', 'l.material_id', 'l.lot_number', 'dl.unit_of_measure']);
         if ($existing->isNotEmpty()) {
+            Execution::require(! $target, '该 ERP 发料凭据已认领，请刷新后重试。');
+            $this->claim($order, $row['external_reference']);
             $issued = BigDecimal::zero();
             foreach ($existing as $transfer) {
                 Execution::require($transfer->material_id === $material->id && $transfer->lot_number === $row['lot_number'],
@@ -121,15 +187,44 @@ class ErpMaterialDispatchService
                 'transfer_ids' => $existing->pluck('id')->all()];
         }
 
-        $this->prepareIssue($order);
+        if (! $target) {
+            $reconciled = SyncBatch::where('tenant_key', $order->tenant_id ?? 0)->where('work_order_id', $order->id)
+                ->where('mode', 'reconcile')->whereNull('rolled_back_at')
+                ->whereIn('id', DB::table('execution_erp_dispatch_claims')->where('tenant_key', $order->tenant_id ?? 0)
+                    ->where('erp_external_key', $row['external_reference'])->select('sync_batch_id'))->first();
+            if ($reconciled) {
+                // Manual issues have no ERP transfer key. Replay against the immutable source row instead.
+                $saved = collect($reconciled->snapshot_rows)->first(fn ($item) => $item['external_reference'] === $row['external_reference']);
+                Execution::require($saved && $saved['material_code'] === $row['material_code'] && $saved['lot_number'] === $row['lot_number']
+                    && $quantity->isEqualTo((string) $saved['quantity'])
+                    && ($row['material_revision'] ?? null) === ($saved['material_revision'] ?? null)
+                    && $units->same($row['unit_of_measure'] ?? $material->unit_of_measure, $saved['unit_of_measure'] ?? $material->unit_of_measure)
+                    && collect($row['serials'] ?? [])->sort(SORT_STRING)->values()->all() === collect($saved['serials'] ?? [])->sort(SORT_STRING)->values()->all(),
+                    '同一 ERP 发料凭据与已关联的发料明细不一致。');
+
+                return ['status' => 'skipped', 'idempotent_replay' => true, 'work_order_id' => $order->id,
+                    'work_order_no' => $order->order_no, 'transfer_ids' => [], 'voucher_ids' => [$reconciled->voucher_id]];
+            }
+        }
+        $this->assertCanIssue($order);
+        if ($order->consumption_mode === null) {
+            $order->forceFill(['consumption_mode' => 'execution_handoff'])->save();
+        }
         Execution::require((bool) $material->is_active, '物料已停用。');
         Execution::require(! isset($row['unit_of_measure']) || $units->same($row['unit_of_measure'], $material->unit_of_measure),
             '发料单位与物料基础单位不一致。');
-        $this->vouchers->ensureReleaseVoucher($order, null);
-        $vouchers = Voucher::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
-            ->whereIn('voucher_type', [Voucher::AUTO_ON_RELEASE, Voucher::PRODUCTION_REQUEST])
-            ->where('execution_release_id', $order->execution_release_id)->whereNotIn('status', [Voucher::CANCELLED, Voucher::CLOSED])
-            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        if ($target) {
+            Execution::require($target->execution_release_id === $order->execution_release_id
+                && $target->work_order_id === $order->id && in_array($target->voucher_type, [Voucher::AUTO_ON_RELEASE, Voucher::PRODUCTION_REQUEST], true),
+                '仅当前工单有效版本的下达发料单和生产请领单可导入。');
+            $vouchers = collect([$target->id => $target]);
+        } else {
+            $this->vouchers->ensureReleaseVoucher($order, null);
+            $vouchers = Voucher::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+                ->whereIn('voucher_type', [Voucher::AUTO_ON_RELEASE, Voucher::PRODUCTION_REQUEST])
+                ->where('execution_release_id', $order->execution_release_id)->whereNotIn('status', [Voucher::CANCELLED, Voucher::CLOSED])
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        }
         $lines = VoucherLine::where('tenant_id', $order->tenant_id)->whereIn('voucher_id', $vouchers->keys())
             ->where('material_id', $material->id)
             ->when(array_key_exists('material_revision', $row), fn ($q) => $q->where('material_revision', $row['material_revision']))
@@ -141,21 +236,17 @@ class ErpMaterialDispatchService
         Execution::require($lines->isNotEmpty(), '物料或版本不在工单锁定 BOM 的有效发料单中。');
         Execution::require($lines->pluck('material_revision')->uniqueStrict()->count() === 1, '发料单存在多个物料版本，请指定 material_revision。');
         $revision = $lines->first()->material_revision;
-        $slices = $this->allocate($lines, $quantity);
-        $plan = Execution::plan($order->execution_release_id);
-        // Validate the entire amount per supply mode before posting any of its slices.
-        foreach (collect($slices)->groupBy(fn ($slice) => (int) $slice['line']->is_consumable) as $consumable => $group) {
-            $total = $group->reduce(fn ($sum, $slice) => $sum->plus($slice['quantity']), BigDecimal::zero());
-            $this->handoff->verifyIssueCapacity($order, $order->execution_release_id, $plan, $material->id, $revision,
-                (string) $total, null, consumable: (bool) $consumable, combinedQuantity: (string) $quantity);
-        }
+        $slices = $this->allocate($lines, $quantity, $target ? $this->pendingQuantities($target, $lines) : null);
+        $this->verifyCapacity($order, Execution::plan($order->execution_release_id), $slices, $quantity);
 
         $firstVoucher = $vouchers->get($slices[0]['line']->voucher_id);
-        $lot = $this->resolveLot($material, $revision, $firstVoucher, $warehouse, $row);
+        [$lot, $assignedRevision] = $this->resolveLot($material, $revision, $firstVoucher, $warehouse, $row);
+        // Preserve existing lot/revision diagnostics. Reserve before the first posting, still inside the order transaction.
+        Execution::require($target || $this->claim($order, $row['external_reference']), '该 ERP 发料凭据已关联本工单的发料单，不能重复发料。');
         $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $order->tenant_id)
             ->active()->forMaterials()->find($lot->warehouse_id);
         $issuedAt = isset($row['issued_at']) ? Carbon::parse($row['issued_at'])->setTimezone(config('app.timezone')) : now();
-        $ids = $touched = $references = $warehouseIds = $autoSignedVoucherIds = [];
+        $ids = $byVoucher = $touched = $references = $warehouseIds = $autoSignedVoucherIds = [];
         $base = $row['external_reference'];
         if (count($slices) > 1 && mb_strlen($base) > 80) {
             $base = mb_substr($base, 0, 72).'-'.substr(hash('sha256', $base), 0, 8);
@@ -175,6 +266,7 @@ class ErpMaterialDispatchService
             }
             $references[$reference] = true;
             $ids[] = $this->postSlice($order, $line, $lot, $warehouseIds[$voucher->id], (string) $slice['quantity'], $reference, $row, $issuedAt);
+            $byVoucher[$voucher->id][] = end($ids);
             $touched[$voucher->id] = $voucher;
             if ($line->requires_line_sign === false) {
                 $autoSignedVoucherIds[$voucher->id] = true;
@@ -184,10 +276,20 @@ class ErpMaterialDispatchService
         $this->registry->recordErpSerials($lot, $row, 'dispatch:'.$ids[0],
             frozenSerial: collect($slices)->contains(fn ($slice) => $this->registry->requiresSerialRegistration($slice['line'], $lot)));
         foreach ($touched as $voucher) {
+            if (! $target) {
+                // One ERP row may be allocated across multiple vouchers. Its claim and SN digest are indivisible.
+                $batch = SyncBatch::start($voucher, [$row], 'import', 'global', null, ['voucher_ids' => array_keys($touched)]);
+                $this->linkTransfers($batch, $byVoucher[$voucher->id], $assignedRevision === null ? [] : [$lot->id => $assignedRevision]);
+                if ($voucher->id === $firstVoucher->id) {
+                    DB::table('execution_erp_dispatch_claims')->where('tenant_key', $order->tenant_id ?? 0)
+                        ->where('erp_external_key', $row['external_reference'])->where('work_order_id', $order->id)
+                        ->update(['voucher_id' => $voucher->id, 'sync_batch_id' => $batch->id]);
+                }
+            }
             $pending = $this->hasUnsyncedDocuments($voucher);
             $voucher->fill([
                 'issued_by' => null, 'issued_at' => $issuedAt,
-                'erp_voucher_no' => $voucher->erp_voucher_no ?? $row['erp_voucher_no'] ?? $row['erp_transaction_id'] ?? $row['external_reference'],
+                'erp_voucher_no' => filled($voucher->erp_voucher_no) ? $voucher->erp_voucher_no : SyncBatch::voucherNumber($row),
                 'erp_sync_status' => $pending ? 'pending' : 'posted', 'erp_synced_at' => $pending ? null : now(),
             ]);
             if (isset($autoSignedVoucherIds[$voucher->id])) {
@@ -198,7 +300,19 @@ class ErpMaterialDispatchService
 
         return ['status' => 'imported', 'idempotent_replay' => false, 'work_order_id' => $order->id,
             'work_order_no' => $order->order_no, 'material_lot_id' => $lot->id,
+            ...($target ? ['assigned_revision' => $assignedRevision] : []),
             'transfer_ids' => $ids, 'voucher_ids' => array_keys($touched)];
+    }
+
+    public function verifyCapacity(WorkOrder $order, array $plan, array $slices, BigDecimal $quantity): void
+    {
+        // Validate the entire amount per supply mode before posting any of its slices.
+        foreach (collect($slices)->groupBy(fn ($slice) => (int) $slice['line']->is_consumable) as $consumable => $group) {
+            $line = $group->first()['line'];
+            $total = $group->reduce(fn ($sum, $slice) => $sum->plus($slice['quantity']), BigDecimal::zero());
+            $this->handoff->verifyIssueCapacity($order, $order->execution_release_id, $plan, $line->material_id, $line->material_revision,
+                (string) $total, null, consumable: (bool) $consumable, combinedQuantity: (string) $quantity);
+        }
     }
 
     private function lockOrder(array $row): WorkOrder
@@ -230,7 +344,7 @@ class ErpMaterialDispatchService
         return $order;
     }
 
-    private function prepareIssue(WorkOrder $order): void
+    public function assertCanIssue(WorkOrder $order): void
     {
         Execution::require(in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
             '工单当前不能发料。');
@@ -238,12 +352,9 @@ class ErpMaterialDispatchService
         Execution::require(! StockDocument::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
             ->where('type', StockDocument::TYPE_MATERIAL_ISSUE)->where('status', '!=', StockDocument::STATUS_CANCELLED)
             ->whereNotNull('source_key')->exists(), '工单已生成自动领料单，不能重复发料。');
-        if ($order->consumption_mode === null) {
-            $order->forceFill(['consumption_mode' => 'execution_handoff'])->save();
-        }
     }
 
-    private function hasUnsyncedDocuments(Voucher $voucher): bool
+    public function hasUnsyncedDocuments(Voucher $voucher): bool
     {
         $transfers = DB::table('execution_transfers as t')->join('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id')
             ->where('vl.tenant_id', $voucher->tenant_id)->where('vl.voucher_id', $voucher->id)->where('t.work_order_id', $voucher->work_order_id);
@@ -254,12 +365,12 @@ class ErpMaterialDispatchService
             ->whereNull('erp_synced_at')->whereIn('id', $issues->unionAll($returns))->exists();
     }
 
-    private function allocate(Collection $lines, BigDecimal $remaining): array
+    public function allocate(Collection $lines, BigDecimal $remaining, ?Collection $pending = null): array
     {
         $slices = [];
         foreach ($lines as $line) {
-            $outstanding = BigDecimal::max(0, BigDecimal::of($line->qty_requested)->minus($line->qty_issued));
-            $amount = $line === $lines->last() ? $remaining : BigDecimal::min($outstanding, $remaining);
+            $outstanding = $pending[$line->id] ?? BigDecimal::max(0, BigDecimal::of($line->qty_requested)->minus($line->qty_issued));
+            $amount = ! $pending && $line === $lines->last() ? $remaining : BigDecimal::min($outstanding, $remaining);
             if ($amount->isPositive()) {
                 $slices[] = ['line' => $line, 'quantity' => $amount];
                 $remaining = $remaining->minus($amount);
@@ -268,6 +379,8 @@ class ErpMaterialDispatchService
                 break;
             }
         }
+
+        Execution::require($remaining->isZero(), '超出本行待发量。');
 
         return $slices;
     }
@@ -281,7 +394,8 @@ class ErpMaterialDispatchService
         return $warehouse;
     }
 
-    private function resolveLot(Material $material, ?string $revision, Voucher $voucher, ?Warehouse $warehouse, array $row): MaterialLot
+    /** @return array{MaterialLot, ?string} Lot and the revision written by this dispatch, if any. */
+    private function resolveLot(Material $material, ?string $revision, Voucher $voucher, ?Warehouse $warehouse, array $row): array
     {
         $tenant = $material->tenant_id;
         $query = MaterialLot::where('tenant_id', $tenant)->where('lot_number', $row['lot_number'])->lockForUpdate();
@@ -290,13 +404,15 @@ class ErpMaterialDispatchService
             $warehouse ??= $this->fallbackWarehouse($voucher);
             try {
                 // A savepoint keeps the outer PostgreSQL transaction usable after a competing insert.
-                return DB::transaction(fn () => MaterialLot::create([
+                $lot = DB::transaction(fn () => MaterialLot::create([
                     'tenant_id' => $tenant, 'material_id' => $material->id, 'lot_number' => $row['lot_number'],
                     'supplier_lot_no' => $row['supplier_lot_no'] ?? null, 'warehouse_id' => $warehouse->id,
                     'quantity_received' => 0, 'quantity_available' => 0, 'unit_of_measure' => $material->unit_of_measure,
                     'received_at' => now(), 'status' => MaterialLot::STATUS_CONSUMED,
                     'extra_data' => ['source' => 'erp_dispatch', 'revision' => $revision],
                 ]));
+
+                return [$lot, $revision];
             } catch (UniqueConstraintViolationException) {
                 $lot = $query->firstOrFail();
             }
@@ -316,7 +432,7 @@ class ErpMaterialDispatchService
             $lot->update(['extra_data' => [...($lot->extra_data ?? []), 'revision' => $revision]]);
         }
 
-        return $lot;
+        return [$lot, $actual === null ? $revision : null];
     }
 
     private function postSlice(WorkOrder $order, VoucherLine $line, MaterialLot $lot, int $warehouseId, string $quantity, string $reference, array $row, Carbon $issuedAt): int
@@ -344,7 +460,7 @@ class ErpMaterialDispatchService
         ]);
         $posted = $this->stock->post($document, null);
         $posted->forceFill([
-            'erp_reference' => $row['erp_voucher_no'] ?? $row['erp_transaction_id'] ?? $row['external_reference'],
+            'erp_reference' => SyncBatch::voucherNumber($row),
             'erp_synced_at' => now(),
         ])->save();
         $line->update([

@@ -16,6 +16,7 @@ class VoucherRequest extends WarehouseRequest
     public function authorize(): bool
     {
         $permissions = match ($this->route()->getActionMethod()) {
+            'erpDispatches', 'syncErpDispatches', 'rollbackErpDispatches' => [Permissions::RECEIVE],
             'prepList', 'exportPrepList', 'outboundPdf' => MaterialPrepListService::VIEW_PERMISSIONS,
             'index', 'show' => [...MaterialPrepListService::VIEW_PERMISSIONS, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
             'cancel' => [Permissions::RECEIVE, Execution::OPERATE, Execution::MATERIAL_SIGN],
@@ -56,6 +57,19 @@ class VoucherRequest extends WarehouseRequest
     public function messages(): array
     {
         return match ($this->route()->getActionMethod()) {
+            'erpDispatches' => ['q.*' => '搜索内容最多 100 个字符。'],
+            'syncErpDispatches' => [
+                'group_key.*' => '请选择有效的 ERP 发料单。',
+                'external_references.*.*' => '请选择有效且不重复的 ERP 发料凭据，每项最多 100 个字符。',
+                'external_references.*' => '请选择 1 至 200 条 ERP 发料明细。',
+                'mode.*' => '请选择发料导入或凭证关联。',
+                'bind_erp_job.*' => '请确认是否绑定 ERP 任务号。',
+                'notes.*' => '同步备注最多 1000 个字符。',
+            ],
+            'rollbackErpDispatches' => [
+                'batch_id.*' => '请选择有效的 ERP 同步批次。',
+                'reason.*' => '请填写回退原因，最多 500 个字符。',
+            ],
             'prepList', 'exportPrepList' => [
                 'mode.*' => '请选择有效的备料清单分组方式。',
                 'format.*' => '请选择 XLSX、CSV 或 PDF 格式。',
@@ -106,6 +120,19 @@ class VoucherRequest extends WarehouseRequest
                 'work_order_id' => 'nullable|'.self::ID, 'warehouse_id' => 'nullable|'.self::ID,
             ],
             'show' => [],
+            'erpDispatches' => ['q' => 'nullable|string|max:100'],
+            'syncErpDispatches' => [
+                'group_key' => 'required|string|max:160',
+                'external_references' => 'required|array|list|min:1|max:200',
+                'external_references.*' => 'required|distinct:strict|string|max:100',
+                'mode' => 'sometimes|required|in:import,reconcile',
+                'bind_erp_job' => 'sometimes|boolean',
+                'notes' => 'nullable|string|max:1000',
+            ],
+            'rollbackErpDispatches' => [
+                'batch_id' => 'required|'.self::ID,
+                'reason' => 'required|string|max:500',
+            ],
             'prepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation'],
             'exportPrepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation', 'format' => 'sometimes|required|in:xlsx,csv,pdf'],
             'outboundPdf' => [
