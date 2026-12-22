@@ -19,6 +19,7 @@ use App\Models\ProductType;
 use App\Models\WorkOrder;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Material\ManufacturedMaterialService;
+use App\Services\Material\ProductSubassemblyTreeService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -111,6 +112,13 @@ class ProductController extends Controller
         return Api::ok($this->product($row) + [
             'revisions' => $this->revisions($product)->with('processTemplate')->get()->map($this->revision(...)),
         ]);
+    }
+
+    public function subassemblyTree(Request $request, ProductType $product, ProductSubassemblyTreeService $tree): JsonResponse
+    {
+        $row = ProductType::where('tenant_id', $request->user()->tenant_id)->findOrFail($product->id);
+
+        return Api::ok($tree->build($row));
     }
 
     public function update(ProductRequest $request, ProductType $product): JsonResponse

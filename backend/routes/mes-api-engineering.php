@@ -28,6 +28,7 @@ Route::prefix('api/mes/v1/engineering')
             Route::middleware(EngineeringEndpoint::class.':read')->group(function () {
                 Route::get('products', 'index');
                 Route::get('products/{product}', 'show');
+                Route::get('products/{product}/subassembly-tree', 'subassemblyTree');
                 Route::get('products/{product}/revisions', 'revisionIndex');
                 Route::get('revisions/{revision}', 'revisionShow');
                 Route::get('products/{product}/templates', 'templateIndex');

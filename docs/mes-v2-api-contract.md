@@ -99,6 +99,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/products` | `ProductInput` | `Product` · 201 |
 | POST | `/products/quick-start` | `QuickStartInput` | `{product:Product,template:Template,revision:Revision,route_revision_id:Id}` · 201 |
 | GET | `/products/{id}` | — | `Product & {revisions:Revision[]}` |
+| GET | `/products/{id}/subassembly-tree` | — | `SubassemblyTree` (`{root,summary,children,used_in_parents}`) |
 | PUT, PATCH | `/products/{id}` | `Patch<ProductInput>` | `Product` |
 | GET | `/products/{id}/revisions` | `List & {lifecycle_status?:RevisionState}` | `Page<Revision>` |
 | POST | `/products/{id}/revisions` | `RevisionInput` | `Revision` · 201 |
