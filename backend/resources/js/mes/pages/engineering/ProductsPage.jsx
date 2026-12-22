@@ -266,6 +266,7 @@ export function ProductsPage() {
     const [confirmation, setConfirmation] = useState(null);
     const [bomTemplate, setBomTemplate] = useState(null);
     const [bomOpen, setBomOpen] = useState(false);
+    const [treeRevisionSelection, setTreeRevisionSelection] = useState({ productId: null, revisionId: null });
     const [quickStartOpen, setQuickStartOpen] = useState(false);
     const [quickStartNotice, setQuickStartNotice] = useState('');
     const railListRef = useRef(null);
@@ -283,14 +284,27 @@ export function ProductsPage() {
     });
     const selected = visibleProducts.find(({ id }) => id === selectedId) ?? visibleProducts[0];
     const productPath = selected ? `/products/${selected.id}` : null;
+    const activeTreeRevisionId = selected && treeRevisionSelection.productId === selected.id
+        ? treeRevisionSelection.revisionId
+        : null;
+    const subassemblyTreePath = productPath
+        ? `${productPath}/subassembly-tree${activeTreeRevisionId ? `?revision_id=${activeTreeRevisionId}` : ''}`
+        : null;
     const revisions = useEngineeringData(productPath && `${productPath}/revisions`, { list: true });
     const templates = useEngineeringData(productPath && `${productPath}/templates`, { list: true });
-    const subassemblyTree = useEngineeringData(productPath && `${productPath}/subassembly-tree`);
+    const subassemblyTree = useEngineeringData(subassemblyTreePath, { keepPreviousKey: selected?.id ?? null });
     const templateRows = templates.data ?? [];
     const refreshing = [products, revisions, templates, subassemblyTree].some(({ loading, data }) => loading && data);
     const busy = mutation.busy || refreshing;
     const hasActiveTemplate = templateRows.some((template) => template.is_active);
-    const primaryActiveTemplate = templateRows.find((template) => template.is_active) ?? templateRows[0] ?? null;
+
+    useEffect(() => {
+        setTreeRevisionSelection((previous) => (
+            previous.productId !== null && previous.productId !== selected?.id
+                ? { productId: null, revisionId: null }
+                : previous
+        ));
+    }, [selected?.id]);
 
     function openEditor(kind, row) {
         mutation.clearError();
@@ -326,6 +340,7 @@ export function ProductsPage() {
                 setQuery('');
                 setActiveFilter('');
                 setKindFilter('');
+                setTreeRevisionSelection({ productId: null, revisionId: null });
                 setSelectedId(data.id);
             }
             if (kind === 'revision' || kind === 'association') {
@@ -334,7 +349,6 @@ export function ProductsPage() {
             }
             if (kind === 'template') {
                 templates.reload();
-                subassemblyTree.reload();
             }
             if (kind === 'product') {
                 knownUnits.remember(data?.unit_of_measure);
@@ -361,12 +375,18 @@ export function ProductsPage() {
 
     function askRelease(revision) {
         ask(`/revisions/${revision.id}/release`, 'POST', '发布产品版本',
-            `确认发布版本 ${revision.revision_code}？发布后将锁定版本内容。`, '发布', revisions.reload);
+            `确认发布版本 ${revision.revision_code}？发布后将锁定版本内容。`, '发布', () => {
+                revisions.reload();
+                subassemblyTree.reload();
+            });
     }
 
     function askObsolete(revision) {
         ask(`/revisions/${revision.id}/obsolete`, 'POST', '作废产品版本',
-            `作废后，版本 ${revision.revision_code} 将停止用于新工单。`, '作废', revisions.reload);
+            `作废后，版本 ${revision.revision_code} 将停止用于新工单。`, '作废', () => {
+                revisions.reload();
+                subassemblyTree.reload();
+            });
     }
 
     function openRevisionDocs(revision) {
@@ -391,12 +411,18 @@ export function ProductsPage() {
 
     function selectProduct(product) {
         mutation.clearError();
+        if (product.id !== selected?.id) {
+            setTreeRevisionSelection({ productId: null, revisionId: null });
+        }
         setSelectedId(product.id);
     }
 
     function jumpToProduct(productId) {
         if (!productId) return;
         mutation.clearError();
+        if (productId !== selected?.id) {
+            setTreeRevisionSelection({ productId: null, revisionId: null });
+        }
         const target = (products.data ?? []).find(({ id }) => id === productId);
         if (target) {
             const targetKind = target.product_kind ?? 'finished';
@@ -602,7 +628,7 @@ export function ProductsPage() {
             <EngineeringError error={mutation.error} title="操作失败" />
         </ConfirmDialog>
         {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={templateRows.find(({ id }) => id === bomTemplate.id) ?? bomTemplate} products={products.data ?? []}
-            onClose={() => { setBomOpen(false); subassemblyTree.reload(); }} />}
+            onClose={() => { setBomOpen(false); }} />}
         <QuickStartModal open={quickStartOpen} products={products.data ?? []} knownUnits={knownUnits.units} onClose={() => setQuickStartOpen(false)}
             onCreated={({ product, revision }) => {
                 knownUnits.remember(product?.unit_of_measure);
@@ -610,6 +636,7 @@ export function ProductsPage() {
                 setQuery('');
                 setActiveFilter('');
                 setKindFilter('');
+                setTreeRevisionSelection({ productId: null, revisionId: null });
                 setSelectedId(product.id);
                 products.reload();
                 revisions.reload();
@@ -747,9 +774,21 @@ export function ProductsPage() {
                         <SubassemblyTreeCard
                             product={selected}
                             treeState={subassemblyTree}
-                            activeTemplate={primaryActiveTemplate}
+                            revisions={revisionRows}
+                            canReadRoute={permissions.routeRead}
+                            requestedRevisionId={activeTreeRevisionId}
                             onSelectProduct={jumpToProduct}
-                            onOpenBom={openBom}
+                            onSelectRevision={(revisionId) => setTreeRevisionSelection({
+                                productId: selected.id,
+                                revisionId: revisionId ? Number(revisionId) : null,
+                            })}
+                            onRetry={() => {
+                                if (activeTreeRevisionId && (subassemblyTree.error?.status === 404 || subassemblyTree.error?.status === 422)) {
+                                    setTreeRevisionSelection({ productId: null, revisionId: null });
+                                    return;
+                                }
+                                subassemblyTree.reload();
+                            }}
                         />
                         <Card title="产品版本" actions={
                             <Button disabled={!permissions.productEngineering || !selected.is_active || busy}

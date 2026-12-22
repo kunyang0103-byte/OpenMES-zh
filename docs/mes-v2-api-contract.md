@@ -99,7 +99,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/products` | `ProductInput` | `Product` · 201 |
 | POST | `/products/quick-start` | `QuickStartInput` | `{product:Product,template:Template,revision:Revision,route_revision_id:Id}` · 201 |
 | GET | `/products/{id}` | — | `Product & {revisions:Revision[]}` |
-| GET | `/products/{id}/subassembly-tree` | — | `SubassemblyTree` (`{root,summary,children,used_in_parents}`) |
+| GET | `/products/{id}/subassembly-tree` | `{revision_id?:Id}` | `SubassemblyTree` (`{root,selected_revision,available_revisions,summary,children,used_in_parents}`) |
 | PUT, PATCH | `/products/{id}` | `Patch<ProductInput>` | `Product` |
 | GET | `/products/{id}/revisions` | `List & {lifecycle_status?:RevisionState}` | `Page<Revision>` |
 | POST | `/products/{id}/revisions` | `RevisionInput` | `Revision` · 201 |
@@ -176,6 +176,29 @@ QuickStartInput = {code:S(50),name?:S(255)|null,description?:string|null,unit_of
                    revision_code:S(50),template_name?:S(255)|null,blueprint?:S(64)|null,line_id?:Id|null,reuse_existing_product?:boolean}
 Product = CodeRef & {description:string|null,unit_of_measure:string|null,is_active:boolean,product_kind:ProductKind,
                      manufactured_material:(CodeRef & {tracking_type:TrackingType,producing_process_template_id:Id|null})|null}
+SubassemblyRevisionOption = {id:Id,code:string,lifecycle_status:RevisionState|null,has_published_route:boolean,
+                             published_route_version:Id|null,has_draft_route:boolean,
+                             route_status:"published"|"draft"|"none",is_default:boolean}
+SubassemblyNode = {key:string,product_id:Id|null,code:string,name:string,product_kind:ProductKind,is_active:boolean,
+                   unit_of_measure:string,material_id:Id|null,tracking_type:TrackingType|null,supply_mode:SupplyMode,
+                   quantity_per_unit:number,cumulative_quantity:number,scrap_percentage:number,per:BomBasis,
+                   source_type:"route_bom"|"route_draft_bom"|"preassembly_feeder"|"preassembly_draft_feeder",
+                   source_label:string,step_number:Id|null,step_name:string|null,step_labels:string[],
+                   step_summary:string|null,notes:string|null,latest_revision_id:Id|null,latest_revision_code:string|null,
+                   latest_revision_status:RevisionState|null,route_status:"published"|"draft"|"none",
+                   published_route_version:Id|null,depth:Count,cycle_detected:boolean,children:SubassemblyNode[]}
+SubassemblyParent = {product_id:Id,code:string,name:string,product_kind:ProductKind,is_active:boolean,
+                     quantity_per_unit:number,unit_of_measure:string,source_label:string,source_revision_id:Id,
+                     source_revision_code:string,source_route_version:Count,source_route_is_draft:boolean,
+                     step_number:Id|null,step_name:string|null,step_labels:string[],step_summary:string|null}
+SubassemblyTree = {root:{id:Id,code:string,name:string,product_kind:ProductKind,is_active:boolean,unit_of_measure:string,
+                         latest_revision_id:Id|null,latest_revision_code:string|null,latest_revision_status:RevisionState|null,
+                         route_status:"published"|"draft"|"none",published_route_version:Id|null,
+                         source_revision_id:Id|null,source_revision_code:string|null,
+                         source_route_version:Count|null,source_route_is_draft:boolean},
+                   selected_revision:SubassemblyRevisionOption|null,available_revisions:SubassemblyRevisionOption[],
+                   summary:{direct_count:Count,total_count:Count,unique_count:Count,max_depth:Count,has_cycle:boolean},
+                   children:SubassemblyNode[],used_in_parents:SubassemblyParent[]}
 RevisionState = "draft"|"released"|"obsolete"
 RevisionInput = {revision_code:S(50),process_template_id?:Id|null,description?:S(255)|null,
                  change_reason?:S(255)|null,external_ref?:S(255)|null,effective_from?:Date|null,effective_to?:Date|null}

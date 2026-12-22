@@ -8,6 +8,7 @@ use App\Http\Requests\Api\Mes\Engineering\EmptyRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\ListRequest;
 use App\Http\Requests\Api\Mes\Engineering\ProductRequest;
+use App\Http\Requests\Api\Mes\Engineering\ProductSubassemblyTreeRequest;
 use App\Http\Requests\Api\Mes\Engineering\QuickStartRequest;
 use App\Http\Requests\Api\Mes\Engineering\RevisionRequest;
 use App\Http\Requests\Api\Mes\Engineering\TemplateRequest;
@@ -114,11 +115,18 @@ class ProductController extends Controller
         ]);
     }
 
-    public function subassemblyTree(Request $request, ProductType $product, ProductSubassemblyTreeService $tree): JsonResponse
-    {
+    public function subassemblyTree(
+        ProductSubassemblyTreeRequest $request,
+        ProductType $product,
+        ProductSubassemblyTreeService $tree,
+    ): JsonResponse {
         $row = ProductType::where('tenant_id', $request->user()->tenant_id)->findOrFail($product->id);
+        $revisionId = $request->validated('revision_id');
+        $selectedRevision = $revisionId !== null
+            ? ProductRevision::where('product_type_id', $row->id)->findOrFail((int) $revisionId)
+            : null;
 
-        return Api::ok($tree->build($row));
+        return Api::ok($tree->build($row, $selectedRevision));
     }
 
     public function update(ProductRequest $request, ProductType $product): JsonResponse

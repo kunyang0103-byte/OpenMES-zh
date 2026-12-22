@@ -36,7 +36,7 @@ export function useEngineeringPermissions() {
     };
 }
 
-export function useEngineeringData(path, { list = false } = {}) {
+export function useEngineeringData(path, { list = false, keepPreviousKey = null } = {}) {
     const [result, setResult] = useState(null);
     const [generation, setGeneration] = useState(0);
     const reload = () => setGeneration((value) => value + 1);
@@ -65,11 +65,17 @@ export function useEngineeringData(path, { list = false } = {}) {
                 } else {
                     ({ data } = await api(`${ENGINEERING_API}${path}`, { signal }));
                 }
-                if (!signal.aborted) setResult({ path, generation, data, error: null });
+                if (!signal.aborted) setResult({ path, keepKey: keepPreviousKey, generation, data, error: null });
             } catch (error) {
                 if (!signal.aborted) {
                     setResult((previous) => ({
-                        path, generation, data: previous?.path === path ? previous.data : null, error,
+                        path,
+                        keepKey: keepPreviousKey,
+                        generation,
+                        data: previous?.path === path || (keepPreviousKey != null && previous?.keepKey === keepPreviousKey)
+                            ? previous.data
+                            : null,
+                        error,
                     }));
                 }
             }
@@ -77,13 +83,15 @@ export function useEngineeringData(path, { list = false } = {}) {
 
         load();
         return () => controller.abort();
-    }, [path, list, generation]);
+    }, [path, list, generation, keepPreviousKey]);
 
-    const current = result?.path === path ? result : null;
+    const exact = result?.path === path ? result : null;
+    const kept = !exact && keepPreviousKey != null && result?.keepKey === keepPreviousKey ? result : null;
+    const effective = exact ?? kept;
     return {
-        data: current?.data ?? null,
-        error: current?.generation === generation ? current.error : null,
-        loading: Boolean(path && current?.generation !== generation),
+        data: effective?.data ?? null,
+        error: exact?.generation === generation ? exact.error : null,
+        loading: Boolean(path && exact?.generation !== generation),
         reload,
     };
 }
