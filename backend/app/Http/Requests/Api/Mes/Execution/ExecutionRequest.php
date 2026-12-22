@@ -187,6 +187,11 @@ class ExecutionRequest extends FormRequest
             'quantity' => 'sometimes|'.substr($decimal, 9), 'substitute_approval_id' => $optionalId];
         $qualityUnit = [...$serial, 'station_id' => $optionalId];
         $reworkUnit = [...$qualityUnit, 'rework_id' => $optionalId, 'step' => $optionalId, 'cycle' => $optionalId, 'release' => $optionalId];
+        $recheckRules = [
+            'recheck_scope' => 'sometimes|nullable|in:full_downstream,targeted',
+            'recheck_steps' => 'sometimes|nullable|array|list|max:50',
+            'recheck_steps.*' => 'required|integer:strict|min:1|max:999999|distinct',
+        ];
         $override = ['max_rework_override_reason' => 'nullable|string|max:1500'];
 
         $rules = match ($this->command()) {
@@ -368,14 +373,14 @@ class ExecutionRequest extends FormRequest
                 'disposition' => 'sometimes|in:concession|prohibits:stop_id',
                 'concession_ref' => 'required_if:disposition,concession|prohibited_unless:disposition,concession|string|max:200',
                 ...($this->command() === 'clear-hold' ? $credentials : [])],
-            'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason, ...$override],
+            'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason, ...$recheckRules, ...$override],
             'claim' => [...$reworkUnit, 'scanned_unit' => 'required|'.$identifier],
             'handover', 'release-claim' => [...$reworkUnit, 'scanned_unit' => 'nullable|'.$identifier, 'reason' => 'nullable|string|max:1500'],
             'reassign' => [...$reworkUnit, 'target_user_id' => $requiredId, 'reason' => 'nullable|string|max:1500'],
             'repair' => [...$reworkUnit, 'reason' => $reason],
             'rework-claim', 'rework-handover', 'rework-repair' => StationReworkRequest::fields($this->command()),
             'authorize-retest-prepare', 'authorize-retest' => [...$qualityUnit, 'step' => $requiredId, 'report_id' => $requiredId, 'reason' => $reason,
-                ...$override, ...($this->command() === 'authorize-retest' ? $credentials : [])],
+                ...$recheckRules, ...$override, ...($this->command() === 'authorize-retest' ? $credentials : [])],
             'scrap' => [...$serial, 'order_id' => $optionalId, 'approval_reference' => 'required|string|max:150',
                 'approved_by_name' => $text, 'approved_on' => 'required|date_format:Y-m-d|before_or_equal:today', 'reason' => $reason],
             'replacement' => [...$serial, 'order_id' => $optionalId],
@@ -384,7 +389,7 @@ class ExecutionRequest extends FormRequest
                 'location' => (str_starts_with($this->command(), 'salvage-release') ? 'required' : 'nullable').'|string|max:100',
                 'reason' => 'required|string|max:1000', ...(str_ends_with($this->command(), '-prepare') ? [] : $credentials)],
             'fqc-queue' => [...$page, 'status' => 'sometimes|in:ready,shortage_blocked,all'],
-            'fqc-reject' => ['unit_id' => $requiredId, 'target_step' => $requiredId, 'reason' => $reason, 'retest_step' => $optionalId, ...$override],
+            'fqc-reject' => ['unit_id' => $requiredId, 'target_step' => $requiredId, 'reason' => $reason, 'retest_step' => $optionalId, ...$recheckRules, ...$override],
             'fqc-prepare', 'fqc' => [...$qualityUnit, ...$checks, ...($this->command() === 'fqc' ? $credentials : [])],
             default => [],
         };
@@ -411,6 +416,9 @@ class ExecutionRequest extends FormRequest
             'reinstall' => ['replacement_source_mode.*' => '请选择紧急补发单或线边已签收物料。'],
             'reassign' => ['target_user_id.*' => '请选择接收返工单的操作人员。'],
             'rework', 'fqc-reject', 'authorize-retest-prepare', 'authorize-retest' => [
+                'recheck_scope.*' => '请选择定向指定重检范围或全下游重做。',
+                'recheck_steps.*.*' => '重检工序号须为 1 至 999999 之间的整数，且不能重复。',
+                'recheck_steps.*' => '重检工序须为列表，最多可选择 50 道工序。',
                 'max_rework_override_reason.*' => '超限返工原因最多 1500 个字符。',
             ],
             'trace-search' => ['type.in' => '请选择有效的追溯类型。'],

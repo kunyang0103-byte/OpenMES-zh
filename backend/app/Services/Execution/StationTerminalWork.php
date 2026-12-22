@@ -290,11 +290,12 @@ class StationTerminalWork
         }
         $available = [];
         $waiting = null;
+        $recheck = $reinspection ? $this->recheckDetails($plan, $rework) : [];
         foreach ($steps as $step) {
             if (! Execution::can($actor, Execution::OPERATE)) {
                 continue;
             }
-            $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session);
+            $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session) + $recheck;
             if ($job['mine']) {
                 return $job;
             }
@@ -309,7 +310,7 @@ class StationTerminalWork
                     || $this->assignments->actual($card, $step) === null) {
                     continue;
                 }
-                $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session);
+                $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session) + $recheck;
                 $kind = $job['next']['kind'] ?? null;
                 $quality = $this->assignments->actual($card, $step) === $station->id && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null);
                 if ($kind === 'sign' || ($kind === InspectionDefinition::KIND
@@ -397,12 +398,20 @@ class StationTerminalWork
         }
         $reinspection = false;
         if ($rework) {
-            $reinspection = collect(Execution::readySteps($card, $plan))->contains(fn ($step) => UnitProductionService::allowsReworkStep($plan, $rework, $step['number'], $actor)
+            $targetFinished = Execution::reworkTargetFinished($card, $rework);
+            $reinspection = collect(Execution::readySteps($card, $plan))->contains(fn ($step) => ($targetFinished || $step['number'] === (int) $rework->target_step)
+                && UnitProductionService::allowsReworkStep($plan, $rework, $step['number'], $actor)
                 && in_array($station->id, StationAssignments::stationIds($step), true)
                 && in_array($this->assignments->actual($card, $step), [null, $station->id], true));
             if (! $reinspection) {
                 $target = collect($plan['steps'])->firstWhere('number', $rework->target_step);
                 $targetName = $target['name'] ?? '返工工序';
+
+                if ($steps = Execution::reworkSteps($rework)) {
+                    $path = implode(' → ', $this->recheckLabels($plan, $steps));
+
+                    return "设备「{$sn}」正在定向返工，请按顺序完成{$path}，跳过未选的已完工工序。";
+                }
 
                 return "设备「{$sn}」当前处于返工流程（目标工序：{$targetName}），请先完成返工修复或复测放行。";
             }
@@ -532,6 +541,29 @@ class StationTerminalWork
         return null;
     }
 
+    private function recheckLabels(array $plan, array $steps): array
+    {
+        $labels = [];
+        foreach (Execution::unitSteps($plan) as $step) {
+            if (in_array($step['number'], $steps, true)) {
+                $labels[] = "工序 {$step['number']} · {$step['name']}";
+            }
+        }
+
+        return $labels;
+    }
+
+    private function recheckDetails(array $plan, object $rework): array
+    {
+        $steps = Execution::reworkSteps($rework);
+        $scope = [
+            'recheck_scope' => $rework->recheck_scope ?? UnitQualityService::RECHECK_SCOPE_FULL,
+            'recheck_steps' => $steps, 'recheck_step_labels' => $steps ? $this->recheckLabels($plan, $steps) : [],
+        ];
+
+        return $scope + ['rework' => $scope];
+    }
+
     private function reworkJob(SerialUnit $unit, object $card, array $plan, array $target, object $rework, Workstation $station, User $actor, ?string $session): array
     {
         $job = $this->job($unit->workOrder, $target, $unit, $card);
@@ -565,7 +597,7 @@ class StationTerminalWork
             }
         }
 
-        return $job + [
+        return $job + $this->recheckDetails($plan, $rework) + [
             'presented' => $this->presented($station, $card, $target, $actor, $session, $state),
             'rework_id' => $rework->id, 'target_step' => $target['number'], 'target_step_name' => $target['name'],
             'test_step' => $rework->test_step, 'test_step_name' => Execution::step($plan, $rework->test_step)['name'],

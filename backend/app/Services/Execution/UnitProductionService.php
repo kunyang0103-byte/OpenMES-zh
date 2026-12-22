@@ -14,6 +14,7 @@ use App\Models\Workstation;
 use App\Services\Lot\LotService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\UnitSerialisation;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -356,17 +357,24 @@ class UnitProductionService
             || ($work->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $work, $number));
     }
 
+    private function excludeLinkedInspectionHolds(Builder $holds, object $card, object $work): void
+    {
+        // Repeated inspection failures keep earlier holds open until the final clearance.
+        $holds->whereNot(fn ($query) => $query->where([
+            'card_id' => $card->id, 'step_no' => $work->test_step, 'kind' => ProcessInspectionService::HOLD_KIND,
+        ])->orWhere('id', $work->inspection_hold_id));
+    }
+
     public function assertAvailable(SerialUnit $unit, object $card, array $plan, array $step, User $actor, bool $repair = false): void
     {
         $number = $step['number'];
         $rw = Execution::openRework($card);
         if ($rw && self::allowsReworkStep($plan, $rw, $number, $actor, $repair)) {
+            Execution::assertReworkTargetFinished($card, $rw, $number);
             $otherHolds = Execution::holds($card)->where('kind', '!=', 'test')
                 ->whereNot(fn ($q) => $q->where(['kind' => 'fqc', 'card_id' => $card->id, 'step_no' => $rw->test_step]));
             if ($rw->inspection_hold_id) {
-                $otherHolds->whereNot(fn ($query) => $query->where([
-                    'card_id' => $card->id, 'step_no' => $rw->test_step, 'kind' => ProcessInspectionService::HOLD_KIND,
-                ])->orWhere('id', $rw->inspection_hold_id));
+                $this->excludeLinkedInspectionHolds($otherHolds, $card, $rw);
             }
             Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
             Execution::require(empty($unit->extra_data['hold']) && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
@@ -591,7 +599,7 @@ class UnitProductionService
                 ->whereNull('revoked_at')->update(['revoked_at' => $finishedAt, 'updated_at' => $finishedAt]);
         }
         app(StationAssignments::class)->finish($card, $step, $finishedAt);
-        if ($rw && $rw->test_step === $number) {
+        if ($rw && ($rw->test_step === $number || in_array($number, Execution::reworkSteps($rw) ?? [], true))) {
             app(UnitQualityService::class)->completeFqcRework($card, $rw, $actor);
         }
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();
@@ -667,7 +675,14 @@ class UnitProductionService
             }
         }
         if ($step['test']) {
-            $hold = Execution::holds($card)->where('kind', '!=', 'fqc')->where(function ($q) use ($plan, $step) {
+            $work = Execution::openRework($card);
+            $hold = Execution::holds($card)->where('kind', '!=', 'fqc');
+            // A linked inspection hold remains active until its own step is rechecked.
+            if ($work?->inspection_hold_id && $work->status === 'awaiting_retest' && $step['number'] !== $work->test_step
+                && Execution::allowsRetestStep($plan, $work, $step['number'])) {
+                $this->excludeLinkedInspectionHolds($hold, $card, $work);
+            }
+            $hold = $hold->where(function ($q) use ($plan, $step) {
                 $q->where('kind', '!=', 'test');
                 if (! Execution::hasGraph($plan)) {
                     $q->orWhere('step_no', '<=', $step['number']);

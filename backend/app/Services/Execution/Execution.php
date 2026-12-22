@@ -230,16 +230,23 @@ class Execution
             return array_slice($pending, 0, 1);
         }
 
-        $pendingIds = array_column($pending, 'id');
+        // A retained pass can sit between two invalidated operations. Propagate readiness
+        // through it so it cannot mask an unfinished ancestor of an all/any join.
+        $pendingMap = array_fill_keys(array_column($pending, 'id'), true);
+        $upstreamReady = [];
+        foreach (self::unitSteps($plan) as $step) {
+            $parents = $step['depends_on'] ?? [];
+            $readyParents = 0;
+            foreach ($parents as $parent) {
+                if (! isset($pendingMap[$parent]) && ($upstreamReady[$parent] ?? true)) {
+                    $readyParents++;
+                }
+            }
+            $upstreamReady[$step['id']] = $parents === [] || (($step['join_mode'] ?? 'all') === 'any'
+                ? $readyParents >= 1 : $readyParents === count($parents));
+        }
 
-        return array_values(array_filter($pending, function (array $step) use ($pendingIds) {
-            $parents = $step['depends_on'];
-            $waiting = array_intersect($parents, $pendingIds);
-
-            return $parents === [] || (($step['join_mode'] ?? 'all') === 'any'
-                ? count($waiting) < count($parents)
-                : $waiting === []);
-        }));
+        return array_values(array_filter($pending, fn (array $step) => $upstreamReady[$step['id']] ?? false));
     }
 
     public static function readyStep(object $card, array $plan, int $number): ?array
@@ -285,8 +292,80 @@ class Execution
         return $numbers;
     }
 
+    public static function routeEdges(array $plan): array
+    {
+        $edges = [];
+        $numbers = array_column($plan['steps'], 'number', 'id');
+        $previous = null;
+        foreach ($plan['steps'] as $step) {
+            $from = self::hasGraph($plan)
+                ? array_values(array_intersect_key($numbers, array_flip($step['depends_on'] ?? [])))
+                : ($previous === null ? [] : [$previous]);
+            foreach ($from as $number) {
+                $edges[] = ['from' => $number, 'to' => $step['number']];
+            }
+            $previous = $step['number'];
+        }
+
+        return $edges;
+    }
+
+    public static function reworkCandidateSteps(array $plan, int $target, int $retest): array
+    {
+        if ($target === $retest) {
+            return [];
+        }
+
+        return array_values(array_diff(array_intersect(
+            self::downstreamNumbers($plan, $target), self::predecessorNumbers($plan, $retest),
+        ), [$target, $retest]));
+    }
+
+    public static function reworkSteps(object $rework): ?array
+    {
+        if (($rework->recheck_scope ?? null) !== UnitQualityService::RECHECK_SCOPE_TARGETED) {
+            return null;
+        }
+        $steps = $rework->recheck_steps ?? null;
+        if (is_string($steps)) {
+            $steps = json_decode($steps, true);
+        }
+        if (! is_array($steps) || ! array_is_list($steps) || ! $steps || array_filter($steps, fn ($n) => ! is_int($n) || $n < 1)) {
+            return null;
+        }
+
+        // The stored list follows the frozen route, which may have decreasing step numbers.
+        return array_values(array_unique($steps));
+    }
+
+    public static function reworkTargetFinished(object $card, object $work): bool
+    {
+        return DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $work->target_step])
+            ->whereNull('invalidated_at')->whereNotNull('finished_at')->exists();
+    }
+
+    public static function assertReworkTargetFinished(object $card, ?object $work, int $number): void
+    {
+        if ($work?->status === 'awaiting_retest' && $number !== (int) $work->target_step) {
+            self::require(self::reworkTargetFinished($card, $work), '请先完成返工目标工序，再执行后续重检或复测工序。');
+        }
+    }
+
+    public static function presentRework(?object $work): ?object
+    {
+        if ($work) {
+            $work->recheck_scope ??= UnitQualityService::RECHECK_SCOPE_FULL;
+            $work->recheck_steps = self::reworkSteps($work);
+        }
+
+        return $work;
+    }
+
     public static function allowsRetestStep(array $plan, object $rework, int $number): bool
     {
+        if ($steps = self::reworkSteps($rework)) {
+            return in_array($number, $steps, true);
+        }
         if (! self::hasGraph($plan)) {
             return $number >= $rework->target_step && $number <= $rework->test_step;
         }

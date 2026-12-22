@@ -439,14 +439,18 @@ class MesUncoveredEndpointsBffTest extends TestCase
                 'warehouse_code' => $warehouse->code, 'warehouse_name' => $warehouse->name,
             ]]],
         ])->assertJsonCount(1, 'meta.recovery_bins')->assertJsonCount(2, 'data.0.route_steps')
+            ->assertJsonPath('data.0.route_edges', [['from' => 1, 'to' => 2]])
             ->assertJsonPath('data.0.route_steps.1', ['number' => 2, 'name' => 'Operation 2', 'test' => false,
-                'stations' => [$station->only('id', 'code', 'name')]]);
+                'is_packing' => false,
+                'failure_routing' => ['mode' => 'quality_review', 'target_step_id' => 'operation_2', 'target_step' => 2, 'allow_concession' => true],
+                'quality_disposition' => null, 'stations' => [$station->only('id', 'code', 'name')], 'completed' => false]);
 
         $rework = self::API.'/quality/rework';
         $ticket = $this->postJson($rework, ['unit_id' => $unit, 'step' => 2, 'test_step' => 2, 'reason' => '重新安装'])
             ->assertCreated()->json('data.id');
         $this->getJson($active)->assertOk()->assertJsonPath('data.0.guidance_stage', 'claim_rework')
             ->assertJsonPath('data.0.allow_concession', false)->assertJsonPath('data.0.rework.id', $ticket)
+            ->assertJsonPath('data.0.rework.recheck_scope', 'full_downstream')->assertJsonPath('data.0.rework.recheck_steps', null)
             ->assertJsonPath('data.0.rework.target_step_name', 'Operation 2')->assertJsonPath('data.0.rework.test_step_name', 'Operation 2')
             ->assertJsonPath('data.0.rework.status', 'open')->assertJsonPath('data.0.rework.reason', '重新安装');
         $bench = ['unit_id' => $unit, 'station_id' => $station->id];
