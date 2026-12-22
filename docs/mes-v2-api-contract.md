@@ -441,6 +441,9 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | POST | `/vouchers/{voucher}/batch-receive` | `{mode?:"all",transfer_ids?:Id[],line_ids?:Id[],items?:{transfer_id:Id}[]}` | `Voucher` + `batch_result` |
 | POST | `/vouchers/{id}/cancel` | `{reason:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{voucher}/erp-voucher` | `{erp_voucher_no?:S(128)\|null,erp_sync_status?:"pending"\|"posted"\|"discrepancy"\|"not_required",erp_notes?:S(1500)\|null}` | `Voucher` |
+| GET | `/vouchers/{voucher}/erp-dispatches` | `{q?:S(100)}` | `VoucherDispatchPreview` |
+| POST | `/vouchers/{voucher}/erp-dispatches/sync` | `{group_key:S(160),external_references:S(100)[],mode?:"import"\|"reconcile",bind_erp_job?:boolean,notes?:S(1000)\|null}` | `Voucher` + `sync_batch_id`、`sync_batch`、`missing_serial_lots`、`missing_serial_summary` |
+| POST | `/vouchers/{voucher}/erp-dispatches/rollback` | `{batch_id:Id,reason:S(500)}` | `Voucher` |
 | GET | `/inventory/materials` | `List & {scope?:"raw"\|"semi_finished"\|"all",warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
 | GET | `/inventory/finished-goods` | `List & {warehouse_id?:Id,bin_id?:Id,product_id?:Id,serial?:S(100)}` | `Page<FinishedStock>` |
 | POST | `/warehouses` | `{code:S(50),name:S(255),kind:WarehouseKind,description?:S(1500)\|null,is_default?:boolean}` | `InventoryWarehouse & {description:string\|null,is_active:boolean}` · 201 |
@@ -469,7 +472,23 @@ VoucherInput = {work_order_id:Id,release_id?:Id,warehouse_id?:Id|null,source:"pr
 Voucher = {id:Id,voucher_no:string,work_order_id:Id,release_id:Id|null,warehouse_id:Id|null,
            warehouse:{id:Id,code:string,name:string}|null,voucher_type:VoucherSource,
            status:VoucherStatus,notes:string|null,bad_part_case_id:Id|null,lines:VoucherLine[],
-           cancelled_reason:string|null,erp_sync_status:ErpState,execution_transfers:Transfer[]}
+           cancelled_reason:string|null,erp_sync_status:ErpState,execution_transfers:Transfer[],erp_sync_batches:VoucherDispatchBatch[]}
+VoucherDispatchPreview = {configured:boolean,message:string|null,recommended_mode:"import"|"reconcile",
+           has_pending_issue:boolean,voucher_has_erp_jobs:boolean,auto_sync_candidate_group_key:string|null,
+           candidates:VoucherDispatchGroup[],sync_batches:VoucherDispatchBatch[]}
+VoucherDispatchGroup = {group_key:string,label:string,match_type:"exact"|"suggested"|"other",
+           erp_voucher_no:string|null,erp_job_no:string|null,erp_project_no:string|null,issued_at:Time|null,
+           matched_line_count:Count,total_row_count:Count,eligible_row_count:Count,other_work_order_no:string|null,
+           can_bind_erp_job:boolean,project_match:boolean,rows:VoucherDispatchRow[]}
+VoucherDispatchRow = {external_reference:string,material_code:string,material_name:string|null,material_revision:string|null,
+           lot_number:string,quantity:Qty,unit_of_measure:string|null,warehouse_code:string|null,issued_at:Time|null,
+           serials_count:Count,matched_line_id:Id|null,matched_line_no:Id|null,line_pending_qty:Qty|null,
+           eligible:boolean,ineligible_reason:string|null}
+VoucherDispatchBatch = {id:Id,mode:"import"|"reconcile",match_type:"exact"|"suggested"|"manual"|"global",
+           erp_voucher_no:string|null,erp_job_no:string|null,erp_project_no:string|null,bound_erp_job_no:string|null,
+           voucher_nos:string[],external_references:string[],transfer_count:Count,snapshot_rows:object[],
+           synced_at:Time,synced_by_name:string|null,rolled_back_at:Time|null,rolled_back_by_name:string|null,
+           rollback_reason:string|null,can_rollback:boolean,rollback_blocked_reason:string|null}
 IssueClassification = {supply_mode:SupplyMode,is_consumable:boolean,tracking_type:TrackingType|null,
                        capture_mode:TrackingType|null,material_tracking_type:TrackingType|null}
 VoucherLine = IssueClassification & {id:Id,line_no:Id,material_id:Id,material_code:string,material_name:string,
@@ -583,6 +602,14 @@ An Admin, Warehouse Manager or user with `receiving.receive` can supplement a se
 In reconciliation, a recorded ERP acknowledgement (`erp_synced_at` or `erp_status:"acknowledged"`) takes priority and displays `ERP 已自动同步`. A manual voucher displays `人工已记凭证` while ERP acknowledgement remains outstanding. Rows with neither display `待 ERP 回执`.
 
 ### ERP preparation and warehouse handoff
+
+发料单内的三个 `erp-dispatches` 接口均要求 `receiving.receive`、同租户和可见工单。只读源限定的租户不一致时返回 403。候选查询依次使用发料专用地址、本地只读文件、统一快照中的 `material_dispatches`。未配置时返回 200、`configured=false` 和空候选。支持按单号、任务号、项目号、物料、批次及外部凭据搜索，保留命中组的完整未认领明细。分组优先取 ERP 单号、任务号、流水号、外部凭据。客户端原样回传 `group_key`。
+
+仅在首次查询中唯一精确匹配、没有推荐组且整组可导入时返回自动同步键。无任务号的推荐须人工预览。已绑定其他工单的任务标记为其他未认领，禁止再次绑定。同步每次接收 1 至 200 个不同凭据。服务端重新读取只读源，锁定工单和当前发料单，复核物料、版本、单位、净待发量、批次与 BOM 额度。数量和批次由只读源提供。免签行自动签收，其他行等待产线签收。已发完或紧急补发单仅允许 `reconcile` 且须有发料记录。关联凭证不重复发料。返回发料单详情、本次 `sync_batch`、`sync_batch_id`、缺 SN 批次和汇总 `{lot_count,total_missing}`。
+
+关联模式仅可选择有已过账、未同步且未关联独立 ERP 凭证的出库单据的物料行。没有可关联单据时返回 422，不占用认领键。关联或回退后如仍有待同步的出入库单据，发料单保持 `erp_sync_status="pending"`、`erp_synced_at=null`。全部单据同步后才标记为 `posted`。
+
+详情与预览返回最近 20 个同步批次，含全局导入及已回退记录。`can_rollback` 仅供预览。提交回退时重新加锁校验，遇到已关闭或取消、退料、差异补签或核销、整机投用、零件 SN 占用、坏件或线边余额不足时返回 422。耗材还须满足本工单在该线边仓余额下的净余量足以冲销本批签收量。全局导入将同一凭据拆到多张发料单时，`voucher_nos` 列出同工单内须一起冲销的发料单。回退冲销已签收线边流水及源端已入账的出库单，清理未使用的随单 SN 与行引用，恢复凭证状态，释放本租户的凭据认领和无其他引用的新增任务绑定。本次同步写入的物料批次版本仅在无其他引用时清除。凭证关联回退只还原仍保留本次标记的单据。同步与回退保留审计记录，全程不向 ERP 写回。
 
 `GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list` and `GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list/export` share the same tenant and order scope. They accept any of `tab:warehouse`, `warehouse.issue`, `receiving.receive`, `create work orders`, `edit work orders`, `execution.material_sign`. Cancelled vouchers return 409. Both default to `mode=summary`. Export defaults to `format=xlsx` and returns a file directly. Neither endpoint posts stock.
 

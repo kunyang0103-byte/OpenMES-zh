@@ -233,6 +233,10 @@ describe('按台套发料与按工位备料', () => {
     ])('不符合批量发料条件时隐藏按钮 %j %j', async (changes, permissions) => {
         await mountVoucher({ ...voucher, ...changes }, null, permissions);
         expect(button('按 N 台套批量发料')).toBeUndefined();
+        if (changes.status === 'cancelled') {
+            expect(button('打印 / 导出')).toBeUndefined();
+            expect(button('打印发料单（网页）')).toBeDefined();
+        } else await click('打印 / 导出');
         expect(Boolean(button('按工位打印备料单'))).toBe(changes.status !== 'cancelled');
     });
 
@@ -256,6 +260,7 @@ describe('按台套发料与按工位备料', () => {
             window.dispatchEvent(new Event('afterprint'));
         });
         await mountVoucher(voucher, (request) => request.path === path + '?mode=by_workstation' && json(prep));
+        await click('打印 / 导出');
         await click('按工位打印备料单');
         expect(requests.at(-1).path).toBe(path + '?mode=by_workstation');
         const modal = dialog();

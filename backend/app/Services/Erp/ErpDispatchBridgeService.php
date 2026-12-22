@@ -4,6 +4,7 @@ namespace App\Services\Erp;
 
 use App\Http\Requests\Api\V1\Erp\ImportMaterialDispatchesRequest;
 use App\Services\Execution\Execution;
+use Brick\Math\BigDecimal;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
@@ -113,6 +114,48 @@ class ErpDispatchBridgeService
         } finally {
             fclose($stream);
         }
+    }
+
+    /** A null result distinguishes an unconfigured source from an empty export. */
+    public function voucherRows(): ?array
+    {
+        $url = trim((string) config('execution.erp_read_feeds.material_dispatch'));
+        $file = trim((string) config('execution.erp_dispatch_read_file'));
+        $snapshot = trim((string) config('execution.erp_snapshot_url'));
+        if ($url === '' && $file === '' && $snapshot === '') {
+            return null;
+        }
+        $raw = $url !== '' || $file === '' ? $this->readUrl($url ?: $snapshot) : $this->readFile($file);
+        $rows = $this->dispatchPayload($raw)['material_dispatches'];
+        $request = new ImportMaterialDispatchesRequest;
+        $rules = $request->rules();
+        foreach (['erp_job_no', 'work_order_no'] as $field) {
+            $rules['dispatches.*.'.$field] = 'nullable|string|max:100';
+        }
+        $fields = [];
+        foreach (array_keys($rules) as $key) {
+            if (str_starts_with($key, 'dispatches.*.')) {
+                $fields[] = explode('.', $key)[2];
+            }
+        }
+        $result = [];
+        foreach ($rows as $row) {
+            if (! is_array($row)) {
+                continue;
+            }
+            $row = array_map(fn ($value) => is_string($value) ? trim($value) : $value, Arr::only($row, $fields));
+            $row = array_filter($row, fn ($value) => $value !== '' && $value !== null);
+            if (Validator::make(['dispatches' => [$row]], $rules, $request->messages())->fails()) {
+                continue;
+            }
+            $key = $row['external_reference'];
+            $row['quantity'] = (string) BigDecimal::of((string) $row['quantity'])->stripTrailingZeros();
+            ksort($row);
+            Execution::require(! isset($result[$key]) || $result[$key] === $row, "ERP 发料凭据 {$key} 存在多条不一致的记录，请核对只读源。");
+            $result[$key] = $row;
+        }
+
+        return array_values($result);
     }
 
     public function batches(?string $file): iterable
