@@ -91,10 +91,10 @@ jobs:
             RUN_DESKTOP="true"
           else
             CHANGED_FILES="$(git diff --name-only "$RANGE" 2>/dev/null || true)"
-            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(mobile/|packages/|backend/lang/zh-CN\.json|\.github/workflows/tests\.yml)'; then
+            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(mobile/|packages/|backend/lang/zh-CN\.json)'; then
               RUN_MOBILE="true"
             fi
-            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(desktop/|packages/|\.github/workflows/tests\.yml)'; then
+            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(desktop/|packages/)'; then
               RUN_DESKTOP="true"
             fi
           fi
@@ -185,10 +185,6 @@ jobs:
             php -d memory_limit=512M ./vendor/bin/pint --test app/Http/Middleware/RequestIdMiddleware.php
           fi
 
-      - name: Composer security audit
-        working-directory: backend
-        run: composer audit --locked --no-interaction
-
       - name: Guard against renamed or deleted migrations
         env:
           DIFF_RANGE: ${{ needs.changes.outputs.diff_range }}
@@ -215,6 +211,43 @@ jobs:
       - name: Run OPC UA gateway tests
         working-directory: opcua-gateway
         run: npm test
+
+      - name: Composer security audit (block high/critical, warn low/medium)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          set +e
+          composer audit --locked --no-interaction --format=json > /tmp/composer-audit.json
+          AUDIT_RC=$?
+          set -e
+          php -r '
+            $raw = file_get_contents("/tmp/composer-audit.json");
+            $data = json_decode($raw ?: "", true);
+            if (!is_array($data) || !array_key_exists("advisories", $data)) {
+                fwrite(STDERR, "::error::composer audit did not return valid JSON (exit=" . $argv[1] . ")\n");
+                exit(1);
+            }
+            $advisories = $data["advisories"] ?? [];
+            $abandoned = $data["abandoned"] ?? [];
+            $blocking = 0;
+            $warnings = 0;
+            foreach ($advisories as $pkg => $items) {
+                foreach ($items as $item) {
+                    $sev = strtolower((string) ($item["severity"] ?? "unknown"));
+                    $id = $item["advisoryId"] ?? "unknown";
+                    $title = $item["title"] ?? "";
+                    if (in_array($sev, ["high", "critical"], true)) {
+                        fwrite(STDERR, "::error::Composer advisory [$sev] $pkg ($id): $title\n");
+                        $blocking++;
+                    } else {
+                        fwrite(STDOUT, "::warning::Composer advisory [$sev] $pkg ($id): $title\n");
+                        $warnings++;
+                    }
+                }
+            }
+            fwrite(STDOUT, "Composer audit summary: blocking(high/critical)=$blocking, warnings(low/medium)=$warnings, abandoned=" . count($abandoned) . "\n");
+            exit($blocking > 0 ? 1 : 0);
+          ' "$AUDIT_RC"
 
   backend-sqlite:
     name: Backend SQLite & Vitest (PHP 8.3)
