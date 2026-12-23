@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [ main, develop ]
   workflow_dispatch:
+    inputs:
+      run_all_satellites:
+        description: 'Force Mobile & Desktop satellite checks even if unchanged'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -15,9 +21,94 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Changed Scopes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      diff_range: ${{ steps.detect.outputs.diff_range }}
+      run_mobile: ${{ steps.detect.outputs.run_mobile }}
+      run_desktop: ${{ steps.detect.outputs.run_desktop }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range and satellite triggers
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FORCE_SATELLITES: ${{ inputs.run_all_satellites }}
+        run: |
+          set -euo pipefail
+
+          RANGE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            if ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+            fi
+            if git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              RANGE="origin/${BASE_REF}...HEAD"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] \
+            && [ -n "$BEFORE_SHA" ] \
+            && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${BEFORE_SHA}..${HEAD_SHA}"
+          fi
+
+          if [ -z "$RANGE" ] && [ -n "$DEFAULT_BRANCH" ]; then
+            if ! git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+              git fetch --no-tags --depth=1 origin "$DEFAULT_BRANCH" || true
+            fi
+            if git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+              DEFAULT_SHA="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+              CURRENT_SHA="$(git rev-parse HEAD)"
+              if [ "$DEFAULT_SHA" != "$CURRENT_SHA" ]; then
+                RANGE="origin/${DEFAULT_BRANCH}...HEAD"
+              fi
+            fi
+          fi
+
+          if [ -z "$RANGE" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RANGE="HEAD~1..HEAD"
+          fi
+
+          RUN_MOBILE="false"
+          RUN_DESKTOP="false"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${FORCE_SATELLITES:-true}" = "true" ]; then
+            RUN_MOBILE="true"
+            RUN_DESKTOP="true"
+          elif [ -z "$RANGE" ]; then
+            RUN_MOBILE="true"
+            RUN_DESKTOP="true"
+          else
+            CHANGED_FILES="$(git diff --name-only "$RANGE" 2>/dev/null || true)"
+            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(mobile/|packages/|backend/lang/zh-CN\.json|\.github/workflows/tests\.yml)'; then
+              RUN_MOBILE="true"
+            fi
+            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(desktop/|packages/|\.github/workflows/tests\.yml)'; then
+              RUN_DESKTOP="true"
+            fi
+          fi
+
+          echo "diff_range=${RANGE}" >> "$GITHUB_OUTPUT"
+          echo "run_mobile=${RUN_MOBILE}" >> "$GITHUB_OUTPUT"
+          echo "run_desktop=${RUN_DESKTOP}" >> "$GITHUB_OUTPUT"
+          echo "Resolved diff_range='${RANGE}', run_mobile=${RUN_MOBILE}, run_desktop=${RUN_DESKTOP}"
+
   backend-lint-security:
     name: Backend Lint, Security & Contracts
+    needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -45,46 +136,31 @@ jobs:
           key: composer-${{ hashFiles('backend/composer.lock') }}
           restore-keys: composer-
 
+      - name: Cache npm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-cache-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: npm-cache-${{ runner.os }}-
+
       - name: Install Composer dependencies
         working-directory: backend
         run: composer install --no-interaction --prefer-dist --optimize-autoloader
 
-      - name: Resolve git diff range
-        id: diff-range
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      - name: Install backend npm dependencies (for AST contract check)
+        working-directory: backend
+        run: npm ci
+
+      - name: Prepare minimal Laravel environment
+        working-directory: backend
         run: |
-          set -euo pipefail
-          RANGE=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE_REF" || true
-            if git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
-              RANGE="origin/${BASE_REF}...HEAD"
-            fi
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-            RANGE="${BEFORE_SHA}..${HEAD_SHA}"
-          fi
-
-          if [ -z "$RANGE" ] && [ -n "$DEFAULT_BRANCH" ]; then
-            git fetch --no-tags --depth=1 origin "$DEFAULT_BRANCH" >/dev/null 2>&1 || true
-            if git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
-              RANGE="origin/${DEFAULT_BRANCH}...HEAD"
-            fi
-          fi
-
-          if [ -z "$RANGE" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            RANGE="HEAD~1..HEAD"
-          fi
-
-          echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+          cp .env.example .env
+          php artisan key:generate
+          php artisan config:clear
 
       - name: Validate Pint config & lint changed PHP files
         env:
-          DIFF_RANGE: ${{ steps.diff-range.outputs.range }}
+          DIFF_RANGE: ${{ needs.changes.outputs.diff_range }}
         run: |
           set -euo pipefail
           php -r 'json_decode(file_get_contents("backend/pint.json"), true, 512, JSON_THROW_ON_ERROR);'
@@ -103,10 +179,10 @@ jobs:
           cd backend
           if [ "${#PHP_FILES[@]}" -gt 0 ]; then
             echo "Running Pint on ${#PHP_FILES[@]} changed PHP file(s)..."
-            ./vendor/bin/pint --test "${PHP_FILES[@]}"
+            php -d memory_limit=512M ./vendor/bin/pint --test "${PHP_FILES[@]}"
           else
             echo "No changed PHP files in range ($DIFF_RANGE); verifying Pint config on RequestIdMiddleware.php..."
-            ./vendor/bin/pint --test app/Http/Middleware/RequestIdMiddleware.php
+            php -d memory_limit=512M ./vendor/bin/pint --test app/Http/Middleware/RequestIdMiddleware.php
           fi
 
       - name: Composer security audit
@@ -115,7 +191,7 @@ jobs:
 
       - name: Guard against renamed or deleted migrations
         env:
-          DIFF_RANGE: ${{ steps.diff-range.outputs.range }}
+          DIFF_RANGE: ${{ needs.changes.outputs.diff_range }}
         run: |
           set -euo pipefail
           if [ -z "$DIFF_RANGE" ]; then
@@ -136,9 +212,14 @@ jobs:
       - name: Check API contracts
         run: node scripts/verify-api-contracts.mjs
 
+      - name: Run OPC UA gateway tests
+        working-directory: opcua-gateway
+        run: npm test
+
   backend-sqlite:
     name: Backend SQLite & Vitest (PHP 8.3)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -202,11 +283,12 @@ jobs:
           REVERB_HOST: reverb
           REVERB_PORT: '8080'
           REVERB_SCHEME: http
-        run: php artisan test --stop-on-failure
+        run: php -d memory_limit=1G artisan test --stop-on-failure
 
   backend-pgsql17:
     name: Backend PostgreSQL 17 Migrations & Invariants
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     services:
       postgres:
@@ -307,9 +389,12 @@ jobs:
             tests/Feature/Auth/SecurityAndTenantIsolationMatrixTest.php \
             --stop-on-failure --no-progress
 
-  satellites:
-    name: Satellites (Mobile, Desktop & OPC UA)
+  mobile:
+    name: Mobile Typecheck & Lint
+    needs: changes
+    if: needs.changes.outputs.run_mobile == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -327,19 +412,36 @@ jobs:
           key: npm-cache-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
           restore-keys: npm-cache-${{ runner.os }}-
 
-      - name: Run OPC UA gateway tests
-        working-directory: opcua-gateway
-        run: npm test
-
       - name: Mobile typecheck and lint
         working-directory: mobile
         run: |
           set -euo pipefail
           npm ci
-          if [ -d node_modules ]; then
-            npx tsc --noEmit
-            npm run lint
-          fi
+          npx tsc --noEmit
+          npm run lint
+
+  desktop:
+    name: Desktop Build & Rust Checks
+    needs: changes
+    if: needs.changes.outputs.run_desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - name: Cache npm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-cache-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: npm-cache-${{ runner.os }}-
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -367,3 +469,68 @@ jobs:
           set -euo pipefail
           cargo test
           cargo clippy -- -D warnings
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - backend-lint-security
+      - backend-sqlite
+      - backend-pgsql17
+      - mobile
+      - desktop
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Evaluate required and conditional jobs
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_LINT: ${{ needs.backend-lint-security.result }}
+          RES_SQLITE: ${{ needs.backend-sqlite.result }}
+          RES_PGSQL: ${{ needs.backend-pgsql17.result }}
+          RES_MOBILE: ${{ needs.mobile.result }}
+          RES_DESKTOP: ${{ needs.desktop.result }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## OpenMES CI Summary"
+            echo ""
+            echo "| Job | Mode | Result |"
+            echo "| :--- | :--- | :--- |"
+            echo "| Detect Changed Scopes | Required | \`${RES_CHANGES}\` |"
+            echo "| Backend Lint, Security & Contracts | Required | \`${RES_LINT}\` |"
+            echo "| Backend SQLite & Vitest | Required | \`${RES_SQLITE}\` |"
+            echo "| Backend PostgreSQL 17 Invariants | Required | \`${RES_PGSQL}\` |"
+            echo "| Mobile Typecheck & Lint | Conditional | \`${RES_MOBILE}\` |"
+            echo "| Desktop Build & Rust Checks | Conditional | \`${RES_DESKTOP}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          FAILED=0
+          for pair in \
+            "changes:${RES_CHANGES}" \
+            "backend-lint-security:${RES_LINT}" \
+            "backend-sqlite:${RES_SQLITE}" \
+            "backend-pgsql17:${RES_PGSQL}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ]; then
+              echo "::error::Required job '${job}' ended with status '${res}'."
+              FAILED=1
+            fi
+          done
+
+          for pair in \
+            "mobile:${RES_MOBILE}" \
+            "desktop:${RES_DESKTOP}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::Conditional job '${job}' ended with status '${res}'."
+              FAILED=1
+            fi
+          done
+
+          exit "$FAILED"
