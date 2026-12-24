@@ -35,6 +35,9 @@ class InspectionActionController
     {
         $data = $request->validated();
         $actor = $request->user();
+        if ($data['kind'] === 'inspection_ng_hold') {
+            abort_unless(ProcessInspectionService::canTriggerNgHold($actor), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
+        }
         $photo = null;
         if ($data['kind'] === 'inspection_photo') {
             Execution::authorize($actor, Execution::OPERATE);

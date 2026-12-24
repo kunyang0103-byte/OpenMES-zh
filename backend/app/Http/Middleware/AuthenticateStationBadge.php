@@ -30,23 +30,25 @@ class AuthenticateStationBadge
             }
         }
 
-        $media = $request->isMethodSafe() && $request->routeIs(
+        $readOnly = $request->isMethodSafe();
+        $media = $readOnly && $request->routeIs(
             'station-terminal.sop-media', 'station-terminal.reference-photo', 'mes-inline.evidence', 'mes-inline.engineering-documents.*',
         );
         $secondary = $request->routeIs('station-terminal.secondary-sign.*');
-        $perform = function () use ($request, $next, $media, $secondary) {
-            $lock = ! $media && ! $secondary;
+        $perform = function () use ($request, $next, $readOnly, $media, $secondary) {
+            // Only state-mutating terminal routes hold a row lock on station_terminals (R-04).
+            $lock = ! $readOnly && ! $secondary;
             $terminal = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
                 ->when($lock, fn ($query) => $query->lockForUpdate())->first();
             if (! $terminal || ! $this->badges->station($terminal)) {
                 return response()->json(['message' => '此浏览器尚未绑定有效工位。'], 403);
             }
-            $actor = $this->badges->currentUser($terminal, persist: ! $media && ! $secondary);
+            $actor = $this->badges->currentUser($terminal, persist: $lock);
             if (! $actor && (! $secondary || $terminal->active_user_id !== null)) {
                 return response()->json(['message' => '请在工位刷本人卡。'], 401);
             }
 
-            $writing = ! $request->isMethodSafe();
+            $writing = ! $readOnly;
             if (($media && ! filled($terminal->session_id))
                 || (($writing || $media || $request->hasHeader('X-Station-Session')) && $request->header('X-Station-Session') !== $terminal->session_id)) {
                 return response()->json(['message' => '工位人员已变化，请重新确认当前作业。'], 409);
@@ -70,8 +72,8 @@ class AuthenticateStationBadge
             }
         };
 
-        // Keep secondary identification and credential attempts outside the work transaction.
-        if ($media || $secondary) {
+        // Keep safe read-only routes and secondary identification outside a write transaction.
+        if ($readOnly || $secondary) {
             return $perform();
         }
 

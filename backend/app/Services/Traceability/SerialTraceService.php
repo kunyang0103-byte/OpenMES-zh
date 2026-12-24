@@ -551,7 +551,7 @@ class SerialTraceService
 
             $controlled = (bool) $unit->workOrder?->execution_release_id;
             if ($controlled) {
-                \App\Services\Execution\Execution::order($unit->work_order_id, $operator, shiftSupport: $shiftSupport);
+                \App\Services\Execution\Execution::order($unit->work_order_id, $operator, lock: false, shiftSupport: $shiftSupport);
             }
 
             // Lock all involved SerialUnit rows in ascending ID order to avoid AB-BA deadlocks
@@ -571,14 +571,14 @@ class SerialTraceService
 
             $lockedUnits = collect();
             foreach ($lockIds as $lockId) {
-                $locked = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->find($lockId);
+                $locked = \App\Services\Execution\Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $operator->tenant_id))->find($lockId);
                 if ($locked) {
                     $lockedUnits->put($locked->id, $locked);
                 }
             }
 
             $unit = $lockedUnits->get($unit->id)
-                ?? SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($unit->id);
+                ?? \App\Services\Execution\Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $operator->tenant_id))->findOrFail($unit->id);
 
             if (in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) || \App\Services\Quality\MaterialLotStopService::holds($unit)) {
                 throw new BindingException(__('Unit :sn cannot accept components while subject to a stop or terminal status.', ['sn' => $unit->display_id]));
@@ -595,13 +595,17 @@ class SerialTraceService
             }
             // Lot numbers are stored as typed; compare both sides folded (case,
             // spacing) so the match does not depend on the normalise setting.
-            $lot = $componentUnit ? null : MaterialLot::where('tenant_id', $operator->tenant_id)
-                ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $identifier))])->lockForUpdate()->first();
+            $lot = $componentUnit ? null : \App\Services\Execution\Execution::lockForNoKeyUpdate(
+                MaterialLot::where('tenant_id', $operator->tenant_id)
+                    ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $identifier))])
+            )->first();
 
             $sourceLot = $componentUnit?->extra_data['received_lot_id'] ?? null;
             if ($sourceLot) {
-                $lot = MaterialLot::where('tenant_id', $operator->tenant_id)->whereKey($sourceLot)
-                    ->where('material_id', $componentUnit->material_id)->lockForUpdate()->firstOrFail();
+                $lot = \App\Services\Execution\Execution::lockForNoKeyUpdate(
+                    MaterialLot::where('tenant_id', $operator->tenant_id)->whereKey($sourceLot)
+                        ->where('material_id', $componentUnit->material_id)
+                )->firstOrFail();
             } elseif (! $controlled && $componentUnit?->work_order_id && DB::table('execution_cards as c')
                 ->join('execution_releases as r', 'r.id', '=', 'c.release_id')
                 ->where('c.serial_unit_id', $componentUnit->id)->where('r.plan->end_mode', 'semi_finished')->exists()) {
@@ -663,7 +667,7 @@ class SerialTraceService
                 // Locked: two benches scanning the same board into two products at
                 // once must not both find it free.
                 $componentUnit = $lockedUnits->get($componentUnit->id)
-                    ?? SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($componentUnit->id);
+                    ?? \App\Services\Execution\Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $operator->tenant_id))->findOrFail($componentUnit->id);
                 if (($componentUnit->extra_data['received_lot_id'] ?? null) !== $sourceLot) {
                     throw new BindingException(__('The component lot changed while it was scanned. Scan the component again.'));
                 }
@@ -1034,7 +1038,7 @@ class SerialTraceService
     {
         return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $approvedScrapRemoval, $shiftSupport, $qualityRegistration, $restoreQuota) {
             if ($component->unit->workOrder?->execution_release_id || $approvedScrapRemoval) {
-                \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport && ! $approvedScrapRemoval);
+                \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, lock: false, shiftSupport: $shiftSupport && ! $approvedScrapRemoval);
             }
             $unitIds = array_values(array_unique(array_filter([
                 $component->serial_unit_id,
@@ -1043,10 +1047,10 @@ class SerialTraceService
             sort($unitIds);
             $lockedUnits = collect();
             foreach ($unitIds as $unitId) {
-                $lockedUnits->put($unitId, SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($unitId));
+                $lockedUnits->put($unitId, \App\Services\Execution\Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $operator->tenant_id))->findOrFail($unitId));
             }
             $parent = $lockedUnits->get($component->serial_unit_id);
-            $component = SerialUnitComponent::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->id);
+            $component = \App\Services\Execution\Execution::lockForNoKeyUpdate(SerialUnitComponent::where('tenant_id', $operator->tenant_id))->findOrFail($component->id);
             $component->setRelation('unit', $parent);
             if ($restoreQuota) {
                 Execution::require(! $approvedScrapRemoval && ! $qualityRegistration && $component->material_lot_id !== null,
@@ -1094,7 +1098,7 @@ class SerialTraceService
                 throw new BindingException(__('Unit :sn is :status and can no longer be bound.', ['sn' => $component->unit->display_id, 'status' => $component->unit->status_label]));
             }
             if ($component->component_serial_unit_id && ! $lockedUnits->has($component->component_serial_unit_id)) {
-                SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->component_serial_unit_id);
+                \App\Services\Execution\Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $operator->tenant_id))->findOrFail($component->component_serial_unit_id);
             }
             $component->update(['unbound_at' => now(), 'unbound_by_id' => $operator->id, 'unbind_reason' => $reason,
                 'restores_lot_quota' => $restoreQuota]);

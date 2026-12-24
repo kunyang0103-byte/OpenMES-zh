@@ -8,12 +8,15 @@ use App\Models\Batch;
 use App\Models\Issue;
 use App\Models\MaintenanceEvent;
 use App\Models\WorkOrder;
+use App\Services\Media\ExifOrientation;
+use App\Services\Media\ImageSanitizer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Symfony\Component\HttpFoundation\StreamedResponse;
+use Throwable;
 
 class AttachmentController extends Controller
 {
@@ -90,7 +93,25 @@ class AttachmentController extends Controller
             ''
         ) ?: ('attachment'.($ext !== '' ? '.'.$ext : ''));
 
-        $path = $file->store('attachments');
+        $path = null;
+        $fileSize = $file->getSize();
+        $realPath = $file->getRealPath();
+        if (in_array($ext, ['jpg', 'jpeg', 'webp'], true) && is_string($realPath) && ExifOrientation::readFromFile($realPath) !== ExifOrientation::NORMAL) {
+            try {
+                $clean = app(ImageSanitizer::class)->sanitize($realPath);
+                $candidate = 'attachments/'.Str::random(40).'.'.$clean['extension'];
+                if (Storage::put($candidate, $clean['bytes'])) {
+                    $path = $candidate;
+                    $mimeType = $clean['mime'];
+                    $fileSize = strlen($clean['bytes']);
+                }
+            } catch (Throwable) {
+                // Fall back to storing the original upload bytes if sanitization fails.
+            }
+        }
+        if ($path === null) {
+            $path = $file->store('attachments');
+        }
 
         $attachment = Attachment::create([
             'tenant_id' => $request->user()->tenant_id,
@@ -99,7 +120,7 @@ class AttachmentController extends Controller
             'original_name' => $safeOriginalName,
             'storage_path' => $path,
             'mime_type' => $mimeType,
-            'file_size' => $file->getSize(),
+            'file_size' => $fileSize,
             'uploaded_by_id' => $request->user()->id,
         ]);
 

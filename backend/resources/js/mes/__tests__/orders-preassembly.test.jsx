@@ -517,6 +517,25 @@ describe('电子流转卡', () => {
         expect(button('NG 冻结')).toBeUndefined();
     });
 
+    it('普通操作员录 NG 后不显示 NG 冻结按钮并提示通知质量员', async () => {
+        const inspection = { step: 20, cycle: 2, sheets: [sheet], signatures: [],
+            items: [{ action_id: 'dimension', item_id: 'width', numeric_value: '1', verdict: 'ng' }],
+            gate: { ng_items: [{ action_id: 'dimension', item_id: 'width' }], ng_ipqc_items: [] } };
+        await mount('/mes/orders/18?unit=101&step=20', (url) => traveler(url, inspection), ['execution.operate']);
+        await find(() => button('保存过程检验'));
+        expect(button('NG 冻结')).toBeUndefined();
+        expect(container.textContent).toContain('已记录 NG 检验结果，请通知质量员复判处理');
+    });
+
+    it('质量员查看 NG 检验结果时可见 NG 冻结按钮', async () => {
+        const inspection = { step: 20, cycle: 2, sheets: [sheet], signatures: [],
+            items: [{ action_id: 'dimension', item_id: 'width', numeric_value: '1', verdict: 'ng' }],
+            gate: { ng_items: [{ action_id: 'dimension', item_id: 'width' }], ng_ipqc_items: [] } };
+        await mount('/mes/orders/18?unit=101&step=20', (url) => traveler(url, inspection), ['execution.quality']);
+        await find(() => button('NG 冻结'));
+        expect(button('NG 冻结')).toBeTruthy();
+    });
+
     it.each(['active', 'ready'])('已签收返工时，%s 工序只能查看检验记录，不能签名或保存本组作业', async (state) => {
         const inspection = {
             step: 20, cycle: 2, signatures: [],

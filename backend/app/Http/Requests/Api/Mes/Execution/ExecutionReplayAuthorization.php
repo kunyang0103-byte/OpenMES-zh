@@ -118,6 +118,8 @@ class ExecutionReplayAuthorization
                     critical: true, requireCraft: false, requireCertifications: false);
             } elseif ($request->command() === 'fqc-reject') {
                 abort_unless(Execution::can($actor, Execution::FINAL) || Execution::can($actor, Execution::QUALITY), 403);
+            } elseif ($request->command() === 'ng-hold') {
+                abort_unless(ProcessInspectionService::canTriggerNgHold($actor), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
             }
             if (in_array($request->command(), ['unit-packaging-unpack', 'unit-packaging-carton-discard'], true)) {
                 $unpack = $request->command() === 'unit-packaging-unpack';
@@ -161,7 +163,8 @@ class ExecutionReplayAuthorization
                 $cycle = (int) ($data['cycle'] ?? Execution::stepCycle($card, $step['number']));
                 $actual = $assignments->atCycle($card, $step, $cycle);
                 abort_unless($actual === (int) $data['station_id'] || ($actual === null && $request->command() === 'return-station'), 403);
-                $qualityBypass = Execution::can($actor, Execution::QUALITY);
+                $qualityBypass = Execution::can($actor, Execution::QUALITY)
+                    || ($request->command() === 'ng-hold' && ProcessInspectionService::canTriggerNgHold($actor));
                 $qualityMutual = $request->command() === 'sign' && ($data['role'] ?? null) === 'mutual'
                     && (Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL));
                 $independent = ($request->command() === 'sign' && ($data['role'] ?? null) === 'supervisor')

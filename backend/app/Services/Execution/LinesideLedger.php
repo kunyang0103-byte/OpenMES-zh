@@ -51,12 +51,14 @@ class LinesideLedger
         }
         $query = LinesideBalance::where($identity)->where(function ($match) use ($rows) {
             foreach ($rows as $row) {
-                $match->orWhere([
-                    'material_id' => $row['material_id'], 'revision_key' => $row['revision_key'], 'category' => $row['category'],
-                ]);
+                $match->orWhere(function ($branch) use ($row) {
+                    $branch->where('material_id', $row['material_id'])
+                        ->where('revision_key', $row['revision_key'])
+                        ->where('category', $row['category']);
+                });
             }
         });
-        $balances = $query->orderBy('id')->lockForUpdate()->get()
+        $balances = Execution::lockForNoKeyUpdate($query->orderBy('id'))->get()
             ->keyBy(fn ($row) => Execution::json([$row->material_id, $row->revision_key, $row->category]));
 
         $posted = collect();

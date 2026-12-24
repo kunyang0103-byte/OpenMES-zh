@@ -172,13 +172,13 @@ class OpeningStockService
     private function resolve(array $data, User $actor, bool $lock = false): array
     {
         $material = $data['material_code'] === null ? null : Material::where('tenant_id', $actor->tenant_id)->active()
-            ->where('code', $data['material_code'])->when($lock, fn ($q) => $q->lockForUpdate())->first();
+            ->where('code', $data['material_code'])->when($lock, fn ($q) => \App\Services\Execution\Execution::lockForNoKeyUpdate($q))->first();
         $warehouse = fn ($q) => $q->where('tenant_id', $actor->tenant_id)->active()->forMaterials();
         $location = $data['location_code'] === null ? null : ReceivingLocation::where('tenant_id', $actor->tenant_id)
             ->where('code', $data['location_code'])->where('is_active', true)
             ->whereHas('warehouse', $warehouse)
-            ->with(['warehouse' => fn ($q) => $warehouse($q)->when($lock, fn ($q) => $q->lockForUpdate())])
-            ->when($lock, fn ($q) => $q->lockForUpdate())->first();
+            ->with(['warehouse' => fn ($q) => $warehouse($q)->when($lock, fn ($q) => $q->sharedLock())])
+            ->when($lock, fn ($q) => \App\Services\Execution\Execution::lockForNoKeyUpdate($q))->first();
 
         if ($data['quality_state'] !== OpeningStockCount::PENDING) {
             if ((float) $data['quantity'] <= 0) {

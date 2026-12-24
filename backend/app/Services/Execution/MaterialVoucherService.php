@@ -7,6 +7,7 @@ use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\ExecutionMaterialVoucherLine as VoucherLine;
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnitComponent;
 use App\Models\StockDocument;
 use App\Models\User;
@@ -35,7 +36,7 @@ class MaterialVoucherService
     public function ensureReleaseVoucher(WorkOrder $wo, ?User $actor = null): ?Voucher
     {
         return DB::transaction(function () use ($wo, $actor) {
-            $order = WorkOrder::where('tenant_id', $wo->tenant_id)->lockForUpdate()->findOrFail($wo->id);
+            $order = Execution::lockForNoKeyUpdate(WorkOrder::where('tenant_id', $wo->tenant_id))->findOrFail($wo->id);
             abort_if($actor && $order->tenant_id !== $actor->tenant_id, 404);
             if (! $order->execution_release_id) {
                 return null;
@@ -176,7 +177,9 @@ class MaterialVoucherService
         return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $items, $baseReference, $issuer, $issuedIds) {
             [, $voucher] = $this->lockVoucher($voucher, $issuer);
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), '该发料单已关闭或取消，无法发料。');
-            $lines = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->reorder('id')->lockForUpdate()->get()->keyBy('id');
+            $lines = Execution::lockForNoKeyUpdate($voucher->lines()->where('tenant_id', $issuer->tenant_id)->reorder('id'))->get()->keyBy('id');
+            $this->prelockBatchIssueResources($lines, $items, $issuer->tenant_id);
+            $batchIssuedIds = $issuedIds !== null ? collect() : null;
             foreach (array_values($items) as $index => $item) {
                 $seq = $index + 1;
                 $line = $lines->get((int) ($item['line_id'] ?? 0));
@@ -186,7 +189,7 @@ class MaterialVoucherService
                         'lot' => $item['lot'] ?? null, 'quantity' => $item['quantity'] ?? null,
                         'reference' => $baseReference.'-'.$seq, 'substitute_approval_id' => $item['substitute_approval_id'] ?? null,
                         'serials' => $item['serials'] ?? [],
-                    ], $issuer, $issuedIds);
+                    ], $issuer, $batchIssuedIds);
                 } catch (ValidationException $exception) {
                     $message = collect($exception->errors())->flatten()->first();
                     $message = match ($message) {
@@ -199,9 +202,54 @@ class MaterialVoucherService
                     throw ValidationException::withMessages(['execution' => "第 {$line->line_no} 行（{$line->material_code}）：".$message]);
                 }
             }
+            if ($issuedIds !== null && $batchIssuedIds !== null) {
+                $batchIssuedIds->each(fn ($id) => $issuedIds->push($id));
+            }
 
             return $voucher->refresh();
-        });
+        }, 3);
+    }
+
+    /**
+     * Pre-lock all materials, material_lots, and receiving_locations touched by a
+     * batchIssue in strict global ascending ID order to prevent AB-BA deadlocks (R-05).
+     */
+    private function prelockBatchIssueResources(Collection $lines, array $items, ?int $tenantId): void
+    {
+        $lotCodes = array_values(array_unique(array_filter(
+            array_map(fn ($item) => trim((string) ($item['lot'] ?? '')), $items),
+            fn (string $code) => $code !== '',
+        )));
+        $matchedLots = $lotCodes === []
+            ? collect()
+            : MaterialLot::where('tenant_id', $tenantId)
+                ->whereIn('lot_number', $lotCodes)
+                ->get(['id', 'material_id', 'warehouse_id', 'inspection_id', 'extra_data']);
+
+        $materialIds = collect($items)
+            ->map(fn ($item) => $lines->get((int) ($item['line_id'] ?? 0))?->material_id)
+            ->merge($matchedLots->pluck('material_id'))
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->sort()
+            ->values();
+        if ($materialIds->isNotEmpty()) {
+            Execution::lockForNoKeyUpdate(Material::where('tenant_id', $tenantId)->whereIntegerInRaw('id', $materialIds)->orderBy('id'))->get(['id']);
+        }
+
+        $lotIds = $matchedLots->pluck('id')->map(fn ($id) => (int) $id)->unique()->sort()->values();
+        if ($lotIds->isNotEmpty()) {
+            Execution::lockForNoKeyUpdate(MaterialLot::where('tenant_id', $tenantId)->whereIntegerInRaw('id', $lotIds)->orderBy('id'))->get(['id']);
+        }
+
+        if ($matchedLots->isNotEmpty()) {
+            ['binIds' => $binIds] = MaterialHandoffService::resolveLotBinIds($matchedLots, $tenantId);
+            $sortedBinIds = $binIds->filter()->map(fn ($id) => (int) $id)->unique()->sort()->values();
+            if ($sortedBinIds->isNotEmpty()) {
+                Execution::lockForNoKeyUpdate(ReceivingLocation::where('tenant_id', $tenantId)->whereIntegerInRaw('id', $sortedBinIds)->orderBy('id'))->get(['id']);
+            }
+        }
     }
 
     public function issueLine(Voucher $voucher, VoucherLine $line, array $payload, User $issuer, ?Collection $issuedIds = null): VoucherLine
@@ -217,14 +265,14 @@ class MaterialVoucherService
 
         return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $serials, $issuer, $issuedIds) {
             [$order, $voucher] = $this->lockVoucher($voucher, $issuer);
-            $line = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->findOrFail($line->id);
+            $line = Execution::lockForNoKeyUpdate($voucher->lines()->where('tenant_id', $issuer->tenant_id))->findOrFail($line->id);
             $reference = $voucher->voucher_no.'/'.$line->line_no.'/'.$reference;
             Execution::require(mb_strlen($reference) <= 100, 'The tagged dispatch reference exceeds 100 characters.');
             $prior = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('reference', $reference)->first();
             if ($prior) {
                 abort_unless($prior->voucher_line_id === $line->id, 409);
                 $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId, $voucher->execution_release_id, $line);
-                $lot = MaterialLot::where('tenant_id', $issuer->tenant_id)->where('lot_number', $lotCode)->lockForUpdate()->first();
+                $lot = Execution::lockForNoKeyUpdate(MaterialLot::where('tenant_id', $issuer->tenant_id)->where('lot_number', $lotCode))->first();
                 if ($lot) {
                     $this->registry->assertReplayMatches($lot, $prior->id, $serials);
                 }
@@ -278,7 +326,7 @@ class MaterialVoucherService
             $issuedIds?->push($transfer->id);
 
             return $line->refresh();
-        });
+        }, 3);
     }
 
     /**
@@ -303,20 +351,20 @@ class MaterialVoucherService
 
                 return [$id => $order];
             });
-            $vouchers = Voucher::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $orders->keys())
-                ->whereKey($targets->pluck('id')->all())->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $vouchers = Execution::lockForNoKeyUpdate(Voucher::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $orders->keys())
+                ->whereKey($targets->pluck('id')->all())->orderBy('id'))->get()->keyBy('id');
             abort_unless($vouchers->count() === $targets->count(), 404);
             abort_if($vouchers->whereIn('status', [Voucher::CANCELLED, Voucher::CLOSED])->isNotEmpty(), 409, '发料单已取消或关闭，无法签收。');
-            $lines = VoucherLine::where('tenant_id', $actor->tenant_id)->whereIn('voucher_id', $vouchers->keys())
-                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $lines = Execution::lockForNoKeyUpdate(VoucherLine::where('tenant_id', $actor->tenant_id)->whereIn('voucher_id', $vouchers->keys())
+                ->orderBy('id'))->get()->keyBy('id');
             Execution::require(! array_diff($lineIds ?? [], $lines->keys()->all()), '所选发料行不属于当前发料单。');
-            $transfers = DB::table('execution_transfers')->whereIn('work_order_id', $orders->keys())
+            $transfers = Execution::lockForNoKeyUpdate(DB::table('execution_transfers')->whereIn('work_order_id', $orders->keys())
                 ->whereIn('voucher_line_id', $lineIds ?? $lines->keys())
                 ->when($transferIds !== null, fn ($q) => $q->whereIn('id', $transferIds))
-                ->orderBy('id')->lockForUpdate()->get();
+                ->orderBy('id'))->get();
             Execution::require($transferIds === null || count($transferIds) === $transfers->count(), '所选批次不存在或不属于当前发料单。');
-            $lots = MaterialLot::where('tenant_id', $actor->tenant_id)->whereIn('id', $transfers->pluck('material_lot_id')->unique())
-                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $lots = Execution::lockForNoKeyUpdate(MaterialLot::where('tenant_id', $actor->tenant_id)->whereIn('id', $transfers->pluck('material_lot_id')->unique())
+                ->orderBy('id'))->get()->keyBy('id');
             $posted = StockDocument::where('tenant_id', $actor->tenant_id)->where('type', StockDocument::TYPE_MATERIAL_ISSUE)
                 ->where('status', StockDocument::STATUS_POSTED)
                 ->whereIn('id', $transfers->pluck('stock_document_id'))->pluck('work_order_id', 'id');
@@ -354,7 +402,7 @@ class MaterialVoucherService
             }
 
             return ['signed_count' => count($ids), 'signed_transfer_ids' => $ids, 'skipped' => $skipped];
-        });
+        }, 3);
     }
 
     /** The detail view previews the same checks that the batch applies under lock. */
@@ -650,7 +698,7 @@ class MaterialVoucherService
     public function lockVoucher(Voucher $voucher, User $actor): array
     {
         $order = Execution::order($voucher->work_order_id, $actor);
-        $voucher = Voucher::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($voucher->id);
+        $voucher = Execution::lockForNoKeyUpdate(Voucher::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id))->findOrFail($voucher->id);
 
         return [$order, $voucher];
     }

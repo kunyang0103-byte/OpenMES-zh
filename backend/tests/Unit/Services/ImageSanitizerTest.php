@@ -2,9 +2,12 @@
 
 namespace Tests\Unit\Services;
 
+use App\Services\Media\ExifOrientation;
 use App\Services\Media\ImageSanitizer;
 use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\ExifJpegFixture;
 
 class ImageSanitizerTest extends TestCase
 {
@@ -153,6 +156,141 @@ class ImageSanitizerTest extends TestCase
         $result = $this->sanitizer->sanitize($path);
 
         $this->assertStringNotContainsString('FAKEGPSDATA', $result['bytes']);
+    }
+
+    /**
+     * @return array<string, array{int, bool, int, int, string, string, string, string}>
+     */
+    public static function orientationCases(): array
+    {
+        return [
+            'orientation 1 (normal, LE)' => [1, true, 40, 20, 'red', 'green', 'blue', 'yellow'],
+            'orientation 2 (flip horizontal, LE)' => [2, true, 40, 20, 'green', 'red', 'yellow', 'blue'],
+            'orientation 3 (rotate 180, LE)' => [3, true, 40, 20, 'yellow', 'blue', 'green', 'red'],
+            'orientation 3 (rotate 180, BE)' => [3, false, 40, 20, 'yellow', 'blue', 'green', 'red'],
+            'orientation 4 (flip vertical, LE)' => [4, true, 40, 20, 'blue', 'yellow', 'red', 'green'],
+            'orientation 5 (transpose, LE)' => [5, true, 20, 40, 'red', 'blue', 'green', 'yellow'],
+            'orientation 6 (rotate 90 CW portrait, LE)' => [6, true, 20, 40, 'blue', 'red', 'yellow', 'green'],
+            'orientation 6 (rotate 90 CW portrait, BE)' => [6, false, 20, 40, 'blue', 'red', 'yellow', 'green'],
+            'orientation 7 (transverse, LE)' => [7, true, 20, 40, 'yellow', 'green', 'blue', 'red'],
+            'orientation 8 (rotate 90 CCW portrait, LE)' => [8, true, 20, 40, 'green', 'yellow', 'red', 'blue'],
+            'orientation 8 (rotate 90 CCW portrait, BE)' => [8, false, 20, 40, 'green', 'yellow', 'red', 'blue'],
+        ];
+    }
+
+    #[DataProvider('orientationCases')]
+    public function test_normalizes_all_exif_orientations_and_strips_orientation_tag(
+        int $orientation,
+        bool $littleEndian,
+        int $expectedWidth,
+        int $expectedHeight,
+        string $tl,
+        string $tr,
+        string $bl,
+        string $br,
+    ): void {
+        $bytes = ExifJpegFixture::quadrantJpegBytes($orientation, 40, 20, $littleEndian, prependXmpApp1: true);
+        $this->assertSame($orientation, ExifOrientation::readFromBytes($bytes));
+
+        $path = $this->writeTemp($bytes);
+        $result = $this->sanitizer->sanitize($path);
+
+        $this->assertSame('image/jpeg', $result['mime']);
+        $this->assertSame($expectedWidth, $result['width']);
+        $this->assertSame($expectedHeight, $result['height']);
+
+        // Stored output must have no residual EXIF Orientation tag (prevents browser double-rotation).
+        $this->assertSame(ExifOrientation::NORMAL, ExifOrientation::readFromBytes($result['bytes']));
+        $this->assertStringNotContainsString("Exif\x00\x00", $result['bytes']);
+
+        $actual = ExifJpegFixture::inspectQuadrants($result['bytes']);
+        $this->assertSame([
+            'width' => $expectedWidth,
+            'height' => $expectedHeight,
+            'tl' => $tl,
+            'tr' => $tr,
+            'bl' => $bl,
+            'br' => $br,
+        ], $actual);
+
+        // Idempotency / anti-double-rotation: sanitizing an already-upright EXIF-free JPEG keeps it identical.
+        $secondPass = $this->sanitizer->sanitize($this->writeTemp($result['bytes']));
+        $this->assertSame($expectedWidth, $secondPass['width']);
+        $this->assertSame($expectedHeight, $secondPass['height']);
+        $this->assertSame($actual, ExifJpegFixture::inspectQuadrants($secondPass['bytes']));
+    }
+
+    public function test_preserves_jpeg_without_exif_and_png_without_rotating(): void
+    {
+        foreach ([
+            ['jpeg', ExifJpegFixture::quadrantJpegBytes(null, 40, 20)],
+            ['png', ExifJpegFixture::quadrantPngBytes(40, 20)],
+        ] as [$label, $bytes]) {
+            $this->assertSame(ExifOrientation::NORMAL, ExifOrientation::readFromBytes($bytes), $label);
+            $result = $this->sanitizer->sanitize($this->writeTemp($bytes));
+            $this->assertSame(40, $result['width'], $label);
+            $this->assertSame(20, $result['height'], $label);
+            $this->assertSame([
+                'width' => 40,
+                'height' => 20,
+                'tl' => 'red',
+                'tr' => 'green',
+                'bl' => 'blue',
+                'br' => 'yellow',
+            ], ExifJpegFixture::inspectQuadrants($result['bytes']), $label);
+        }
+    }
+
+    public function test_normalizes_webp_with_exif_orientation_and_strips_exif(): void
+    {
+        $bytes = ExifJpegFixture::quadrantWebpBytes(ExifOrientation::ROTATE_90_CW, 40, 20);
+        $this->assertSame(ExifOrientation::ROTATE_90_CW, ExifOrientation::readFromBytes($bytes));
+
+        $result = $this->sanitizer->sanitize($this->writeTemp($bytes));
+        $this->assertSame('image/webp', $result['mime']);
+        $this->assertSame(20, $result['width']);
+        $this->assertSame(40, $result['height']);
+        $this->assertSame(ExifOrientation::NORMAL, ExifOrientation::readFromBytes($result['bytes']));
+        $this->assertSame([
+            'width' => 20,
+            'height' => 40,
+            'tl' => 'blue',
+            'tr' => 'red',
+            'bl' => 'yellow',
+            'br' => 'green',
+        ], ExifJpegFixture::inspectQuadrants($result['bytes']));
+    }
+
+    public function test_safely_degrades_on_truncated_or_malformed_exif_headers(): void
+    {
+        $malformedPayloads = [
+            "Exif\x00\x00",                                                    // truncated right after Exif header
+            "Exif\x00\x00II",                                                  // truncated TIFF header
+            "Exif\x00\x00ZZ\x2A\x00\x08\x00\x00\x00",                          // invalid byte order
+            "Exif\x00\x00II\x99\x00\x08\x00\x00\x00",                          // invalid TIFF magic (!= 42)
+            "Exif\x00\x00II\x2A\x00\xFF\xFF\x00\x00",                          // out-of-bounds IFD0 offset
+            "Exif\x00\x00II\x2A\x00\x08\x00\x00\x00\xFF\xFF",                  // huge entry count, truncated IFD
+            "Exif\x00\x00".ExifJpegFixture::buildTiffWithOrientation(99),      // out-of-range orientation value
+            "Exif\x00\x00".ExifJpegFixture::buildTiffWithOrientation(0),       // zero orientation value
+        ];
+
+        foreach ($malformedPayloads as $index => $payload) {
+            $bytes = ExifJpegFixture::jpegWithMalformedExif($payload, 40, 20);
+            $this->assertSame(ExifOrientation::NORMAL, ExifOrientation::readFromBytes($bytes), "case $index");
+            $result = $this->sanitizer->sanitize($this->writeTemp($bytes));
+            $this->assertSame(40, $result['width'], "case $index");
+            $this->assertSame(20, $result['height'], "case $index");
+            $this->assertSame('red', ExifJpegFixture::inspectQuadrants($result['bytes'])['tl'], "case $index");
+        }
+    }
+
+    private function writeTemp(string $bytes): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'img');
+        file_put_contents($path, $bytes);
+        $this->tempFiles[] = $path;
+
+        return $path;
     }
 
     /**

@@ -552,7 +552,7 @@ class UnitQualityService
         if ($hold->card_id === null) {
             $this->assertBatchHoldReleasable($hold);
         } else {
-            $lockedCard = DB::table('execution_cards')->where('id', $card->id)->lockForUpdate()->first();
+            $lockedCard = Execution::lockForNoKeyUpdate(DB::table('execution_cards')->where('id', $card->id))->first();
             Execution::require($payload['inspection_cycle'] === Execution::stepCycle($lockedCard, $hold->step_no)
                 && ! Execution::openRework($lockedCard), '返工已开始或检验周期已变化，不能让步放行原检验。');
         }
@@ -606,7 +606,7 @@ class UnitQualityService
         if ($hold->card_id === null) {
             $cards = $this->assertBatchHoldReleasable($hold);
         } else {
-            $cards = DB::table('execution_cards')->where('id', $hold->card_id)->lockForUpdate()->get();
+            $cards = Execution::lockForNoKeyUpdate(DB::table('execution_cards')->where('id', $hold->card_id))->get();
         }
         DB::table('execution_holds')->where('id', $hold->id)->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => $reason]);
         if (isset($payload['ipqc_id'])) {
@@ -621,12 +621,11 @@ class UnitQualityService
 
     private function assertBatchHoldReleasable(object $hold): Collection
     {
-        $activeCards = DB::table('execution_cards as c')
+        $activeCards = Execution::lockForNoKeyUpdate(DB::table('execution_cards as c')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.batch_id', $hold->batch_id)
             ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
-            ->orderBy('c.id')
-            ->lockForUpdate()
+            ->orderBy('c.id'))
             ->select('c.*')
             ->get();
 
@@ -734,7 +733,7 @@ class UnitQualityService
 
     private function syncStatus(object $card): void
     {
-        $unit = SerialUnit::lockForUpdate()->findOrFail($card->serial_unit_id);
+        $unit = Execution::lockForNoKeyUpdate(SerialUnit::query())->findOrFail($card->serial_unit_id);
         if ($unit->status !== SerialUnit::STATUS_BLOCKED || isset($unit->extra_data['hold'])
             || Execution::holds($card)->exists() || Execution::openRework($card)) {
             return;
@@ -833,9 +832,9 @@ class UnitQualityService
 
         return DB::transaction(function () use ($unit, $targetStep, $reason, $actor, $retestStep, $maxReworkOverrideReason, $recheckScope, $recheckSteps) {
             $order = Execution::order($unit->work_order_id, $actor);
-            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($unit->id);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id))->findOrFail($unit->id);
             $unit->setRelation('workOrder', $order);
-            $card = DB::table('execution_cards')->where(['work_order_id' => $order->id, 'serial_unit_id' => $unit->id])->lockForUpdate()->firstOrFail();
+            $card = Execution::lockForNoKeyUpdate(DB::table('execution_cards')->where(['work_order_id' => $order->id, 'serial_unit_id' => $unit->id]))->firstOrFail();
             $plan = Execution::plan($card->release_id);
             $this->assertFinalRoute($card, $plan);
             Execution::eligible($unit, $card);
@@ -956,7 +955,7 @@ class UnitQualityService
 
         DB::transaction(function () use ($unit, $target, $retest, $reason, $actor, $disposition, $maxReworkOverrideReason, $recheckScope, $recheckSteps) {
             $order = Execution::order($unit->work_order_id, $actor, shiftSupport: true);
-            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($unit->id);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id))->findOrFail($unit->id);
             $unit->setRelation('workOrder', $order);
             $blocker = Execution::orderBlocker($order);
             Execution::require($blocker === null, $blocker ?? '');
@@ -1103,8 +1102,8 @@ class UnitQualityService
     private function lockedRework(SerialUnit $unit, User $actor, bool $shiftSupport = false): array
     {
         $order = Execution::order($unit->work_order_id, $actor, shiftSupport: $shiftSupport);
-        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
-            ->lockForUpdate()->findOrFail($unit->id)->setRelation('workOrder', $order);
+        $unit = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id))
+            ->findOrFail($unit->id)->setRelation('workOrder', $order);
         $card = Execution::card($unit);
         $rw = DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')->lockForUpdate()->first();
         Execution::require($rw !== null && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '没有可处理的单台返工单。');
@@ -1246,8 +1245,8 @@ class UnitQualityService
     {
         Execution::authorize($actor, $proof || ($report['reviewed'] ?? false) ? Execution::QUALITY : Execution::DEVICE);
         DB::transaction(function () use ($unit, $entry, $actor, $proof, $report, $number) {
-            $order = WorkOrder::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($unit->work_order_id);
-            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($unit->id);
+            $order = Execution::lockForNoKeyUpdate(WorkOrder::where('tenant_id', $actor->tenant_id))->findOrFail($unit->work_order_id);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($unit->id);
             $unit->setRelation('workOrder', $order);
             $blocker = Execution::orderBlocker($order);
             Execution::require($blocker === null, $blocker ?? '');

@@ -358,7 +358,7 @@ class MesIpqcTabletTest extends TestCase
         $focus = $this->focus($unit);
         $this->loginAsUser($this->onlyPermission('tester', Execution::OPERATE));
         $this->postJson("$base/mobile-token", $focus + ['item_id' => 'voltage'])->assertUnprocessable();
-        $this->postJson("$base/ng-hold", $focus)->assertUnprocessable();
+        $this->postJson("$base/ng-hold", $focus)->assertForbidden();
         $this->loginAsUser($this->quality);
         $id = $this->postJson("$base/ng-hold", $focus + ['reason' => $reason])->assertOk()->json('data.hold_id');
         $this->assertDatabaseHas('execution_holds', ['id' => $id, 'reason' => __('Process inspection failed.')]);

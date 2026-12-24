@@ -228,7 +228,7 @@ const gapLabels = {
     missing_signatures: '缺少签认', stale_signatures: '签认已过期', unrecorded: '尚未保存', invalid_values: '数值格式有误',
 };
 
-function FinishBar({ job, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }) {
+function FinishBar({ job, worker, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }) {
     const [holdOpen, setHoldOpen] = useState(false);
     const autoCommitted = (type, ref) => job.mine && job.next?.kind === 'inspection_sheet' && job.next.action_id === ref.action_id
         && (type === 'unrecorded' || (flow?.autoRescan && !flow.handover
@@ -244,7 +244,8 @@ function FinishBar({ job, model, flow, busy, goToGap, request, openBadPart, focu
     };
     const allNg = [...model.ng_items, ...(model.ng_ipqc_items ?? [])];
     const ready = !gaps.length && !allNg.length && job.mine && job.next?.kind === 'finish';
-    const canHold = (job.mine || job.next?.can_ipqc) && !model.unrecorded.length && !model.ipqc_unrecorded.length;
+    const mayNgHold = Boolean(job.next?.can_ng_hold ?? job.can_ng_hold ?? worker?.can_quality);
+    const canHold = mayNgHold && !model.unrecorded.length && !model.ipqc_unrecorded.length;
     const pending = job.mine ? model.unrecorded[0] : model.ipqc_unrecorded[0];
     const invalid = (job.mine ? model.invalid_values : model.ipqc_invalid_values).find((ref) => ref.action_id === pending?.action_id);
     const filling = job.mine && job.next?.kind === 'inspection_sheet';
@@ -259,15 +260,19 @@ function FinishBar({ job, model, flow, busy, goToGap, request, openBadPart, focu
                     </InlineAlert>
                 </Pulse>
                 <div className="mes-button-row">
-                    {!canHold && (job.mine || job.next?.can_ipqc) && pending && <Button disabled={busy}
+                    {(job.mine || job.next?.can_ipqc) && pending && <Button disabled={busy}
                         onClick={() => invalid ? goToGap(invalid) : saveRecords(pending.action_id, !job.mine)}>
                         {invalid ? '先修正检验数值' : '先保存检验记录'}
                     </Button>}
-                    <Button variant="danger" disabled={busy || !canHold}
-                        onClick={() => setHoldOpen(true)}>提交 NG 冻结并登记异常</Button>
+                    {mayNgHold && <Button variant="danger" disabled={busy || !canHold}
+                        onClick={() => setHoldOpen(true)}>提交 NG 冻结并登记异常</Button>}
                     <Button variant="secondary" onClick={openBadPart}>登记坏件</Button>
                 </div>
-                {!canHold && !job.mine && !job.next?.can_ipqc && <p className="mes-muted">请由当前作业人或有复核权限的质检员提交冻结。</p>}
+                {!mayNgHold && (
+                    <p className="mes-muted">
+                        {pending ? '存在 NG 检验项，请先保存检验记录并通知质量员复判处理。' : '已记录 NG 检验结果，请通知质量员复判处理。'}
+                    </p>
+                )}
                 {holdOpen && canHold && <NgHoldModal {...{ job, request, busy }} close={() => setHoldOpen(false)} />}
             </>}
         {gaps.length > 0 && <InlineAlert tone="warning" title="完工前还需">
@@ -418,7 +423,10 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
         };
         if (model.ipqc_unrecorded.length) return stop(model.ipqc_unrecorded[0], 'IPQC 复核值尚未保存，请先点「保存 IPQC 复核」。');
         const ng = [...model.ng_items, ...model.ng_ipqc_items];
-        if (ng.length) return stop(ng[0], `「${label(ng[0])}」不合格，不能完工。请提交 NG 冻结或登记坏件。`);
+        const mayNgHold = Boolean(job.next?.can_ng_hold ?? job.can_ng_hold ?? worker?.can_quality);
+        if (ng.length) return stop(ng[0], mayNgHold
+            ? `「${label(ng[0])}」不合格，不能完工。请提交 NG 冻结或登记坏件。`
+            : `「${label(ng[0])}」不合格，不能完工。已记录 NG 检验结果，请通知质量员复判处理或登记坏件。`);
         const elsewhere = model.unrecorded.find((ref) => ref.action_id !== inspectionAction);
         if (elsewhere) return stop(elsewhere, `「${label(elsewhere)}」的修改尚未保存，请先保存该检验表。`);
         if (next?.kind !== 'inspection_sheet' || !flow) return { ok: true };
@@ -563,7 +571,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 <WorkForms {...{ job, busy, action, request }} />
                 {packing.enabled && <InlinePackagingPanel {...{ job, packing, selection, select, busy, pack, action, focusScanner }} />}
                 <OtherActions {...{ job, busy, action }} />
-                {Boolean(job.unit) && <FinishBar {...{ job, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }} />}
+                {Boolean(job.unit) && <FinishBar {...{ job, worker, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }} />}
             </section>}
         </div>
     </Card>;

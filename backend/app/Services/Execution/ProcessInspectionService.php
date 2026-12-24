@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\Batch;
 use App\Models\SerialUnit;
 use App\Models\StationTerminal;
 use App\Models\User;
@@ -34,13 +35,23 @@ class ProcessInspectionService
         return array_values(array_filter($actions, fn ($action) => $action['kind'] === InspectionDefinition::KIND));
     }
 
-    /** The order and unit locks serialize changes with finish, release and rework. */
-    public function lockUnit(int $id, User $actor, bool $shiftSupport = false): SerialUnit
+    public static function canTriggerNgHold(User $actor): bool
+    {
+        return $actor->isUserAccount()
+            && ! $actor->force_password_change
+            && (Execution::can($actor, Execution::QUALITY) || $actor->hasRole('Admin'));
+    }
+
+    /** Lock the unit (and optionally its order + batch, strictly in work_orders -> batches -> serial_units order). */
+    public function lockUnit(int $id, User $actor, bool $shiftSupport = false, bool $lockOrder = false): SerialUnit
     {
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($id);
-        Execution::order($unit->work_order_id, $actor, shiftSupport: $shiftSupport);
+        Execution::order($unit->work_order_id, $actor, lock: $lockOrder, shiftSupport: $shiftSupport);
+        if ($lockOrder && $unit->batch_id !== null) {
+            Execution::lockForNoKeyUpdate(Batch::whereKey($unit->batch_id))->first();
+        }
 
-        return SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id);
+        return Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($id);
     }
 
     /** Resolve the sheet and current cycle exclusively from the frozen release. */
@@ -576,30 +587,26 @@ class ProcessInspectionService
 
     public function triggerNgHold(SerialUnit $unit, int $step, int $cycle, int $station, User $actor, bool $shiftSupport = false, ?string $reason = null, ?int $defectCodeId = null): int
     {
+        abort_unless(self::canTriggerNgHold($actor), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
+
         return DB::transaction(function () use ($unit, $step, $cycle, $station, $actor, $shiftSupport, $reason, $defectCodeId) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-            $qualityBypass = Execution::can($actor, Execution::QUALITY);
-            abort_unless($qualityBypass || Execution::can($actor, Execution::OPERATE), 403);
             $card = Execution::card($unit);
             $existing = self::activeHold($card, $step, $cycle);
             if ($existing && Execution::stepCycle($card, $step) === $cycle) {
                 $frozen = Execution::unitStep(Execution::plan($card->release_id), $step);
                 app(StationAssignments::class)->at($unit, $card, $frozen, $actor, $station,
-                    shiftSupport: $shiftSupport, requireCraft: ! $qualityBypass, requireCertifications: ! $qualityBypass);
+                    shiftSupport: $shiftSupport, requireCraft: false, requireCertifications: false);
 
                 return $existing->id;
             }
-            if ($qualityBypass) {
-                $plan = Execution::plan($card->release_id);
-                app(UnitLabelService::class)->assertConfirmed($card, $plan);
-                $frozen = Execution::readyStep($card, $plan, $step);
-                Execution::require($frozen !== null, __('The inspection operation is no longer available.'));
-                app(StationAssignments::class)->at($unit, $card, $frozen, $actor, $station,
-                    shiftSupport: $shiftSupport, requireCraft: false, requireCertifications: false);
-                app(UnitProductionService::class)->assertAvailable($unit, $card, $plan, $frozen, $actor);
-            } else {
-                [$card, , $frozen] = app(UnitProductionService::class)->station($unit, $step, $station, $actor, shiftSupport: $shiftSupport);
-            }
+            $plan = Execution::plan($card->release_id);
+            app(UnitLabelService::class)->assertConfirmed($card, $plan);
+            $frozen = Execution::readyStep($card, $plan, $step);
+            Execution::require($frozen !== null, __('The inspection operation is no longer available.'));
+            app(StationAssignments::class)->at($unit, $card, $frozen, $actor, $station,
+                shiftSupport: $shiftSupport, requireCraft: false, requireCertifications: false);
+            app(UnitProductionService::class)->assertAvailable($unit, $card, $plan, $frozen, $actor);
             Execution::require(Execution::stepCycle($card, $step) === $cycle, __('The inspection cycle has changed.'));
             $gate = $this->evaluateGate($card, $step, $cycle, StationActionSequence::actions($frozen));
             $failures = [...$gate['ng_items'], ...$gate['ng_ipqc_items']];

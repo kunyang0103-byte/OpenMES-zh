@@ -70,11 +70,11 @@ class MaterialHandoffService
         return $receipt?->material_revision ?? ($lot->extra_data['revision'] ?? null);
     }
 
-    /** Resolve bins for imports, inspected receipts and direct put-away. Unlocated legacy stock remains usable. */
-    public static function issueLocations(Collection $lots, ?int $tenant, bool $lock = false): Collection
+    /** Resolve receiving_location_id per lot id without locking (used by issueLocations and batchIssue pre-locking). */
+    public static function resolveLotBinIds(Collection $lots, ?int $tenant): array
     {
         if ($lots->isEmpty()) {
-            return collect();
+            return ['receipts' => collect(), 'binIds' => collect()];
         }
         $receipts = PurchaseReceipt::where('tenant_id', $tenant)->whereIntegerInRaw('inspection_id', $lots->pluck('inspection_id')->filter())
             ->get(['inspection_id', 'material_revision', 'receiving_location_id'])->keyBy('inspection_id');
@@ -83,9 +83,23 @@ class MaterialHandoffService
             ->whereNotNull('r.receiving_location_id')->pluck('r.receiving_location_id', 'l.material_lot_id');
         $binIds = $lots->mapWithKeys(fn ($lot) => [$lot->id => $lot->extra_data['receiving_location_id']
             ?? $receipts->get($lot->inspection_id)?->receiving_location_id ?? $receiptBins->get($lot->id)]);
-        $bins = ReceivingLocation::where('tenant_id', $tenant)->whereIntegerInRaw('id', $binIds->filter()->unique())
-            ->where('is_active', true)->where('is_quarantine', false)
-            ->when($lock, fn ($q) => $q->lockForUpdate())->get()->keyBy('id');
+
+        return ['receipts' => $receipts, 'binIds' => $binIds];
+    }
+
+    /** Resolve bins for imports, inspected receipts and direct put-away. Unlocated legacy stock remains usable. */
+    public static function issueLocations(Collection $lots, ?int $tenant, bool $lock = false): Collection
+    {
+        if ($lots->isEmpty()) {
+            return collect();
+        }
+        ['receipts' => $receipts, 'binIds' => $binIds] = self::resolveLotBinIds($lots, $tenant);
+        $sortedBinIds = $binIds->filter()->map(fn ($id) => (int) $id)->unique()->sort()->values();
+        $bins = $sortedBinIds->isEmpty()
+            ? collect()
+            : ReceivingLocation::where('tenant_id', $tenant)->whereIntegerInRaw('id', $sortedBinIds)
+                ->where('is_active', true)->where('is_quarantine', false)
+                ->when($lock, fn ($q) => Execution::lockForNoKeyUpdate($q->orderBy('id')))->get()->keyBy('id');
 
         $locations = collect();
         foreach ($lots as $lot) {
@@ -105,7 +119,11 @@ class MaterialHandoffService
 
     private function lot(WorkOrder $order, string $code): MaterialLot
     {
-        $lot = MaterialLot::where('tenant_id', $order->tenant_id)->where('lot_number', $code)->lockForUpdate()->first();
+        // Follow global warehouse lock order: work_orders -> materials -> material_lots -> receiving_locations.
+        $snapshot = MaterialLot::where('tenant_id', $order->tenant_id)->where('lot_number', $code)->first(['id', 'material_id']);
+        Execution::require((bool) $snapshot, '未找到扫描的物料批次。');
+        Execution::lockForNoKeyUpdate(Material::where('tenant_id', $order->tenant_id)->whereKey($snapshot->material_id))->first(['id']);
+        $lot = Execution::lockForNoKeyUpdate(MaterialLot::where('tenant_id', $order->tenant_id)->where('lot_number', $code))->first();
         Execution::require((bool) $lot, '未找到扫描的物料批次。');
 
         return $lot;
@@ -114,20 +132,12 @@ class MaterialHandoffService
     /** The source and consuming orders can move the same SF lot concurrently. */
     public function lockStockLot(WorkOrder $order, string $code): MaterialLot
     {
-        $snapshot = MaterialLot::where('tenant_id', $order->tenant_id)->where('lot_number', $code)
-            ->where('extra_data->source', SemiFinishedStockService::SOURCE)->first(['id', 'material_id', 'warehouse_id', 'extra_data']);
-        if ($snapshot) {
-            // Match putaway's bin, material, lot order, including when a consumed lot is replenished.
-            $bin = ReceivingLocation::where('tenant_id', $order->tenant_id)->lockForUpdate()
-                ->find($snapshot->extra_data['receiving_location_id'] ?? null, ['id', 'warehouse_id']);
-            Execution::require($bin && $bin->warehouse_id === $snapshot->warehouse_id, '半成品批次的库位与仓库不匹配。');
-            Material::where('tenant_id', $order->tenant_id)->lockForUpdate()->findOrFail($snapshot->material_id, ['id']);
-        }
+        // Global warehouse lock order: work_orders -> materials -> material_lots -> receiving_locations.
         $lot = $this->lot($order, $code);
-        if ($snapshot || ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE) {
-            Execution::require($snapshot && $lot->id === $snapshot->id && $lot->material_id === $snapshot->material_id && $lot->warehouse_id === $snapshot->warehouse_id
-                && ($lot->extra_data['receiving_location_id'] ?? null) === ($snapshot->extra_data['receiving_location_id'] ?? null)
-                && ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE, '半成品批次信息已变更，请重新扫码。');
+        if (($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE) {
+            $bin = Execution::lockForNoKeyUpdate(ReceivingLocation::where('tenant_id', $order->tenant_id))
+                ->find($lot->extra_data['receiving_location_id'] ?? null, ['id', 'warehouse_id']);
+            Execution::require($bin && $bin->warehouse_id === $lot->warehouse_id, '半成品批次的库位与仓库不匹配。');
         }
 
         return $lot;
@@ -136,7 +146,7 @@ class MaterialHandoffService
     public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null, ?ExecutionMaterialVoucherLine $voucherLine = null, ?bool $requiresSerial = null): object
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
-        $order = WorkOrder::query()->whereKey($order->id)->lockForUpdate()->firstOrFail();
+        $order = Execution::lockForNoKeyUpdate(WorkOrder::query()->whereKey($order->id))->firstOrFail();
         Execution::require($order->consumption_mode === null || $order->consumption_mode === 'execution_handoff',
             sprintf('工单 %s 已采用「%s」消耗模式，不能再进行执行发料。', $order->order_no, match ($order->consumption_mode) {
                 'backflush' => '托盘倒冲',

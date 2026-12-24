@@ -573,13 +573,13 @@ describe('fixed station terminal', () => {
         const inspection = sheet({ rows: [measurement('21', 'ok')], gate: { ng_ipqc_items: [reference] } });
         inspection.sheets[0].parameters.items[0].ipqc_verify = true;
         inspection.ipqc_items = [measurement('24', 'ng')];
-        await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } }, (path) => {
+        await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true, can_ng_hold: true } } }, (path) => {
             if (path.endsWith('/inspection/ng-hold')) return data({ hold_id: 9 });
         });
         await confirmNgHold();
     });
 
-    it('posts the exact decimal string, shows NG, and blocks a finish rescan', async () => {
+    it('posts the exact decimal string, shows NG, hides hold button for ordinary operator, and blocks finish rescan', async () => {
         const state = { job: { ...jobBase, inspection: sheet({ gate: { missing_items: [reference] } }) } };
         await mountTerminal(state, (path, options) => {
             if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
@@ -588,16 +588,14 @@ describe('fixed station terminal', () => {
                 state.job.inspection = sheet({ rows: [measurement(entry.value, 'ng')], gate: { ng_items: [reference] } });
                 return data(state.job.inspection);
             }
-            if (path.endsWith('/inspection/ng-hold')) {
-                state.job = { ...state.job, mode: 'inspection_hold', mine: false, next: { kind: 'inspection_hold' } };
-                return data({ hold_id: 1 });
-            }
         });
+        const findButton = (text) => [...container.querySelectorAll('button')].find((el) => el.textContent.trim() === text);
         const field = await write('input[aria-label="螺钉 1 扭矩"]', '17.999999');
         expect(field.type).toBe('text');
         expect(field.inputMode).toBe('decimal');
         expect(container.querySelector('.st-inspection-row .mes-badge').textContent).toBe('不合格');
-        expect((await button('提交 NG 冻结并登记异常')).disabled).toBe(true);
+        expect(findButton('提交 NG 冻结并登记异常')).toBeUndefined();
+        expect(container.textContent).toContain('请先保存检验记录并通知质量员复判处理');
         expect((await button('先保存检验记录')).closest('.st-finish')).toBeTruthy();
         await click('先保存检验记录');
         expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body)).toMatchObject({
@@ -605,8 +603,26 @@ describe('fixed station terminal', () => {
             items: [{ item_id: 'torque', value: '17.999999', note: null }],
         });
         await until(() => container.textContent.includes('存在 NG，完工已阻止'));
+        expect(findButton('提交 NG 冻结并登记异常')).toBeUndefined();
+        expect(container.textContent).toContain('已记录 NG 检验结果，请通知质量员复判处理');
         await scan('SN-1234');
         expect(calls('/station-terminal/scan')).toHaveLength(0);
+    });
+
+    it('质检员/管理员持有 can_ng_hold 时可对自检 NG 执行冻结', async () => {
+        const state = {
+            job: {
+                ...jobBase,
+                inspection: sheet({ rows: [measurement('17.999999', 'ng')], gate: { ng_items: [reference] } }),
+                next: { ...next, can_ng_hold: true },
+            },
+        };
+        await mountTerminal(state, (path) => {
+            if (path.endsWith('/inspection/ng-hold')) {
+                state.job = { ...state.job, mode: 'inspection_hold', mine: false, next: { kind: 'inspection_hold' } };
+                return data({ hold_id: 1 });
+            }
+        });
         await confirmNgHold();
     });
 
@@ -867,6 +883,35 @@ describe('mobile photo grant', () => {
         expect(bitmap.close).toHaveBeenCalledOnce();
         await click('上传照片');
         expect(calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo').size).toBe(4);
+    });
+
+    it('普通手机竖拍 JPEG 直传保留 EXIF 交由后端权威扶正，不触发前端画布重绘', async () => {
+        const createBitmap = vi.fn();
+        vi.stubGlobal('createImageBitmap', createBitmap);
+        const direct = new File(['raw-exif-portrait'], 'phone-portrait.jpg', { type: 'image/jpeg' });
+        await selectCameraFile(direct);
+        expect(createBitmap).not.toHaveBeenCalled();
+        await click('上传照片');
+        expect(calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo')).toBe(direct);
+    });
+
+    it('超大图按 from-image 解码并兼容旧浏览器 TypeError 回退，画布不二次旋转', async () => {
+        const portraitBitmap = { width: 2000, height: 4000, close: vi.fn() };
+        const fallbackBitmap = vi.fn()
+            .mockRejectedValueOnce(new TypeError('from-image unsupported'))
+            .mockResolvedValueOnce(portraitBitmap);
+        vi.stubGlobal('createImageBitmap', fallbackBitmap);
+        const context = { drawImage: vi.fn(), rotate: vi.fn() };
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
+        vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['upright'], { type })));
+        const oversized = new File(['big-portrait'], 'big-portrait.jpg', { type: 'image/jpeg' });
+        Object.defineProperty(oversized, 'size', { value: 9 * 1024 * 1024 });
+        await selectCameraFile(oversized);
+        expect(fallbackBitmap).toHaveBeenNthCalledWith(1, oversized, { imageOrientation: 'from-image' });
+        expect(fallbackBitmap).toHaveBeenNthCalledWith(2, oversized);
+        expect(context.drawImage).toHaveBeenCalledWith(portraitBitmap, 0, 0, 2000, 4000);
+        expect(context.rotate).not.toHaveBeenCalled();
+        expect(portraitBitmap.close).toHaveBeenCalledOnce();
     });
 
     it('相机重载后可在同一标签页恢复短期凭证，服务端撤销后立即清理', async () => {
