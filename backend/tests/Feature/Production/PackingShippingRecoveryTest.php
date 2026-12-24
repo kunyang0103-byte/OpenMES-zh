@@ -436,12 +436,15 @@ class PackingShippingRecoveryTest extends TestCase
             'status' => SerialUnit::STATUS_SHIPPED, 'packed_at' => now(), 'shipped_at' => now()]);
         Shipment::factory()->confirmed()->create()->items()->create(['unit_type' => ShipmentItem::TYPE_CARTON,
             'carton_id' => $carton->id, 'identifier' => $carton->carton_no, 'loaded_at' => now()]);
-        $child = SerialUnit::factory()->create();
+        $childOrder = WorkOrder::factory()->create(['line_id' => $this->station->line_id]);
+        $child = SerialUnit::factory()->create(['work_order_id' => $childOrder->id]);
         SerialUnitComponent::create(['serial_unit_id' => $unit->id, 'identifier' => $child->serial_no,
             'component_serial_unit_id' => $child->id, 'bound_at' => now()]);
         SerialUnitComponent::create(['serial_unit_id' => $child->id, 'identifier' => 'NESTED-PART', 'bound_at' => now()]);
         $this->getJson('/api/mes/v1/trace/search?type=serial&q='.$unit->serial_no)->assertOk()
             ->assertJsonCount(2, 'data.materials')->assertJsonCount(1, 'data.material_tree')
+            ->assertJsonPath('data.materials.1.identifier', 'NESTED-PART')
+            ->assertJsonPath('data.material_tree.0.child_order_no', $childOrder->order_no)
             ->assertJsonPath('data.material_tree.0.children.0.identifier', 'NESTED-PART');
 
         $sales = User::factory()->create(['tenant_id' => $unit->tenant_id])->assignRole(ShippedUnitTrace::ROLE);
