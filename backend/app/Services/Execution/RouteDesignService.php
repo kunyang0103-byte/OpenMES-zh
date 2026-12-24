@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Support\TabRegistry;
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -47,6 +48,44 @@ class RouteDesignService
     {
         return ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
             ->findOrFail($id);
+    }
+
+    public function routeRevisions(User $actor, bool $approvalCandidates = false): EloquentBuilder
+    {
+        return ProductRevision::selectable()->with(['productType', 'processTemplate'])
+            ->whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id)
+                ->when($approvalCandidates, fn ($q) => $q->where('is_active', true)))
+            ->whereHas('processTemplate', fn ($q) => $q->where('tenant_id', $actor->tenant_id)
+                ->whereColumn('process_templates.product_type_id', 'product_revisions.product_type_id')
+                ->when($approvalCandidates, fn ($q) => $q->where('is_active', true)))
+            ->when($approvalCandidates, fn ($q) => $q->whereExists(fn ($draft) => $draft->from('execution_route_versions')
+                ->whereColumn('product_revision_id', 'product_revisions.id')->where('version', 0)));
+    }
+
+    public function countPendingApprovals(User $actor): int
+    {
+        if (! Execution::can($actor, Execution::QUALITY)) {
+            return 0;
+        }
+
+        $total = 0;
+        $this->routeRevisions($actor, approvalCandidates: true)
+            ->chunkById(100, function ($revisions) use ($actor, &$total) {
+                $drafts = DB::table('execution_route_versions')->where('version', 0)
+                    ->whereIn('product_revision_id', $revisions->modelKeys())->get()->keyBy('product_revision_id');
+                foreach ($revisions as $revision) {
+                    if (! ($draft = $drafts->get($revision->id))) {
+                        continue;
+                    }
+                    // A reviewer who can publish directly can still sign a controlled draft.
+                    $review = $this->inspection($revision, $draft, $actor);
+                    if (! isset($review['errors']) && ($review['may_approve'] ?? false)) {
+                        $total++;
+                    }
+                }
+            });
+
+        return $total;
     }
 
     public function start(ProductRevision $revision, User $actor, ?int $version, ?int $lineId = null): void

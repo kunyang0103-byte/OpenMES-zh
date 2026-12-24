@@ -89,6 +89,25 @@ class MesEngineeringBffTest extends TestCase
         $this->actingAs($this->actor(Execution::QUALITY))->postJson(self::API.'/products/quick-start', $body)->assertForbidden();
     }
 
+    public function test_inactive_product_or_template_prevents_approval_and_publication_with_a_chinese_error(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER, Execution::QUALITY));
+        $revision = ProductRevision::findOrFail($this->quickStartProduct('INACTIVE-SETUP')['route_revision_id']);
+        $route = self::API.'/routes/'.$revision->id;
+        $token = $this->getJson($route)->assertOk()->json('data.draft_token');
+        foreach ([$revision->productType, $revision->processTemplate] as $setup) {
+            $setup->update(['is_active' => false]);
+            foreach (['approve' => ['fingerprint' => str_repeat('a', 64)], 'publish' => []] as $action => $extra) {
+                $this->postJson($route.'/'.$action, ['token' => $token, ...$extra])->assertUnprocessable()
+                    ->assertJsonPath('errors.process_template_id.0', '必须选择已启用的产品和工艺模板。');
+            }
+            $setup->update(['is_active' => true]);
+        }
+        $this->assertDatabaseHas('execution_route_versions', [
+            'product_revision_id' => $revision->id, 'version' => 0, 'edit_token' => $token, 'quality_by' => null,
+        ]);
+    }
+
     public function test_blueprint_requires_a_matching_edit_token_when_replacing_a_draft(): void
     {
         $this->actingAs($this->actor(Execution::ENGINEER));
@@ -384,6 +403,8 @@ class MesEngineeringBffTest extends TestCase
             ->assertJsonPath('data.trial_route_boms.0.source', 'trial')->assertJsonCount(0, 'data.execution_boms');
         $fork = $this->postJson($route.'/draft', ['version' => 1])->assertCreated()
             ->assertJsonPath('data.design.title', $cosmetic['title'])->assertJsonPath('data.inspection.from_previous', true)->json('data.token');
+        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 0);
+        $this->getJson('/api/mes/v1/quality/summary')->assertOk()->assertJsonPath('data.route_approvals', 0);
         $this->deleteJson($route.'/draft', ['token' => $fork])->assertOk();
         $this->assertDatabaseCount('execution_route_versions', 1);
     }

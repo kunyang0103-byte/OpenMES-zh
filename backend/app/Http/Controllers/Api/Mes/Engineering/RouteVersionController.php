@@ -41,16 +41,14 @@ class RouteVersionController extends Controller
     public function index(ListRequest $request): JsonResponse
     {
         $actor = $request->user();
-        $rows = ProductRevision::selectable()->with(['productType', 'processTemplate'])
-            ->whereHas('productType', fn ($products) => $products->where('tenant_id', $actor->tenant_id))
-            ->whereHas('processTemplate', fn ($templates) => $templates->where('tenant_id', $actor->tenant_id)
-                ->whereColumn('process_templates.product_type_id', 'product_revisions.product_type_id'))
+        $pending = $request->validated('quality_review_status') === 'pending';
+        $rows = $this->designs->routeRevisions($actor, approvalCandidates: $pending)
             ->when($request->filled('q'), function ($revisions) use ($request) {
                 $q = '%'.$request->validated('q').'%';
                 $revisions->where(fn ($rows) => $rows->whereLike('revision_code', $q)->orWhereHas('productType',
                     fn ($products) => $products->whereLike('code', $q)->orWhereLike('name', $q)));
             })->orderBy('product_type_id')->orderBy('revision_code')->orderBy('id');
-        if ($request->validated('quality_review_status') === 'pending') {
+        if ($pending) {
             // Eligibility depends on compilation and the previous signed fingerprint.
             // Inspect only drafts, in bounded batches, before counting/paginating.
             $page = $request->integer('page', 1);
@@ -58,19 +56,17 @@ class RouteVersionController extends Controller
             $offset = ($page - 1) * $perPage;
             $items = [];
             $total = 0;
-            $rows->whereExists(fn ($query) => $query->from('execution_route_versions')
-                ->whereColumn('product_revision_id', 'product_revisions.id')->where('version', 0))
-                ->chunk(100, function (Collection $batch) use ($actor, $offset, $perPage, &$items, &$total) {
-                    foreach ($this->routeRows($batch, $actor) as $row) {
-                        if ($row['quality_review_status'] !== 'pending') {
-                            continue;
-                        }
-                        if ($total >= $offset && count($items) < $perPage) {
-                            $items[] = $row;
-                        }
-                        $total++;
+            $rows->chunk(100, function (Collection $batch) use ($actor, $offset, $perPage, &$items, &$total) {
+                foreach ($this->routeRows($batch, $actor) as $row) {
+                    if ($row['quality_review_status'] !== 'pending') {
+                        continue;
                     }
-                });
+                    if ($total >= $offset && count($items) < $perPage) {
+                        $items[] = $row;
+                    }
+                    $total++;
+                }
+            });
 
             return Api::page(new LengthAwarePaginator($items, $total, $perPage, $page));
         }
@@ -545,7 +541,7 @@ class RouteVersionController extends Controller
     private function requireActiveSetup(ProductRevision $revision, User $actor): void
     {
         if (! $revision->productType->is_active || ! $this->template($revision, $actor)?->is_active) {
-            throw ValidationException::withMessages(['process_template_id' => 'An active product and process template are required.']);
+            throw ValidationException::withMessages(['process_template_id' => '必须选择已启用的产品和工艺模板。']);
         }
     }
 

@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MotionConfig } from 'motion/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider, useAuth } from '../lib/auth.jsx';
 import { canAccessPage, pages } from '../lib/navigation.js';
@@ -150,6 +150,76 @@ describe('生产计划与仓库', () => {
         expect(container.textContent).not.toContain('生产发起领料单');
         await click('已取消 1');
         expect(fetcher.mock.calls.some(([url]) => url.includes('status=cancelled'))).toBe(true);
+    });
+
+    it.each(['ISS-OUTSIDE', '31'])('深链 %s 直达后切换队列、搜索和清除工单筛选均跟随首单，空队列清除详情', async (link) => {
+        const vouchers = ['OUTSIDE', 'FIRST', 'SECOND', 'SEARCH', 'ALL'].map((code, index) => ({
+            id: 31 + index, voucher_no: `ISS-${code}`, status: index ? 'requested' : 'cancelled', lines: [],
+        }));
+        const [outside, first, second, match, all] = vouchers;
+        let empty = false;
+        function QueuePage() {
+            const { search } = useLocation();
+            return <><output data-queue-search>{search}</output><MaterialVouchersPage /></>;
+        }
+        await mount(QueuePage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) {
+                const params = url.searchParams;
+                let rows = [];
+                if (params.get('voucher_no') === outside.voucher_no) rows = [outside];
+                else if (!empty && params.get('status') === 'requested') {
+                    if (!params.has('q')) rows = [first, second];
+                    else if (params.get('q') === '泵体') rows = params.has('work_order_id') ? [match] : [all, match];
+                }
+                return json({ vouchers: rows, counts: { requested: 2 } }, listMeta(rows.length));
+            }
+            const row = vouchers.find((item) => url.pathname.endsWith('/vouchers/' + item.id));
+            if (row) return json(row);
+        }, { path: `/warehouse/issues?voucher=${link}&work_order_id=42&view=queue` });
+        const search = () => new URLSearchParams(container.querySelector('[data-queue-search]').textContent);
+        const detail = () => container.querySelector('.mes-voucher-document h2 span')?.textContent;
+        const selectRow = async (index) => act(async () => container.querySelectorAll('.mes-voucher-queue button')[index].click());
+        expect(detail()).toBe(outside.voucher_no);
+        await click('待备料 2');
+        expect(detail()).toBe(first.voucher_no);
+        expect(Object.fromEntries(search())).toEqual({ work_order_id: '42', view: 'queue' });
+        await selectRow(1);
+        expect(detail()).toBe(second.voucher_no);
+        expect(search().get('voucher')).toBe(String(second.id));
+        await change('搜索发料单', ' 泵体 ');
+        await click('查询');
+        expect(detail()).toBe(match.voucher_no);
+        expect(search().has('voucher')).toBe(false);
+        await selectRow(0);
+        await click('清除工单筛选');
+        expect(detail()).toBe(all.voucher_no);
+        expect(Object.fromEntries(search())).toEqual({ view: 'queue' });
+        empty = true;
+        await click('查询');
+        expect(container.textContent).toContain('当前队列无单据');
+        expect(container.querySelector('.mes-voucher-detail').textContent).toContain('选择一张发料单');
+        expect(container.querySelector('.mes-voucher-document')).toBeNull();
+    });
+
+    it('无深链时切入空队列会中止旧单据请求，迟到的详情不能重新出现', async () => {
+        const previous = { id: 21, voucher_no: 'ISS-PREVIOUS', status: 'requested', lines: [] };
+        let resolveDetail;
+        let detailSignal;
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/vouchers')) {
+                const rows = url.searchParams.get('status') === 'closed' ? [] : [previous];
+                return json({ vouchers: rows, counts: { closed: 0 } }, listMeta(rows.length));
+            }
+            if (url.pathname.endsWith('/vouchers/21')) {
+                detailSignal = options.signal;
+                return new Promise((resolve) => { resolveDetail = resolve; });
+            }
+        }, { path: '/warehouse/issues' });
+        await click('已关闭 0');
+        expect(detailSignal.aborted).toBe(true);
+        await act(async () => resolveDetail(json(previous)));
+        expect(container.textContent).not.toContain(previous.voucher_no);
+        expect(container.querySelector('.mes-voucher-detail').textContent).toContain('选择一张发料单');
     });
 
     it('discards a slow delivery response when a newer purchase filter is submitted', async () => {

@@ -30,6 +30,14 @@ const tabs = [
     { value: 'allocations', label: '工单预留分配', icon: Link2 },
 ];
 const states = { open: ['接收中', 'teal'], inspection: ['待质量放行', 'warning'], released: ['已放行', 'ok'], rejected: ['检验拒收', 'danger'] };
+const feederLabels = new Map([['install', '装机'], ['preassembly', '预装'], ['mount', '装配']]);
+
+function feederLabel({ feeder_label, feeder_key }) {
+    const label = feeder_label?.trim();
+    const key = label || feeder_key?.trim();
+    return feederLabels.get(key?.toLowerCase()) || label || (key ? `预装需求（${key}）` : '预装需求');
+}
+
 const actions = {
     create: '新建通用预装批次', receive: '完工接收入台账', inspect: '独立质量放行检验',
     allocate: '分配/预留给主工单', release: '归还预留至通用库存', detach: '解绑/拆除（审计留痕）',
@@ -178,7 +186,8 @@ function BatchForm({ action, onDone, setBusy }) {
     const bindings = (lookup?.bindings ?? []).filter((row) => !row.detached_at);
     const stations = (batch?.workstations ?? []).filter((row) =>
         part?.target_line_id != null && String(row.line_id) === String(part.target_line_id));
-    const blocked = (kind === 'create' && (!catalog?.options?.length || !catalog?.locations?.length))
+    const locations = (catalog?.locations ?? []).filter((row) => !row.is_quarantine);
+    const blocked = (kind === 'create' && (!catalog?.options?.length || !locations.length))
         || (kind === 'allocate' && !demands.length) || (kind === 'detach' && (!bindings.length || !stations.length));
     return (
         <form className="mes-form mes-numeric" onSubmit={submit}>
@@ -193,9 +202,9 @@ function BatchForm({ action, onDone, setBusy }) {
                         </Select>
                         <Select label="交接库位" name="location" required defaultValue="">
                             <option value="" disabled>请选择库位</option>
-                            {(catalog?.locations ?? []).map((row) => <option key={row.id} value={row.id}>{row.code} {row.name}</option>)}
+                            {locations.map((row) => <option key={row.id} value={row.id}>{row.code} {row.name}</option>)}
                         </Select>
-                        {catalog && blocked && <InlineAlert tone="warning">请确认已有预装工艺和启用的交接库位。</InlineAlert>}
+                        {catalog && blocked && <InlineAlert tone="warning">请确认已有预装工艺和已启用的非隔离交接库位。</InlineAlert>}
                     </>
                 )}
                 {kind === 'receive' && <Input autoFocus label="完工 SN / PSN" name="serial" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} scanner required />}
@@ -448,7 +457,7 @@ export default function PreassemblyPage() {
                         return (
                             <StaggerItem key={reservation.id}>
                                 <Card title={`主工单 ${reservation.target_order_no ?? '未标明'} · 工序 ${reservation.step_no}`} {...(items.length ? contextProps(items) : {})}>
-                                    <p className="mb-3"><span className="mes-mono">{batch.code}</span> · {reservation.feeder_key} · 剩余预留 {reservation.remaining_qty} 件</p>
+                                    <p className="mb-3"><span className="mes-mono">{batch.code}</span> · {feederLabel(reservation)} · 剩余预留 {reservation.remaining_qty} 件</p>
                                     {allowed.allocate && reservation.remaining_qty > 0 && <div className="mes-button-row">
                                         <Button variant="secondary" onClick={() => setAction({ kind: 'allocate', batch, reservation })}><ArrowLeftRight size={14} aria-hidden="true" />调配至另一需求</Button>
                                         <Button variant="secondary" onClick={() => setAction({ kind: 'release', batch, reservation })}><Undo2 size={14} aria-hidden="true" />{actions.release}</Button>

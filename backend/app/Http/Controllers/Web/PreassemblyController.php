@@ -32,6 +32,7 @@ class PreassemblyController extends Controller
         $planning = Inventory::canPlan($actor);
         $term = trim($request->string('code')->value());
         $positions = $planning ? ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+            ->where('is_quarantine', false)
             ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->orderBy('code')->get(['id', 'code', 'name']) : [];
 
         return Inertia::render('production/Preassembly', [

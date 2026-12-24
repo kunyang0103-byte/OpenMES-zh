@@ -11,6 +11,8 @@ use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\TemplateStep;
+use App\Models\Tenant;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
@@ -20,6 +22,7 @@ use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StandardActions;
 use Database\Seeders\IssueTypesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -79,6 +82,36 @@ class PreassemblyInventoryTest extends TestCase
         }
     }
 
+    public function test_quarantine_location_is_hidden_and_cannot_be_submitted_through_web_or_api(): void
+    {
+        $location = ReceivingLocation::where('code', 'CDU-R01')->sole();
+        $location->update(['is_quarantine' => true]);
+        $otherWarehouse = Warehouse::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $foreign = ReceivingLocation::create(['warehouse_id' => $otherWarehouse->id, 'tenant_id' => $otherWarehouse->tenant_id,
+            'code' => 'PA-OTHER', 'name' => '其他租户交接位', 'is_active' => true]);
+        $this->as('pmc')->get('/preassembly')->assertOk()->assertInertia(fn ($page) => $page
+            ->has('locations', 1)->where('locations.0.code', 'CDU-F01'));
+        $option = $this->getJson('/api/mes/v1/preassembly/catalog')->assertOk()
+            ->assertJsonCount(1, 'data.locations')->assertJsonPath('data.locations.0.code', 'CDU-F01')->json('data.options.0.option');
+        $request = ['request_id' => (string) Str::uuid(), 'quantity' => 1, 'location' => $location->id, 'option' => $option];
+        $endpoint = '/api/mes/v1/preassembly/batches';
+        $error = '预装交接库位不能使用质量隔离区库位。';
+        $this->post('/preassembly/batches', $request)->assertSessionHasErrors(['execution' => $error]);
+        $this->postJson($endpoint, $request)->assertUnprocessable()->assertJsonPath('errors.execution.0', $error);
+        $this->postJson($endpoint, [...$request, 'location' => $foreign->id])->assertNotFound();
+        $location->update(['is_active' => false]);
+        $this->postJson($endpoint, $request)->assertNotFound();
+        $this->assertDatabaseCount(Inventory::BATCHES, 0);
+        $this->assertDatabaseCount('work_orders', 0);
+
+        $location->update(['is_active' => true, 'is_quarantine' => false]);
+        $this->as('operator')->postJson($endpoint, $request)->assertForbidden();
+        $id = $this->as('pmc')->postJson($endpoint, $request)->assertCreated()->assertJsonPath('data.location', $location->id)->json('data.id');
+        $this->postJson($endpoint, $request)->assertCreated()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount(Inventory::BATCHES, 1);
+        $this->assertDatabaseCount('work_orders', 1);
+    }
+
     public function test_stock_before_main_order_release_and_explicit_reallocation_have_one_physical_destination(): void
     {
         $location = ReceivingLocation::where('code', 'CDU-R01')->sole();
@@ -116,6 +149,12 @@ class PreassemblyInventoryTest extends TestCase
         $this->as('operator')->post('/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])->assertSessionHasErrors('execution');
         $this->act('operator', 'bind', ['serial' => 'MODULE-1', 'station_id' => $this->branch->id, 'lot' => $lot, 'quantity' => 1]);
         $this->act('operator', 'finish', ['serial' => 'MODULE-1', 'station_id' => $this->branch->id, 'number' => 1, 'checks' => []]);
+        $location->update(['is_quarantine' => true]);
+        $this->postJson('/api/mes/v1/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])
+            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '交接位已停用或为隔离库位。');
+        $this->assertDatabaseCount(Inventory::PARTS, 0);
+        $this->assertDatabaseHas(Inventory::BATCHES, ['id' => $batch->id, 'status' => 'open']);
+        $location->update(['is_quarantine' => false]);
         $this->post('/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])->assertRedirect()->assertSessionHasNoErrors();
         $this->post('/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])->assertRedirect()->assertSessionHasNoErrors();
         $part = DB::table(Inventory::PARTS)->sole();
@@ -126,6 +165,9 @@ class PreassemblyInventoryTest extends TestCase
         $this->as('quality')->post('/preassembly/batches/'.$batch->id.'/inspect', ['passed' => true, 'note' => '尺寸与功能合格'])->assertSessionHasNoErrors();
         $this->as('pmc')->post('/preassembly/allocations', [...$targetA, ...$allocation])->assertSessionHasNoErrors();
         $this->post('/preassembly/allocations', [...$targetA, ...$allocation])->assertSessionHasNoErrors();
+        $this->postJson('/api/mes/v1/preassembly/allocations', [...$targetA, ...$allocation])->assertOk()
+            ->assertJsonPath('data.reservations.0.feeder_key', 'pump_module')
+            ->assertJsonPath('data.reservations.0.feeder_label', '泵阀模组');
         $source = DB::table(Inventory::RESERVATIONS)->sole();
         $this->post('/preassembly/allocations', [...$targetB, ...$allocation, 'request_id' => (string) Str::uuid()])->assertSessionHasErrors('execution');
         $this->get('/preassembly?'.http_build_query(['work_order' => $mainB->id, ...$targetB]))->assertOk()
@@ -200,6 +242,41 @@ class PreassemblyInventoryTest extends TestCase
         $this->assertNotNull(DB::table(Inventory::BINDINGS)->where('id', $oldBinding->id)->value('detached_at'));
         $this->assertSame(0, app(Inventory::class)->available(DB::table(Inventory::BATCHES)->find($batch->id)));
         $this->assertDatabaseCount('execution_transfers', 2);
+    }
+
+    public function test_reservations_read_labels_from_the_matching_release_step_and_feeder_in_bulk(): void
+    {
+        $this->as('pmc');
+        $base = '/api/mes/v1/preassembly';
+        $option = $this->getJson($base.'/catalog')->assertOk()->json('data.options.0.option');
+        $batch = $this->postJson($base.'/batches', ['request_id' => (string) Str::uuid(), 'quantity' => 1,
+            'location' => ReceivingLocation::where('code', 'CDU-R01')->sole()->id, 'option' => $option,
+        ])->assertCreated()->json('data.id');
+        $first = $this->main('PA-FIRST', 1)->execution_release_id;
+        $second = $this->main('PA-SECOND', 1)->execution_release_id;
+        $plan = Execution::plan($first);
+        $plan['steps'][0]['traveler']['stock_feeders'] = [['key' => 'pump_module', 'label' => '预装泵体']];
+        $plan['steps'][1]['traveler']['stock_feeders'] = [
+            ['key' => 'install', 'label' => '装机复核'], ['key' => 'pump_module', 'label' => '安装泵体'],
+        ];
+        DB::table('execution_releases')->where('id', $first)->update(['plan' => Execution::json($plan)]);
+        foreach ([[$first, 1, 'pump_module'], [$first, 2, 'install'], [$first, 2, 'pump_module'],
+            [$second, 2, 'pump_module'], [$second, 2, 'install']] as [$release, $step, $key]) {
+            DB::table(Inventory::RESERVATIONS)->insert(['preassembly_batch_id' => $batch, 'release_id' => $release,
+                'step_no' => $step, 'feeder_key' => $key, 'remaining_qty' => 0]);
+        }
+
+        $planReads = 0;
+        DB::listen(function (QueryExecuted $query) use (&$planReads) {
+            if (str_contains($query->sql, 'from "execution_releases"')) {
+                $planReads++;
+            }
+        });
+        $rows = $this->getJson($base.'/batches/'.$batch)->assertOk()->assertJsonCount(5, 'data.reservations')
+            ->assertJsonMissingPath('data.reservations.0.plan')->json('data.reservations');
+        $this->assertSame(['预装泵体', '装机复核', '安装泵体', '泵阀模组', null], array_column($rows, 'feeder_label'));
+        $this->assertSame(['pump_module', 'install', 'pump_module', 'pump_module', 'install'], array_column($rows, 'feeder_key'));
+        $this->assertSame(1, $planReads);
     }
 
     public function test_expanded_bom_must_cover_exact_branch_internal_quantities(): void

@@ -25,6 +25,52 @@ class RouteAuxiliaryConsumableReferenceTest extends TestCase
 
     private const API = '/api/mes/v1/engineering';
 
+    public function test_builtin_material_type_defaults_are_localized_once_without_touching_custom_names(): void
+    {
+        $types = [
+            'raw_material' => ['原材料', 'Raw Material', ' RAW_MATERIAL ', ''],
+            'semi_finished' => ['半成品', 'Semi-Finished Product', 'semi_finished', 'Semi-Finished'],
+            'packaging' => ['包装材料', 'Packaging Material', 'packaging', '  '],
+            'auxiliary' => ['辅料', 'Auxiliary Material', 'auxiliary', ''],
+        ];
+        $tenants = Tenant::factory()->count(3)->create();
+        $table = DB::table('material_types');
+        $expected = [];
+        foreach ($types as $code => [$name, $default, $alias, $variant]) {
+            foreach ([null, ...$tenants->modelKeys()] as $index => $tenant) {
+                $old = [$default, $alias, $variant, '车间专用材料'][$index];
+                $id = (clone $table)->insertGetId(['code' => $code, 'tenant_id' => $tenant, 'name' => $old]);
+                $expected[$id] = $index === 3 ? $old : $name;
+            }
+        }
+        $custom = (clone $table)->insertGetId(['code' => 'custom', 'name' => 'Raw Material']);
+        $expected[$custom] = 'Raw Material';
+
+        $migration = require database_path('migrations/2026_12_24_100000_localize_builtin_material_type_names.php');
+        $migration->up();
+        $this->assertSame($expected, (clone $table)->orderBy('id')->pluck('name', 'id')->all());
+        $snapshot = (clone $table)->orderBy('id')->get();
+        $this->travel(1)->minute();
+        $migration->up();
+        $migration->down();
+        $this->assertEquals($snapshot, (clone $table)->orderBy('id')->get());
+
+        (clone $table)->whereNull('tenant_id')->delete();
+        $this->seed(MaterialTypesSeeder::class);
+        foreach ($types as $code => [$name, $default]) {
+            $standalone = (clone $table)->whereNull('tenant_id')->where('code', $code);
+            $this->assertSame($name, $standalone->sole()->name);
+            $standalone->update(['name' => $default]);
+        }
+        $this->seed(MaterialTypesSeeder::class);
+        foreach ($types as $code => [$name]) {
+            $this->assertSame($name, (clone $table)->whereNull('tenant_id')->where('code', $code)->sole()->name);
+        }
+        (clone $table)->whereNull('tenant_id')->where('code', 'packaging')->update(['name' => 'Custom Packaging']);
+        $this->seed(MaterialTypesSeeder::class);
+        $this->assertSame('Custom Packaging', (clone $table)->whereNull('tenant_id')->where('code', 'packaging')->sole()->name);
+    }
+
     public function test_migration_and_seeder_idempotently_localize_auxiliary_without_overwriting_custom_names(): void
     {
         $tenantDefault = Tenant::factory()->create();

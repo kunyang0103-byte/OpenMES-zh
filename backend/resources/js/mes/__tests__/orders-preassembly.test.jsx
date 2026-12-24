@@ -1099,7 +1099,8 @@ describe('办公室工单与预装', () => {
         let created = false;
         let parts = [];
         let reservations = [];
-        const catalog = { options: [{ option: 'a'.repeat(64), item_code: 'PA-KIT', revision: 'A', station_name: '预装工位' }], locations: [{ id: 5, code: 'PA-BIN' }] };
+        const catalog = { options: [{ option: 'a'.repeat(64), item_code: 'PA-KIT', revision: 'A', station_name: '预装工位' }],
+            locations: [{ id: 5, code: 'PA-BIN' }, { id: 6, code: 'PA-HOLD', name: '质量隔离区', is_quarantine: true }] };
         await mount('/mes/preassembly?tab=batches', (url, { method, body }) => {
             const path = url.pathname.slice(base.length);
             if (method === 'POST') {
@@ -1129,6 +1130,7 @@ describe('办公室工单与预装', () => {
 
         await click('新建通用预装批次');
         await find(() => dialog()?.querySelector('option[value="5"]'));
+        expect(dialog().querySelector('select[name=location] option[value="6"]')).toBeNull();
         await submit({ option: catalog.options[0].option, location: '5' });
         await click('完工接收入台账');
         await submit({ serial: 'BRANCH-SN' });
@@ -1151,6 +1153,23 @@ describe('办公室工单与预装', () => {
         expect(label.target).toBe('_blank');
         await click('工单预留分配');
         await find(() => container.textContent.includes('剩余预留 1 件'));
+        expect(container.textContent).toContain('PA-B-DEMO · 预装 · 剩余预留 1 件');
+    });
+
+    it('工单预留优先显示冻结路线标签，旧记录的默认需求项显示中文', async () => {
+        const batch = { id: 8, code: 'PA-B-LABEL', status: 'released' };
+        const reservations = [
+            { id: 1, step_no: 10, feeder_key: 'install', feeder_label: '水泵并入', remaining_qty: 1 },
+            { id: 2, step_no: 20, feeder_key: 'install', feeder_label: null, remaining_qty: 2 },
+            { id: 3, step_no: 30, feeder_key: 'mount', remaining_qty: 3 },
+        ];
+        await mount('/mes/preassembly?tab=allocations', (url) => url.pathname.endsWith('/batches/8')
+            ? json({ ...batch, reservations }) : json([batch]));
+        await find(() => container.textContent.includes('剩余预留 3 件'));
+        expect(container.textContent).toContain('水泵并入 · 剩余预留 1 件');
+        expect(container.textContent).toContain('装机 · 剩余预留 2 件');
+        expect(container.textContent).toContain('装配 · 剩余预留 3 件');
+        expect(container.textContent).not.toMatch(/install|mount/);
     });
 
     it('预装快捷菜单保留批次、单件与分配卡片的真实标题', async () => {
