@@ -334,9 +334,10 @@ class PhaseOneFlowTest extends TestCase
         $entry = ['kind' => 'inspection_record', 'action_id' => 'inspect'];
         $this->post($root.'start', [...$data, 'number' => 4])->assertRedirect()->assertSessionHasNoErrors();
         $this->postJson($inspection, [...$request, ...$entry, 'items' => [['item_id' => 'check', 'value' => false]]])->assertOk();
-        $this->postJson($inspection, [...$request, 'kind' => 'inspection_ng_hold'])->assertOk();
+        $this->postJson($inspection, [...$request, 'kind' => 'inspection_ng_hold'])->assertForbidden();
+        $this->asActor($fixture['users']['quality'])->postJson($inspection, [...$request, 'kind' => 'inspection_ng_hold'])->assertOk();
         $rework = ['unit_id' => $unit->id, 'step' => 2, 'test_step' => 4, 'reason' => 'Inspect repaired connection'];
-        $this->asActor($fixture['users']['quality'])->postJson('/api/mes/v1/quality/rework', [...$rework, 'step' => 3])->assertUnprocessable();
+        $this->postJson('/api/mes/v1/quality/rework', [...$rework, 'step' => 3])->assertUnprocessable();
         $this->postJson('/api/mes/v1/quality/rework', $rework)->assertCreated()->assertJsonPath('data.target_step', 2);
         $passes = DB::table('execution_passes')->where('card_id', $card->id)->whereNotNull('invalidated_at')->orderBy('step_no')->pluck('step_no')->all();
         $this->assertSame([2, 3, 4], $passes);

@@ -223,7 +223,7 @@ class TargetedReworkRecheckScopeTest extends TestCase
         $this->complete(range(60, 110, 10));
         $this->start(120);
         $this->inspect(120, false);
-        $this->inspection->triggerNgHold($this->unit, 120, 1, $this->station->id, $this->users['operator']);
+        $this->inspection->triggerNgHold($this->unit, 120, 1, $this->station->id, $this->users['quality']);
         $this->actor('quality');
 
         return [$plan, ['unit_id' => $this->unit->id, 'step' => 60, 'test_step' => 120, 'reason' => '返修后复检']];
@@ -272,7 +272,7 @@ class TargetedReworkRecheckScopeTest extends TestCase
         $this->complete([60, 80]);
         $this->start(120);
         $this->inspect(120, false);
-        $second = $this->inspection->triggerNgHold($this->unit, 120, 2, $this->station->id, $this->users['operator']);
+        $second = $this->inspection->triggerNgHold($this->unit, 120, 2, $this->station->id, $this->users['quality']);
         $card = Execution::card($this->unit);
         $this->assertSame(2, Execution::holds($card)->count());
         $this->postJson(self::API.'/rework', $request)->assertCreated()->assertJsonPath('data.inspection_hold_id', $second);

@@ -323,6 +323,9 @@ class UnitProductionService
 
     public function assertMaterialReady(SerialUnit $unit, array $plan, array $step): void
     {
+        if (! StepMaterials::stepRequiresMaterials($plan, $step['number'])) {
+            return;
+        }
         $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $step['number'],
             $this->stepMaterials->forOrder($unit->workOrder), Execution::card($unit)->id));
     }
@@ -401,8 +404,8 @@ class UnitProductionService
     public function start(SerialUnit $unit, int $number, int $station, User $actor, string $mode = 'manual', bool $shiftSupport = false, bool $terminal = false): void
     {
         DB::transaction(function () use ($unit, $number, $station, $actor, $mode, $shiftSupport, $terminal) {
-            Execution::order($unit->work_order_id, $actor, shiftSupport: $shiftSupport);
-            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $shiftSupport);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::query())->findOrFail($unit->id);
             [$card, $plan, $step] = $this->station($unit, $number, $station, $actor, true, true, $shiftSupport);
             $mapped = isset($step['stations']);
             $assignments = app(StationAssignments::class);
@@ -483,8 +486,8 @@ class UnitProductionService
     {
         DB::transaction(function () use ($unit, $number, $station, $actor, $reason, $shiftSupport) {
             abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::SUPERVISE), 403);
-            Execution::order($unit->work_order_id, $actor, shiftSupport: $shiftSupport);
-            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $shiftSupport);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::query())->findOrFail($unit->id);
             $card = Execution::card($unit);
             $step = Execution::readyStep($card, Execution::plan($card->release_id), $number);
             Execution::require($step && ! Execution::openRework($card)
@@ -517,10 +520,49 @@ class UnitProductionService
         return $q->firstOrFail();
     }
 
+    /**
+     * Decide before acquiring serial_units lock whether finishing this step can
+     * complete the unit and update work_orders.produced_qty. Pre-locking
+     * work_orders only for terminal steps preserves work_orders -> serial_units
+     * acyclic order while eliminating order-row contention on all non-final steps (R-03).
+     */
+    public function shouldLockOrderForFinish(SerialUnit $unit, ?int $number = null): bool
+    {
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        if (! $card || $card->completed_at !== null) {
+            return false;
+        }
+        $plan = Execution::plan($card->release_id);
+        $pending = Execution::pendingSteps($card, $plan);
+        if ($pending === []) {
+            return false;
+        }
+        if ($number !== null && count(Execution::downstreamNumbers($plan, $number)) === 1) {
+            return true;
+        }
+        if (! Execution::hasGraph($plan)) {
+            return count($pending) === 1 && ($number === null || (int) $pending[0]['number'] === $number);
+        }
+        $ready = Execution::readySteps($card, $plan);
+        if (count($ready) === count($pending)) {
+            return true;
+        }
+        if ($number === null) {
+            foreach ($ready as $step) {
+                if (count(Execution::downstreamNumbers($plan, (int) $step['number'])) === 1) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     public function finish(SerialUnit $unit, int $number, int $station, array $checks, User $actor, array $scanned = [], array $values = [], bool $puttingAway = false, array $stockScans = [], bool $shiftSupport = false): void
     {
         DB::transaction(function () use ($unit, $number, $station, $checks, $actor, $scanned, $values, $puttingAway, $stockScans, $shiftSupport) {
-            $unit = app(ProcessInspectionService::class)->lockUnit($unit->id, $actor, $shiftSupport);
+            $lockOrder = $this->shouldLockOrderForFinish($unit, $number);
+            $unit = app(ProcessInspectionService::class)->lockUnit($unit->id, $actor, $shiftSupport, lockOrder: $lockOrder);
             $this->complete($unit, $number, $station, $checks, $actor, $scanned, $values, $puttingAway, $stockScans, $shiftSupport);
         });
     }
@@ -604,17 +646,27 @@ class UnitProductionService
         }
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();
         Execution::event($unit, $actor, 'unit_step_completed', ['step' => $number, 'cycle' => $pass->cycle, 'checks' => $checks], $station, $batchStep);
+        $completedUnit = false;
         if (Execution::pendingSteps($card, $plan) === []) {
             DB::table('execution_cards')->where('id', $card->id)->update(['completed_at' => $finishedAt, 'updated_at' => $finishedAt]);
             $unit->update(['produced_at' => $finishedAt]);
+            $completedUnit = true;
         }
-        $this->refreshProgress($unit->workOrder, $unit->batch);
+        if ($completedUnit) {
+            $this->refreshProgress($unit->workOrder, $unit->batch);
+        } else {
+            $this->refreshSingleBatchStep($unit->batch, $number);
+        }
         app(LinesideWarehouseService::class)->backflush($unit, $card, $plan, $number, $actor);
     }
 
     public function materialProgress(SerialUnit $unit, array $plan, int $number, ?array $inventory = null, bool $includeIdentifiers = false): array
     {
-        return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forOrder($unit->workOrder), $includeIdentifiers);
+        if (! StepMaterials::stepRequiresMaterials($plan, $number)) {
+            return [];
+        }
+
+        return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forUnit($unit->workOrder, $unit), $includeIdentifiers);
     }
 
     public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null, ?User $actor = null, bool $shiftSupport = false, ?string $finishedAt = null): array
@@ -703,7 +755,7 @@ class UnitProductionService
 
     public function refreshProgress(WorkOrder $order, Batch $batch): void
     {
-        $order = WorkOrder::whereKey($order->id)->lockForUpdate()->firstOrFail();
+        $order = Execution::lockForNoKeyUpdate(WorkOrder::whereKey($order->id))->firstOrFail();
         $this->refreshBatchProgress($order, $batch);
         $completed = WorkOrderPlanService::completedCards($order);
         $total = $completed->count();
@@ -719,23 +771,53 @@ class UnitProductionService
         $order->update($updates);
     }
 
+    /**
+     * Targeted single-step refresh for non-final step completions: updates only
+     * the finished step's batch_steps row without locking work_orders or batches (R-03).
+     */
+    private function refreshSingleBatchStep(Batch $batch, int $stepNumber): void
+    {
+        $step = Execution::lockForNoKeyUpdate($batch->steps()->where('step_number', $stepNumber))->first();
+        if (! $step || $step->status === 'SKIPPED') {
+            return;
+        }
+        $count = DB::table('execution_passes as p')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->where('c.batch_id', $batch->id)
+            ->where('p.step_no', $stepNumber)
+            ->whereNull('p.invalidated_at')
+            ->whereNotNull('p.finished_at')
+            ->count();
+        $step->update([
+            'passed_qty' => $count,
+            'status' => $count >= $batch->target_qty ? 'DONE' : ($count > 0 ? 'IN_PROGRESS' : 'READY'),
+        ]);
+    }
+
     public function refreshBatchProgress(WorkOrder $order, Batch $batch): void
     {
-        $batch = Batch::whereKey($batch->id)->lockForUpdate()->firstOrFail();
+        $batch = Execution::lockForNoKeyUpdate(Batch::whereKey($batch->id))->firstOrFail();
         $cards = DB::table('execution_cards')->where('batch_id', $batch->id);
         $release = (clone $cards)->value('release_id');
         $plan = $release ? Execution::plan($release) : null;
         $labelStep = $plan ? UnitLabelService::labelStep($plan) : null;
         $graph = $plan && Execution::hasGraph($plan);
         $unitNumbers = $graph ? array_column(Execution::unitSteps($plan), 'number') : [];
+        $countsByStep = DB::table('execution_passes as p')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->where('c.batch_id', $batch->id)
+            ->whereNull('p.invalidated_at')
+            ->whereNotNull('p.finished_at')
+            ->groupBy('p.step_no')
+            ->selectRaw('p.step_no, count(*) as total')
+            ->pluck('total', 'p.step_no');
         foreach ($batch->steps as $step) {
             if ($step->status === 'SKIPPED' || ($graph
                 ? ! in_array($step->step_number, $unitNumbers, true)
                 : $labelStep && $step->step_number < $labelStep['number'])) {
                 continue;
             }
-            $count = DB::table('execution_passes')->whereIn('card_id', (clone $cards)->select('id'))
-                ->where('step_no', $step->step_number)->whereNull('invalidated_at')->whereNotNull('finished_at')->count();
+            $count = (int) $countsByStep->get($step->step_number, 0);
             $step->update(['passed_qty' => $count, 'status' => $count >= $batch->target_qty ? 'DONE' : ($count > 0 ? 'IN_PROGRESS' : 'READY')]);
         }
         $produced = WorkOrderPlanService::completedCards($order)->where('c.batch_id', $batch->id)->count();
@@ -870,7 +952,7 @@ class UnitProductionService
     public function verifyFinalAssembly(SerialUnit $unit, array $plan): void
     {
         app(UnitShortageService::class)->assertNoOpenShortages($unit);
-        $inventory = $this->stepMaterials->forOrder($unit->workOrder);
+        $inventory = $this->stepMaterials->forUnit($unit->workOrder, $unit);
         foreach ($plan['steps'] as $step) {
             foreach ($this->stepMaterials->progress($plan, $step['number'], $unit->id, $inventory) as $item) {
                 Execution::require($item['invalid'] === 0 && $item['installed'] === $item['required'], '实际在装数量、批次状态或版本与锁定 BOM 不一致。');

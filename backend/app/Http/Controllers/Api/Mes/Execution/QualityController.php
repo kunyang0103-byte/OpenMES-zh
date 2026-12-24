@@ -156,8 +156,9 @@ class QualityController
         $data = $request->validated();
 
         return DB::transaction(function () use ($actor, $data) {
-            $unit = OrderTravelerController::resolveUnit($actor, $data);
-            $this->quality->ipqc($unit, $data['step'], $data['passed'], $data['batch_scope'] ?? false,
+            $batchScope = (bool) ($data['batch_scope'] ?? false);
+            $unit = OrderTravelerController::resolveUnit($actor, $data, lockOrder: $batchScope);
+            $this->quality->ipqc($unit, $data['step'], $data['passed'], $batchScope,
                 $data['notes'], $actor, $data['station_id'] ?? null, defectCodeId: $data['defect_code_id'] ?? null);
             $record = DB::table('execution_ipqc')->where(['card_id' => Execution::card($unit)->id, 'step_no' => $data['step']])
                 ->latest('id')->firstOrFail();

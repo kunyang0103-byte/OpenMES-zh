@@ -177,6 +177,10 @@ class TerminalInlineController
     {
         $station = $this->station($request);
         $data = $request->validated();
+        $command = $request->command();
+        if ($command === 'ng-hold') {
+            abort_unless(ProcessInspectionService::canTriggerNgHold($request->user()), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
+        }
         abort_if(isset($data['station_id']) && (int) $data['station_id'] !== $station->id, 403);
         $id = $data['unit_id'] ?? null;
         if ($id === null && $evidence !== null) {
@@ -185,11 +189,11 @@ class TerminalInlineController
         }
         abort_unless($id, 422, 'Select the unit at this station.');
         $unit = app(ProcessInspectionService::class)->lockUnit((int) $id, $request->user(), shiftSupport: true);
-        $command = $request->command();
         app(StationTerminalExecution::class)->authorizeInspection($unit, $station, $request->user(), $data,
             hash('sha256', $request->attributes->get('stationTerminal')->session_id),
             (in_array($command, ['sign', 'sign-prepare'], true) && in_array($data['role'] ?? null, ['mutual', 'supervisor'], true))
-                || ($command === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc'),
+                || ($command === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc')
+                || $command === 'ng-hold',
             in_array($command, ['evidence-upload', 'evidence-delete', 'mobile-token', 'ng-hold'], true));
 
         return [$unit, $station];

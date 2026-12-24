@@ -18,16 +18,28 @@ class StationBadgeController extends Controller
     public function session(Request $request): JsonResponse
     {
         $personal = $request->user() !== null;
-        $state = DB::transaction(function () use ($request, $personal) {
-            $terminal = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))->lockForUpdate()->first();
-            if (! $terminal || ! $this->badges->station($terminal)) {
-                return $this->badges->state(null, null);
-            }
+        $token = $request->cookie(StationBadgeAccess::COOKIE);
+        $terminal = $this->badges->binding($token)->first();
+        if (! $terminal || ! $this->badges->station($terminal)) {
+            return $this->respond([...$this->badges->state(null, null), 'personal_login' => $personal]);
+        }
 
-            return $this->badges->state($terminal, $personal ? null : $this->badges->currentUser($terminal));
-        });
+        $worker = $personal ? null : $this->badges->currentUser($terminal, persist: false);
+        if (! $personal && $worker === null && $terminal->active_user_id !== null) {
+            // Only acquire a row lock when an expired/invalidated session must be persisted closed.
+            $state = DB::transaction(function () use ($token) {
+                $locked = $this->badges->binding($token)->lockForUpdate()->first();
+                if (! $locked || ! $this->badges->station($locked)) {
+                    return $this->badges->state(null, null);
+                }
 
-        return $this->respond([...$state, 'personal_login' => $personal]);
+                return $this->badges->state($locked, $this->badges->currentUser($locked));
+            });
+
+            return $this->respond([...$state, 'personal_login' => false]);
+        }
+
+        return $this->respond([...$this->badges->state($terminal, $worker), 'personal_login' => $personal]);
     }
 
     public function csrfToken(): JsonResponse

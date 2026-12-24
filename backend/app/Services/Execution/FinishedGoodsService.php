@@ -38,7 +38,7 @@ class FinishedGoodsService
             Pallet::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($pallet);
         }
 
-        return SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)
+        return Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)
             ->where(function ($members) use ($unit, $pallet) {
                 $members->whereKey($unit->id);
                 if ($unit->carton_id !== null) {
@@ -47,7 +47,7 @@ class FinishedGoodsService
                 if ($pallet !== null) {
                     $members->orWhere('pallet_id', $pallet)->orWhereHas('carton', fn ($cartons) => $cartons->where('pallet_id', $pallet));
                 }
-            })->orderBy('id')->lockForUpdate()->get();
+            })->orderBy('id'))->get();
     }
 
     public function storePackage(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = [], ?int $station = null): StockDocument
@@ -173,13 +173,13 @@ class FinishedGoodsService
         }
         Execution::require($order && $order->execution_release_id, '受控成品入库必须绑定生产工单和逐台签放行记录。');
         Execution::require(! PreassemblyInventory::isBranchOrder($order->id), '支线预装件须通过预装交接办理入库。');
-        $order->newQuery()->whereKey($order->id)->lockForUpdate()->firstOrFail();
+        Execution::lockForNoKeyUpdate($order->newQuery()->whereKey($order->id))->firstOrFail();
         $units = DB::table('execution_stock_units as u')->join('execution_cards as c', 'c.id', '=', 'u.card_id')
             ->where('u.stock_document_id', $document->id)->select('c.*', 'u.location_id')->get();
         Execution::require($units->isNotEmpty() && $document->lines->every(fn ($l) => $l->product_type_id === $order->product_type_id)
             && (float) $document->lines->sum('quantity') === (float) $units->count(), '成品单数量必须逐台对应已签放行的 SN。');
         foreach ($units as $card) {
-            $unit = SerialUnit::lockForUpdate()->findOrFail($card->serial_unit_id);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::query())->findOrFail($card->serial_unit_id);
             Execution::eligible($unit, $card);
             BadPartWorkflowService::assertNoOpenCases($unit);
             $plan = Execution::plan($card->release_id);
@@ -300,7 +300,7 @@ class FinishedGoodsService
         $palletIds = $snapshots->pluck('pallet_id')->concat($cartons->pluck('pallet_id'))->filter()->unique();
         $pallets = Pallet::where('tenant_id', $document->tenant_id)->whereIn('id', $palletIds)
             ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
-        $locked = $units->lockForUpdate()->get()->keyBy('id');
+        $locked = Execution::lockForNoKeyUpdate($units)->get()->keyBy('id');
         $packing = app(UnitPackingService::class);
         foreach ($cards as $card) {
             $unit = $locked->get($card->serial_unit_id);

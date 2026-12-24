@@ -18,6 +18,105 @@ class StepMaterials
 {
     public function __construct(private MaterialHandoffService $handoff, private SubstituteApprovals $substitutes) {}
 
+    public static function stepRequiresMaterials(array $plan, int $stepNo): bool
+    {
+        foreach (Execution::directBom($plan) as $item) {
+            if ((int) ($item['step'] ?? 0) === $stepNo && Execution::requiresMaterialBinding($item)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Targeted O(1) inventory snapshot for a single unit's material progress checks
+     * (completionBlockers, traveler, verifyFinalAssembly, wouldExceedBom) without
+     * scanning all cards/passes/claims across the entire work order (R-03).
+     */
+    public function forUnit(WorkOrder $order, SerialUnit $unit): array
+    {
+        $card = DB::table('execution_cards as c')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.serial_unit_id', $unit->id)
+            ->where('c.work_order_id', $order->id)
+            ->where('u.tenant_id', $order->tenant_id)
+            ->first(['c.id', 'c.release_id', 'c.cycle', 'c.operation_cycles', 'c.pre_launched', 'u.id as unit_id', 'u.status']);
+
+        $active = DB::table('serial_unit_components as b')
+            ->leftJoin('batch_steps as s', 's.id', '=', 'b.batch_step_id')
+            ->where('b.serial_unit_id', $unit->id)
+            ->whereNull('b.unbound_at')
+            ->get([
+                'b.serial_unit_id', 'b.material_id', 'b.material_lot_id', 'b.component_serial_unit_id',
+                'b.identifier', 'b.quantity', 'b.unbound_at', 'b.substitute_approval_id',
+                'b.actual_revision', 'b.restores_lot_quota', 's.step_number',
+            ]);
+
+        $lotIds = $active->pluck('material_lot_id')->filter()->unique()->values();
+        $lots = $lotIds->isEmpty()
+            ? collect()
+            : MaterialLot::where('tenant_id', $order->tenant_id)
+                ->whereIn('id', $lotIds)
+                ->get(['id', 'material_id', 'status', 'inspection_id', 'extra_data', 'lot_number', 'expiry_date'])
+                ->keyBy('id');
+
+        $revisions = $lots->isEmpty() ? collect() : $this->lotRevisions($order, $lots);
+        $stoppedLots = $lots->isEmpty()
+            ? collect()
+            : MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lots->keys())->pluck('l.material_lot_id')->flip();
+        $lotInfo = $lots->map(fn ($lot) => [
+            'key' => $this->key($lot->material_id, $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null)),
+            'qualified' => $this->qualified($lot) && ! $stoppedLots->has($lot->id),
+            'semi_finished' => ($lot->extra_data['source'] ?? null) === SemiFinishedStockService::SOURCE,
+            'expired' => $lot->isExpired(),
+            'identifier' => $lot->lot_number,
+        ]);
+
+        $serialIds = $active->pluck('component_serial_unit_id')->filter()->unique()->values();
+        $serials = $serialIds->isEmpty()
+            ? collect()
+            : SerialUnit::whereIn('id', $serialIds)->get(['id', 'serial_no', 'psn', 'extra_data'])->keyBy('id');
+
+        $approvalIds = $active->pluck('substitute_approval_id')->filter()->unique()->values();
+        $approvals = $approvalIds->isEmpty()
+            ? collect()
+            : DB::table('execution_substitute_approvals')
+                ->where('tenant_id', $order->tenant_id)
+                ->whereIn('id', $approvalIds)
+                ->get()
+                ->keyBy('id');
+
+        $semiFinishedIds = $active->filter(fn ($part) => $lotInfo->get($part->material_lot_id)['semi_finished'] ?? false)
+            ->pluck('component_serial_unit_id')->filter()->unique();
+        $releasedSemiFinishedLots = $semiFinishedIds->isEmpty()
+            ? collect()
+            : LotSerialRegistry::releasedSemiFinishedLots($order->tenant_id, $semiFinishedIds);
+
+        $cardIds = $card ? [$card->id] : [];
+        $shortagesService = app(UnitShortageService::class);
+
+        return [
+            'available' => [],
+            'installed' => $active->isEmpty() ? collect() : collect([$unit->id => $active]),
+            'lotInfo' => $lotInfo,
+            'serials' => $serials,
+            'approvals' => $approvals,
+            'releasedSemiFinishedLots' => $releasedSemiFinishedLots,
+            'materialMeta' => collect(),
+            'cards' => $card ? collect([$unit->id => $card]) : collect(),
+            'pending_shortages' => $cardIds === [] ? [] : $shortagesService->pendingQtyMapForCards($cardIds),
+            'shortages' => $cardIds === [] ? [] : $shortagesService->openQtyMapForCards($cardIds),
+            'units' => $card ? collect([$card->id => $unit->id]) : collect(),
+            'releases' => $card ? collect([$card->id => $card->release_id]) : collect(),
+            'current_release' => $order->execution_release_id,
+            'reservations' => [],
+            'reserved' => [],
+            'emergency_reservations' => [],
+            'plans' => collect(),
+        ];
+    }
+
     public function forOrder(WorkOrder $order, bool $reserveActive = true): array
     {
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
@@ -134,23 +233,46 @@ class StepMaterials
         if (! $reserveActive) {
             return $inventory;
         }
+        $firstByRelease = [];
+        $bomStepsByRelease = [];
+        foreach ($plans as $releaseId => $plan) {
+            $firstByRelease[$releaseId] = array_flip(array_column(Execution::readyAfter($plan, []), 'number'));
+            $stepsWithBom = [];
+            foreach (Execution::directBom($plan) as $bomItem) {
+                if (Execution::requiresMaterialBinding($bomItem)) {
+                    $stepsWithBom[(int) $bomItem['step']] = true;
+                }
+            }
+            $bomStepsByRelease[$releaseId] = $stepsWithBom;
+        }
+
         foreach ($cards->whereNotIn('status', [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED]) as $card) {
             $plan = $plans[$card->release_id];
+            if ($bomStepsByRelease[$card->release_id] === []) {
+                continue;
+            }
             if (UnitLabelService::required($plan) && ! $confirmedLabels->has($card->id)) {
                 continue;
             }
             $records = $passes->get($card->id, collect());
             $done = $records->whereNotNull('finished_at')->pluck('step_no')->all();
-            $first = array_column(Execution::readyAfter($plan, []), 'number');
+            $firstMap = $firstByRelease[$card->release_id];
+            $hasInstalled = $inventory['installed']->has($card->unit_id);
             foreach (Execution::readyAfter($plan, $done) as $step) {
                 $number = $step['number'];
-                $progress = $this->progress($plan, $number, $card->unit_id, $inventory);
+                if (! isset($bomStepsByRelease[$card->release_id][$number])) {
+                    continue;
+                }
                 $cycle = Execution::stepCycle($card, $number);
-                $hasStepActivity = $records->where('cycle', $cycle)->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
+                $entryActive = isset($firstMap[$number]) && ! (bool) $card->pre_launched;
+                $startedFast = $entryActive
                     || $activeClaims->has($card->id.':'.$number.':'.$cycle)
-                    || collect($progress)->contains(fn ($item) => $item['installed'] > 0);
-                $entryActive = in_array($number, $first, true) && ! (bool) $card->pre_launched;
-                $started = $entryActive || $hasStepActivity;
+                    || $records->where('cycle', $cycle)->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty();
+                if (! $startedFast && ! $hasInstalled) {
+                    continue;
+                }
+                $progress = $this->progress($plan, $number, $card->unit_id, $inventory);
+                $started = $startedFast || collect($progress)->contains(fn ($item) => $item['installed'] > 0);
                 if (! $started) {
                     continue;
                 }
@@ -215,8 +337,14 @@ class StepMaterials
     /** Decide whether another scan fits before treating a full line as an API replay. */
     public function wouldExceedBom(SerialUnit $unit, array $plan, int $step, MaterialLot $lot, ?int $approvalId, float $quantity): bool
     {
-        $inventory = $this->forOrder($unit->workOrder);
-        $approval = $inventory['approvals']->get($approvalId);
+        if (! self::stepRequiresMaterials($plan, $step)) {
+            return false;
+        }
+        $inventory = $this->forUnit($unit->workOrder, $unit);
+        $approval = $approvalId === null
+            ? null
+            : ($inventory['approvals']->get($approvalId)
+                ?? DB::table('execution_substitute_approvals')->where('tenant_id', $unit->tenant_id)->find($approvalId));
         $materialId = $approval->primary_material_id ?? $lot->material_id;
         $revision = $approval ? $approval->primary_revision : $this->handoff->revision($lot);
         $equivalent = $approval ? $this->substitutes->equivalent($approval, $quantity) : $quantity;

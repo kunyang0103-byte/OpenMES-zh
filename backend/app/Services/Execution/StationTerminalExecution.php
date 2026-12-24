@@ -68,7 +68,7 @@ class StationTerminalExecution
                 ->whereNull('p.finished_at')->whereNull('p.invalidated_at')->value('p.production_record');
             $pending = json_decode($record ?? '{}', true, flags: JSON_THROW_ON_ERROR)['pending_final_sn'] ?? null;
             if ($pending !== null && app(UnitSerialisation::class)->normalize($scan) === $pending) {
-                $unit = $this->lockUnit($data['unit'], $station, $actor);
+                $unit = $this->lockUnit($data['unit'], $station, $actor, finishStep: isset($data['step']) ? (int) $data['step'] : null);
                 $job = $this->requireStep($unit, $station, $actor, $data, $session);
                 Execution::require($job['mine'] && ($job['next']['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN,
                     'Scan the unit before confirming the prepared final serial number.');
@@ -80,7 +80,7 @@ class StationTerminalExecution
         if (! $found || (isset($data['unit']) && (int) $data['unit'] !== $found->id && $this->isComponent($found))) {
             $notFound = '未找到编号「'.$scan.'」对应的设备，请核对标签或联系计划员先在后台生成 SN。';
             Execution::require(isset($data['unit'], $data['step'], $data['cycle']), $notFound);
-            $unit = $this->lockUnit($data['unit'], $station, $actor, $data['step']);
+            $unit = $this->lockUnit($data['unit'], $station, $actor, $data['step'], finishStep: (int) $data['step']);
             $job = $this->requireStep($unit, $station, $actor, $data, $session);
             if (($job['next']['kind'] ?? null) === 'store_semi_finished' || $job['mode'] === 'stored') {
                 Execution::require(! $found, '请扫描半成品入库库位码。');
@@ -140,7 +140,7 @@ class StationTerminalExecution
                     : '当前外箱已封箱，暂不能直接扫入下一台。如需多箱合托，请先开新托盘并点击「本箱上托」后再扫下一台；如需直接入库，请先扫码入库。');
                 Execution::require(($desk['job']['next']['kind'] ?? null) === 'material' && $this->isComponent($found),
                     '当前工位人员已有在制设备，请扫描当前设备实物编号。');
-                $target = $this->lockUnit($desk['job']['unit'], $station, $actor);
+                $target = $this->lockUnit($desk['job']['unit'], $station, $actor, finishStep: isset($desk['job']['step']) ? (int) $desk['job']['step'] : null);
                 $job = $this->requireStep($target, $station, $actor, $desk['job'], $session);
 
                 return $this->material($target, $job, $station, $actor, $scan, 1, $session, $data['substitute_approval_id'] ?? null);
@@ -150,7 +150,10 @@ class StationTerminalExecution
             || ! $this->work->orders($station, $actor)->whereKey($found->work_order_id)->exists()) {
             Execution::require(false, $this->work->diagnoseUnitUnavailable($found, $station, $actor));
         }
-        $unit = $this->lockUnit($found->id, $station, $actor);
+        $finishStep = isset($data['selected_step'])
+            ? (int) $data['selected_step']
+            : ((int) ($data['unit'] ?? 0) === $found->id && isset($data['step']) ? (int) $data['step'] : null);
+        $unit = $this->lockUnit($found->id, $station, $actor, finishStep: $finishStep);
         $physical = app(UnitSerialisation::class)->normalize($scan);
         Execution::require($physical === ($unit->serial_no ?? $unit->psn), '请扫描本台实物标签上的编号。');
         $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
@@ -225,10 +228,12 @@ class StationTerminalExecution
             $this->labels->confirm($unit, $station->id, $scan, $actor, shiftSupport: true);
         }
         if (! $current['mine']) {
+            $hasNg = ! empty($current['inspection']['gate']['ng_items']) || ! empty($current['inspection']['gate']['ng_ipqc_items']);
             if (in_array($current['next']['kind'] ?? null, ['sign', 'ipqc'], true)
                 || ($current['next']['mutual_available'] ?? false)
                 || ($current['next']['independent_available'] ?? false)
-                || ($current['next']['review_pending'] ?? false)) {
+                || ($current['next']['review_pending'] ?? false)
+                || ($hasNg && (($current['next']['can_ng_hold'] ?? false) || ($current['can_ng_hold'] ?? false)))) {
                 $this->present($station, $card, $step, $actor, $session);
 
                 return $this->result('signer', '设备已核对，请核对并签认当前责任项。', $unit, $current);
@@ -330,7 +335,7 @@ class StationTerminalExecution
         if (in_array($data['kind'], ['preparation', 'issue_label', 'launch_process'], true)) {
             return $this->orderAction($station, $actor, $data, $request->attributes->get('stationTerminal'), $session);
         }
-        $unit = $this->lockUnit($data['unit'], $station, $actor, $data['kind'] === 'store' ? $data['step'] : null);
+        $unit = $this->lockUnit($data['unit'], $station, $actor, $data['kind'] === 'store' ? $data['step'] : null, finishStep: isset($data['step']) ? (int) $data['step'] : null);
         if ($data['kind'] === 'inspection_revoke_token') {
             $this->photoTokens->revokeToken($data['token_id'], $unit, $data['step'], $data['cycle'], $actor, shiftSupport: true);
 
@@ -518,9 +523,12 @@ class StationTerminalExecution
 
     private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session, StationTerminal $terminal, ?InspectionPhotoUpload $photo): array
     {
+        if ($data['kind'] === 'inspection_ng_hold') {
+            abort_unless(ProcessInspectionService::canTriggerNgHold($actor), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
+        }
         $checker = ($data['kind'] === 'inspection_sign' && in_array($data['role'], ['mutual', 'supervisor'], true))
             || ($data['kind'] === 'inspection_record' && ($data['inspector_role'] ?? 'self') === 'ipqc')
-            || ($data['kind'] === 'inspection_ng_hold' && $this->canHoldIpqc($job));
+            || ($data['kind'] === 'inspection_ng_hold' && ProcessInspectionService::canTriggerNgHold($actor));
         $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'],
             ['inspection_photo', 'inspection_invalidate_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
         Execution::require($this->mayChangeInspection($job, $checker, $heldPhoto), __('Scan the unit before changing or signing its inspection.'));
@@ -565,10 +573,14 @@ class StationTerminalExecution
 
     public function authorizeInspection(SerialUnit $unit, Workstation $station, User $actor, array $focus, string $session, bool $checker, bool $heldPhoto): void
     {
+        $ngHold = request()->routeIs('mes-inline.ng-hold');
+        if ($ngHold) {
+            abort_unless(ProcessInspectionService::canTriggerNgHold($actor), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
+        }
         $job = $this->work->forUnit($unit, $station, $actor, (int) $focus['step'], $session);
         abort_unless($job && $job['step'] === (int) $focus['step'] && $job['cycle'] === (int) $focus['cycle']
             && $job['release'] === (int) $focus['release'], 409, __('The unit or operation focus has changed.'));
-        $checker = $checker || (request()->routeIs('mes-inline.ng-hold') && $this->canHoldIpqc($job));
+        $checker = $checker || ($ngHold && ProcessInspectionService::canTriggerNgHold($actor));
         abort_unless($this->mayChangeInspection($job, $checker, $heldPhoto && $job['mode'] === 'inspection_hold'),
             403, __('Scan the unit before changing or signing its inspection.'));
     }
@@ -613,8 +625,8 @@ class StationTerminalExecution
             && ($token['release_id'] ?? null) === (int) $data['release'] && ($token['preparation'] ?? null) === $data['preparation']
             && ($token['expires_at'] ?? 0) > now()->timestamp, $rescan);
         $order = Execution::order($data['order_id'], $actor, lock: true, shiftSupport: true);
-        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
-            ->lockForUpdate()->find($token['unit_id']);
+        $unit = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id))
+            ->find($token['unit_id']);
         Execution::require($unit && $order->line_id === $station->line_id && $unit->serial_no === $token['serial']
             && $token['expires_at'] > now()->timestamp, $rescan);
         $card = Execution::card($unit);
@@ -652,7 +664,7 @@ class StationTerminalExecution
         if ($data['kind'] === 'preparation' && isset($data['continuation_token'])) {
             return $this->continuePreparation($station, $actor, $data, $terminal, $session);
         }
-        $order = $this->work->orders($station, $actor)->whereKey($data['order_id'])->lockForUpdate()->firstOrFail();
+        $order = Execution::lockForNoKeyUpdate($this->work->orders($station, $actor)->whereKey($data['order_id']))->firstOrFail();
         $desk = $this->work->desk($station, $actor, session: $session);
         $job = $desk['job'] === null ? $this->work->orderJob($order, $station, $actor) : null;
         Execution::require($job && $job['order_id'] === $order->id && $job['mode'] === $data['kind'] && ! $job['waiting']
@@ -856,18 +868,27 @@ class StationTerminalExecution
         return $job;
     }
 
-    private function lockUnit(int $id, Workstation $station, User $actor, ?int $storageStep = null): SerialUnit
+    private function lockUnit(int $id, Workstation $station, User $actor, ?int $storageStep = null, ?int $finishStep = null): SerialUnit
     {
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
             ->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))->find($id);
         Execution::require($unit !== null, '扫描的设备不属于本工位可执行的工单。');
-        Execution::order($unit->work_order_id, $actor, shiftSupport: true);
-        if ($storageStep !== null && $unit->packed_at
-            && (RouteRequirements::packStep(Execution::plan(Execution::card($unit)->release_id))['number'] ?? null) === $storageStep) {
+        $card = $storageStep !== null ? DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first() : null;
+        $plan = $card ? Execution::plan($card->release_id) : null;
+        if ($storageStep !== null && $unit->packed_at && $plan !== null
+            && (RouteRequirements::packStep($plan)['number'] ?? null) === $storageStep) {
+            Execution::order($unit->work_order_id, $actor, lock: true, shiftSupport: true);
+
             return app(FinishedGoodsService::class)->lockPackage($unit, $actor)->find($id);
         }
+        $lockOrder = ($storageStep !== null && $card !== null && $card->completed_at !== null)
+            || $this->production->shouldLockOrderForFinish($unit, $finishStep);
+        Execution::order($unit->work_order_id, $actor, lock: $lockOrder, shiftSupport: true);
+        if ($lockOrder && $unit->batch_id !== null) {
+            Execution::lockForNoKeyUpdate(\App\Models\Batch::whereKey($unit->batch_id))->first();
+        }
 
-        return SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id);
+        return Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($id);
     }
 
     private function result(string $status, string $message, ?SerialUnit $unit = null, ?array $job = null): array

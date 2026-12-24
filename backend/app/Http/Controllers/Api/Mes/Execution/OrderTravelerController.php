@@ -362,24 +362,27 @@ class OrderTravelerController
             ->first(['d.id', 'd.document_no', 'd.status', 'd.posted_at', 'l.code as bin_code']);
     }
 
-    public static function unit(User $actor, int $id, bool $lock = false, bool $shiftSupport = false): SerialUnit
+    public static function unit(User $actor, int $id, bool $lock = false, bool $shiftSupport = false, bool $lockOrder = true): SerialUnit
     {
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($id);
-        Execution::order((int) $unit->work_order_id, $actor, lock: $lock, shiftSupport: $shiftSupport);
+        Execution::order((int) $unit->work_order_id, $actor, lock: $lock && $lockOrder, shiftSupport: $shiftSupport);
+        if ($lock && $lockOrder && $unit->batch_id !== null) {
+            Execution::lockForNoKeyUpdate(\App\Models\Batch::whereKey($unit->batch_id))->first();
+        }
 
-        return $lock ? SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id) : $unit;
+        return $lock ? Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($id) : $unit;
     }
 
-    public static function resolveUnit(User $actor, array $data, bool $shiftSupport = false): SerialUnit
+    public static function resolveUnit(User $actor, array $data, bool $shiftSupport = false, bool $lockOrder = true): SerialUnit
     {
         if (isset($data['serial'])) {
-            $unit = Execution::unit($data['serial'], $actor, shiftSupport: $shiftSupport);
+            $unit = Execution::unit($data['serial'], $actor, shiftSupport: $shiftSupport, lockOrder: $lockOrder);
             abort_if(isset($data['unit_id']) && (int) $data['unit_id'] !== $unit->id, 404);
 
             return $unit;
         }
 
-        return self::unit($actor, (int) $data['unit_id'], lock: true, shiftSupport: $shiftSupport);
+        return self::unit($actor, (int) $data['unit_id'], lock: true, shiftSupport: $shiftSupport, lockOrder: $lockOrder);
     }
 
     public static function checkFocus(object $card, array $data): void
@@ -568,7 +571,14 @@ class OrderTravelerController
         return DB::transaction(function () use ($request, $data, $actor) {
             $command = $request->command();
             $stationActions = $command === 'station-actions';
-            $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions);
+            $lockOrder = $command === 'store-product';
+            if ($command === 'finish') {
+                $peek = isset($data['serial'])
+                    ? Execution::lookup($data['serial'], $actor)
+                    : SerialUnit::where('tenant_id', $actor->tenant_id)->find((int) ($data['unit_id'] ?? 0));
+                $lockOrder = $peek !== null && $this->production->shouldLockOrderForFinish($peek, isset($data['step']) ? (int) $data['step'] : null);
+            }
+            $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions, lockOrder: $lockOrder);
             self::checkFocus(Execution::card($unit), $data);
             if (($data['time_mode'] ?? null) === 'scan') {
                 abort_unless(app(UnitSerialisation::class)->normalize($data['serial']) === ($unit->serial_no ?? $unit->psn),
@@ -705,6 +715,9 @@ class OrderTravelerController
     {
         $data = $request->validated();
         $actor = $request->user();
+        if ($request->command() === 'ng-hold') {
+            abort_unless(ProcessInspectionService::canTriggerNgHold($actor), 403, '仅质量员或系统管理员可执行过程检验 NG 冻结。');
+        }
         $terminal = $boundStation !== null;
         $station = $boundStation ?? (int) $data['station_id'];
         if (! $terminal) {

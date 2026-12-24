@@ -51,7 +51,7 @@ class SemiFinishedStockService
             ->where('receiving_locations.is_active', true)->where('receiving_locations.is_quarantine', false)
             ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->active()->forSemiFinished()
                 ->when($lock, fn ($q) => $q->sharedLock()))
-            ->when($lock, fn ($q) => $q->lockForUpdate());
+            ->when($lock, fn ($q) => Execution::lockForNoKeyUpdate($q));
     }
 
     public function locationOptions(User $actor): Collection
@@ -69,7 +69,7 @@ class SemiFinishedStockService
         $template = $order->productRevision?->process_template_id ?? $order->process_snapshot['template_id'] ?? null;
         $query = Material::where('tenant_id', $order->tenant_id)->active()->manufactured()
             ->whereHas('producingTemplate', fn ($q) => $q->where('tenant_id', $order->tenant_id))
-            ->when($lock, fn ($q) => $q->lockForUpdate())->orderBy('id');
+            ->when($lock, fn ($q) => Execution::lockForNoKeyUpdate($q))->orderBy('id');
         $matches = $template ? (clone $query)->where('producing_process_template_id', $template)->limit(2)->get() : collect();
         if ($matches->isEmpty() && $order->product_type_id) {
             $matches = $query->whereHas('producingTemplate', fn ($q) => $q->where('product_type_id', $order->product_type_id))
@@ -146,24 +146,27 @@ class SemiFinishedStockService
 
         return DB::transaction(function () use ($unit, $binCode, $actor, $station) {
             $order = Execution::order($unit->work_order_id, $actor, lock: true, shiftSupport: true);
-            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
-                ->lockForUpdate()->findOrFail($unit->id);
+            $unit = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id))
+                ->findOrFail($unit->id);
             $unit->setRelation('workOrder', $order);
             $card = Execution::card($unit, lock: true);
-            $location = $this->locations($actor, lock: true)->where('code', trim($binCode))->first();
-            Execution::require($location !== null, '请扫描已启用的半成品仓非隔离库位。');
+            $locationPreview = $this->locations($actor, lock: false)->where('code', trim($binCode))->first();
+            Execution::require($locationPreview !== null, '请扫描已启用的半成品仓非隔离库位。');
             if ($receipt = $this->receipt($unit, $card)) {
-                Execution::require($receipt['location']['id'] === $location->id, '该半成品已在其他库位入库。');
+                Execution::require($receipt['location']['id'] === $locationPreview->id, '该半成品已在其他库位入库。');
 
                 return $receipt;
             }
 
+            // Follow global warehouse lock order: work_orders -> materials -> material_lots -> receiving_locations.
             $plan = Execution::plan($card->release_id);
             $source = $this->productionOrder($order, $card);
             $material = $this->readyMaterial($unit, $card, $plan, $source, true);
             app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
             $revision = $source->productRevision?->revision_code ?? $source->process_snapshot['revision']['revision_code'] ?? null;
-            $lot = $this->lot($source, $material, $location, $revision, $actor);
+            $lot = $this->lot($source, $material, $locationPreview, $revision, $actor);
+            $location = $this->locations($actor, lock: true)->whereKey($locationPreview->id)->first();
+            Execution::require($location !== null && $location->warehouse_id === $locationPreview->warehouse_id, '请扫描已启用的半成品仓非隔离库位。');
             $stock = app(StockDocumentService::class);
             $document = $stock->createDraft([
                 'tenant_id' => $order->tenant_id, 'type' => StockDocument::TYPE_MATERIAL_RECEIPT,
@@ -195,10 +198,10 @@ class SemiFinishedStockService
 
     private function lot(WorkOrder $order, Material $material, ReceivingLocation $location, ?string $revision, User $actor): MaterialLot
     {
-        $lot = MaterialLot::where('tenant_id', $order->tenant_id)->where('material_id', $material->id)
+        $lot = Execution::lockForNoKeyUpdate(MaterialLot::where('tenant_id', $order->tenant_id)->where('material_id', $material->id)
             ->where('extra_data->source', self::SOURCE)->where('extra_data->source_work_order_id', $order->id)
-            ->where('extra_data->receiving_location_id', $location->id)->where('extra_data->product_revision_id', $order->product_revision_id)
-            ->lockForUpdate()->first();
+            ->where('extra_data->receiving_location_id', $location->id)->where('extra_data->product_revision_id', $order->product_revision_id))
+            ->first();
         if ($lot) {
             Execution::require($lot->warehouse_id === $location->warehouse_id && ($lot->extra_data['revision'] ?? null) === $revision,
                 '原批次的仓库或版本与当前半成品不一致。');
@@ -271,16 +274,16 @@ class SemiFinishedStockService
             return;
         }
         $this->assertLines($document, $receipts);
-        $units = SerialUnit::where('tenant_id', $document->tenant_id)->where('work_order_id', $document->work_order_id)
-            ->whereIn('id', $receipts->pluck('serial_unit_id'))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $units = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $document->tenant_id)->where('work_order_id', $document->work_order_id)
+            ->whereIn('id', $receipts->pluck('serial_unit_id'))->orderBy('id'))->get()->keyBy('id');
         Execution::require($units->count() === $receipts->count()
             && ! SerialUnitComponent::whereIn('component_serial_unit_id', $units->keys())->exists(), '已安装到上级设备的半成品不能冲销入库。');
 
         // Match normal posting order, including the material lock before the lot lock.
-        $materials = Material::where('tenant_id', $document->tenant_id)->whereIn('id', $receipts->pluck('material_id'))
-            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
-        $lots = MaterialLot::where('tenant_id', $document->tenant_id)->where('warehouse_id', $document->warehouse_id)
-            ->whereIn('id', $receipts->pluck('material_lot_id'))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $materials = Execution::lockForNoKeyUpdate(Material::where('tenant_id', $document->tenant_id)->whereIn('id', $receipts->pluck('material_id'))
+            ->orderBy('id'))->get()->keyBy('id');
+        $lots = Execution::lockForNoKeyUpdate(MaterialLot::where('tenant_id', $document->tenant_id)->where('warehouse_id', $document->warehouse_id)
+            ->whereIn('id', $receipts->pluck('material_lot_id'))->orderBy('id'))->get()->keyBy('id');
         // A blocked serial contributes nothing to the pool. It may still need a receipt reversal for rework.
         $registry = app(LotSerialRegistry::class);
         $pools = $registry->poolsForLots($document->tenant_id, $lots, excludeUnitIds: $units->modelKeys());

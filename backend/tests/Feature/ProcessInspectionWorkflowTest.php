@@ -97,15 +97,16 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->photo('screw_1_torque')->assertOk();
         $this->check('self')->assertOk();
         $this->check('mutual', 'quality')->assertOk();
-        $this->action('inspection_ng_hold')->assertOk();
+        $this->action('inspection_ng_hold')->assertForbidden();
+        $this->fixture['users']['supervisor']->givePermissionTo(Execution::QUALITY);
+        $this->action('inspection_ng_hold', [], 'supervisor')->assertOk();
         $hold = DB::table('execution_holds')->where('kind', ProcessInspectionService::HOLD_KIND)->sole();
         $this->assertSame(SerialUnit::STATUS_BLOCKED, $this->unit->fresh()->status);
         $payload = ['unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Approved engineering variance', 'disposition' => 'concession'];
         $clear = '/api/mes/v1/quality/holds/clear';
         $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertUnprocessable()->assertJsonValidationErrors('concession_ref');
         $payload['concession_ref'] = 'CONCESSION-001';
-        $this->fixture['users']['operator']->givePermissionTo(Execution::QUALITY);
-        $this->asRole('operator')->getJson('/api/mes/v1/quality/holds')->assertOk()->assertJsonPath('data.0.allow_concession', false);
+        $this->asRole('supervisor')->getJson('/api/mes/v1/quality/holds')->assertOk()->assertJsonPath('data.0.allow_concession', false);
         $this->postJson($clear.'/signature', $payload)->assertUnprocessable();
         $signature = $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertOk()->json('data.challenge');
         $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
@@ -132,7 +133,8 @@ class ProcessInspectionWorkflowTest extends TestCase
     {
         $this->launch(['mode' => 'quality_review', 'allow_concession' => false]);
         $this->record($this->values('15.2'))->assertOk();
-        $this->action('inspection_ng_hold')->assertOk();
+        $this->fixture['users']['supervisor']->givePermissionTo(Execution::QUALITY);
+        $this->action('inspection_ng_hold', [], 'supervisor')->assertOk();
         $hold = DB::table('execution_holds')->where('kind', ProcessInspectionService::HOLD_KIND)->sole();
         $response = $this->asRole('quality')->postJson('/api/mes/v1/quality/holds/clear/signature', [
             'unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Request disposition',
@@ -187,7 +189,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->assertSame('取消', __('Cancel'));
 
         $this->record($this->values('15.2'))->assertOk();
-        $this->action('inspection_ng_hold')->assertOk();
+        $this->action('inspection_ng_hold', [], 'quality')->assertOk();
         DB::table('system_settings')->updateOrInsert(['key' => 'language'], ['value' => json_encode('zh_CN')]);
         app()->setLocale('en');
         $this->getJson(self::ROOT.'process-inspection/'.$this->unit->id.'/2')->assertOk();
@@ -489,7 +491,7 @@ class ProcessInspectionWorkflowTest extends TestCase
     {
         $this->launch();
         $this->record($this->values('15.2'))->assertOk();
-        $hold = $this->action('inspection_ng_hold')->assertOk()->json('hold_id');
+        $hold = $this->action('inspection_ng_hold', [], 'quality')->assertOk()->json('hold_id');
         $this->assertDatabaseHas('execution_holds', ['id' => $hold, 'inspection_cycle' => 1, 'step_no' => 2]);
         $this->assertSame([['action_id' => self::ACTION, 'item_id' => 'screw_1_torque']],
             json_decode(DB::table('execution_holds')->find($hold)->inspection_failures, true));
@@ -541,7 +543,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->launch();
         $this->record($this->values('15.2'))->assertOk();
         $this->photo('screw_1_torque')->assertOk();
-        $hold = $this->action('inspection_ng_hold')->assertOk()->json('hold_id');
+        $hold = $this->action('inspection_ng_hold', [], 'quality')->assertOk()->json('hold_id');
         $serial = $this->unit->serial_no;
         $this->asRole('quality')->post(self::ROOT.'rework', ['serial' => $serial, 'number' => 2, 'test_step' => 2, 'reason' => 'Correct the torque.'])
             ->assertRedirect()->assertSessionHasNoErrors();

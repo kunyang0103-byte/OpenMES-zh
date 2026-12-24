@@ -1562,6 +1562,7 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
     const failedItems = Array.isArray(failures) ? failures : [];
     const mutual = (operate || auth.can('execution.quality')) && openState;
     const canIpqc = auth.can('execution.quality') && openState;
+    const canNgHold = (auth.can('execution.quality') || auth.role === 'admin') && openState;
     const canSupervise = auth.can('execution.supervise') && openState;
     const actionConfig = (command, title, fields, body, extra) => ({
         title, path: `${orders}/units/${identity.unit_id}/inspection/${command}`, fields,
@@ -1586,14 +1587,20 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
                 </InlineAlert>
             )}
             {state.sheets.map((sheet) => <InspectionSheet key={sheet.id} {...{ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }} />)}
-            {(state.gate?.ng_items?.length > 0 || state.gate?.ng_ipqc_items?.length > 0) && (working || canIpqc) && (
-                <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
-                    <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结',
-                        <>{stationField}<p>冻结本台并通知质量处理。</p><DefectCodeField /><Input name="reason" label="冻结原因" maxLength={1500} /></>,
-                        ({ reason, defect_code_id, ...values }) => ({
-                            ...values, reason: reason.trim() || undefined, ...(defect_code_id && { defect_code_id: Number(defect_code_id) }),
-                        })))}>NG 冻结</Button>
-                )}>请处理异常并按要求保留照片。</InlineAlert>
+            {(state.gate?.ng_items?.length > 0 || state.gate?.ng_ipqc_items?.length > 0) && (working || canNgHold) && (
+                canNgHold ? (
+                    <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
+                        <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结',
+                            <>{stationField}<p>冻结本台并通知质量处理。</p><DefectCodeField /><Input name="reason" label="冻结原因" maxLength={1500} /></>,
+                            ({ reason, defect_code_id, ...values }) => ({
+                                ...values, reason: reason.trim() || undefined, ...(defect_code_id && { defect_code_id: Number(defect_code_id) }),
+                            })))}>NG 冻结</Button>
+                    )}>请处理异常并按要求保留照片。</InlineAlert>
+                ) : (
+                    <InlineAlert tone="danger" title="已记录 NG 检验结果">
+                        已记录 NG 检验结果，请通知质量员复判处理。如有拍照要求请先按要求留存现场照片，完工过站已阻止。
+                    </InlineAlert>
+                )
             )}
             <InspectionHistory state={state} setPreview={setPreview} />
         </>

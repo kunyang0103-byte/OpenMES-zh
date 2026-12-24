@@ -528,7 +528,8 @@ class ReworkHandoverAndBadPartClosedLoopTest extends TestCase
         $focus = ['station_id' => $this->fixture['stations'][1]->id, 'step' => 2, 'action_id' => 'visual',
             'cycle' => Execution::stepCycle($card, 2), 'release' => $card->release_id];
         $this->postJson("$base/record", $focus + ['values' => ['seated' => false]])->assertOk();
-        $hold = $this->postJson("$base/ng-hold", $focus + ['reason' => '安装不到位', 'defect_code_id' => $defect])
+        $this->postJson("$base/ng-hold", $focus + ['reason' => '安装不到位', 'defect_code_id' => $defect])->assertForbidden();
+        $hold = $this->useFixtureRole('quality')->postJson("$base/ng-hold", $focus + ['reason' => '安装不到位', 'defect_code_id' => $defect])
             ->assertOk()->json('data.hold_id');
         $this->assertDatabaseHas('execution_holds', ['id' => $hold, 'defect_code_id' => $defect, 'card_id' => $card->id]);
 

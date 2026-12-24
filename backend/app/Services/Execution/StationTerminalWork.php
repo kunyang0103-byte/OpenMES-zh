@@ -764,6 +764,9 @@ class StationTerminalWork
         $job['inputs'] = $state ? json_decode($state->inputs ?? '{}', true, 512, JSON_THROW_ON_ERROR) : [];
         if (ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []) {
             $job['inspection'] = $this->inspectionState($unit, $card, $step['number'], $job['cycle']);
+            $job['can_ng_hold'] = $this->assignments->actual($card, $step) === $station->id
+                && StationQualifications::canAccessStation($actor, $station, shiftSupport: true)
+                && ProcessInspectionService::canTriggerNgHold($actor);
         }
 
         if (! $job['active']) {
@@ -876,10 +879,12 @@ class StationTerminalWork
                 && StationQualifications::canAccessStation($actor, $station, shiftSupport: true);
             $canIpqc = $valuesReady && $needsIpqc && $onLine && Execution::can($actor, Execution::QUALITY);
             $canSupervisor = $valuesReady && ! $selfRecorder && $needsSupervisor && $onLine && Execution::can($actor, Execution::SUPERVISE);
+            $canNgHold = $onLine && ProcessInspectionService::canTriggerNgHold($actor);
 
             return ['kind' => InspectionDefinition::KIND, 'name' => $sheet['title'], 'action_id' => $row['id'],
                 'mutual_available' => $canMutual, 'independent_available' => $canIpqc || $canSupervisor,
                 'can_mutual' => $canMutual, 'can_ipqc' => $canIpqc, 'can_supervisor_sign' => $canSupervisor,
+                'can_ng_hold' => $canNgHold,
                 'needs_ipqc' => $needsIpqc, 'needs_supervisor_sign' => $needsSupervisor];
         }
         if (($row['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN) {
@@ -1008,13 +1013,15 @@ class StationTerminalWork
             return $exception->errors()['execution'][0];
         }
 
-        $inventory = app(StepMaterials::class);
-        $shortages = $inventory->shortages($plan, $step['number'], $inventory->forOrder($unit->workOrder), $card->id);
+        if (StepMaterials::stepRequiresMaterials($plan, $step['number'])) {
+            $inventory = app(StepMaterials::class);
+            $shortages = $inventory->shortages($plan, $step['number'], $inventory->forOrder($unit->workOrder), $card->id);
 
-        if ($shortages !== []) {
-            $shortageDiagnosis = $inventory->diagnoseStepShortages($unit->workOrder, $plan, $step, $unit);
+            if ($shortages !== []) {
+                $shortageDiagnosis = $inventory->diagnoseStepShortages($unit->workOrder, $plan, $step, $unit);
 
-            return $this->shortageMessage($unit->workOrder, $shortages);
+                return $this->shortageMessage($unit->workOrder, $shortages);
+            }
         }
 
         return $this->capacityBlocker($step, $station, $unit->work_order_id);

@@ -63,12 +63,23 @@ class Execution
         abort_unless(self::can($user, $permission), 403);
     }
 
+    /**
+     * Acquire a row update lock without blocking PostgreSQL foreign-key
+     * FOR KEY SHARE checks from concurrent child inserts.
+     */
+    public static function lockForNoKeyUpdate(mixed $query): mixed
+    {
+        return DB::connection()->getDriverName() === 'pgsql'
+            ? $query->lock('for no key update')
+            : $query->lockForUpdate();
+    }
+
     public static function order(int $id, User $actor, bool $lock = true, bool $shiftSupport = false): WorkOrder
     {
         $orders = WorkOrder::where('tenant_id', $actor->tenant_id);
         $orders = $shiftSupport ? app(ShiftSupport::class)->constrainOrders($orders, $actor) : $orders->forUser($actor);
 
-        return $orders->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
+        return $orders->when($lock, fn ($q) => self::lockForNoKeyUpdate($q))->findOrFail($id);
     }
 
     public static function plan(int $releaseId): array
@@ -141,19 +152,22 @@ class Execution
         return (clone $units)->where('serial_no', $code)->first() ?? $units->where('psn', $code)->latest('id')->first();
     }
 
-    public static function unit(string $code, User $actor, bool $shiftSupport = false): SerialUnit
+    public static function unit(string $code, User $actor, bool $shiftSupport = false, bool $lockOrder = true): SerialUnit
     {
         $unit = self::lookup($code, $actor);
         abort_unless($unit && $unit->tenant_id === $actor->tenant_id, 404);
-        self::order((int) $unit->work_order_id, $actor, shiftSupport: $shiftSupport);
+        self::order((int) $unit->work_order_id, $actor, lock: $lockOrder, shiftSupport: $shiftSupport);
+        if ($lockOrder && $unit->batch_id !== null) {
+            self::lockForNoKeyUpdate(\App\Models\Batch::whereKey($unit->batch_id))->first();
+        }
 
-        return SerialUnit::lockForUpdate()->findOrFail($unit->id);
+        return self::lockForNoKeyUpdate(SerialUnit::query())->findOrFail($unit->id);
     }
 
     public static function card(SerialUnit $unit, bool $lock = false): object
     {
         $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)
-            ->when($lock, fn ($query) => $query->lockForUpdate())->first();
+            ->when($lock, fn ($query) => self::lockForNoKeyUpdate($query))->first();
         self::require((bool) $card, '请先在逐台生产页面给这台设备登记上线。');
 
         return $card;

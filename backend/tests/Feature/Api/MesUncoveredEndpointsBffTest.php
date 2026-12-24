@@ -422,9 +422,12 @@ class MesUncoveredEndpointsBffTest extends TestCase
         $this->postJson($inspection.'/record', [...$focus, 'values' => ['seated' => false]])->assertOk();
         $this->post($inspection.'/evidence', [...$focus, 'item_id' => 'seated', 'photo' => UploadedFile::fake()->image('before.png')],
             ['Accept' => 'application/json'])->assertCreated();
-        $hold = $this->postJson($inspection.'/ng-hold', [...$focus, 'reason' => '安装不到位'])->assertOk()->json('data.hold_id');
+        $this->postJson($inspection.'/ng-hold', [...$focus, 'reason' => '安装不到位'])->assertForbidden();
         $this->getJson($holds)->assertForbidden();
-        $this->useFixtureRole('quality')->getJson($holds.'?per_page=0')->assertUnprocessable()->assertJsonValidationErrors('per_page');
+        $this->fixture['users']['supervisor']->givePermissionTo(Execution::QUALITY);
+        $hold = $this->useFixtureRole('supervisor')->postJson($inspection.'/ng-hold', [...$focus, 'reason' => '安装不到位'])->assertOk()->json('data.hold_id');
+        $this->useFixtureRole('quality');
+        $this->getJson($holds.'?per_page=0')->assertUnprocessable()->assertJsonValidationErrors('per_page');
         $active = $holds."?unit_id=$unit&active=1&per_page=5";
         $this->getJson($active)->assertOk()->assertJsonCount(1, 'data')->assertJson([
             'data' => [[

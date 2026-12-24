@@ -456,7 +456,7 @@ class TerminalInspectionRecoveryTest extends TestCase
             $values[] = self::ITEMS[1];
         }
         $this->inspection->recordItems($unit, 1, 1, 'inspection_sheet', $values, $this->station->id, $this->operator);
-        $hold = $this->inspection->triggerNgHold($unit, 1, 1, $this->station->id, $this->operator);
+        $hold = $this->inspection->triggerNgHold($unit, 1, 1, $this->station->id, $this->admin);
         $payload = ['unit_id' => $unit->id, 'hold_id' => $hold, 'reason' => '工程确认偏差', 'disposition' => 'concession', 'concession_ref' => 'C-001'];
         $clear = self::API.'/quality/holds/clear';
         $challenge = $this->personal($this->quality)->postJson($clear.'/signature', $payload);
@@ -661,7 +661,7 @@ class TerminalInspectionRecoveryTest extends TestCase
         if ($structured) {
             $this->inspection->recordItems($unit, 1, $card->cycle, 'inspection_sheet', [['item_id' => 'voltage', 'value' => '180']],
                 $this->station->id, $this->operator);
-            $this->inspection->triggerNgHold($unit, 1, $card->cycle, $this->station->id, $this->operator);
+            $this->inspection->triggerNgHold($unit, 1, $card->cycle, $this->station->id, $this->quality);
         } else {
             $tester = $this->fixture['users']['tester'];
             $entry = $unit->history()->create(['operator_id' => $tester->id, 'workstation_id' => $this->station->id, 'result' => 'fail',
@@ -683,7 +683,7 @@ class TerminalInspectionRecoveryTest extends TestCase
             $this->inspection->recordItems($unit, 1, $cycle, 'inspection_sheet', [['item_id' => 'voltage', 'value' => '250']],
                 $this->station->id, $this->operator);
 
-            return $this->inspection->triggerNgHold($unit, 1, $cycle, $this->station->id, $this->operator);
+            return $this->inspection->triggerNgHold($unit, 1, $cycle, $this->station->id, $this->quality);
         };
         $original = $fail(1);
         $this->service->openRework($unit->fresh(), 1, 1, '首次返工', $this->quality);

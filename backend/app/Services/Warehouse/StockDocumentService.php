@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Services\Material\StockMovementService;
+use App\Support\TenantContext;
 use App\Support\Units\UnitNormalizer;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -34,7 +35,7 @@ use Illuminate\Validation\ValidationException;
 class StockDocumentService
 {
     /** How many times a generated document number is retried on a collision. */
-    private const NUMBER_ATTEMPTS = 5;
+    private const NUMBER_ATTEMPTS = 20;
 
     public function __construct(
         private StockMovementService $stockMovements,
@@ -69,13 +70,19 @@ class StockDocumentService
             try {
                 return DB::transaction(function () use ($attributes, $lines, $type, $user, $sourceKey, $attempt) {
                     $warehouse = $this->resolveWarehouse($attributes['warehouse_id'] ?? null, $type);
+                    $tenantId = $this->resolveTenantId($attributes['tenant_id'] ?? $warehouse->tenant_id, $user);
+                    $explicitNo = $attributes['document_no'] ?? null;
+                    $documentNo = $explicitNo ?? $this->nextDocumentNumber($type, $attempt - 1, $tenantId);
                     $document = StockDocument::create([
                         ...$attributes,
                         'warehouse_id' => $warehouse->id,
-                        'document_no' => $attributes['document_no'] ?? $this->nextDocumentNumber($type, $attempt - 1),
+                        'document_no' => $documentNo,
                         'status' => StockDocument::STATUS_DRAFT,
                         'created_by_id' => $attributes['created_by_id'] ?? $user?->id,
                     ]);
+                    if ($explicitNo !== null) {
+                        $this->advanceSequenceIfMatching($document->tenant_id, $explicitNo);
+                    }
                     $this->assertSemiFinishedMaterials($warehouse, $document, $lines);
 
                     if ($sourceKey !== null) {
@@ -111,13 +118,13 @@ class StockDocumentService
     {
         return DB::transaction(function () use ($document, $user) {
             if ($document->work_order_id !== null) {
-                WorkOrder::where('id', $document->work_order_id)->lockForUpdate()->first();
+                \App\Services\Execution\Execution::lockForNoKeyUpdate(WorkOrder::where('id', $document->work_order_id))->first();
             }
 
             // Re-read under a row lock and only then judge the status: checking it
             // outside the transaction lets two concurrent posts both pass the guard
             // and apply the same lines twice.
-            $locked = StockDocument::where('id', $document->getKey())->lockForUpdate()->first();
+            $locked = \App\Services\Execution\Execution::lockForNoKeyUpdate(StockDocument::where('id', $document->getKey()))->first();
 
             if (! $locked) {
                 throw ValidationException::withMessages([
@@ -160,7 +167,7 @@ class StockDocumentService
             ]);
 
             return $document->refresh();
-        });
+        }, 3);
     }
 
     /**
@@ -171,12 +178,12 @@ class StockDocumentService
     {
         return DB::transaction(function () use ($document, $user, $reason) {
             if ($document->work_order_id !== null) {
-                WorkOrder::where('id', $document->work_order_id)->lockForUpdate()->first();
+                \App\Services\Execution\Execution::lockForNoKeyUpdate(WorkOrder::where('id', $document->work_order_id))->first();
             }
 
             // Same reason as post(): the status decides whether stock is reversed,
             // so it must be read under the lock that guards the reversal.
-            $locked = StockDocument::where('id', $document->getKey())->lockForUpdate()->first();
+            $locked = \App\Services\Execution\Execution::lockForNoKeyUpdate(StockDocument::where('id', $document->getKey()))->first();
 
             if (! $locked) {
                 throw ValidationException::withMessages([
@@ -208,7 +215,7 @@ class StockDocumentService
             ]);
 
             return $document->refresh();
-        });
+        }, 3);
     }
 
     /**
@@ -226,10 +233,11 @@ class StockDocumentService
     }
 
     /**
-     * Document numbers are unique per tenant across types. Only numeric
-     * sequences under the current prefix and year advance the counter.
+     * Document numbers are unique per tenant across types. Allocates the next
+     * sequence atomically per (tenant_key, prefix, year) without scanning
+     * stock_documents in steady state.
      */
-    public function nextDocumentNumber(string $type, int $offset = 0): string
+    public function nextDocumentNumber(string $type, int $offset = 0, ?int $tenantId = null): string
     {
         $prefix = match ($type) {
             StockDocument::TYPE_MATERIAL_ISSUE => 'MI',
@@ -239,24 +247,124 @@ class StockDocumentService
             default => 'SD',
         };
 
+        $resolvedTenantId = $this->resolveTenantId($tenantId);
+        $tenantKey = $resolvedTenantId ?? 0;
         $year = now()->year;
-        $base = "{$prefix}/{$year}/";
-        $pattern = $base.'%';
+        $step = 1 + max(0, $offset);
+        $now = now()->toDateTimeString();
+        $conn = $this->sequenceConnection();
 
-        $existing = StockDocument::withTrashed()
-            ->where('document_no', 'like', $pattern)
+        // Steady-state hot path: single atomic row update with zero scan of stock_documents.
+        $row = $conn->selectOne(
+            'UPDATE stock_document_sequences
+             SET last_seq = last_seq + ?, updated_at = ?
+             WHERE tenant_key = ? AND prefix = ? AND year = ?
+             RETURNING last_seq',
+            [$step, $now, $tenantKey, $prefix, $year]
+        );
+
+        if ($row !== null) {
+            return sprintf('%s/%d/%04d', $prefix, $year, (int) $row->last_seq);
+        }
+
+        // Lazy initialization for a new (tenant, prefix, year) bucket or legacy DB rows:
+        // seed from the maximum existing sequence once, then atomically upsert + return.
+        $existingMax = $this->maxExistingSequence($tenantKey, $prefix, $year);
+        $initial = $existingMax + $step;
+        $greatestFn = $conn->getDriverName() === 'sqlite' ? 'MAX' : 'GREATEST';
+
+        $inserted = $conn->selectOne(
+            "INSERT INTO stock_document_sequences (tenant_id, tenant_key, prefix, year, last_seq, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (tenant_key, prefix, year)
+             DO UPDATE SET last_seq = {$greatestFn}(stock_document_sequences.last_seq, EXCLUDED.last_seq - ?) + ?,
+                           updated_at = EXCLUDED.updated_at
+             RETURNING last_seq",
+            [$resolvedTenantId, $tenantKey, $prefix, $year, $initial, $now, $step, $step]
+        );
+
+        return sprintf('%s/%d/%04d', $prefix, $year, (int) $inserted->last_seq);
+    }
+
+    /**
+     * On PostgreSQL outside unit tests, run sequence increments on a dedicated
+     * autocommit connection so the counter row lock is released in <1ms and can
+     * never overlap or deadlock with outer business transactions (R-02/R-05).
+     */
+    private function sequenceConnection(): \Illuminate\Database\Connection
+    {
+        $default = DB::connection();
+        if ($default->getDriverName() !== 'pgsql' || app()->runningUnitTests()) {
+            return $default;
+        }
+
+        $name = 'pgsql_stock_doc_seq';
+        if (! config("database.connections.{$name}")) {
+            $defaultName = config('database.default');
+            config(["database.connections.{$name}" => config("database.connections.{$defaultName}")]);
+        }
+
+        return DB::connection($name);
+    }
+
+    private function resolveTenantId(?int $explicitTenantId = null, ?User $user = null): ?int
+    {
+        if ($explicitTenantId !== null) {
+            return $explicitTenantId;
+        }
+
+        $tenant = app(TenantContext::class);
+        $tenantId = $tenant->isEstablished() ? $tenant->id() : auth()->user()?->tenant_id;
+
+        if ($tenantId !== null) {
+            return (int) $tenantId;
+        }
+
+        return $user?->tenant_id !== null ? (int) $user->tenant_id : null;
+    }
+
+    private function maxExistingSequence(int $tenantKey, string $prefix, int $year): int
+    {
+        $base = "{$prefix}/{$year}/";
+        $baseLength = strlen($base);
+        $existing = DB::table('stock_documents')
+            ->whereRaw('COALESCE(tenant_id, 0) = ?', [$tenantKey])
+            ->where('document_no', 'like', $base.'%')
             ->pluck('document_no');
 
         $max = 0;
-        $baseLength = strlen($base);
         foreach ($existing as $documentNo) {
-            $suffix = substr($documentNo, $baseLength);
+            $suffix = substr((string) $documentNo, $baseLength);
             if ($suffix !== '' && ctype_digit($suffix)) {
                 $max = max($max, (int) $suffix);
             }
         }
 
-        return sprintf('%s/%d/%04d', $prefix, $year, $max + 1 + max(0, $offset));
+        return $max;
+    }
+
+    private function advanceSequenceIfMatching(?int $tenantId, string $documentNo): void
+    {
+        if (! preg_match('/^([A-Z0-9]{2,16})\/(\d{4})\/(\d+)$/', $documentNo, $matches)) {
+            return;
+        }
+
+        $tenantKey = $tenantId ?? 0;
+        $prefix = $matches[1];
+        $year = (int) $matches[2];
+        $seq = (int) $matches[3];
+        $now = now()->toDateTimeString();
+        $conn = $this->sequenceConnection();
+        $greatestFn = $conn->getDriverName() === 'sqlite' ? 'MAX' : 'GREATEST';
+
+        $conn->statement(
+            "INSERT INTO stock_document_sequences (tenant_id, tenant_key, prefix, year, last_seq, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (tenant_key, prefix, year)
+             DO UPDATE SET last_seq = {$greatestFn}(stock_document_sequences.last_seq, EXCLUDED.last_seq),
+                           updated_at = EXCLUDED.updated_at",
+            [$tenantId, $tenantKey, $prefix, $year, $seq, $now]
+        );
     }
 
     /**
@@ -347,7 +455,7 @@ class StockDocumentService
     /** Keep the lot's remaining quantity in step with what was issued/returned. */
     private function adjustLot(int $lotId, float $signed, int $materialId, bool $issuing): void
     {
-        $lot = MaterialLot::where('id', $lotId)->lockForUpdate()->first();
+        $lot = \App\Services\Execution\Execution::lockForNoKeyUpdate(MaterialLot::where('id', $lotId))->first();
 
         // A lot belonging to another material is not this line's stock to move —
         // the form request rejects it, and a payload assembled elsewhere must not
@@ -408,7 +516,7 @@ class StockDocumentService
         }
 
         if ($line->material_lot_id !== null) {
-            $lot = MaterialLot::where('id', $line->material_lot_id)->lockForUpdate()->first();
+            $lot = \App\Services\Execution\Execution::lockForNoKeyUpdate(MaterialLot::where('id', $line->material_lot_id))->first();
 
             if ($lot && (int) $lot->material_id === (int) $material->id) {
                 if ($issuing) {
@@ -517,7 +625,7 @@ class StockDocumentService
                 ->values();
 
             if ($materialIds->isNotEmpty()) {
-                Material::whereIn('id', $materialIds)->orderBy('id')->lockForUpdate()->get();
+                \App\Services\Execution\Execution::lockForNoKeyUpdate(Material::whereIn('id', $materialIds)->orderBy('id'))->get();
             }
 
             $lotIds = $activeLines->pluck('material_lot_id')
@@ -528,7 +636,7 @@ class StockDocumentService
                 ->values();
 
             if ($lotIds->isNotEmpty()) {
-                MaterialLot::whereIn('id', $lotIds)->orderBy('id')->lockForUpdate()->get();
+                \App\Services\Execution\Execution::lockForNoKeyUpdate(MaterialLot::whereIn('id', $lotIds)->orderBy('id'))->get();
             }
         }
 

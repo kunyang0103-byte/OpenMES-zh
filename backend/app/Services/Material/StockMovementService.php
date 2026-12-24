@@ -5,6 +5,7 @@ namespace App\Services\Material;
 use App\Models\Material;
 use App\Models\StockMovement;
 use App\Models\User;
+use App\Services\Execution\Execution;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -33,7 +34,7 @@ class StockMovementService
         return DB::transaction(function () use ($material, $movementType, $signedQuantity, $user, $sourceType, $sourceId, $reason, $warehouseId, $adjustGlobal) {
             // Lock + re-read so the balance_after we record is the real
             // post-mutation value, even under concurrency.
-            $locked = Material::where('id', $material->id)->lockForUpdate()->first();
+            $locked = Execution::lockForNoKeyUpdate(Material::where('id', $material->id))->first();
 
             $signedQuantity = round($signedQuantity, 4);
 

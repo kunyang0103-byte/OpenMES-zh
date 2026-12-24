@@ -3,6 +3,7 @@
 namespace App\Services\Warehouse;
 
 use App\Models\Inspection;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
@@ -119,9 +120,14 @@ class PurchaseReceivingService
                 throw ValidationException::withMessages(['lot_code' => __('The scanned lot does not match this receipt.')]);
             }
 
-            $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)
+            // Follow global warehouse lock order: materials -> material_lots -> receiving_locations.
+            $materialId = $inspection?->material_id ?? $receipt->purchaseOrderLine?->material_id;
+            $material = $materialId ? \App\Services\Execution\Execution::lockForNoKeyUpdate(Material::whereKey($materialId))->first() : null;
+            $material ??= $inspection?->material ?? $receipt->purchaseOrderLine->material;
+
+            $location = \App\Services\Execution\Execution::lockForNoKeyUpdate(ReceivingLocation::where('tenant_id', $actor->tenant_id)
                 ->where('code', $locationCode)->where('is_active', true)->where('is_quarantine', false)
-                ->with('warehouse')->lockForUpdate()->first();
+                ->with(['warehouse' => fn ($q) => $q->sharedLock()]))->first();
             if (! $location?->warehouse?->is_active || ! $location->warehouse->acceptsMaterials()) {
                 throw ValidationException::withMessages(['location_code' => __('Scan an active receiving location for raw materials.')]);
             }
@@ -130,7 +136,6 @@ class PurchaseReceivingService
                 throw ValidationException::withMessages(['lot_code' => __('This receipt is not cleared for put-away.')]);
             }
 
-            $material = $inspection?->material ?? $receipt->purchaseOrderLine->material;
             $batches = $receipt->putAwayBatches();
             $groups = $this->serialGroups($receipt, $batches, $material->tracking_type, $serials, $serialsByLot);
             if ($receipt->put_away_at) {
@@ -190,7 +195,7 @@ class PurchaseReceivingService
             ]);
 
             return $receipt;
-        });
+        }, 3);
     }
 
     private function serialGroups(PurchaseReceipt $receipt, array $batches, ?string $tracking, array $serials, array $serialsByLot): array
