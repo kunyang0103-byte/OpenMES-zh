@@ -6,6 +6,7 @@ import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
+import { decodeOrientedBitmap } from '../../components/inspection/photoUpload.js';
 import { countdownText, useCountdown, useObjectUrl } from './TerminalUI.jsx';
 import { mobileRequest } from './terminalApi.js';
 import './terminal.css';
@@ -26,14 +27,14 @@ function readGrant() {
 const photoTypes = ['image/jpeg', 'image/png', 'image/webp'];
 const unsupportedPhoto = '仅支持 JPG、PNG、WebP 照片；若为 iPhone 拍摄的 HEIC 原图，请在“设置 → 相机 → 格式”切换为“兼容性最佳”后重拍。';
 
-async function preparePhoto(file) {
+export async function preparePhoto(file) {
     const mime = (file.type || '').toLowerCase();
     const largeJpeg = file.size > jpegLimit && (/^image\/jpe?g$/.test(mime) || /\.jpe?g$/i.test(file.name));
     if (!largeJpeg && (photoTypes.includes(mime) || mime === 'image/jpg' || (mime === '' && /\.(?:jpe?g|png|webp)$/i.test(file.name)))
         && !/\.hei[cf]$/i.test(file.name)) return file;
 
     const canvas = document.createElement('canvas');
-    const bitmap = await createImageBitmap(file);
+    const bitmap = await decodeOrientedBitmap(file);
     try {
         let scale = Math.min(1, Math.sqrt((largeJpeg ? 8_000_000 : 12_000_000) / (bitmap.width * bitmap.height)));
         for (const quality of [0.9, 0.82, 0.75]) {

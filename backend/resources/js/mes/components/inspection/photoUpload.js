@@ -6,6 +6,17 @@ function jpeg(canvas, quality) {
     return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
 }
 
+export async function decodeOrientedBitmap(file) {
+    try {
+        return await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch (error) {
+        if (error instanceof TypeError) {
+            return createImageBitmap(file);
+        }
+        throw error;
+    }
+}
+
 export async function prepareTabletPhoto(file) {
     if (!file) throw new Error('请选择要上传的照片。');
     const mime = file.type?.toLowerCase();
@@ -23,7 +34,7 @@ export async function prepareTabletPhoto(file) {
         if (typeof canvas.toBlob === 'function') {
             let bitmap;
             try {
-                bitmap = await createImageBitmap(file);
+                bitmap = await decodeOrientedBitmap(file);
                 const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
                 canvas.width = Math.max(1, Math.round(bitmap.width * scale));
                 canvas.height = Math.max(1, Math.round(bitmap.height * scale));

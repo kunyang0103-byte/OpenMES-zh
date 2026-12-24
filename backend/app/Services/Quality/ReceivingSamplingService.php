@@ -7,9 +7,13 @@ use App\Models\InspectionPlan;
 use App\Models\Material;
 use App\Models\User;
 use App\Services\Execution\Execution;
+use App\Services\Media\ImageSanitizer;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 class ReceivingSamplingService
 {
@@ -58,22 +62,30 @@ class ReceivingSamplingService
     public function record(Inspection $inspection, array $data, ?UploadedFile $photo, User $actor): void
     {
         abort_unless($actor->can('recordResult', $inspection) && $actor->tenant_id === $inspection->tenant_id, 403);
+        $sanitized = null;
+        if ($photo) {
+            try {
+                $sanitized = app(ImageSanitizer::class)->sanitize($photo->getRealPath());
+            } catch (InvalidArgumentException) {
+                throw ValidationException::withMessages(['photo' => '照片无法解码或尺寸超限，请更换 JPEG、PNG 或 WebP 照片。']);
+            }
+        }
         $new = null;
         try {
-            DB::transaction(function () use ($inspection, $data, $photo, $actor, &$new) {
+            DB::transaction(function () use ($inspection, $data, $sanitized, $actor, &$new) {
                 $inspection = Inspection::lockForUpdate()->findOrFail($inspection->id);
                 $s = $this->sample($inspection->id);
                 Execution::require($s && $inspection->isPending(), '该检验已结束或没有抽样要求。');
                 Execution::require((int) $data['sampled_qty'] === $s->required_qty && $data['defective_qty'] <= $data['sampled_qty']
                     && ($data['defective_qty'] == 0 || filled($data['defect_category'] ?? null)), '请按锁定的样本数量录入，并给不良件填写类别。');
-                Execution::require(! $s->photo_required || $photo || $s->evidence_path, '本方案要求上传原始照片。');
+                Execution::require(! $s->photo_required || $sanitized !== null || $s->evidence_path, '本方案要求上传原始照片。');
                 $patch = ['sampled_qty' => $data['sampled_qty'], 'defective_qty' => $data['defective_qty'], 'defect_category' => $data['defect_category'] ?? null,
                     'notes' => $data['notes'] ?? null, 'recorded_by' => $actor->id, 'recorded_at' => now()];
-                if ($photo) {
-                    $new = $photo->store('iqc-evidence/'.($actor->tenant_id ?? 0), 'local');
-                    Execution::require((bool) $new, '检验照片保存失败。');
+                if ($sanitized !== null) {
+                    $new = 'iqc-evidence/'.($actor->tenant_id ?? 0).'/'.Str::ulid().'.'.$sanitized['extension'];
+                    Execution::require(Storage::disk('local')->put($new, $sanitized['bytes']), '检验照片保存失败。');
                     $patch['evidence_path'] = $new;
-                    $patch['evidence_sha256'] = hash_file('sha256', $photo->getRealPath());
+                    $patch['evidence_sha256'] = hash('sha256', $sanitized['bytes']);
                 }
                 DB::table('receiving_samples')->where('id', $s->id)->update($patch);
                 if ($new && $s->evidence_path) {

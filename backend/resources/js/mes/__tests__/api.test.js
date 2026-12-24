@@ -44,6 +44,34 @@ describe('inspection photo upload', () => {
         expect(context.fillRect.mock.invocationCallOrder[0]).toBeLessThan(context.drawImage.mock.invocationCallOrder[0]);
         expect(bitmap.close).toHaveBeenCalledTimes(1);
     });
+
+    it('passes normal-sized JPEG through untouched for backend EXIF normalization and uses from-image orientation without double-rotating when resizing', async () => {
+        const directJpeg = new File(['raw-exif-jpeg'], 'portrait.jpg', { type: 'image/jpeg' });
+        const createBitmap = vi.fn();
+        vi.stubGlobal('createImageBitmap', createBitmap);
+        await expect(prepareTabletPhoto(directJpeg)).resolves.toBe(directJpeg);
+        expect(createBitmap).not.toHaveBeenCalled();
+
+        // Large JPEG (> 6 MB): requests from-image orientation, falls back cleanly on TypeError for older WebViews,
+        // and keeps upright portrait dimensions without manual canvas rotation.
+        const portraitBitmap = { width: 1500, height: 3000, close: vi.fn() };
+        const fallbackBitmap = vi.fn()
+            .mockRejectedValueOnce(new TypeError('Unsupported imageOrientation'))
+            .mockResolvedValueOnce(portraitBitmap);
+        vi.stubGlobal('createImageBitmap', fallbackBitmap);
+        const context = { drawImage: vi.fn(), fillRect: vi.fn(), rotate: vi.fn() };
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
+        vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['upright'], { type })));
+
+        const large = { name: '竖拍原图.jpg', type: 'image/jpeg', size: 7 * 1024 * 1024 };
+        const result = await prepareTabletPhoto(large);
+        expect(fallbackBitmap).toHaveBeenNthCalledWith(1, large, { imageOrientation: 'from-image' });
+        expect(fallbackBitmap).toHaveBeenNthCalledWith(2, large);
+        expect(context.drawImage).toHaveBeenCalledWith(portraitBitmap, 0, 0, 1024, 2048);
+        expect(context.rotate).not.toHaveBeenCalled();
+        expect(result.type).toBe('image/jpeg');
+        expect(portraitBitmap.close).toHaveBeenCalledOnce();
+    });
 });
 
 describe('MES API transport', () => {

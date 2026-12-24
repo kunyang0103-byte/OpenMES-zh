@@ -885,6 +885,35 @@ describe('mobile photo grant', () => {
         expect(calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo').size).toBe(4);
     });
 
+    it('普通手机竖拍 JPEG 直传保留 EXIF 交由后端权威扶正，不触发前端画布重绘', async () => {
+        const createBitmap = vi.fn();
+        vi.stubGlobal('createImageBitmap', createBitmap);
+        const direct = new File(['raw-exif-portrait'], 'phone-portrait.jpg', { type: 'image/jpeg' });
+        await selectCameraFile(direct);
+        expect(createBitmap).not.toHaveBeenCalled();
+        await click('上传照片');
+        expect(calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo')).toBe(direct);
+    });
+
+    it('超大图按 from-image 解码并兼容旧浏览器 TypeError 回退，画布不二次旋转', async () => {
+        const portraitBitmap = { width: 2000, height: 4000, close: vi.fn() };
+        const fallbackBitmap = vi.fn()
+            .mockRejectedValueOnce(new TypeError('from-image unsupported'))
+            .mockResolvedValueOnce(portraitBitmap);
+        vi.stubGlobal('createImageBitmap', fallbackBitmap);
+        const context = { drawImage: vi.fn(), rotate: vi.fn() };
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
+        vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['upright'], { type })));
+        const oversized = new File(['big-portrait'], 'big-portrait.jpg', { type: 'image/jpeg' });
+        Object.defineProperty(oversized, 'size', { value: 9 * 1024 * 1024 });
+        await selectCameraFile(oversized);
+        expect(fallbackBitmap).toHaveBeenNthCalledWith(1, oversized, { imageOrientation: 'from-image' });
+        expect(fallbackBitmap).toHaveBeenNthCalledWith(2, oversized);
+        expect(context.drawImage).toHaveBeenCalledWith(portraitBitmap, 0, 0, 2000, 4000);
+        expect(context.rotate).not.toHaveBeenCalled();
+        expect(portraitBitmap.close).toHaveBeenCalledOnce();
+    });
+
     it('相机重载后可在同一标签页恢复短期凭证，服务端撤销后立即清理', async () => {
         window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
         let revoked = false;
