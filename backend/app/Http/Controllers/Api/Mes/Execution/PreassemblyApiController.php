@@ -108,6 +108,7 @@ class PreassemblyApiController
 
         return ExecutionJson::success(['options' => $this->inventory->catalog($actor), 'demands' => $demands,
             'locations' => ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+                ->where('is_quarantine', false)
                 ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
                 ->orderBy('code')->get(['id', 'code', 'name'])]);
     }
@@ -196,7 +197,26 @@ class PreassemblyApiController
 
     private function reservations(int $batch, User $actor)
     {
-        return $this->visibleReservations($actor)->where('preassembly_batch_id', $batch)
+        $rows = $this->visibleReservations($actor)->where('preassembly_batch_id', $batch)
             ->orderBy(Inventory::RESERVATIONS.'.id')->get([Inventory::RESERVATIONS.'.*', 'target.order_no as target_order_no']);
+        if ($rows->isEmpty()) {
+            return $rows;
+        }
+
+        // Read each visible frozen plan once, even when several slots use the same release.
+        $plans = DB::table('execution_releases')->whereIn('id', $rows->pluck('release_id')->unique())->pluck('plan', 'id');
+        $labels = [];
+        foreach ($plans as $releaseId => $plan) {
+            $frozen = json_decode($plan, true, 512, JSON_THROW_ON_ERROR);
+            foreach ($frozen['steps'] ?? [] as $step) {
+                foreach ($step['traveler']['stock_feeders'] ?? [] as $feeder) {
+                    $labels[$releaseId][$step['number']][$feeder['key']] = $feeder['label'] ?? null;
+                }
+            }
+        }
+
+        return $rows->each(function ($row) use ($labels) {
+            $row->feeder_label = $labels[$row->release_id][$row->step_no][$row->feeder_key] ?? null;
+        });
     }
 }

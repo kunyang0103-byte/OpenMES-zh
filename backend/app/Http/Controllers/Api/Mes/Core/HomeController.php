@@ -7,7 +7,6 @@ use App\Http\Controllers\Controller;
 use App\Models\ExecutionBadPartCase as BadPart;
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\Inspection;
-use App\Models\ProductRevision;
 use App\Models\Shift;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
@@ -41,19 +40,7 @@ class HomeController extends Controller
             ->whereNull('rw.closed_at')
             ->count();
 
-        $revisions = ProductRevision::whereHas('productType', fn ($query) => $query->where('tenant_id', $tenant));
-        $drafts = DB::table('execution_route_versions')->where('version', 0)
-            ->whereIn('product_revision_id', (clone $revisions)->select('id'))->get();
-        $products = $revisions->whereKey($drafts->pluck('product_revision_id'))->get()->keyBy('id');
-        $pendingApprovals = $drafts->filter(function ($draft) use ($routes, $products, $actor) {
-            $revision = $products->get($draft->product_revision_id);
-            if (! $revision) {
-                return false;
-            }
-            $inspection = $routes->inspection($revision, $draft, $actor);
-
-            return ($inspection['requires_quality'] ?? false) && ! $inspection['reviewed'];
-        })->count();
+        $pendingApprovals = $routes->countPendingApprovals($actor);
 
         $pending = UnitShortageService::canAuthorize($actor) ? UnitShortageService::pendingQuery($actor) : null;
         $severe = ProductionShiftReport::holdsForTenant($tenant)->whereNull('h.cleared_at')

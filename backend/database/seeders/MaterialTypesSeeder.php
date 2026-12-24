@@ -11,9 +11,9 @@ class MaterialTypesSeeder extends Seeder
     {
         $now = now();
         $types = [
-            ['code' => 'raw_material', 'name' => 'Raw Material'],
-            ['code' => 'semi_finished', 'name' => 'Semi-Finished Product'],
-            ['code' => 'packaging', 'name' => 'Packaging Material'],
+            ['code' => 'raw_material', 'name' => '原材料', 'legacy_defaults' => ['raw material', 'raw_material']],
+            ['code' => 'semi_finished', 'name' => '半成品', 'legacy_defaults' => ['semi-finished product', 'semi_finished', 'semi-finished']],
+            ['code' => 'packaging', 'name' => '包装材料', 'legacy_defaults' => ['packaging material', 'packaging']],
             ['code' => 'auxiliary', 'name' => '辅料', 'legacy_defaults' => ['auxiliary material', 'auxiliary']],
         ];
 
@@ -35,16 +35,11 @@ class MaterialTypesSeeder extends Seeder
                 continue;
             }
 
-            if (isset($type['legacy_defaults'])) {
-                $normalized = strtolower(trim((string) $existing->name));
-                if ($normalized === '' || in_array($normalized, $type['legacy_defaults'], true)) {
-                    DB::table('material_types')
-                        ->where('id', $existing->id)
-                        ->update([
-                            'name' => $type['name'],
-                            'updated_at' => $now,
-                        ]);
-                }
+            $normalized = strtolower(trim((string) $existing->name));
+            if ($normalized === '' || in_array($normalized, $type['legacy_defaults'], true)) {
+                DB::table('material_types')
+                    ->where('id', $existing->id)->where('name', $existing->name)
+                    ->update(['name' => $type['name'], 'updated_at' => $now]);
             }
         }
     }

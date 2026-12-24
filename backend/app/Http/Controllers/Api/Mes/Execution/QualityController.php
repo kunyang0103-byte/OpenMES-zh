@@ -13,7 +13,6 @@ use App\Models\InspectionResult;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\MaterialType;
-use App\Models\ProductRevision;
 use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
@@ -128,30 +127,7 @@ class QualityController
 
     private function routeApprovals(User $actor): int
     {
-        if (! Execution::can($actor, Execution::QUALITY)) {
-            return 0;
-        }
-        $designs = app(RouteDesignService::class);
-        $total = 0;
-        ProductRevision::selectable()->with(['productType', 'processTemplate'])
-            ->whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
-            ->whereHas('processTemplate', fn ($q) => $q->where('tenant_id', $actor->tenant_id)
-                ->whereColumn('process_templates.product_type_id', 'product_revisions.product_type_id'))
-            ->whereIn('id', DB::table('execution_route_versions')->where('version', 0)->select('product_revision_id'))
-            ->chunkById(100, function ($revisions) use ($designs, $actor, &$total) {
-                $drafts = DB::table('execution_route_versions')->where('version', 0)
-                    ->whereIn('product_revision_id', $revisions->modelKeys())->get()->keyBy('product_revision_id');
-                foreach ($revisions as $revision) {
-                    if ($draft = $drafts->get($revision->id)) {
-                        $review = $designs->inspection($revision, $draft, $actor);
-                        if (! isset($review['errors']) && $review['requires_quality'] && ! $review['reviewed']) {
-                            $total++;
-                        }
-                    }
-                }
-            });
-
-        return $total;
+        return app(RouteDesignService::class)->countPendingApprovals($actor);
     }
 
     public function summary(Request $request)

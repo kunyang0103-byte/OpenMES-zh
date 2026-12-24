@@ -18,9 +18,12 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Auth\MesLoginDestination;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\LoginPin;
+use App\Support\TenantContext;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -31,6 +34,8 @@ use Illuminate\Support\Str;
 use PragmaRX\Google2FA\Google2FA;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Tests\Support\ProcessInspectionFixture;
+use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
 class MesCoreBffTest extends TestCase
@@ -921,6 +926,61 @@ class MesCoreBffTest extends TestCase
             $staff->revokePermissionTo($grant);
             $this->getJson($path)->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertJsonMissingPath('data');
         }
+    }
+
+    public function test_route_approval_totals_follow_the_actors_pending_list_without_changing_publish_rights(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $admin = $this->actor('Admin');
+        $foreign = $this->actor('Admin');
+        $fixture = app(TenantContext::class)->within($admin->tenant_id, fn () => SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD));
+        $revision = $fixture['revisions']['A'];
+        $engineer = $fixture['users']['engineer'];
+        $this->actingAs($engineer);
+        $design = ProcessInspectionFixture::design($fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
+            ['station' => 1, 'actions' => [['finish', 'finish_step', []]]],
+        ]);
+        $design['fqc'] = ['外观检查'];
+        [$token, $review] = ProcessInspectionFixture::save($fixture, $design);
+        $this->assertFalse($review['requires_quality']);
+        $this->assertTrue($review['may_publish']);
+        // A second, incomplete draft must never inflate the queue.
+        app(RouteDesignService::class)->start($fixture['revisions']['B'], $engineer, null);
+
+        $pending = self::API.'/engineering/routes?quality_review_status=pending';
+        $summary = self::API.'/quality/summary';
+        $home = self::API.'/home';
+        $this->getJson($pending)->assertOk()->assertJsonPath('meta.total', 0);
+        $this->getJson($summary)->assertForbidden();
+        $this->getJson($home)->assertForbidden();
+        $this->flushSession()->actingAs($fixture['users']['quality'])->getJson($pending)->assertOk()
+            ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $revision->id);
+        $this->getJson($summary)->assertOk()->assertJsonPath('data.route_approvals', 1);
+        $this->getJson($home)->assertForbidden();
+        $this->flushSession()->actingAs($fixture['users']['fqc'])->getJson($summary)->assertOk()->assertJsonPath('data.route_approvals', 0);
+        $this->flushSession()->actingAs($fixture['users']['supervisor'])->getJson($home)->assertOk()->assertJsonPath('data.pending_route_approvals_count', 0);
+
+        $assertTotals = function (User $actor, int $expected) use ($pending, $summary, $home) {
+            $this->flushSession()->actingAs($actor)->getJson($pending)->assertOk()->assertJsonPath('meta.total', $expected);
+            $this->getJson($summary)->assertOk()->assertJsonPath('data.route_approvals', $expected);
+            $this->getJson($home)->assertOk()->assertJsonPath('data.pending_route_approvals_count', $expected);
+        };
+        $assertTotals($foreign, 0);
+        $assertTotals($admin, 1);
+        foreach ([$revision->productType, $revision->processTemplate] as $setup) {
+            $setup->update(['is_active' => false]);
+            $assertTotals($admin, 0);
+            $setup->update(['is_active' => true]);
+        }
+        $revision->update(['lifecycle_status' => 'draft']);
+        $assertTotals($admin, 0);
+        $revision->update(['lifecycle_status' => 'released']);
+        $assertTotals($admin, 1);
+        $this->postJson(self::API."/engineering/routes/{$revision->id}/approve", [
+            'token' => $token, 'fingerprint' => $review['fingerprint'],
+        ])->assertOk()->assertJsonPath('data.inspection.reviewed', true);
+        $assertTotals($admin, 0);
     }
 
     public function test_home_overview_counts_cross_midnight_night_shift_output_and_open_reworks(): void

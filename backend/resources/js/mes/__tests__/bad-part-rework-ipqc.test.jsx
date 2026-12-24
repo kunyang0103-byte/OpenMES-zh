@@ -469,6 +469,7 @@ describe('冻结与返工', () => {
 });
 
 it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已启用的缺陷代码', async () => {
+    const previousTitle = document.title;
     const ticket = { unit_id: 15, sn: 'SN-15', psn: 'SN-15', order_no: 'WO-3', step_no: 1, step_name: '装配',
         cycle: 2, station_id: 8, queue_state: 'ipqc_ng', total_ipqc: 1, completed_ipqc: 1 };
     const ref = { action_id: 'check', item_id: 'surface' };
@@ -494,6 +495,7 @@ it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已
             return { hold_id: 3 };
         },
     });
+    expect(document.title).toBe('平板质量工作台 · AxisOne Skip 生产执行系统');
     const tabs = [...container.querySelectorAll('[role="tablist"][aria-label="平板质量工作台"] [role="tab"]')];
     expect(tabs.map((tab) => tab.textContent)).toEqual(['过程巡检 IPQC', '坏件隔离与拍照', '返工复检与放行']);
     await click(tabs[1]);
@@ -517,6 +519,8 @@ it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已
     expect(find('a[href="/quality?tab=holds"]')).toBeNull();
     await click('前往冻结与返工');
     expect(tabs[2].getAttribute('aria-selected')).toBe('true');
+    await act(async () => root.render(null));
+    expect(document.title).toBe(previousTitle);
 });
 
 it('批次 SN 补录核对缺码、拦截重复码，手工提交后仅打印本次自动生成的标签', async () => {

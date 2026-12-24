@@ -1390,19 +1390,20 @@ export default function MaterialVouchersPage() {
         deps: [voucherNumber], intervalMs: 0, enabled: Boolean(voucherNumber),
     });
     const rows = list.data?.data?.vouchers ?? [];
-    const selectedId = (/^[1-9]\d*$/.test(activeLink) ? activeLink : '') ||
-        lookup.data?.data?.vouchers?.find((row) => row.voucher_no === voucherNumber)?.id || (!activeLink ? initialId || rows[0]?.id : '');
+    // Keep an automatic selection across polls only while it belongs to this queue.
+    const queueId = rows.find((row) => row.id === initialId)?.id ?? rows[0]?.id;
+    const selectedId = !activeLink ? queueId : /^[1-9]\d*$/.test(activeLink) ? activeLink
+        : lookup.data?.data?.vouchers?.find((row) => row.voucher_no === voucherNumber)?.id;
     const detail = usePolledResource(({ signal }) => api(`${vouchers}/${encodeURIComponent(selectedId)}`, { signal }), {
         enabled: Boolean(selectedId), deps: [String(selectedId ?? '')], intervalMs: 20_000,
     });
     const shown = String(localDetail?.id) === String(selectedId) ? localDetail : detail.data?.data;
-    const firstId = rows[0]?.id;
     useEffect(() => {
         setInitialId('');
     }, [workOrderId]);
     useEffect(() => {
-        if (!activeLink && firstId) setInitialId((current) => current || firstId);
-    }, [activeLink, firstId]);
+        if (!activeLink && !list.loading) setInitialId(queueId ?? '');
+    }, [activeLink, list.loading, queueId]);
     useEffect(() => {
         if (detail.data?.data) setLocalDetail((current) => current?.id === detail.data.data.id ? null : current);
     }, [detail.data]);
@@ -1430,9 +1431,20 @@ export default function MaterialVouchersPage() {
         if (next) select(next.id);
     }
 
+    function resetQueue({ clearWorkOrder = false } = {}) {
+        setPage(1);
+        setInitialId('');
+        setLocalDetail(null);
+        if (!params.has('voucher') && !clearWorkOrder) return;
+        const next = new URLSearchParams(params);
+        next.delete('voucher');
+        if (clearWorkOrder) next.delete('work_order_id');
+        setParams(next, { replace: true });
+    }
+
     function changeFilter(value) {
         setFilter(value);
-        setPage(1);
+        resetQueue();
     }
 
     useWorkbenchCommands([
@@ -1481,7 +1493,7 @@ export default function MaterialVouchersPage() {
                         event.preventDefault();
                         if (query === input.trim() && page === 1) list.refresh();
                         setQuery(input.trim());
-                        setPage(1);
+                        resetQueue();
                     }}>
                         <Input aria-label="搜索发料单" placeholder="单号、工单、物料或 ERP 项目/任务号" value={input} maxLength={120} onChange={(event) => setInput(event.target.value)} />
                         <Button type="submit" variant="secondary" title="查询"><Search size={14} aria-hidden="true" />查询</Button>
@@ -1492,14 +1504,9 @@ export default function MaterialVouchersPage() {
                     </div>
                     {workOrderId && <div className="mes-button-row">
                         <Badge tone="info">工单 #{workOrderId}</Badge>
-                        <Button variant="ghost" onClick={() => {
-                            setParams((previous) => {
-                                const next = new URLSearchParams(previous);
-                                next.delete('work_order_id');
-                                return next;
-                            }, { replace: true });
-                            setPage(1);
-                        }}><X size={14} aria-hidden="true" />清除工单筛选</Button>
+                        <Button variant="ghost" onClick={() => resetQueue({ clearWorkOrder: true })}>
+                            <X size={14} aria-hidden="true" />清除工单筛选
+                        </Button>
                     </div>}
                 </div>
                 <div className="ws-rail-list">

@@ -138,7 +138,8 @@ class PreassemblyInventory
         }
         Execution::require(! $target || $revision->id === (int) $feeder['product_revision_id'], '预装件版本与工单锁定版本不一致。');
         $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)
-            ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->findOrFail($data['location']);
+            ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->sharedLock()->findOrFail($data['location']);
+        Execution::require(! $location->is_quarantine, '预装交接库位不能使用质量隔离区库位。');
         // Deriving the order number from the request identity prevents duplicate physical jobs.
         $code = 'PA-B-'.strtoupper(substr(hash('sha256', $tenant.':'.$data['request_id']), 0, 32));
         $order = app(WorkOrderService::class)->createWorkOrder([
@@ -185,8 +186,9 @@ class PreassemblyInventory
             }
             Execution::require($batch->status === 'open' && $this->sourceIsGood($card, $unit) && Execution::pendingSteps($card, $plan) === [],
                 '预装件须在支线工单完成受控生产且无冻结后才能交接。');
-            Execution::require(ReceivingLocation::whereKey($batch->location_id)->where('is_active', true)
-                ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->exists(), '交接位已停用。');
+            Execution::require(ReceivingLocation::whereKey($batch->location_id)->where('tenant_id', $actor->tenant_id)
+                ->where('is_active', true)->where('is_quarantine', false)
+                ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->sharedLock()->exists(), '交接位已停用或为隔离库位。');
             $code = 'PA-U-'.(string) Str::ulid();
             DB::table(self::PARTS)->insert(['preassembly_batch_id' => $batch->id, 'source_card_id' => $card->id,
                 'code' => $code, 'recorded_by' => $actor->id, 'recorded_at' => now()]);

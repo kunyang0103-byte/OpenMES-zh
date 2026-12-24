@@ -232,6 +232,22 @@ class MesExecutionBffTest extends TestCase
         $this->get(self::API.'/preassembly')->assertOk()->assertJsonPath('meta.total', 0);
     }
 
+    public function test_preassembly_catalog_only_offers_active_non_quarantine_locations_to_planners(): void
+    {
+        $this->prepareVoucherFixture();
+        $catalog = self::API.'/preassembly/catalog';
+        $this->getJson($catalog)->assertUnauthorized();
+        $this->useFixtureRole('operator')->getJson($catalog)->assertForbidden();
+        $this->assertTrue(ReceivingLocation::where('code', 'QUAR-01')->sole()->is_quarantine);
+        $locations = $this->useFixtureRole('pmc')->getJson($catalog)->assertOk()->json('data.locations');
+        $this->assertSame(['CDU-F01', 'CDU-R01'], array_column($locations, 'code'));
+
+        ReceivingLocation::where('code', 'CDU-F01')->update(['is_quarantine' => true]);
+        $this->getJson($catalog)->assertOk()->assertJsonCount(1, 'data.locations')->assertJsonPath('data.locations.0.code', 'CDU-R01');
+        ReceivingLocation::where('code', 'CDU-R01')->update(['is_active' => false]);
+        $this->getJson($catalog)->assertOk()->assertJsonPath('data.locations', []);
+    }
+
     public function test_iqc_quality_only_actor_records_sampling_photo_and_quarantines_failed_material(): void
     {
         $this->prepareVoucherFixture();
