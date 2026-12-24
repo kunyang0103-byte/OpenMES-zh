@@ -1,621 +1,142 @@
 <div align="center">
 
-# OpenMES
+# OpenMES-zh
 
-### Open-Source Manufacturing Execution System
+### 面向离散装配与逐台追溯的生产协同与制造执行系统（MES）
 
-*Powerful, flexible, and tablet-ready MES for small manufacturers*
+*全简体中文 · 一机一码全链路追溯 · 工序防错与质量闭环 · 专为车间现场与工厂管理者打造*
 
-🌐 **Website: [getopenmes.com](https://getopenmes.com)** · 📖 [Docs](https://getopenmes.com/documentation/) · ☁️ [Try online](https://app.getopenmes.com/register) · ▶️ [YouTube](https://www.youtube.com/@OpenMES-software)
-
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-[![Laravel](https://img.shields.io/badge/Laravel-12-FF2D20?logo=laravel&logoColor=white)](https://laravel.com)
-[![Livewire](https://img.shields.io/badge/Livewire-4-4E56A6?logo=livewire&logoColor=white)](https://livewire.laravel.com)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17+-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org)
-[![ISA-95](https://img.shields.io/badge/ISA--95-compatible-blueviolet)](./docs/isa95.md)
-
-**🚀 [Try OpenMES online → app.getopenmes.com](https://app.getopenmes.com/register)**
-*Free demo account — active for 30 days, no credit card required*
-
-[![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2?logo=discord&logoColor=white)](https://discord.gg/fw3fG78pZj)
-
-<a href="https://www.producthunt.com/products/openmes?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-openmes" target="_blank" rel="noopener noreferrer"><img alt="OpenMES - Free, open-source MES for small factories | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1322613&amp;theme=light&amp;t=1795077389782"></a>
-
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+![语言: 简体中文](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-brightgreen.svg)
+[![ISA-95](https://img.shields.io/badge/ISA--95-%E6%A0%87%E5%87%86%E5%AF%B9%E9%BD%90-blueviolet)](docs/isa95.md)
 
 </div>
 
 ---
 
-## What is OpenMES?
+## 一、产品定位与适用场景
 
-**OpenMES** is a self-hosted, open-source MES (Manufacturing Execution System) built for small and mid-sized manufacturers — woodworking, metal fabrication, plastics and assembly shops — who need real production tracking without enterprise complexity or licensing costs.
+**OpenMES-zh** 是一套面向离散装配制造车间的生产协同与制造执行系统（MES），适用于装备制造、成套装配、机电总装等需要**「逐台编号、按工序实装追溯、严控质量放行」**的生产现场。
 
-![OpenMES on desktop, mobile and web](docs/screenshots/openmes-desktop-mobile-web.png)
+系统以单台整机序列号（SN）为核心主线，把工艺标准、生产计划、仓库备料发料、产线签收、并行预装、工位作业报工、过程与终检放行、成品出库以及售后追溯串联为一条透明可控的执行闭环，帮助工厂告别纸质流转卡、人工催单和事后扯皮。
 
+### 解决的核心现场痛点
 
-### Why OpenMES?
-
-- 🎯 **Purpose-built for small manufacturers** — woodworking, metal fabrication, plastics and assembly shops. No enterprise bloat, just what a real shop floor needs
-- 🆓 **Truly free and open-source** — AGPL-3.0, no per-user fees, no modules to unlock, no vendor lock-in
-- 📱 **Tablet-first design** — touch-optimized screens for shop-floor operators
-- 📊 **Real-time production visibility** — work orders, batches, quality checks, downtime reasons and reports for every line
-- 🔌 **Connects to your machines and ERP** — machine data collection over MQTT, Modbus TCP and OPC UA, REST API, CSV/XLS import (SAP, Odoo, Comarch), PrestaShop connector
-- 🚀 **Deploy in minutes** — single-command Docker deployment; an old office PC is enough
-- 🔒 **Security-first** — OWASP Top 10 compliant from day one
-- 📐 **ISA-95 aligned** — Level 3 MES with ISA-95 / IEC 62264 hierarchies and MOM coverage ([details](./docs/isa95.md))
+| 常见现场痛点 | OpenMES-zh 的解决方式 |
+| :--- | :--- |
+| **工单进度不透明**，每台设备做到哪道工序、卡在哪里全靠微信群或电话逐一询问 | 实时呈现每条产线、每张工单和每台整机的当前工序、在制进度、班组出勤与卡点异常 |
+| **实装追溯难**，纸质记录易丢易漏，售后出现问题查不清用了哪批料、谁装的、谁检的 | 单台整机电子流转卡沉淀全链路实装批次/序列号、检测数据、现场照片与签认记录，一码直达 |
+| **缺料与发料混乱**，仓库说发了、产线说没齐，错料错版本、短签余料账实不符 | 物料齐套提前预警、仓库发料与产线扫码核量签收双确认，差异挂账、补签与核销全程留痕 |
+| **质量与返工失控**，漏检越序偶发、返工范围说不清、未放行产品误入库或误发货 | 工序顺序与防错硬拦截、不合格自动冻结、定向返工与独立复检、FQC 二次核验把守出厂底线 |
 
 ---
 
-## Features
+## 二、适用岗位一览
 
-### Production Planner
+不同岗位登录系统后直达各自专属工作台，只看与本职工作相关的待办与数据，减少无关干扰：
 
-Drag-and-drop production scheduling with Gantt-style views across multiple production lines.
-
-![Weekly Planner](docs/screenshots/schedule-weekly.png)
-
-- **Weekly / Daily / Hourly / Monthly views** — switch between planning horizons
-- **Drag & drop scheduling** — assign and move work orders across lines and shifts
-- **Hourly Gantt view** — minute-level precision with resize and cross-line moves
-- **Real-time polling** — live updates when changes happen on the shop floor
-- **Backlog panel** — unassigned orders with priority filtering and search
-- **Overdue alerts** — visual flagging of overdue orders on the timeline
-
-![Hourly Gantt View](docs/screenshots/schedule-hourly.png)
-
-### Production Management
-
-- **Multi-line production** - Manage multiple production lines simultaneously
-- **Work order tracking** - Complete work order lifecycle management
-- **Batch production** - Support partial completion with multiple batches
-- **Process templates** - Reusable, step-by-step process definitions
-- **Data import** - Bulk-load product types, materials, work orders and recipes from CSV/Excel with column mapping, saved profiles and live progress
-- **Real-time status** - Live production status updates
-
-### Operator Experience
-
-![Operator Queue](docs/screenshots/operator-queue.png)
-
-![Operator Workstation View](docs/screenshots/operator-workstation.png)
-
-- **Step-by-step guidance** - Clear instructions for every operation
-- **Sequential workflow** - Enforce process order to prevent mistakes
-- **One-tap actions** - Start, complete, report issues with single tap
-- **PWA support** - Install on tablets, works offline
-- **Offline mode** - Queue actions when network is unavailable
-- **Tablet-optimized** - Large touch targets (48px+), minimal text input
-
-### Issue & Andon System
-
-- **Problem reporting** - Operators report issues instantly from any step
-- **Automatic blocking** - Critical issues halt production automatically
-- **Issue escalation** - Route problems to supervisors with notifications
-- **Resolution tracking** - Complete issue lifecycle (Open → Acknowledged → Resolved → Closed)
-- **Predefined categories** - Material shortage, quality issues, tool failures, etc.
-
-### Analytics & Reporting
-
-- **Supervisor Dashboard** - Real-time KPIs and production metrics
-- **OEE** - Overall Equipment Effectiveness calculated per line and per shift
-- **Interactive Charts** - Throughput, cycle time, issue trends, step performance
-- **Production Reports** - Summary, batch completion, downtime reports
-- **CSV Export** - Export all reports for further analysis
-- **Traceability** - Complete audit trail for every action
-
-### Security & Compliance
-
-- **Immutable audit logs** - PostgreSQL-enforced, cannot be altered
-- **Complete traceability** - Track every action, user, and timestamp
-- **Role-based access** - Admin, Supervisor, Operator roles
-- **Line-based filtering** - Operators only see assigned lines
-- **Compliance-ready** - ISO 9001, AS9100 compatible audit trail
+| 岗位角色 | 在系统中可以做什么 |
+| :--- | :--- |
+| **计划（PMC）** | 下达生产工单并自动锁定工艺与用料版本、按产能跨线拆单、关联销售单与 ERP 任务号、调整未投产计划数量 |
+| **工艺工程师** | 维护产品主数据与物料清单（BOM）、可视化编排工艺路线与预装支线、配置工序作业指导书（SOP）与过程检验表、提交质量签核并发布版本 |
+| **仓库 / 线边员** | 来料扫码收货与上架、导出 ERP 备料清单、按单发料与打印单据、管理原料/半成品/成品库存与线边仓、处理签收差异核销与退料 |
+| **生产主管 / 班长** | 通过车间电视大屏掌握各产线产量/出勤/卡点、维护班组出勤与折算工时、统筹产线人员工位资质、处理现场异常升级 |
+| **装配 / 电工 / 管路 / 预装操作员** | 在固定工位终端刷工牌上岗、全屏查阅 SOP、扫整机码与物料/半成品条码完成实装绑定、自检及双人互检、快速申报坏件与执行返工 |
+| **测试员** | 在测试工位领取对应整机的测试任务、记录关键测试参数并归档原始检测报告，确保合格报告齐备后放行过站 |
+| **质量（IQC / IPQC / FQC）** | 执行来料抽检放行或隔离、开展首件确认与过程巡检、签核工艺质量控制点、主导坏件闭环与定向返工复检、完成 FQC 终检二次核验放行 |
+| **发运 / 售后与工厂管理者** | 发运员按销售单组建发运清单并实物回扫装车出库；售后按出厂 SN 只读穿透查询整机履历并下载出厂报告；管理者纵览全局产出、质量趋势与审计记录 |
 
 ---
 
-## Extensibility & Modules
+## 三、核心功能全景
 
-OpenMES is built to be extended! Use our comprehensive **hook system** to add custom functionality without modifying core code.
+### 1. 工单与单台整机 SN 全生命周期履历
+- **下达即锁版**：支持工单自动编号与跨线拆单；工单下达时自动锁定当时的产品版本、工艺路线、SOP 与执行 BOM，后续工艺变更不影响已上线整机。
+- **灵活的整机标识机制**：既支持首站直接赋予最终出厂序列号，也支持先用「在制过程码」流转，至指定工序再登记贴标并回扫绑定「最终出厂 SN」，前后两段生产与检验履历自动无缝继承。
+- **一机一档电子流转卡**：围绕每台整机完整记录上线时间、经过的每一道工序、作业人员与工时、实装物料批次/零件 SN、过程检验、测试原件、返工记录及包装出库凭据。
 
-A module drops into `backend/modules/`, is toggled in **Admin → Modules**, and
-plugs into three kinds of extension point — with **zero runtime cost when
-disabled**:
+### 2. 工位一屏化作业终端与 SOP 全屏查看
+- **固定工位一屏到底**：面向产线工位电脑与工业平板设计，操作员刷本人有效工牌即可上岗，扫描整机条码自动定位本站可执行工序，一屏完成看图、绑料、实测填报、自互检与回扫完工。
+- **SOP 原地全屏查看**：工位界面内嵌工艺指导书（SOP）停靠区，作业人员可一键原地全屏放大查阅装配图纸、工艺参数与注意事项，退出全屏立即回到当前作业步骤，无需来回切换页面。
+- **手机扫码即拍即传**：针对需要现场拍照留证的检验项，工位自动生成短时拍照二维码，现场人员用手机扫码即可拍摄上传原图，照片实时回传并精确归档至该台设备的对应工序与检项。
 
-### Hook System
+### 3. 并行预装与半成品独立入库扫码追溯
+- **主线与支线并行协同**：支持将整机拆分为总装主线与多个预装支线（如电控组件、管路模组、功能单元等）并行制造，提前备产不阻塞总装节拍。
+- **独立半成品仓与单件码管理**：预装件完工后进入独立半成品库位并按规程接受质量放行，系统赋予唯一单件条码；总装工位按工单预留关系扫码即可精准绑定到对应整机。
+- **多层级穿透追溯**：在整机追溯树中可沿「整机 → 预装半成品 → 内部关键子件/来料批次」逐层下钻，半成品的预装人、用料与质检记录一目了然。
 
-- **Domain events** — react to production activity:
-  - Work orders — `WorkOrderCreated`, `WorkOrderUpdated`, `WorkOrderCompleted`
-  - Batches & steps — `BatchCreated`, `StepStarted`, `StepCompleted`
-  - Machine — `WorkstationStateChanged`, `MachineMessageReceived`
-  - Users — `UserAssignedToLine`
-  - **`ResourceChanged`** — a generic CRUD hook for **any** curated resource (work orders, customers, materials, lines, …) on create/update/delete
-  - **`WorkOrderScheduled`** — a work order is placed/moved on the planner
-- **Menu hooks** (`MenuRegistry`) — add links and dropdowns to the sidebar
-- **Dashboard widget hooks** (`WidgetRegistry`) — add cards to the admin dashboard
+### 4. 物料齐套与批量签料
+- **齐套可视化与缺料预警**：工单下达自动联动仓库备料清单与线边库存，实时核算当前可配台数与工序缺料明细，让缺料风险在投产前就被看见。
+- **产线高效签收与核量机制**：产线收料支持**扫码极速快签**、**多批次批量签收**以及**实收差异核量短签**；实收数量少于发料数量时，差额自动进入待核池，支持后续补签或经核准后核销闭单。
+- **用料防错防混**：工位扫码绑定时自动校验锁定物料编码、版本号、放行状态与产线已签收可用量，杜绝错料、错版本、未放行/冻结批次及超量投入。
 
-### Create Custom Modules
+### 5. 首件 / 过程 / 终检与定向返工复检
+- **首件与过程巡检（IPQC）**：支持每日首件确认与按既定台次自动触发的过程巡检，及时拦截首台及批量性偏差。
+- **工位内嵌过程检验表与双人互检**：支持量化数值上下限自动判合格/不合格、超限自动触发必拍留证，以及本人自检与另一位有资质人员刷牌互检的双重确认机制。
+- **测试任务与原件归档**：支持测试工位关联仪器任务或经核准的人工测试记录，集中归档检测参数与原始报告文件，未齐备合格报告禁止过站。
+- **定向返工与可配复检范围**：发现不良时质量人员可按缺陷实际影响范围开具定向返工单，精准指定需要回退的工序与必须重做的复检范围，避免整机无谓拆装；新一轮返工与复检独立留存，历史不良数据与原图永久可查。
 
-```php
-// In your module's ServiceProvider::boot()
-use App\Events\WorkOrder\WorkOrderCompleted;
-use App\Services\MenuRegistry;
-use Illuminate\Support\Facades\Event;
+### 6. 质量异常阻断与放行把关
+- **全流程质量门禁**：覆盖来料 IQC 抽检放行/隔离、在制坏件 6 步闭环（登记 → 隔离区扫码 → 紧急补发 → 签收 → 复装绑定 → 复检关闭）、问题批次一键停用及受影响整机正反查、整机报废与可用件拆件回收。
+- **系统硬拦截守住底线**：出现必检项未填、必拍照片缺失、关键件未绑定、在途质量冻结未关闭或缺少 FQC 终检签放时，系统自动阻止过站、成品入库与装车发运；FQC 终检放行与过程质量分权，须经本人二次核验签署生效。
 
-// React to an order completing (observe — never mutate core state here)
-Event::listen(WorkOrderCompleted::class, function ($event) {
-    ExternalErp::notifyCompletion($event->workOrder);
-});
+### 7. 出厂报告 PDF 与 ERP 只读单据核对
+- **一键导出出厂报告与装箱单 PDF**：成品交付与售后查询支持一键导出结构化的整机出厂质量追溯报告及出厂装箱单 PDF，汇总实装关键物料、检验结论、测试摘要与箱托信息，可直接作为随货资料交付客户。
+- **ERP 协同与只读单据核对**：支持从 MES 导出适配仓库拣货的 ERP 备料清单（按整单汇总或按任务展开），并只读接收采购、BOM、销售及 ERP 已过账出库回执；系统自动核对缺号漏码、数量差异与单据状态，既打通信息流又避免重复扣库。
 
-// Add a link to the sidebar
-app(MenuRegistry::class)->addItem('production', 'My Page', url('/modules/mine'));
-```
-
-### Example Use Cases
-
-- **ERP Integration** - Sync with SAP, Odoo, or custom systems
-- **Custom Notifications** - Email, SMS, Slack, Teams
-- **Quality Control** - Automated inspections and checks
-- **IoT Integration** - Connect machines and sensors
-- **Custom Reports** - Generate PDFs, Excel, or API exports
-- **Inventory Management** - Auto-update stock levels
-- **Barcode/RFID** - Track materials and products
-
-🛠️ **Build a module (step-by-step tutorial)**: [backend/modules/README.md](backend/modules/README.md) — from an empty folder to a running module, plus a code map of how it all works
-📚 **Hook reference**: [HOOKS.md](HOOKS.md) — every event, menu and widget hook, with payloads and examples
-📁 **Reference Modules**: [`backend/modules/ExampleShowcase`](backend/modules/ExampleShowcase) (all hooks) · [`backend/modules/ExampleHooks`](backend/modules/ExampleHooks) (minimal)
+### 8. 产线电视大屏与班组看板
+- **现场一目了然**：提供专为车间大屏设计的全屏生产看板（支持深色电视模式与亮色办公模式），定时自动刷新，集中展示各产线计划目标、当日合格产出、在制数量、班组实到人数、折算工时与当前阻塞卡点。
 
 ---
 
-## 📦 Built-in Modules
+## 四、典型车间流转全景
 
-OpenMES ships with optional modules that can be enabled from **Admin → Modules**.
-
-### Packaging — EAN Barcode Scanning Station
-
-Dedicated station for scanning finished products with a barcode reader (EAN/QR) before shipping or warehouse handoff.
-
-**How it works:**
-
-1. Operator opens `/operator/packaging` on a dedicated workstation or tablet (supervisors and admins reach the same screen at `/packaging/station`)
-2. Scans an EAN barcode with a USB/Bluetooth reader (or types it manually)
-3. The system looks up which work order the EAN belongs to and increments its `packed_qty` counter
-4. Live stats update every 3 seconds: packed today, plan, backlog, realisation %
-
-**Features:**
-
-- **EAN management** — assign one or multiple EAN codes to any work order (`Admin → Packaging → EAN Codes`)
-- **Scan history** — every scan is logged with timestamp, user, and result (success / unknown EAN / error)
-- **Shift-based counters** — `packed_qty` resets each shift; shift boundaries are configurable
-- **Manual reset** — `php artisan packaging:reset-shift` resets all counters immediately
-- **Admin dashboard** — read-only overview of all lines with the same live stats as the operator view
-
-**Routes:**
-
-| URL | Access | Description |
-|---|---|---|
-| `/operator/packaging` | Operator | Scanning station (operator shell) |
-| `/packaging/station` | Supervisor, Admin | Scanning station (admin shell; operators are redirected to `/operator/packaging`) |
-| `/packaging/` | Supervisor, Admin | Admin overview |
-| `/packaging/eans` | Supervisor, Admin | EAN code management |
-
-**Required migrations** (run automatically on first deploy):
-
+```mermaid
+flowchart LR
+  A["1. 计划下达（工艺锁版 / 跨线拆单）"] --> B["2. 备料发料（仓库出库 / 产线扫码批量签收）"]
+  B --> C["3. 预装与总装报工（支线入库绑定 / 刷牌看SOP过站）"]
+  C --> D["4. 检验与返工闭环（首件IPQC测试 / 定向返工复检）"]
+  D --> E["5. 质量放行与出库交付（FQC签放 / 回扫装车 / 出厂PDF）"]
+  D -. "不合格冻结 · 坏件补发换装" .-> C
 ```
-create_work_order_eans_table
-create_packaging_scan_logs_table
-add_packed_qty_to_work_orders_table
-```
+
+1. **计划下达**：工艺工程师发布产品版本、工艺路线与执行 BOM，经独立质量签核后生效；计划员（PMC）在生产计划页下达工单（按需跨线拆单并关联销售与 ERP 任务号），系统同步锁定执行版本并生成备料需求。
+2. **备料发料**：仓库按备料清单或发料单完成拣货出库，产线线边员在签收台通过扫码快签、批量签收或核量短签确认实物到位；实收差异自动挂账跟踪，未签收或冻结物料不可投入生产。
+3. **预装与总装报工**：预装支线并行生产半成品，完工经半成品仓质检放行并贴附唯一单件码；总装各工位操作员刷工牌上岗、查阅全屏 SOP，扫描整机 SN 与已签收物料/预装单件码完成装配与工位检验，回扫整机 SN 过站。
+4. **检验与返工闭环**：首件确认、过程 IPQC 巡检与专业测试贯穿制造全程；任一环节检出不合格即自动冻结，质量人员判定并下达定向返工或坏件紧急补发，复装完成后开展独立复检并关闭异常，整机继续流转。
+5. **质量放行与出库交付**：终检人员核验整机全部工序与检测原件，经二次身份核验签署 FQC 放行；包装工位完成封箱封托与成品入库，发运员按销售单回扫装车确认出库，随时可导出出厂报告 PDF 供客户交付与售后全链路追溯。
 
 ---
 
-## Architecture
+## 五、产品核心特性
 
-OpenMES uses a **dead-simple** Laravel monolith architecture:
-
-```
-┌─────────────────┐
-│  Laravel App    │  :80 (serves everything)
-│  (Blade + API)  │
-└────────┬────────┘
-         │
-    ┌────▼─────┐
-    │ PostgreSQL│
-    └──────────┘
-```
-
-**Stack:**
-- **Backend**: Laravel 12 with Blade templates
-- **Frontend**: Tailwind CSS 4 + Alpine.js for interactivity
-- **Real-time**: Livewire 4 for dynamic components
-- **Charts**: Chart.js for analytics
-- **Database**: PostgreSQL 17+ with immutable audit logs
-- **Deployment**: Docker Compose (2 containers only!)
-
-### Why This Architecture?
-
-- **Ultra Simple**: Just 2 containers (Laravel + PostgreSQL)
-- **One-Command Install**: clone, run installer, done
-- **No Reverse Proxy**: Laravel serves directly on port 80
-- **Easy Maintenance**: Single codebase, traditional Laravel patterns
-- **LAN Optimized**: Server-rendered pages, perfect for local networks
-- **Mobile Ready**: Responsive Blade templates work on tablets
-- **Fast**: Built-in assets compilation with Vite
-
-### ISA-95 Compatibility
-
-OpenMES architecture maps onto the ISA-95 / IEC 62264 standard for Manufacturing Operations Management at Level 3. See [docs/isa95.md](./docs/isa95.md) for the full coverage matrix across Production, Maintenance, Quality, and Inventory operations.
+- **全简体中文与现场友好交互**：从导航菜单、表单按钮、报错提示到打印标签与出厂报表均采用地道简体中文与车间常用术语，减少培训成本；兼顾桌面办公、工位固定终端、扫码枪、工业平板与手机扫码拍照等多种现场设备。
+- **严密防呆拦截与多人防冲突保护**：全流程内置工序顺序防越站、物料版本与放行态防错扫、双人互检与工牌资质校验；工艺草稿与多人协同编辑具备版本并发保护，冲突时保留现场编辑内容并提示合并，杜绝误覆盖。
+- **完整不可篡改的审计留痕**：每一次版本发布、收发签收、实装绑定、检验实测、照片上传、异常放行与出库确认，都完整记录责任人、工位、时间与原始凭据，满足 ISO 9001 等质量管理体系审核与售后举证需要。
+- **与 ERP 的清晰只读边界**：充分尊重企业既有 ERP 的财务与库存账务主权，MES 聚焦车间执行、实装防错与单台追溯，通过只读单据同步与凭证核对实现无缝协同，不反向篡改 ERP 账面数据。
 
 ---
 
-## 🚀 Installation
+## 六、文档导航
 
-### Prerequisites
-
-- Docker & Docker Compose (20.10+)
-- Git
-
-### Installation 🎯
-
-**One command — clone and run the installer:**
-
-```bash
-git clone https://github.com/Mes-Open/OpenMes.git
-cd OpenMes
-./install.sh
-```
-
-`install.sh` generates secure credentials into `.env`, **auto-selects a free host port** (80 if it's available, otherwise the next free one — e.g. 8080), builds the app from the cloned source, and starts it in **production**. When it finishes it prints your URL and admin login. Use `./install.sh --yes` to accept all defaults non-interactively.
-
-**Windows?** In **PowerShell** (Docker Desktop) run the equivalent installer — same behaviour as `install.sh`:
-
-```powershell
-.\install.ps1
-```
-
-(Under WSL2 just use `./install.sh`.)
-
-**Prefer plain Compose?** `docker compose up -d --build` also works — it builds from source and serves on port 80 (override with `HTTP_PORT`/`HTTPS_PORT` in `.env` if 80 is taken).
-
-### First boot
-
-With Docker, the database is migrated and the admin account is created
-automatically on first boot (from the credentials in `.env`) — no manual wizard
-step is needed. Open the URL the installer printed and log in.
-
-> Running OpenMES outside Docker (bare PHP)? A web-based setup wizard guides you
-> through database and admin configuration the first time you open the site.
-
-### First Steps After Installation
-
-1. **Login** with your admin credentials
-2. **Create production lines** in the admin panel
-3. **Add users** (operators, supervisors) and assign them to lines
-4. **Import work orders** via CSV or create manually
-5. **Install PWA on tablets** for offline support
-
-### Troubleshooting
-
-**Containers not starting?**
-```bash
-# Check container logs
-docker-compose logs backend
-docker-compose logs postgres
-
-# Restart containers
-docker-compose restart
-
-# Rebuild containers (if needed)
-docker-compose down
-docker-compose build --no-cache
-docker-compose up -d
-```
-
-**Database connection errors?**
-```bash
-# Make sure postgres is healthy
-docker-compose ps
-
-# Check database credentials
-grep DB_PASSWORD .env backend/.env
-
-# Restart backend
-docker-compose restart backend
-```
-
-**Application not loading?**
-```bash
-# Check if services are running
-docker-compose ps
-
-# View backend logs
-docker-compose logs -f backend
-
-# Rebuild backend (includes asset build)
-docker-compose build --no-cache backend
-docker-compose up -d
-```
-
-**Port 80 already in use?**
-```bash
-# Check what's using port 80
-sudo lsof -i :80
-
-# Edit docker-compose.yml to use different port:
-# Change: - "80:8000" to "8080:8000"
-# Then access at: http://localhost:8080
-```
+| 文档 | 说明 |
+| :--- | :--- |
+| [逐台生产操作手册](docs/training/serial-production-zh.md) | 覆盖来料收货、发料签收、逐台上线过站、检验返工、成品入库、销售发运与追溯的岗位操作指引 |
+| [ERP 备料与产线签收交接指南](docs/erp-warehouse-handoff-guide.md) | MES 备料清单导出、ERP 出库回传与产线核量签收的协同作业说明 |
+| [ISA-95 制造运营标准对照](docs/isa95.md) | 系统能力与 ISA-95 / IEC 62264 制造运营管理标准的覆盖对照 |
+| [文档中心目录](docs/index.md) | 管理员指南、实施手册、培训课程与扩展参考文档索引 |
+| [参与贡献指南](docs/CONTRIBUTING.md) | 问题反馈、功能建议与协作参与说明 |
 
 ---
 
-## 📱 PWA Installation (Tablets)
+## 七、开源许可与上游致谢
 
-### iOS (iPad)
-1. Open Safari and navigate to OpenMES
-2. Tap the Share button
-3. Select "Add to Home Screen"
-4. Name it "OpenMES" and tap Add
-5. Launch from home screen
+### 上游致谢
+本项目基于开源制造执行系统 [**OpenMES**](https://github.com/Mes-Open/OpenMes)（[getopenmes.com](https://getopenmes.com)）演进，面向中文离散装配与逐台追溯生产场景进行了深度中文化与现场业务增强。衷心感谢 OpenMES 上游团队及开源社区贡献者的卓越工作。
 
-### Android (Tablets)
-1. Open Chrome and navigate to OpenMES
-2. Tap the menu (⋮)
-3. Select "Install app" or "Add to Home Screen"
-4. Confirm installation
-5. Launch from home screen
+### 开源许可
+本项目沿用 OpenMES 的分层开源许可模式（以仓库内许可证原文为准）：
 
-**Benefits:**
-- Full-screen mode (no browser chrome)
-- Works offline with automatic sync
-- Native app-like experience
-- Touch-optimized for manufacturing floor
-
----
-
-## 📚 Documentation
-
-- [User Guides](docs/) - Operator, Supervisor, and Admin guides
-- [Customization Layers](docs/customization-layers.md) - Standard / configuration / customer vs vendor custom development
-- [API Documentation](docs/API_DOCUMENTATION.md) - REST API reference
-- [PWA Testing Guide](docs/pwa-testing-guide.md) - Offline functionality testing
-- [Technical Documentation](docs/development.md) - For developers
-- [MQTT Connectivity Testing](docs/mqtt-connectivity.md) - Machine connection testing guide
-- [Usage reporting](docs/telemetry.md) - What OpenMES reports about itself, and how to switch it off
-
----
-
-## 📡 Usage reporting
-
-OpenMES reports on **itself** once a day — versions, which features are switched
-on, rough size bands, and where errors occur (class, file and line). It never
-sends anything you entered into OpenMES: no material or product codes, no lot
-numbers, no order data, no recipes, no personal data, and no error message text.
-That boundary is [enforced by tests](backend/tests/Feature/Telemetry/), not by
-good intentions.
-
-It is on by default for a new installation — the web installer's box is ticked,
-and `install.sh` tells you when it finishes. Switch it off in **Settings → System →
-Usage reporting**, run `./install.sh --no-telemetry`, or set
-`OPENMES_TELEMETRY=false` before first start. Upgrading never switches it on for an
-installation that had it off. An installation with no
-route to the internet behaves exactly like a connected one — nothing breaks,
-nothing slows down, and the log does not fill up.
-
-See what would be sent, at any time, with `php artisan telemetry:send --dry-run`.
-Full details in [docs/telemetry.md](docs/telemetry.md).
-
----
-
-## 🤝 Contributing
-
-We welcome contributions! Whether it's bug reports, feature requests, documentation, or code - we'd love your help.
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Run tests
-5. Submit a pull request
-
-See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for details.
-
----
-
-## Working on the React frontend
-
-OpenMES is incrementally adopting **React via [Inertia.js](https://inertiajs.com/)** alongside the existing Blade + Livewire UI. Both render trees coexist — new pages can opt into React without touching anything else.
-
-### Live-edit workflow (no local Node install required)
-
-The point of this setup: pull the repo, drop it on a server (FTP/SSH/whatever), edit `.jsx` files in place, refresh the browser. No `npm install` on your laptop, no build step in your hands. A container handles it.
-
-Start the stack with the dev overlay:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
-```
-
-That overlay (`docker-compose.dev.yml`):
-
-- Spins up a `frontend` container running `vite build --watch`. It watches `backend/resources/` and rebuilds `backend/public/build/` in ~100ms whenever you save a file.
-- Bind-mounts the application source (`app/`, `routes/`, `resources/`, `public/`, …) into the backend container so PHP/Blade edits are live too.
-
-Workflow:
-
-1. Edit `backend/resources/js/Pages/Foo.jsx` (or any source file).
-2. The watcher rebuilds automatically — check `docker compose logs -f frontend` if you want to see it.
-3. Refresh the browser.
-
-### Adding a new React page
-
-1. Create the page component at `backend/resources/js/Pages/Foo.jsx`:
-
-   ```jsx
-   import { Head } from '@inertiajs/react';
-
-   export default function Foo({ greeting }) {
-       return (
-           <>
-               <Head title="Foo" />
-               <h1>{greeting}</h1>
-           </>
-       );
-   }
-   ```
-
-2. Add a route in `backend/routes/web.php`:
-
-   ```php
-   Route::get('/foo', fn () => Inertia::render('Foo', [
-       'greeting' => 'Hello from Laravel',
-   ]));
-   ```
-
-3. Visit `/foo`. Props from the controller arrive as React props.
-
-### Production builds
-
-Production deployments do not use `docker-compose.dev.yml`. The image's `Dockerfile` already runs `npm ci && npm run build` at image build time, so the production container ships with pre-built assets — no Node process at runtime.
-
----
-
-## Live data sync (Reverb + TanStack DB)
-
-OpenMES live-syncs read data from Laravel to React/mobile clients over a single
-WebSocket. Clients **subscribe to a named collection** (a server-defined query)
-rather than querying tables directly: they load one snapshot over HTTP, then
-receive deltas as they happen. Writes still go through Laravel controllers as
-before.
-
-### Architecture — snapshot, then deltas
-
-```
-1. snapshot:  client ─► GET /api/collections/{name}  (CollectionController, authed + tenant-scoped)
-                        ◄─ { rows: [...], at: <unix ts> }
-
-2. deltas:    Laravel ─► CollectionChanged ─► Reverb ─► private channel col.{tenant}.{collection}
-                        ◄─ insert / update / delete, applied by the client's collection adapter
-
-   writes:    client ─► Laravel controllers (validation, auth, Eloquent events) ─► Postgres
-```
-
-- **Laravel** owns the collection registry (`app/Sync/ShapeRegistry.php` +
-  `app/Sync/Shapes/`): each entry pins a table, a column allowlist and an
-  optional server-built `where`. Clients request collections by name, never by
-  table. `CollectionController` serves the snapshot; `App\Events\CollectionChanged`
-  broadcasts each row change.
-- **Reverb** runs as a sidecar container speaking the Pusher protocol. Channels
-  are private and namespaced per tenant (`col.{tenantKey}.{collection}`), authorized
-  in `routes/channels.php` via the session cookie at `/broadcasting/auth`.
-- **Caddy** proxies `/app/*` to Reverb. One multiplexed WebSocket carries every
-  collection channel, so the browser's ~6-connection HTTP/1.1 cap doesn't apply
-  and no PHP worker is ever held open.
-- **Clients** use `lib/echo.js` (one app-wide `laravel-echo` connection) and
-  `lib/realtimeCollection.js`, which feeds a TanStack DB collection.
-
-### Adding a new collection
-
-Two files:
-
-1. **Define the shape.** `backend/app/Sync/Shapes/MyShape.php`:
-
-   ```php
-   class MyShape extends Shape {
-       public function table(): string { return 'my_table'; }
-       public function columns(): array { return ['id', 'name', 'status']; }
-       public function where(User $user): ?string {
-           return "tenant_id = {$user->tenant_id}";
-       }
-   }
-   ```
-
-   Simple lookup tables can skip the class and use an inline
-   `['table', 'columns', 'where'?]` config instead.
-
-2. **Register it.** Add to the `$shapes` map in `backend/app/Sync/ShapeRegistry.php`:
-
-   ```php
-   'my_collection_name' => MyShape::class,
-   ```
-
-Then subscribe from React — the hooks in `lib/useSyncedShape.js` handle the
-snapshot and the channel for you:
-
-```jsx
-const { data, isLoading } = useSyncedShape('my_collection_name');
-```
-
-`useLiveShape` is the same function under a different name (call-site intent
-only). Hot app-wide collections are shared via `LiveShapesProvider` — don't
-subscribe to them again per page.
-
-### Security model
-
-- Clients **cannot pick the table** — they pick a collection name. Adding a new
-  collection is a deliberate code change.
-- Clients **cannot pick which columns** to read — the shape's `columns()` method
-  is the whitelist. Sensitive columns (password hashes, tokens, PII) simply
-  aren't listed.
-- Clients **cannot escape the server WHERE** — both the snapshot and the delta
-  projection are built server-side from the registry entry.
-- Both halves are authorized: the snapshot endpoint requires auth and applies the
-  tenant scope, and the delta channel is private, so a user only receives their
-  own tenant's rows (plus global `"g"` collections).
-
-### Operational notes
-
-- **App-server runtime.** The backend serves via **Laravel Octane on RoadRunner**
-  (`octane:start` is the Dockerfile `CMD`) — a concurrent, in-memory runtime. The
-  old `php artisan serve` was single-threaded and serialized every request; it
-  remains only as a documented dev fallback. Octane keeps the framework booted
-  between requests, so watch for state that assumes a fresh boot per request
-  (singletons, static props) — validate the full app under Octane before a
-  production rollout.
-- **Broadcasting is synchronous.** `CollectionChanged` implements
-  `ShouldBroadcastNow` because `QUEUE_CONNECTION=sync`; a write's broadcast
-  happens inline with the request. Moving to a real queue driver would make
-  delivery async — check the latency assumptions in the UI before doing so.
-- **Widget registry regression.** The Blade dashboard supported a `WidgetRegistry`
-  extension API where modules registered Blade views into named zones
-  (`admin_dashboard.kpi`, `admin_dashboard.main`, `admin_dashboard.sidebar`). The
-  React dashboard does **not** render these. No bundled module currently uses the
-  registry, so nothing actively breaks — but a future React-based widget extension
-  API needs to be designed before third-party modules can extend the new dashboard.
-
----
-
-## 📄 License
-
-OpenMES uses a **layered / dual-licensing** model:
-
-- **Core** — **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
-- **Modules** (`modules/`) — **Academic Free License 3.0 (AFL-3.0)** (permissive; modules may be closed/proprietary) — see [LICENSE-AFL-3.0.txt](LICENSE-AFL-3.0.txt).
-- **Commercial licenses** are also available for partners who cannot accept AGPL obligations, OEM/white-label, and hosted/SaaS offerings.
-
-Under AGPL-3.0 you can use, modify, distribute and use OpenMES privately, provided you disclose source for network/distributed modified versions, keep derivative works under AGPL-3.0, and state your changes.
-
-Contributions are accepted under the **Contributor License Agreement** ([CLA.md](CLA.md)) — you keep your copyright and grant the rights that make the dual-licensing model possible.
-
-See [LICENSING.md](LICENSING.md) for the full model and [CONTRIBUTING](docs/CONTRIBUTING.md) for how to contribute.
-
----
-
-## 📞 Support
-
-### Free Support
-- 📖 Read the [documentation](docs/)
-- 🔍 Search [existing issues](https://github.com/Mes-Open/OpenMes/issues)
-- 💬 Ask in [discussions](https://github.com/Mes-Open/OpenMes/discussions)
-
-### Commercial Support
-Need help with deployment, customization, or training?
-Contact us at **jakub.przepiora@nice-code.com**
-
----
-
-<div align="center">
-
-**Built with ❤️ for the manufacturing community**
-
-Made by manufacturers, for manufacturers
-
-⭐ If you find OpenMES useful, please give it a star!
-
-</div>
+- **核心系统**：遵循 **GNU Affero General Public License v3.0（AGPL-3.0）**，详见 [`LICENSE`](LICENSE)。
+- **独立模块层（`modules/`）**：遵循 **Academic Free License 3.0（AFL-3.0）**，详见 [`LICENSE-AFL-3.0.txt`](LICENSE-AFL-3.0.txt)。
+- 完整许可边界说明与贡献者许可协议请参阅 [`LICENSING.md`](LICENSING.md) 与 [`CLA.md`](CLA.md)。
