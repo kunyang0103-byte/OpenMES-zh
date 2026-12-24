@@ -151,7 +151,7 @@ class BindFinalSnStandardActionTest extends TestCase
 
         $this->postJson(self::API."/routes/{$revision->id}/publish", [
             'token' => $saved['save']['token'],
-        ])->assertOk();
+        ])->assertCreated()->assertJsonPath('data.version', 1);
 
         $published = DB::table('execution_route_versions')
             ->where('product_revision_id', $revision->id)
