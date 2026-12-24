@@ -1,5 +1,6 @@
 import Echo from 'laravel-echo';
 import Pusher from 'pusher-js';
+import { APP_PREFIX, appPath } from '../mes/lib/appPath.js';
 
 /**
  * Single app-wide WebSocket to Laravel Reverb (Pusher protocol). One connection
@@ -21,6 +22,8 @@ export const echo = new Echo({
     broadcaster: 'reverb',
     key: import.meta.env.VITE_REVERB_APP_KEY || 'openmeskey',
     wsHost: window.location.hostname,
+    wsPath: APP_PREFIX,
+    authEndpoint: appPath('/broadcasting/auth'),
     wsPort: port,
     wssPort: port,
     forceTLS: isHttps,

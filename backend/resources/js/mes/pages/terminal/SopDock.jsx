@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Badge from '../../components/ui/Badge.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import { appPath } from '../../lib/appPath.js';
 import SopLightboxModal from './SopLightboxModal.jsx';
 import { useSopPhoto } from './sopMediaCache.js';
 
@@ -10,6 +11,7 @@ function instructionParts(text) {
         try {
             const url = new URL(source, window.location.origin);
             if (!['http:', 'https:'].includes(url.protocol)) return title;
+            if (url.origin === window.location.origin) url.pathname = appPath(url.pathname);
             images.push({ markdown: true, caption: title || '作业参考图', url: url.href });
             return '';
         } catch { return title; }

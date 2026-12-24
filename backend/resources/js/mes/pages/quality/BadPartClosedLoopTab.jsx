@@ -13,6 +13,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 
 const endpoint = `${QUALITY_API}/bad-parts`;
@@ -294,8 +295,8 @@ function PhotoEvidence({ row, writable, canManage, userId, onChange }) {
             {photos.data?.length === 0 && <p className="mes-muted">暂无照片。</p>}
             <ul className="flex flex-wrap gap-3">
                 {(photos.data ?? []).map((photo, index) => <li key={photo.id} className="grid gap-2">
-                    <a href={photo.download_url} target="_blank" rel="noopener noreferrer">
-                        <img src={photo.download_url} alt={`坏件照片 ${index + 1}`} loading="lazy" className="h-24 w-32 rounded object-cover" />
+                    <a href={appPath(photo.download_url)} target="_blank" rel="noopener noreferrer">
+                        <img src={appPath(photo.download_url)} alt={`坏件照片 ${index + 1}`} loading="lazy" className="h-24 w-32 rounded object-cover" />
                     </a>
                     {writable && (canManage || (userId && photo.uploaded_by === userId)) && <Button variant="ghost" disabled={busy}
                         onClick={() => { setRemoving(photo); setError(''); }}>删除照片</Button>}

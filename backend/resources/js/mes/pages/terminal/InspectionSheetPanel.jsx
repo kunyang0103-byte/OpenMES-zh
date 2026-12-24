@@ -10,7 +10,7 @@ import SecondarySignModal from './SecondarySignModal.jsx';
 import MutualSignModal from './MutualSignModal.jsx';
 import { inspectionWorkflow, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
-import { inlineRoot, multipart } from './terminalApi.js';
+import { inlineRoot, mobileUploadPath, multipart } from './terminalApi.js';
 import { countdownText, DefectCodeField, Pulse, StationModal, useCountdown, useDefectCodes, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
 
 export function NgHoldModal({ job, request, busy, close }) {
@@ -77,7 +77,7 @@ function MobileQrModal({ grant, photos, refresh, label, close }) {
     const remaining = useCountdown(grant.expires_at);
     const received = photos.some((photo) => !grant.existing.includes(photo.id));
     const grantUrl = new URL(grant.upload_url, window.location.origin);
-    const url = new URL('/mes/mobile-upload', window.location.origin);
+    const url = new URL(mobileUploadPath, window.location.origin);
     url.hash = grantUrl.hash;
     const polling = !received && remaining !== 0;
     useEffect(() => {

@@ -12,6 +12,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { formatNumericSpec } from '../terminal/InspectionInput.jsx';
@@ -229,7 +230,7 @@ function InspectionCycle({ sheets, cycle, setLightbox }) {
     const self = byItem(cycle.items);
     const reviews = byItem(cycle.ipqc_items);
     const galleryItems = (cycle.evidences ?? []).map((photo) => ({
-        ...photo, caption: photo.original_name || photo.filename || '检验照片',
+        ...photo, url: appPath(photo.url), caption: photo.original_name || photo.filename || '检验照片',
     }));
 
     return <>

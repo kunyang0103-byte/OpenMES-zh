@@ -6,6 +6,9 @@ import react from '@vitejs/plugin-react';
 import { openmesModuleSources, openmesRuntime, RUNTIME_ENTRY } from '@openmes/module';
 
 export default defineConfig({
+    // Resolve split chunks and their preloads relative to the loaded module.
+    // The same production bundle serves the LAN root and gateway mounts.
+    base: './',
     plugins: [
         laravel({
             input: [

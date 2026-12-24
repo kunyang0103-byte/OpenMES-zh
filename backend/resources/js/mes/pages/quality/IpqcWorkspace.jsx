@@ -10,6 +10,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { roleLabel, useAuth } from '../../lib/auth.jsx';
 import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
@@ -186,7 +187,7 @@ function Gallery({ items, zoom, remove, disabled }) {
     return <div className="mes-button-row">
         {items.map((photo, index) => <div className="ipqc-photo" key={photo.id ?? photo.url}>
             <button type="button" onClick={() => zoom({ items, index })}>
-                <img src={photo.thumb_url || photo.url} loading="lazy" alt={photo.caption || '检验照片'} />
+                <img src={appPath(photo.thumb_url || photo.url)} loading="lazy" alt={photo.caption || '检验照片'} />
             </button>
             {remove && <Button variant="secondary" disabled={disabled} onClick={() => remove(photo)}>作废照片</Button>}
         </div>)}

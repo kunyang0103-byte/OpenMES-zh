@@ -3,6 +3,7 @@ import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import { storageKey } from '../../lib/appPath.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { ApprovalFields, StationModal, takeApproval, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
 
@@ -52,13 +53,13 @@ function pruneQueue(queue) {
 }
 
 export function useLabelQueue(stationId) {
-    const storageKey = 'mes:station-labels:' + stationId;
+    const queueKey = storageKey('mes:station-labels:' + stationId);
     const [stored, setStored] = useState(() => {
-        try { return pruneQueue(JSON.parse(localStorage.getItem(storageKey)) ?? {}); } catch { return {}; }
+        try { return pruneQueue(JSON.parse(localStorage.getItem(queueKey)) ?? {}); } catch { return {}; }
     });
     useEffect(() => {
-        try { localStorage.setItem(storageKey, JSON.stringify(stored)); } catch { /* Browser storage can be blocked. */ }
-    }, [storageKey, stored]);
+        try { localStorage.setItem(queueKey, JSON.stringify(stored)); } catch { /* Browser storage can be blocked. */ }
+    }, [queueKey, stored]);
     const add = useCallback((labels) => setStored((previous) => {
         const next = { ...previous };
         let changed = false;

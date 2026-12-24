@@ -1,8 +1,10 @@
-import { api, ApiError, newOperationId } from '../../lib/api.js';
+import { api, ApiError, MES_API, newOperationId } from '../../lib/api.js';
+import { appPath, localPath } from '../../lib/appPath.js';
 import { translateErrorMessage } from '../../lib/errorMessages.js';
 
-export const stationRoot = '/station-terminal';
+export const stationRoot = appPath('/station-terminal');
 export const inlineRoot = stationRoot + '/inline';
+export const mobileUploadPath = appPath('/mes/mobile-upload');
 export const payload = (response) => response?.data ?? response;
 export const quick = { duration: 0.18, ease: 'easeOut' };
 
@@ -72,18 +74,22 @@ const receivingLabel = /^\/operator\/receiving\/\d+\/label(?:$|\?)/;
 
 export async function fetchDocument(path, workerSession, signal, type) {
     const url = new URL(path, window.location.origin);
-    if (url.origin !== window.location.origin) throw new Error('文件地址无效。');
+    if (url.origin !== window.location.origin || !['http:', 'https:'].includes(url.protocol)) throw new Error('文件地址无效。');
+    // Validate the application path even when a queued URL already has a gateway prefix.
+    let pathname = localPath(url.pathname);
+    if (pathname.startsWith('//')) throw new Error('文件地址无效。');
     if (type === 'pdf') {
         // Translate PDF links already saved in existing station print queues.
-        url.pathname = url.pathname.replace(
+        pathname = pathname.replace(
             /^\/station-terminal\/inline\/packaging\/labels\/(carton|pallet)\/([1-9][0-9]{0,15})\/pdf$/,
             '/station-terminal/label/packing/$1/$2',
         );
-        const allowed = labelPaths.some((prefix) => url.pathname.startsWith(prefix)) || receivingLabel.test(url.pathname + url.search);
-        if (/%2f|%5c/i.test(url.pathname) || !allowed) {
+        const allowed = labelPaths.some((prefix) => pathname.startsWith(prefix)) || receivingLabel.test(pathname + url.search);
+        if (/%2f|%5c/i.test(pathname) || !allowed) {
             throw new Error('标签地址无效。');
         }
     }
+    url.pathname = appPath(pathname);
     const response = await fetch(url.pathname + url.search, {
         headers: { 'X-Station-Session': workerSession }, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
     });
@@ -97,7 +103,7 @@ export async function fetchDocument(path, workerSession, signal, type) {
 }
 
 export async function mobileRequest(token, { photo, signal } = {}) {
-    const response = await fetch('/api/mes/v1/mobile-upload/' + (photo ? 'upload' : 'info'), {
+    const response = await fetch(MES_API + '/mobile-upload/' + (photo ? 'upload' : 'info'), {
         method: photo ? 'POST' : 'GET', credentials: 'omit', cache: 'no-store', redirect: 'error',
         headers: { Accept: 'application/json', 'X-Inspection-Token': token },
         body: photo ? multipart({ photo }) : undefined, signal,
