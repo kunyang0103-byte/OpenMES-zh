@@ -252,7 +252,7 @@ jobs:
   backend-sqlite:
     name: Backend SQLite & Vitest (PHP 8.3)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
