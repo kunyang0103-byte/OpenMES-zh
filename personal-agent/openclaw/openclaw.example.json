@@ -1,0 +1,143 @@
+{
+  "gateway": {
+    "mode": "local",
+    "bind": "loopback",
+    "auth": { "mode": "token", "token": "${OPENCLAW_GATEWAY_TOKEN}" }
+  },
+  "plugins": {
+    "allow": ["dingtalk-connector"],
+    "entries": { "dingtalk-connector": { "enabled": true } }
+  },
+  "models": {
+    "mode": "replace",
+    "providers": {
+      "intranet": {
+        "name": "推荐 · 企业内网兼容网关",
+        "baseUrl": "${INTRANET_MODEL_BASE_URL}",
+        "apiKey": "${INTRANET_MODEL_API_KEY}",
+        "api": "openai-completions",
+        "models": [{ "id": "${INTRANET_MODEL_ID}", "name": "内网业务助手", "input": ["text"] }]
+      },
+      "development": {
+        "name": "外网开发测试 · 仅限模拟数据",
+        "baseUrl": "${DEVELOPMENT_MODEL_BASE_URL}",
+        "apiKey": "${DEVELOPMENT_MODEL_API_KEY}",
+        "api": "openai-completions",
+        "request": { "allowPrivateNetwork": false },
+        "models": [{ "id": "${DEVELOPMENT_MODEL_ID}", "name": "开发测试助手", "input": ["text"] }]
+      }
+    }
+  },
+  "agents": {
+    "ownership": "explicit",
+    "defaults": {
+      "systemAgent": { "agentId": "main" },
+      "model": { "primary": "intranet/${INTRANET_MODEL_ID}", "fallbacks": [] },
+      "modelPolicy": { "allow": ["intranet/${INTRANET_MODEL_ID}"] },
+      "utilityModel": "",
+      "skipBootstrap": true,
+      "blockStreamingDefault": "off"
+    },
+    "entries": {
+      "main": {
+        "name": "总管",
+        "workspace": "${OPENCLAW_WORKSPACES_DIR}/main",
+        "tools": { "allow": ["openmes__*", "bom-final__*", "cross-domain__*"] }
+      },
+      "mes": {
+        "name": "生产",
+        "workspace": "${OPENCLAW_WORKSPACES_DIR}/mes",
+        "tools": { "allow": ["openmes__*", "cross-domain__cross_material_lifecycle", "cross-domain__cross_delivery_reconcile", "cross-domain__gate_*"] }
+      },
+      "procurement": {
+        "name": "采购",
+        "workspace": "${OPENCLAW_WORKSPACES_DIR}/procurement",
+        "tools": { "allow": ["bom-final__*", "cross-domain__cross_*", "cross-domain__gate_*"] }
+      },
+      "quality": {
+        "name": "质量",
+        "workspace": "${OPENCLAW_WORKSPACES_DIR}/quality",
+        "tools": { "allow": [
+          "openmes__openmes_quality_overview", "openmes__openmes_ipqc_queue",
+          "openmes__openmes_bad_parts", "openmes__openmes_trace_search",
+          "openmes__openmes_lot_genealogy", "openmes__openmes_alerts_and_calibration",
+          "openmes__openmes_send_factory_test_report_pdf", "cross-domain__cross_quality_containment_impact"
+        ] }
+      }
+    }
+  },
+  "bindings": [
+    { "agentId": "main", "match": { "channel": "dingtalk-connector", "accountId": "default" } }
+  ],
+  "session": { "dmScope": "per-account-channel-peer" },
+  "channels": {
+    "dingtalk-connector": {
+      "enabled": true,
+      "clientId": "${DINGTALK_CLIENT_ID}",
+      "clientSecret": "${DINGTALK_CLIENT_SECRET}",
+      "dmPolicy": "allowlist",
+      "allowFrom": ["${DINGTALK_OWNER_USER_ID}"],
+      "groupPolicy": "disabled",
+      "cardShowMetadata": false,
+      "cardTemplateMode": "legacy",
+      "tools": { "docs": false, "media": false },
+      "experimentalMultiAgent": {
+        "enabled": true,
+        "aliases": { "总管": "main", "MES": "mes", "采购": "procurement", "质量": "quality" },
+        "maxTargets": 1
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "openmes": {
+        "command": "python3",
+        "args": ["-m", "personal_agent.mcp_openmes"],
+        "env": {
+          "OPENMES_BASE_URL": "${OPENMES_BASE_URL}",
+          "OPENMES_API_TOKEN": "${OPENMES_API_TOKEN}",
+          "DINGTALK_CLIENT_ID": "${DINGTALK_CLIENT_ID}",
+          "DINGTALK_CLIENT_SECRET": "${DINGTALK_CLIENT_SECRET}",
+          "DINGTALK_OWNER_USER_ID": "${DINGTALK_OWNER_USER_ID}",
+          "DINGTALK_DIRECT_CONNECT": "${DINGTALK_DIRECT_CONNECT}",
+          "PERSONAL_AGENT_HTTP_TIMEOUT": "${PERSONAL_AGENT_HTTP_TIMEOUT}",
+          "PERSONAL_AGENT_DB_PATH": "${PERSONAL_AGENT_DB_PATH}"
+        }
+      },
+      "bom-final": {
+        "command": "python3",
+        "args": ["-m", "personal_agent.mcp_bom_final"],
+        "env": {
+          "BOM_FINAL_BASE_URL": "${BOM_FINAL_BASE_URL}",
+          "BOM_FINAL_USERNAME": "${BOM_FINAL_USERNAME}",
+          "BOM_FINAL_PASSWORD": "${BOM_FINAL_PASSWORD}",
+          "BOM_FINAL_ORIGIN": "${BOM_FINAL_ORIGIN}",
+          "DINGTALK_CLIENT_ID": "${DINGTALK_CLIENT_ID}",
+          "DINGTALK_CLIENT_SECRET": "${DINGTALK_CLIENT_SECRET}",
+          "DINGTALK_OWNER_USER_ID": "${DINGTALK_OWNER_USER_ID}",
+          "DINGTALK_DIRECT_CONNECT": "${DINGTALK_DIRECT_CONNECT}",
+          "PERSONAL_AGENT_HTTP_TIMEOUT": "${PERSONAL_AGENT_HTTP_TIMEOUT}",
+          "PERSONAL_AGENT_DB_PATH": "${PERSONAL_AGENT_DB_PATH}"
+        }
+      },
+      "cross-domain": {
+        "command": "python3",
+        "args": ["-m", "personal_agent.mcp_cross_domain"],
+        "env": {
+          "OPENMES_BASE_URL": "${OPENMES_BASE_URL}",
+          "OPENMES_API_TOKEN": "${OPENMES_API_TOKEN}",
+          "BOM_FINAL_BASE_URL": "${BOM_FINAL_BASE_URL}",
+          "BOM_FINAL_USERNAME": "${BOM_FINAL_USERNAME}",
+          "BOM_FINAL_PASSWORD": "${BOM_FINAL_PASSWORD}",
+          "BOM_FINAL_ORIGIN": "${BOM_FINAL_ORIGIN}",
+          "DINGTALK_CLIENT_ID": "${DINGTALK_CLIENT_ID}",
+          "DINGTALK_CLIENT_SECRET": "${DINGTALK_CLIENT_SECRET}",
+          "DINGTALK_OWNER_USER_ID": "${DINGTALK_OWNER_USER_ID}",
+          "DINGTALK_DIRECT_CONNECT": "${DINGTALK_DIRECT_CONNECT}",
+          "PERSONAL_AGENT_HTTP_TIMEOUT": "${PERSONAL_AGENT_HTTP_TIMEOUT}",
+          "PERSONAL_AGENT_DB_PATH": "${PERSONAL_AGENT_DB_PATH}"
+        }
+      }
+    }
+  }
+}

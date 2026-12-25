@@ -956,4 +956,5 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
     // Packaging routes removed — module retired via
     // 2026_05_23_234500_remove_packaging_from_modules_enabled migration.
+    require __DIR__.'/mes-api-agent.php';
 });
