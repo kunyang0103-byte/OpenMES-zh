@@ -4,10 +4,15 @@ namespace Tests;
 
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
+use Illuminate\Foundation\Testing\WithCachedRoutes;
+use Illuminate\Routing\CompiledRouteCollection;
+use Illuminate\Routing\RouteCollection;
 use Spatie\Permission\PermissionRegistrar;
 
 abstract class TestCase extends BaseTestCase
 {
+    use WithCachedRoutes;
+
     /**
      * Disable CSRF verification for all web form tests.
      * API tests use JSON requests which bypass CSRF automatically.
@@ -30,6 +35,19 @@ abstract class TestCase extends BaseTestCase
                 app()->environment(),
                 config('database.connections.'.config('database.default').'.database'),
             ));
+        }
+
+        // Compiling the route files on every boot exhausts 1G in the full suite.
+        // Reuse the definitions, but let each test override endpoints and let
+        // module providers register their own routes via loadRoutesFrom().
+        $this->app->forgetInstance('routes.cached');
+        $router = $this->app['router'];
+        if ($router->getRoutes() instanceof CompiledRouteCollection) {
+            $routes = new RouteCollection;
+            foreach ($router->getRoutes()->getRoutes() as $route) {
+                $routes->add($route);
+            }
+            $router->setRoutes($routes);
         }
 
         $this->withoutMiddleware(ValidateCsrfToken::class);

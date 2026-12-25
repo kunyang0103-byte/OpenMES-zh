@@ -530,9 +530,14 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
             $line = $service->issueLine($voucher, $voucher->lines->sole(), $payload, $issuer);
             if ($pg) {
                 $locks = collect(DB::getQueryLog())->pluck('query')
-                    ->map(fn ($sql) => preg_match('/from "(receiving_locations|materials|material_lots)".*for update/i', $sql, $m) ? $m[1] : null)
-                    ->filter()->unique()->values()->all();
-                $this->assertSame(['receiving_locations', 'materials', 'material_lots'], $locks);
+                    ->map(fn ($sql) => preg_match('/from "(receiving_locations|materials|material_lots)".*(for (?:no key )?update)\b/i', $sql, $m)
+                        ? [$m[1], strtolower($m[2])] : null)
+                    ->filter()->unique(fn ($lock) => $lock[0])->values()->all();
+                $this->assertSame([
+                    ['materials', 'for no key update'],
+                    ['material_lots', 'for no key update'],
+                    ['receiving_locations', 'for no key update'],
+                ], $locks);
             }
         } finally {
             if ($pg) {
