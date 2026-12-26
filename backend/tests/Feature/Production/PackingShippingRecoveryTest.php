@@ -188,13 +188,18 @@ class PackingShippingRecoveryTest extends TestCase
         $second->update(['status' => SerialUnit::STATUS_COMPLETED, 'shipped_at' => null]);
         $locks = [];
         DB::listen(function ($query) use (&$locks) {
-            if (preg_match('/from "(unit_cartons|pallets|serial_units|warehouse_stocks)".*for update/i', $query->sql, $match)) {
-                $locks[] = $match[1];
+            if (preg_match('/from "(unit_cartons|pallets|serial_units|warehouse_stocks)".*(for (?:no key )?update)\b/i', $query->sql, $match)) {
+                $locks[] = [$match[1], strtolower($match[2])];
             }
         });
         $this->assertSame(StockDocument::STATUS_CANCELLED, $stock->cancel($receipt, $this->operator)->status);
         if (DB::getDriverName() === 'pgsql') {
-            $this->assertSame(['unit_cartons', 'pallets', 'serial_units', 'warehouse_stocks'], array_slice($locks, 0, 4));
+            $this->assertSame([
+                ['unit_cartons', 'for update'],
+                ['pallets', 'for update'],
+                ['serial_units', 'for no key update'],
+                ['warehouse_stocks', 'for update'],
+            ], array_slice($locks, 0, 4));
         }
         $this->assertDatabaseMissing('execution_stock_units', ['stock_document_id' => $receipt->id]);
         $this->assertSame(0.0, $balance());
@@ -436,12 +441,15 @@ class PackingShippingRecoveryTest extends TestCase
             'status' => SerialUnit::STATUS_SHIPPED, 'packed_at' => now(), 'shipped_at' => now()]);
         Shipment::factory()->confirmed()->create()->items()->create(['unit_type' => ShipmentItem::TYPE_CARTON,
             'carton_id' => $carton->id, 'identifier' => $carton->carton_no, 'loaded_at' => now()]);
-        $child = SerialUnit::factory()->create();
+        $childOrder = WorkOrder::factory()->create(['line_id' => $this->station->line_id]);
+        $child = SerialUnit::factory()->create(['work_order_id' => $childOrder->id]);
         SerialUnitComponent::create(['serial_unit_id' => $unit->id, 'identifier' => $child->serial_no,
             'component_serial_unit_id' => $child->id, 'bound_at' => now()]);
         SerialUnitComponent::create(['serial_unit_id' => $child->id, 'identifier' => 'NESTED-PART', 'bound_at' => now()]);
         $this->getJson('/api/mes/v1/trace/search?type=serial&q='.$unit->serial_no)->assertOk()
             ->assertJsonCount(2, 'data.materials')->assertJsonCount(1, 'data.material_tree')
+            ->assertJsonPath('data.materials.1.identifier', 'NESTED-PART')
+            ->assertJsonPath('data.material_tree.0.child_order_no', $childOrder->order_no)
             ->assertJsonPath('data.material_tree.0.children.0.identifier', 'NESTED-PART');
 
         $sales = User::factory()->create(['tenant_id' => $unit->tenant_id])->assignRole(ShippedUnitTrace::ROLE);
