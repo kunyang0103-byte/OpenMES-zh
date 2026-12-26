@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import { Link, useInRouterContext } from 'react-router-dom';
 import { trackingOptions } from './tracking.js';
 import { api } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { AnimatedDrawer, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -340,7 +341,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                 物料追溯方式由物料主数据维护。采集要求请在工艺路线中设置。
                                 {permissions.routeRead && (inRouter
                                     ? <Link className="underline" to={routePath}>前往工艺路线</Link>
-                                    : <a className="underline" href={`/mes${routePath}`}>前往工艺路线</a>)}
+                                    : <a className="underline" href={appPath(`/mes${routePath}`)}>前往工艺路线</a>)}
                             </InlineAlert>
                             <div className="mes-button-row">
                                 <Button disabled={editingBlocked}
@@ -354,7 +355,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                     onClick={() => openSync()}>从路线 / ERP 快照同步</Button>
                                 {permissions.materialRead && (inRouter
                                     ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">管理物料主数据</Link>
-                                    : <a className="mes-button mes-button--secondary" href="/mes/engineering/materials">管理物料主数据</a>)}
+                                    : <a className="mes-button mes-button--secondary" href={appPath('/mes/engineering/materials')}>管理物料主数据</a>)}
                             </div>
                             {syncNotice && <InlineAlert tone="ok">{syncNotice}</InlineAlert>}
                             {syncOpen && <form className="mes-form rounded-lg border border-teal-200 bg-teal-50/50 p-3"

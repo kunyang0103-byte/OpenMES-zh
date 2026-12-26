@@ -11,7 +11,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
-import { api, MES_API } from '../../lib/api.js';
+import { api, MES_API, setCsrfHeader } from '../../lib/api.js';
 import { localizeApiErrorData } from '../../lib/errorMessages.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { CheckOptions, ResourceError, useSettingsResource, validationMessage } from './CapabilitiesSettings.jsx';
@@ -27,8 +27,7 @@ async function previewPdf({ id, draft }, user, signal) {
     const body = draft ? JSON.stringify(draft) : undefined;
     if (draft) {
         headers.set('Content-Type', 'application/json');
-        const token = document.querySelector('meta[name="csrf-token"]')?.content;
-        if (token) headers.set('X-CSRF-TOKEN', token);
+        setCsrfHeader(headers);
     }
     const send = () => fetch(path, {
         method: draft ? 'POST' : 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
@@ -47,7 +46,7 @@ async function previewPdf({ id, draft }, user, signal) {
             throw new Error('当前登录人员或组织已变化，请刷新后重新预览。');
         }
         signal.throwIfAborted();
-        headers.set('X-CSRF-TOKEN', token);
+        setCsrfHeader(headers, token);
         response = await send();
     }
     if (!response.ok) {

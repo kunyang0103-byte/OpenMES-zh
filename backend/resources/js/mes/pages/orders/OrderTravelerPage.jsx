@@ -6,6 +6,7 @@ import {
     ShieldCheck, SlidersHorizontal, Workflow,
 } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
@@ -472,10 +473,10 @@ function LabelDownloads({ orderId, unitIds, result }) {
         const pdf = (groups.length === 1 && result?.label_pdf_url) || `${orders}/${orderId}/labels/pdf?unit_ids=${ids.join(',')}`;
         const zpl = (groups.length === 1 && result?.label_zpl_url) || `${orders}/${orderId}/labels/zpl?unit_ids=${ids.join(',')}`;
         return <div className="mes-button-row" key={ids[0]}>
-            <a className="mes-button mes-button--primary" href={pdf} target="_blank" rel="noreferrer">
+            <a className="mes-button mes-button--primary" href={appPath(pdf)} target="_blank" rel="noreferrer">
                 <Printer size={16} aria-hidden="true" />{result ? '批量打印本次 SN 标签 (PDF)' : '批量打印标签 (PDF)'}{suffix}
             </a>
-            <a className="mes-button mes-button--secondary" href={zpl} target="_blank" rel="noreferrer">
+            <a className="mes-button mes-button--secondary" href={appPath(zpl)} target="_blank" rel="noreferrer">
                 <Download size={16} aria-hidden="true" />下载 ZPL 批量标签{suffix}
             </a>
         </div>;
@@ -714,7 +715,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             onSuccess: (result) => selectUnit(result.id),
                         })}><ScanLine size={14} aria-hidden="true" />首站发号/建台</Button>}
                         {operate && launchLimit === 0 && <span className="mes-muted">工单已无可建台数量，请核对计划数量和已发号台数。</span>}
-                        {label?.can_print && <a className="mes-button mes-button--secondary" href={`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
+                        {label?.can_print && <a className="mes-button mes-button--secondary" href={appPath(`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`)} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
                         {label?.can_confirm && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
                             'label-confirm', '贴码回扫确认', <><StationField choices={label.reprint_stations?.readable} station={label.station_id ?? station} /><Input label="实物标签条码" name="scan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                             (fields) => fields,
@@ -791,9 +792,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                 if (preview?.token && !receipt.received) receipt.refresh();
                 setPreview(null);
             }}>
-                {preview?.url && <img className="max-h-[65vh] w-full object-contain" src={preview.url} alt={preview.title} />}
+                {preview?.url && <img className="max-h-[65vh] w-full object-contain" src={appPath(preview.url)} alt={preview.title} />}
                 {preview?.token && <MobilePhotoPreview preview={preview} received={receipt.received} expired={receipt.expired} />}
-                {preview?.links?.map(([name, url]) => url && <a className="mes-button mes-button--secondary mr-2" key={name} href={url} target="_blank" rel="noreferrer"><Printer size={16} />{name}</a>)}
+                {preview?.links?.map(([name, url]) => url && <a className="mes-button mes-button--secondary mr-2" key={name} href={appPath(url)} target="_blank" rel="noreferrer"><Printer size={16} />{name}</a>)}
             </AnimatedModal>
         </WorkstationMapContext.Provider>
     );
@@ -1167,7 +1168,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                     {sopMedia.length > 0 && <PhotoThumbnails
                         photos={sopMedia.map((media) => ({ ...media, filename: media.caption || '工艺指导图' }))}
                         setPreview={setPreview} />}
-                    {data.reference_url && <a className="text-teal-800 underline" href={data.reference_url} target="_blank" rel="noreferrer">查看工序参考图</a>}
+                    {data.reference_url && <a className="text-teal-800 underline" href={appPath(data.reference_url)} target="_blank" rel="noreferrer">查看工序参考图</a>}
                     {tools.length > 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
                         <span className="font-semibold">工装：</span>
                         {tools.map((tool, idx) => <Badge key={idx}>{tool.name}{tool.model || tool.spec ? ` (${tool.model || tool.spec})` : ''}{(tool.quantity ?? tool.qty) > 1 ? ` ×${tool.quantity ?? tool.qty}` : ''}</Badge>)}
@@ -1301,7 +1302,7 @@ function PhotoThumbnails({ photos, setPreview, onInvalidate }) {
             {photos.map((photo) => (
                 <li key={photo.id} className="grid gap-1">
                     <button type="button" className="rounded border border-slate-300 bg-slate-50 p-1" onClick={() => setPreview({ title: photo.filename, url: photo.url })}>
-                        <img className="h-20 w-24 rounded object-cover" src={photo.url} alt={photo.filename ?? '检验照片'} loading="lazy" />
+                        <img className="h-20 w-24 rounded object-cover" src={appPath(photo.url)} alt={photo.filename ?? '检验照片'} loading="lazy" />
                     </button>
                     {photo.invalidated_at ? <Badge tone="warning">已作废</Badge> : onInvalidate && (
                         <Button variant="ghost" onClick={() => onInvalidate(photo)}>作废照片</Button>
@@ -1403,7 +1404,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                 notify: false, refresh: false,
                 onSuccess: (result) => {
                     const grant = new URL(result.upload_url ?? result.url, globalThis.location.origin);
-                    const capture = new URL('/mes/mobile-upload', globalThis.location.origin);
+                    const capture = new URL(appPath('/mes/mobile-upload'), globalThis.location.origin);
                     capture.hash = grant.hash;
                     setPreview({ title: `${item.label} · 手机拍照`, token: capture.href, expires: result.expires_at,
                         actionId: sheet.id, itemId: item.id, existingIds: photos.map((photo) => photo.id) });
@@ -1891,7 +1892,7 @@ function TestingPanel({ data, identity, progress, stationField, setAction, auth,
                             {row.comparison?.issues?.length > 0 && <ul className="list-disc pl-5">{row.comparison.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul>}
                             <div className="mes-button-row">
                                 {row.can_download_original
-                                    ? <a className="mes-button mes-button--secondary" href={row.original_url ?? `${testBase}/reports/${row.id}/original`} download><Download size={16} />下载原始文件</a>
+                                    ? <a className="mes-button mes-button--secondary" href={appPath(row.original_url ?? `${testBase}/reports/${row.id}/original`)} download><Download size={16} />下载原始文件</a>
                                     : <span className="mes-muted">仅授权测试/质量可下载原件</span>}
                                 {row.status === 'pending' && row.run_key && reportSet.mine && reportSet.started && <Button variant="secondary" onClick={() => matchRun(row.run_key)}>匹配本报告</Button>}
                                 {row.status === 'review' && reportSet.can_review && <Button variant="secondary" onClick={() => command(`reports/${row.id}/review`, '质量差异复核',
@@ -2353,7 +2354,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                 {labelLinks.length > 0 && <details className="mt-3">
                     <summary className="w-fit cursor-pointer font-semibold text-teal-800"><Printer size={16} className="mr-2 inline" />打印标签</summary>
                     <div className="mes-button-row mt-2">{labelLinks.map(([name, url]) => <a className="mes-button mes-button--secondary" key={name}
-                        href={url} target="_blank" rel="noreferrer">{name}</a>)}</div>
+                        href={appPath(url)} target="_blank" rel="noreferrer">{name}</a>)}</div>
                 </details>}
             </Card>
             {data.route?.end_mode !== 'semi_finished' && <Card title="成品入库">

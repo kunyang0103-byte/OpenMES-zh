@@ -4,6 +4,7 @@ import {
     ShieldCheck, ShoppingCart, Truck, Warehouse, Workflow, Wrench,
 } from 'lucide-react';
 import { matchPath } from 'react-router-dom';
+import { appPath } from './appPath.js';
 
 const operate = 'execution.operate';
 const materialSign = 'execution.material_sign';
@@ -88,5 +89,5 @@ export function toMesRoute(path) {
 }
 
 export function openBoundTerminal() {
-    window.location.assign('/mes/terminal');
+    window.location.assign(appPath('/mes/terminal'));
 }

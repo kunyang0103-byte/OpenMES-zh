@@ -5,19 +5,20 @@ import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import { storageKey } from '../../lib/appPath.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { decodeOrientedBitmap } from '../../components/inspection/photoUpload.js';
 import { countdownText, useCountdown, useObjectUrl } from './TerminalUI.jsx';
-import { mobileRequest } from './terminalApi.js';
+import { mobileRequest, mobileUploadPath } from './terminalApi.js';
 import './terminal.css';
 
-const tokenKey = 'mes:mobile-photo-grant';
+const tokenKey = storageKey('mes:mobile-photo-grant');
 const jpegLimit = 8 * 1024 * 1024;
 
 function readGrant() {
     const { hash, pathname, search } = window.location;
     if (hash) return { token: new URLSearchParams(hash.slice(1)).get('token'), expires: Date.now() + 15 * 60_000 };
-    if (pathname !== '/mes/mobile-upload' || search) return {};
+    if (pathname !== mobileUploadPath || search) return {};
     try {
         const grant = JSON.parse(sessionStorage.getItem(tokenKey));
         return grant?.expires > Date.now() ? grant : {};
@@ -82,7 +83,7 @@ export function MobileUploadPage() {
 
     useLayoutEffect(() => {
         if (window.location.hash || window.location.search) {
-            window.history.replaceState(window.history.state, '', '/mes/mobile-upload');
+            window.history.replaceState(window.history.state, '', mobileUploadPath);
         }
     }, []);
     useEffect(() => {

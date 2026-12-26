@@ -1,5 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError, MES_API } from '../lib/api.js';
+import { appPath } from '../lib/appPath.js';
+import { inlineRoot } from '../pages/terminal/terminalApi.js';
 import { useAuth } from '../lib/auth.jsx';
 import { localizeApiErrorData } from '../lib/errorMessages.js';
 import { usePolledResource } from '../lib/realtime.js';
@@ -40,7 +42,7 @@ export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, pa
     useEffect(() => { setFailed(false); }, [viewerUrl, downloadUrl, loading]);
     if (!open) return null;
     const interactive = packageType === 'interactive_html';
-    const source = interactive ? viewerUrl : downloadUrl;
+    const source = appPath(interactive ? viewerUrl : downloadUrl);
     const unavailable = failed || !source || error;
 
     return (
@@ -65,10 +67,10 @@ export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, pa
                 {loading ? <p role="status" className="mes-loading">正在加载文档预览…</p>
                     : unavailable ? <InlineAlert tone="danger">{error || '预览加载失败，请重试。'}</InlineAlert>
                         : interactive ? <iframe className="size-full" sandbox="allow-scripts" referrerPolicy="no-referrer"
-                            src={viewerUrl} title={title} onError={() => setFailed(true)} />
-                            : packageType === 'image' ? <img className="size-full object-contain" src={downloadUrl} alt={title} onError={() => setFailed(true)} />
+                            src={source} title={title} onError={() => setFailed(true)} />
+                            : packageType === 'image' ? <img className="size-full object-contain" src={source} alt={title} onError={() => setFailed(true)} />
                                 : packageType === 'pdf' && <iframe className="size-full" referrerPolicy="no-referrer"
-                                    src={downloadUrl} title={title} onError={() => setFailed(true)} />}
+                                    src={source} title={title} onError={() => setFailed(true)} />}
             </section>
         </dialog>
     );
@@ -76,7 +78,7 @@ export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, pa
 
 function signedUrl({ workOrderId, mode, session }, id, signal) {
     if (mode === 'terminal') {
-        return api(`/station-terminal/inline/engineering-documents/orders/${workOrderId}/${id}/viewer-url`,
+        return api(`${inlineRoot}/engineering-documents/orders/${workOrderId}/${id}/viewer-url`,
             { signal, cache: 'no-store', headers: stationHeaders(session) });
     }
     if (workOrderId) {
@@ -90,7 +92,7 @@ async function readFile({ workOrderId, mode, session }, id, signal) {
     const options = { signal, credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' } };
     let response;
     if (mode === 'terminal') {
-        response = await fetch(`/station-terminal/inline/engineering-documents/orders/${workOrderId}/${id}/download`,
+        response = await fetch(`${inlineRoot}/engineering-documents/orders/${workOrderId}/${id}/download`,
             { ...options, headers: { ...options.headers, ...stationHeaders(session) } });
     } else if (workOrderId) {
         response = await fetch(`${MES_API}/orders/${workOrderId}/engineering-documents/${id}/download`, options);
@@ -304,7 +306,7 @@ export function OrderEngineeringDocsCard({ workOrderId, mode = 'personal', sessi
 
 function FrozenDocuments({ workOrderId, mode, session }) {
     const list = usePolledResource(({ signal }) => mode === 'terminal'
-        ? api(`/station-terminal/inline/engineering-documents/orders/${workOrderId}`, { signal, cache: 'no-store', headers: stationHeaders(session) })
+        ? api(`${inlineRoot}/engineering-documents/orders/${workOrderId}`, { signal, cache: 'no-store', headers: stationHeaders(session) })
         : api(`${MES_API}/orders/${workOrderId}/engineering-documents`, { signal, cache: 'no-store' }), { intervalMs: 0 });
     return (
         <section className="mes-card" aria-label="工单冻结图纸">

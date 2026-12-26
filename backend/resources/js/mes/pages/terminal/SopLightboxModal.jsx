@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { appPath } from '../../lib/appPath.js';
 import { useSopPhoto } from './sopMediaCache.js';
 
 const initialView = { scale: 1, x: 0, y: 0 };
@@ -16,7 +17,7 @@ function Viewer({ items, index, sessionId, release, onSelect, onClose, title = '
     useSopPhoto(items[index + 1], sessionId, release);
     const [failed, setFailed] = useState(null);
     const image = sessionId ? stationImage : {
-        src: item.url, error: failed === item.url,
+        src: appPath(item.url), error: failed === item.url,
         onError: () => setFailed(item.url), retry: () => setFailed(null),
     };
 

@@ -4,6 +4,7 @@ import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 
 export default function RouteSopMediaSection({ revisionId, stepId, selectedIds = [], readOnly, onChangeIds }) {
     const [media, setMedia] = useState([]);
@@ -112,7 +113,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
         return (
             <div key={id} className="min-w-0 rounded border border-slate-200 p-2 text-xs grid gap-1">
                 {row?.thumb_url || row?.download_url
-                    ? <img src={row.thumb_url || row.download_url} alt={row.caption || row.original_name || `图 #${id}`}
+                    ? <img src={appPath(row.thumb_url || row.download_url)} alt={row.caption || row.original_name || `图 #${id}`}
                         loading="lazy" decoding="async" className="h-20 w-full rounded object-cover" />
                     : <span className="mes-muted">图片 #{id}</span>}
                 <span className="truncate">{row?.caption || row?.original_name || `#${id}`}</span>

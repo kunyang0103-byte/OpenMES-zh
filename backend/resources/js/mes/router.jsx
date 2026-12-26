@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { appPath } from './lib/appPath.js';
 import { AuthProvider, useAuth } from './lib/auth.jsx';
 import { canAccessRoute, currentPage, pages, toMesRoute } from './lib/navigation.js';
 import { PageTransition } from './components/MotionPrimitives.jsx';
@@ -151,5 +152,5 @@ export function MesRoutes() {
 }
 
 export default function MesRouter() {
-    return <BrowserRouter basename="/mes"><MesRoutes /></BrowserRouter>;
+    return <BrowserRouter basename={appPath('/mes')}><MesRoutes /></BrowserRouter>;
 }

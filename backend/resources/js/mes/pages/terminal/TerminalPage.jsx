@@ -9,6 +9,7 @@ import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
+import { appPath } from '../../lib/appPath.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import LabelPrintQueueDrawer, { LabelReprintModal, useLabelQueue } from './LabelPrintQueueDrawer.jsx';
@@ -569,7 +570,7 @@ function StationCockpit({ model }) {
     return <main className="st-terminal">
         <header className="st-top">
             <div className="st-station">
-                <div className="st-brand"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></div>
+                <div className="st-brand"><img src={appPath('/logo_open_mes_mark.png')} alt="AxisOne Skip" /></div>
                 <div className="st-station__identity">
                     <h1 title={[station.name, station.code, session.terminal?.label].filter(Boolean).join(' ')}>
                         {station.name} <span>{station.code}</span>

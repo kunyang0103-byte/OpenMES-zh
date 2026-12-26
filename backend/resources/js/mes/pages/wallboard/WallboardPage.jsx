@@ -10,6 +10,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import { usePolledResource, useRealtimeNudge } from '../../lib/realtime.js';
@@ -257,7 +258,7 @@ function Wallboard({ user, role, can }) {
     return <main className="mes-tv mes-stack" data-theme={theme} data-fullscreen={fullscreen}>
         <style>{boardStyle}</style>
         <header className="mes-tv__header">
-            <h1 className="mes-tv__title"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" className="mes-tv__brand" />生产电视大屏</h1>
+            <h1 className="mes-tv__title"><img src={appPath('/logo_open_mes_mark.png')} alt="AxisOne Skip" className="mes-tv__brand" />生产电视大屏</h1>
             <div className="mes-tv__details">
                 <span className="mes-tv__live"><Activity size={16} aria-hidden="true" className="inline" /> {paused ? '轮询已暂停' : '实时轮询 · 15s'}</span>
                 <span className="mes-tv__meta">更新 <time dateTime={snapshot.data?.as_of}>{snapshot.data?.as_of ? new Date(snapshot.data.as_of).toLocaleTimeString('zh-CN', { hour12: false }) : '—'}</time></span>

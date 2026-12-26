@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { appPath, localPath, storageKey } from '../../lib/appPath.js';
 import { intakeModeLabel } from '../../lib/intakeMode.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -22,7 +23,7 @@ import Select from '../../components/ui/Select.jsx';
 const warehouse = `${MES_API}/warehouse`;
 const receiving = `${warehouse}/receiving`;
 const opening = `${warehouse}/opening-stock`;
-const LAST_BIN_STORAGE_KEY = 'mes.receiving.lastLocation';
+const LAST_BIN_STORAGE_KEY = storageKey('mes.receiving.lastLocation');
 
 const topTabs = [
     { value: 'intake', label: '扫码收货', icon: ScanLine },
@@ -400,17 +401,21 @@ function availableReceiptActions(row, can) {
     return actions.filter(([visible]) => visible).map(([, action]) => action);
 }
 
-const hasLabel = (row) => /^\/operator\/receiving\/[1-9]\d*\/label$/.test(row.label_url ?? '');
+function receiptLabelUrl(row) {
+    const path = localPath(row.label_url ?? '');
+    return /^\/operator\/receiving\/[1-9]\d*\/label$/.test(path) ? appPath(path) : null;
+}
+
 const receiptActionIcons = {
     review: ClipboardCheck, close: CircleSlash, certificate: FileBadge, 'refresh-standard': RefreshCw, standard: FileCheck2, 'put-away': PackageCheck,
 };
 
 function receiptRowActions(row, can, onOpen) {
-    const label = hasLabel(row);
+    const label = receiptLabelUrl(row);
     return <div className="mes-button-row">
         {availableReceiptActions(row, can).map((action) => <Button key={action} variant={action === 'put-away' ? 'primary' : 'secondary'}
             style={{ whiteSpace: 'nowrap' }} onClick={() => onOpen({ action, receipt: row })}>{receiptActions[action]}</Button>)}
-        {label && <a className="mes-button mes-button--secondary" style={{ whiteSpace: 'nowrap' }} href={row.label_url} target="_blank" rel="noopener noreferrer">打印标签</a>}
+        {label && <a className="mes-button mes-button--secondary" style={{ whiteSpace: 'nowrap' }} href={label} target="_blank" rel="noopener noreferrer">打印标签</a>}
     </div>;
 }
 
@@ -421,9 +426,10 @@ function receiptRowMenu(row, can, onOpen) {
     for (const action of actions) {
         items.push({ t: receiptActions[action], Icon: receiptActionIcons[action], onClick: () => onOpen({ action, receipt: row }) });
     }
-    if (hasLabel(row)) {
+    const label = receiptLabelUrl(row);
+    if (label) {
         if (actions.length) items.push('-');
-        items.push({ t: '打印标签', Icon: Printer, onClick: () => window.open(row.label_url, '_blank', 'noopener,noreferrer') });
+        items.push({ t: '打印标签', Icon: Printer, onClick: () => window.open(label, '_blank', 'noopener,noreferrer') });
     }
     return items.length > 1 ? items : [];
 }
