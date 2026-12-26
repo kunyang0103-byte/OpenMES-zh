@@ -10,6 +10,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, newOperationId } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import SopLightboxModal from '../terminal/SopLightboxModal.jsx';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 
@@ -390,7 +391,7 @@ function Evidence({ row, editable, busy, error, clearError, write, listRevision 
     const path = `${endpoint}/${row.id}/evidences`;
     const photos = useQualityQuery(row.evidences_count !== 0 || revision > 0 ? path : null, `${listRevision}-${revision}`);
     const items = (photos.data ?? []).map((photo) => ({
-        id: photo.id, url: photo.download_url, caption: photo.original_name || '坏件照片',
+        id: photo.id, url: appPath(photo.download_url), caption: photo.original_name || '坏件照片',
     }));
 
     function reload(message) {

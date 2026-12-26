@@ -1,6 +1,7 @@
 import { localizeApiErrorData } from './errorMessages.js';
+import { APP_PREFIX, appPath, localPath } from './appPath.js';
 
-export const MES_API = '/api/mes/v1';
+export const MES_API = appPath('/api/mes/v1');
 
 export class ApiError extends Error {
     constructor(message, { status = 0, code = 'request_failed', details, cause } = {}) {
@@ -13,11 +14,12 @@ export class ApiError extends Error {
 }
 
 let csrfToken = '';
+let proxyXsrf = readProxyXsrf();
 let csrfRefresh;
 let currentActor;
 
 const sessionUrl = `${MES_API}/me`;
-const stationSessionUrl = '/station-terminal/session';
+const stationSessionUrl = appPath('/station-terminal/session');
 
 function actorIdentity(response) {
     const session = response?.data ?? response;
@@ -57,8 +59,31 @@ function readCsrfToken() {
     return csrfMeta()?.content || csrfToken;
 }
 
+// The gateway reserves X-CSRF-TOKEN. Use Laravel's encrypted alternative
+// on that mount and keep it paired with the token loaded by this tab.
+function readProxyXsrf() {
+    if (!APP_PREFIX) return '';
+    try {
+        return decodeURIComponent(document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/)?.[1] ?? '');
+    } catch {
+        return '';
+    }
+}
+
+export function setCsrfHeader(headers, token = readCsrfToken()) {
+    if (!token) return;
+    if (proxyXsrf && token === readCsrfToken()) {
+        headers.delete('X-CSRF-TOKEN');
+        headers.set('X-XSRF-TOKEN', proxyXsrf);
+    } else {
+        headers.delete('X-XSRF-TOKEN');
+        headers.set('X-CSRF-TOKEN', token);
+    }
+}
+
 export function updateCsrfToken(token) {
     if (typeof token !== 'string' || !token) return;
+    proxyXsrf = readProxyXsrf();
     csrfToken = token;
     const meta = csrfMeta();
     if (meta) meta.content = token;
@@ -69,7 +94,7 @@ function jsonHeaders(headers, token, body) {
     result.set('Accept', 'application/json');
     if (body instanceof FormData) result.delete('Content-Type');
     else if (body != null) result.set('Content-Type', 'application/json');
-    if (token) result.set('X-CSRF-TOKEN', token);
+    if (token) setCsrfHeader(result, token);
     return result;
 }
 
@@ -115,7 +140,7 @@ async function readJson(response, syncCsrf = true) {
 
 async function fetchCsrfToken() {
     let error;
-    for (const path of [`${MES_API}/csrf-token`, '/station-terminal/csrf-token']) {
+    for (const path of [`${MES_API}/csrf-token`, appPath('/station-terminal/csrf-token')]) {
         try {
             const response = await request(path, { headers: jsonHeaders(), cache: 'no-store' });
             const data = await readJson(response, false);
@@ -153,7 +178,7 @@ async function canRetryWrite(path, { actor, station, stationToken }, signal) {
     // Only the initial credential-based entry points can be retried as a guest.
     // A 401 from /me cannot identify the account behind a pending 2FA challenge.
     const guestLogin = actor === null && [`${MES_API}/auth/login`, `${MES_API}/auth/pin`].includes(path);
-    if (path.startsWith('/station-terminal/') || (!actor && !guestLogin) || !sameActor(actor, currentActor)) return false;
+    if (localPath(path).startsWith('/station-terminal/') || (!actor && !guestLogin) || !sameActor(actor, currentActor)) return false;
     const response = await request(sessionUrl, options);
     const activeActor = response.status === 401 ? null : actorIdentity(await readJson(response, false));
     return sameActor(actor, activeActor) && sameActor(actor, currentActor);
@@ -178,10 +203,12 @@ async function verifyWriteSession(path, session, signal) {
  * Badge transitions take the displayed stationSession. Worker writes carry
  * X-Station-Session in their headers.
  */
-export async function api(path, { body, headers, stationSession, ...options } = {}) {
+export async function api(endpoint, { body, headers, stationSession, ...options } = {}) {
     const origin = globalThis.location?.origin ?? 'https://mes.invalid';
-    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')
-        || new URL(path, origin).origin !== origin) {
+    const path = appPath(endpoint);
+    if (typeof endpoint !== 'string' || !endpoint.startsWith('/') || endpoint.startsWith('//')
+        || new URL(endpoint, origin).origin !== origin
+        || (APP_PREFIX && !new URL(path, origin).pathname.startsWith(APP_PREFIX + '/'))) {
         throw new ApiError('接口地址必须是同源路径。', { code: 'invalid_path' });
     }
     const payload = body == null || body instanceof FormData || typeof body === 'string'

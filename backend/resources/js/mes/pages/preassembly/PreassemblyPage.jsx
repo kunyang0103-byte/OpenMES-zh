@@ -6,6 +6,7 @@ import {
 import { useAuth } from '../../lib/auth.jsx';
 import { formatDateTime } from '../../lib/format.js';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { pages } from '../../lib/navigation.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { AnimatedDrawer, AnimatedProgressBar, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
@@ -53,11 +54,15 @@ function BatchActions({ batch, open, allowed }) {
     );
 }
 
+function partLabelUrl(part) {
+    return appPath(part.label_url ?? `${base}/labels/${encodeURIComponent(part.code)}`);
+}
+
 function PartActions({ part, batch, open, allowed }) {
     return (
         <div className="mes-button-row">
             {allowed.detach && part.bound_at && !part.detached_at && <Button variant="secondary" onClick={() => open({ kind: 'detach', batch, part })}>{actions.detach}</Button>}
-            <a className="mes-button mes-button--secondary" href={part.label_url ?? `${base}/labels/${encodeURIComponent(part.code)}`} target="_blank" rel="noreferrer">
+            <a className="mes-button mes-button--secondary" href={partLabelUrl(part)} target="_blank" rel="noreferrer">
                 <Printer size={14} aria-hidden="true" />打印预装 SVG 标签
             </a>
         </div>
@@ -381,7 +386,7 @@ export default function PreassemblyPage() {
         return [
             { label: part.code },
             allowed.detach && part.bound_at && !part.detached_at && { t: actions.detach, Icon: Unlink, danger: true, onClick: () => setAction({ kind: 'detach', batch, part }) },
-            { t: '打印预装 SVG 标签', Icon: Printer, onClick: () => window.open(part.label_url ?? `${base}/labels/${encodeURIComponent(part.code)}`, '_blank', 'noreferrer') },
+            { t: '打印预装 SVG 标签', Icon: Printer, onClick: () => window.open(partLabelUrl(part), '_blank', 'noreferrer') },
         ].filter(Boolean);
     }
 

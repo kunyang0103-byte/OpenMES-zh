@@ -950,8 +950,8 @@ function ErpPrepListModal({ voucher, onClose, initialMode = 'summary' }) {
                 {data && <>
                     <PrepList data={data} />
                     <div className="mes-button-row">
-                        <a className="mes-button mes-button--primary" href={`/api/mes/v1/warehouse/vouchers/${voucher.id}/prep-list/export?format=xlsx&mode=${mode}`} download>下载 Excel (.xlsx)</a>
-                        <a className="mes-button mes-button--secondary" href={`/api/mes/v1/warehouse/vouchers/${voucher.id}/prep-list/export?format=csv&mode=${mode}`} download>下载 CSV</a>
+                        <a className="mes-button mes-button--primary" href={`${vouchers}/${voucher.id}/prep-list/export?format=xlsx&mode=${mode}`} download>下载 Excel (.xlsx)</a>
+                        <a className="mes-button mes-button--secondary" href={`${vouchers}/${voucher.id}/prep-list/export?format=csv&mode=${mode}`} download>下载 CSV</a>
                         <a className="mes-button mes-button--secondary" href={`${vouchers}/${voucher.id}/prep-list/export?format=pdf&mode=${mode}`} download>导出 PDF</a>
                         <Button variant="secondary" onClick={() => window.print()}>打印备料单</Button>
                     </div>

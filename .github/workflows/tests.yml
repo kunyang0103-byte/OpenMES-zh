@@ -316,7 +316,12 @@ jobs:
           REVERB_HOST: reverb
           REVERB_PORT: '8080'
           REVERB_SCHEME: http
-        run: php -d memory_limit=1G artisan test --stop-on-failure
+        run: |
+          # The PHPUnit child reads its own memory limit from phpunit.xml.
+          sed -i.ci-original 's/name="memory_limit" value="1G"/name="memory_limit" value="2G"/' phpunit.xml
+          trap 'mv phpunit.xml.ci-original phpunit.xml' EXIT
+          grep -Fq 'name="memory_limit" value="2G"' phpunit.xml
+          php -d memory_limit=2G artisan test --stop-on-failure
 
   backend-pgsql17:
     name: Backend PostgreSQL 17 Migrations & Invariants

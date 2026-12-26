@@ -1,4 +1,6 @@
-const muteKey = 'openmes_terminal_mute';
+import { storageKey } from '../../lib/appPath.js';
+
+const muteKey = storageKey('openmes_terminal_mute');
 const tones = {
     ok: { frequencies: [880, 1320], duration: 0.075, gap: 0.025 },
     warn: { frequencies: [587, 587], duration: 0.115, gap: 0.065 },

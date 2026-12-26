@@ -4,6 +4,7 @@ import {
     Ban, CalendarClock, CalendarRange, ClipboardList, Factory, FileText, Gauge, Link2, Minus, Plus, RefreshCw, Rocket, Search, Tag,
 } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { appPath } from '../../lib/appPath.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
 import { AnimatedDrawer, AnimatedModal, AnimatedNumber, AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
@@ -465,8 +466,8 @@ function OrderLabelModal({ order, onClose, refresh }) {
                     const pdf = groups.length === 1 ? generated.label_pdf_url : `${MES_API}/orders/${order.id}/labels/pdf?unit_ids=${ids.join(',')}`;
                     const zpl = groups.length === 1 ? generated.label_zpl_url : `${MES_API}/orders/${order.id}/labels/zpl?unit_ids=${ids.join(',')}`;
                     return <div className="mes-button-row" key={ids[0]}>
-                        <a className="mes-button mes-button--primary" href={pdf} target="_blank" rel="noreferrer">批量打印本次标签 (PDF){suffix}</a>
-                        <a className="mes-button mes-button--secondary" href={zpl} target="_blank" rel="noreferrer">下载 ZPL{suffix}</a>
+                        <a className="mes-button mes-button--primary" href={appPath(pdf)} target="_blank" rel="noreferrer">批量打印本次标签 (PDF){suffix}</a>
+                        <a className="mes-button mes-button--secondary" href={appPath(zpl)} target="_blank" rel="noreferrer">下载 ZPL{suffix}</a>
                     </div>;
                 })}
             </div>}

@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, roleLabel } from '../lib/auth.jsx';
+import { appPath } from '../lib/appPath.js';
 import { canAccessPage, canAccessRoute, currentPage, matchesPage, navigationGroups, pages } from '../lib/navigation.js';
 import { AnimatedDrawer } from '../components/MotionPrimitives.jsx';
 import { accessDeniedTitle } from '../components/ui/AccessDenied.jsx';
@@ -20,10 +21,10 @@ export function Brand({ variant = 'light' }) {
     return (
         <span className="mes-brand">
             <span className="mes-brand__full">
-                <img className="mes-brand__logo" src={variant === 'light' ? '/logo_open_mes.png' : '/logo_open_mes_dark.png'} alt="AxisOne Skip" />
+                <img className="mes-brand__logo" src={appPath(variant === 'light' ? '/logo_open_mes.png' : '/logo_open_mes_dark.png')} alt="AxisOne Skip" />
                 <small className="mes-brand__sub">生产执行系统</small>
             </span>
-            <span className="mes-brand__mark"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></span>
+            <span className="mes-brand__mark"><img src={appPath('/logo_open_mes_mark.png')} alt="AxisOne Skip" /></span>
         </span>
     );
 }

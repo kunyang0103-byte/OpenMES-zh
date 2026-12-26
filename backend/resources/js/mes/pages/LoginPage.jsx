@@ -7,6 +7,7 @@ import Button from '../components/ui/Button.jsx';
 import Input from '../components/ui/Input.jsx';
 import InlineAlert from '../components/ui/InlineAlert.jsx';
 import { api, MES_API } from '../lib/api.js';
+import { appPath } from '../lib/appPath.js';
 import { useAuth } from '../lib/auth.jsx';
 import { toMesRoute } from '../lib/navigation.js';
 
@@ -47,7 +48,7 @@ export default function LoginPage() {
     const resume = auth.status === 'authenticated' ? auth.resumePath : null;
     const mesDestination = /^\/mes(?:[/?#]|$)/.test(resume ?? '');
     useEffect(() => {
-        if (resume && !mesDestination) window.location.replace(resume);
+        if (resume && !mesDestination) window.location.replace(appPath(resume));
     }, [resume, mesDestination]);
     useEffect(() => {
         if (auth.status !== 'guest') return;
@@ -139,7 +140,7 @@ export default function LoginPage() {
                 <Brand variant="dark" />
                 <div className="mes-login__side-content">
                     <div className="mes-login__side-mark">
-                        <img src="/logo_open_mes_mark.png" alt="" aria-hidden="true" className="mes-login__side-emblem" />
+                        <img src={appPath('/logo_open_mes_mark.png')} alt="" aria-hidden="true" className="mes-login__side-emblem" />
                     </div>
                     <h2>车间生产工作台</h2>
                     <p>查看生产计划、现场作业与质量记录。</p>
