@@ -628,6 +628,7 @@ function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy
     }
     function sign(sheet, credentials = { quality_method: 'session' }) {
         write(() => api(`${MES_API}/orders/units/${unitId}/inspection/sign`, {
+            skipSessionExpiry: Object.hasOwn(credentials, 'quality_credential'),
             method: 'POST', body: { ...focus, action_id: sheet.id, role: 'mutual', ...credentials },
         }), { text: '互检签字已完成。', canAdvance: true });
     }

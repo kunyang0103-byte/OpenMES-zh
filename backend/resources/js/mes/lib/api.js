@@ -230,7 +230,7 @@ async function verifyWriteSession(path, session, signal) {
  * Badge transitions take the displayed stationSession. Worker writes carry
  * X-Station-Session in their headers.
  */
-export async function api(endpoint, { body, headers, stationSession, ...options } = {}) {
+export async function api(endpoint, { body, headers, stationSession, skipSessionExpiry = false, ...options } = {}) {
     const origin = globalThis.location?.origin ?? 'https://mes.invalid';
     const path = appPath(endpoint);
     if (typeof endpoint !== 'string' || !endpoint.startsWith('/') || endpoint.startsWith('//')
@@ -254,8 +254,12 @@ export async function api(endpoint, { body, headers, stationSession, ...options 
         const response = await request(path, {
             ...options, credentials: 'same-origin', body: payload, headers: jsonHeaders(originalHeaders, token, payload),
         });
-        if (response.status === 401 && !options.signal?.aborted && !originalSession.station && !originalSession.stationToken) {
-            expireSession(path, session);
+        if (response.status === 401 && !options.signal?.aborted && !originalSession.station && !originalSession.stationToken && !skipSessionExpiry) {
+            // A rejected signature can return 401 while the personal session is still valid.
+            const parsed = await response.clone().json().catch(() => null);
+            if (!options.signal?.aborted && !Object.hasOwn(parsed?.errors ?? {}, 'quality_credential')) {
+                expireSession(path, session);
+            }
         }
         return response;
     };

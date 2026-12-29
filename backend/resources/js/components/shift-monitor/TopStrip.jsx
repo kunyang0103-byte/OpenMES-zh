@@ -224,8 +224,8 @@ function RateChart({ chart, metric }) {
     return (
         <div className="flex max-h-[172px] min-h-[76px] flex-1 gap-[9px]">
             <div className="flex w-[26px] flex-col items-end justify-between pb-[15px]">
-                {ticks.map((tick) => (
-                    <span key={tick} className="font-mono text-[8.5px] text-om-faint">{tick}</span>
+                {ticks.map((tick, index) => (
+                    <span key={`${index}-${tick}`} className="font-mono text-[8.5px] text-om-faint">{tick}</span>
                 ))}
             </div>
             <div className="flex min-w-0 flex-1 flex-col">

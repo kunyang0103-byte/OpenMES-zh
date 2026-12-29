@@ -4,7 +4,8 @@ import { Dropdown } from '@openmes/ui';
 import AppDatePicker from '../../components/AppDatePicker';
 import AppDataTable from '../../components/AppDataTable';
 import AppLayout from '../../layouts/AppLayout';
-import { __ } from '../../lib/i18n';
+import { __, formatDateTime } from '../../lib/i18n';
+import { actionLabel as auditActionLabel, auditValue } from '../../mes/pages/settings/auditLabels';
 
 const ACTION_STYLES = {
     created: 'bg-om-running-bg text-om-running',
@@ -12,7 +13,11 @@ const ACTION_STYLES = {
     deleted: 'bg-om-blocked-bg text-om-blocked',
 };
 
-const actionLabel = (action) => (action ? __(action.charAt(0).toUpperCase() + action.slice(1)) : '—');
+function actionLabel(action) {
+    if (action === 'logout') return '退出';
+    if (action === 'ad_config_updated') return 'AD 配置变更';
+    return action ? auditActionLabel(action) : '—';
+}
 
 function ActionBadge({ action }) {
     const cls = ACTION_STYLES[action] ?? 'bg-om-chip text-om-muted';
@@ -23,14 +28,27 @@ function ActionBadge({ action }) {
     );
 }
 
+function formatChange(state, field) {
+    if (!Object.hasOwn(state, field)) return '—';
+    const value = state[field];
+    if (value === null) return '空值';
+    if (typeof value === 'object') return JSON.stringify(value);
+    if (typeof value === 'boolean' || field === 'default_line_assignment' || field === 'login_access_policy') return auditValue(value);
+    return String(value);
+}
+
 function ExpandableChanges({ log }) {
     const [expanded, setExpanded] = useState(false);
+    const before = log.before_state && typeof log.before_state === 'object' ? log.before_state : {};
+    const after = log.after_state && typeof log.after_state === 'object' ? log.after_state : {};
+    const fields = new Set([...Object.keys(before), ...Object.keys(after)]);
 
-    if (log.action === 'updated' && log.after_state) {
+    if (fields.size > 0) {
         return (
             <div>
                 <button
                     type="button"
+                    aria-expanded={expanded}
                     onClick={() => setExpanded((v) => !v)}
                     className="text-om-accent hover:text-om-accent text-sm"
                 >
@@ -38,10 +56,10 @@ function ExpandableChanges({ log }) {
                 </button>
                 {expanded && (
                     <div className="mt-2 p-3 bg-om-panel rounded text-xs">
-                        {Object.entries(log.after_state).map(([field, newValue]) => (
-                            <div key={field} className="mb-1">
+                        {[...fields].map((field) => (
+                            <div key={field} className="mb-1 whitespace-pre-wrap break-all">
                                 <strong>{field}:</strong>{' '}
-                                {String(log.before_state?.[field] ?? 'null')} &rarr; {String(newValue)}
+                                {formatChange(before, field)} &rarr; {formatChange(after, field)}
                             </div>
                         ))}
                     </div>
@@ -102,7 +120,8 @@ function Pagination({ meta, links, onPage }) {
 }
 
 export default function AuditLogs() {
-    const { auditLogs, entityTypes = [], users = [], filters = {} } = usePage().props;
+    const { auditLogs, entityTypes = [], users = [], actions, filters = {} } = usePage().props;
+    const actionOptions = actions?.length ? actions : ['created', 'updated', 'deleted'];
 
     const [showFilters, setShowFilters] = useState(false);
     const [form, setForm] = useState({
@@ -146,12 +165,7 @@ export default function AuditLogs() {
             id: 'timestamp',
             accessorFn: (log) => log.created_at ?? '',
             header: __('Timestamp'),
-            cell: ({ row }) => {
-                const log = row.original;
-                return log.created_at
-                    ? String(log.created_at).replace('T', ' ').replace(/\.\d+Z?$/, '')
-                    : '—';
-            },
+            cell: ({ row }) => formatDateTime(row.original.created_at, { dateStyle: 'short', timeStyle: 'medium' }) || '—',
             meta: { align: 'left' },
         },
         {
@@ -254,9 +268,7 @@ export default function AuditLogs() {
                                         aria-label={__('Action')}
                                         options={[
                                             { value: '', label: __('All Actions') },
-                                            { value: 'created', label: __('Created') },
-                                            { value: 'updated', label: __('Updated') },
-                                            { value: 'deleted', label: __('Deleted') },
+                                            ...actionOptions.map((action) => ({ value: action, label: actionLabel(action) })),
                                         ]}
                                         value={form.action == null ? '' : String(form.action)}
                                         onChange={(v) => setForm((f) => ({ ...f, action: v }))}

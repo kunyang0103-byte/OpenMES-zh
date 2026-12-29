@@ -983,7 +983,7 @@ export default function Workstation() {
 
     return (
         <>
-            <Head title={`Workstation — ${line?.name ?? ''}`} />
+            <Head title={`${__('Workstation')} — ${line?.name ?? ''}`} />
 
             <LineSync lineId={line?.id} reloadOnly={['workOrders', 'shiftEntries', 'shiftSummary', 'stationPicker']} />
 

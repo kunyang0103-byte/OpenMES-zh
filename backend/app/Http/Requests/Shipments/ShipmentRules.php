@@ -5,6 +5,7 @@ namespace App\Http\Requests\Shipments;
 use App\Models\Shipment;
 use App\Models\ShipmentItem;
 use App\Support\ShipmentListParser;
+use App\Support\TenantContext;
 use Illuminate\Validation\Rule;
 
 /**
@@ -16,7 +17,7 @@ trait ShipmentRules
     /** @return array<string, array<int, mixed>> */
     protected function headerRules(?Shipment $ignore = null, bool $numberRequired = true): array
     {
-        $tenantId = $this->user()?->tenant_id ?? app(\App\Support\TenantContext::class)->id();
+        $tenantId = $this->user()?->tenant_id ?? app(TenantContext::class)->id();
 
         $unique = Rule::unique('shipments', 'shipment_no')
             ->whereNull('deleted_at')
@@ -29,7 +30,7 @@ trait ShipmentRules
             'shipment_no' => [$numberRequired ? 'required' : 'sometimes', 'string', 'max:'.Shipment::IDENTIFIER_MAX, 'regex:'.Shipment::IDENTIFIER_REGEX, $unique],
             'erp_reference' => ['nullable', 'string', 'max:100', 'regex:'.Shipment::IDENTIFIER_REGEX],
             'carrier' => ['nullable', 'string', 'max:255'],
-            'vehicle_no' => ['nullable', 'string', 'max:32', 'regex:/^[A-Za-z0-9][A-Za-z0-9 \-]*$/'],
+            'vehicle_no' => ['nullable', 'string', 'max:64', 'regex:/^[\p{Han}A-Za-z0-9][\p{Han}A-Za-z0-9 \-·]*$/u'],
             'destination' => ['nullable', 'string', 'max:255'],
             'planned_at' => ['nullable', 'date'],
             'notes' => ['nullable', 'string', 'max:2000'],
@@ -85,6 +86,7 @@ trait ShipmentRules
     {
         return [
             'shipment_no.regex' => __('Use letters, digits and - _ / . only.'),
+            'vehicle_no.regex' => '请填写有效的车牌号，最多 64 个字符。',
             'items.*.identifier.regex' => __('Line :position: use letters, digits and - _ / . only.'),
             'items.required' => __('List at least one pallet or carton.'),
             'items.min' => __('List at least one pallet or carton.'),

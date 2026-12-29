@@ -6,23 +6,24 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\User;
 use App\Support\Csv;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Response;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class AuditLogController extends Controller
 {
-    public function index(Request $request)
+    private function filteredLogs(Request $request): Builder
     {
         abort_unless($request->user() !== null, 403);
 
-        $query = AuditLog::with('user')
+        $query = AuditLog::with('user:id,name,username')
             ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
-        // Apply filters
         if ($request->filled('entity_type')) {
-            $query->where('entity_type', 'like', "%{$request->entity_type}%");
+            $query->entity($request->entity_type);
         }
 
         if ($request->filled('user_id')) {
@@ -33,14 +34,33 @@ class AuditLogController extends Controller
             $query->where('action', $request->action);
         }
 
-        if ($request->filled('start_date') && $request->filled('end_date')) {
-            $query->whereBetween('created_at', [
-                $request->start_date.' 00:00:00',
-                $request->end_date.' 23:59:59',
-            ]);
+        foreach (['start_date' => '>=', 'end_date' => '<='] as $field => $operator) {
+            if (! $request->filled($field)) {
+                continue;
+            }
+            $date = $request->input($field);
+            if (! is_string($date) || ! preg_match('/\A(\d{4})-(\d{2})-(\d{2})\z/', $date, $parts)
+                || ! checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
+                throw ValidationException::withMessages([$field => '请填写有效的日期。']);
+            }
+            $query->where('created_at', $operator, $date.($field === 'start_date' ? ' 00:00:00' : ' 23:59:59.999999'));
         }
 
-        $auditLogs = $query->paginate(20);
+        return $query;
+    }
+
+    public function index(Request $request)
+    {
+        $auditLogs = $this->filteredLogs($request)->paginate(20)->through(function (AuditLog $log) {
+            $row = $log->toArray();
+            foreach (['before_state', 'after_state'] as $field) {
+                if (is_array($row[$field] ?? null)) {
+                    $row[$field] = $this->redactSensitive($row[$field]);
+                }
+            }
+
+            return $row;
+        });
 
         // Get distinct entity types for filter
         // A row with no entity (a login, a settings change) has no type to list.
@@ -56,12 +76,16 @@ class AuditLogController extends Controller
             ->sort()
             ->values();
 
+        $actions = AuditLog::where('tenant_id', $request->user()->tenant_id)
+            ->distinct()->orderBy('action')->pluck('action');
+
         // Get all users for filter (tenant-scoped via User::HasTenant)
         $users = User::select('id', 'name', 'username')->orderBy('name')->get();
 
         return Inertia::render('admin/AuditLogs', [
             'auditLogs' => $auditLogs,
             'entityTypes' => $entityTypes,
+            'actions' => $actions,
             'users' => $users,
             'filters' => [
                 'entity_type' => $request->input('entity_type', ''),
@@ -75,33 +99,7 @@ class AuditLogController extends Controller
 
     public function export(Request $request)
     {
-        abort_unless($request->user() !== null, 403);
-
-        $query = AuditLog::with('user')
-            ->where('tenant_id', $request->user()->tenant_id)
-            ->orderBy('created_at', 'desc');
-
-        // Apply same filters as index
-        if ($request->filled('entity_type')) {
-            $query->where('entity_type', 'like', "%{$request->entity_type}%");
-        }
-
-        if ($request->filled('user_id')) {
-            $query->where('user_id', $request->user_id);
-        }
-
-        if ($request->filled('action')) {
-            $query->where('action', $request->action);
-        }
-
-        if ($request->filled('start_date') && $request->filled('end_date')) {
-            $query->whereBetween('created_at', [
-                $request->start_date.' 00:00:00',
-                $request->end_date.' 23:59:59',
-            ]);
-        }
-
-        $auditLogs = $query->limit(10000)->get();
+        $auditLogs = $this->filteredLogs($request)->limit(10000)->get();
 
         // Generate CSV
         $csv = Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
@@ -152,7 +150,7 @@ class AuditLogController extends Controller
     private function redactSensitive(array $items): array
     {
         foreach ($items as $key => $item) {
-            if (preg_match('/password|secret|token|credential|private_key|api_key|ca_cert|badge_code|authorization|passphrase|recovery_code|(^|_)pin($|_)/i', (string) $key)) {
+            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
                 $items[$key] = '[REDACTED]';
             } elseif (is_array($item)) {
                 $items[$key] = $this->redactSensitive($item);

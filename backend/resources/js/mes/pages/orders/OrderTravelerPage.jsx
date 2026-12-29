@@ -57,7 +57,10 @@ const same = (first, second) => String(first) === String(second);
 const serial = (unit) => unit?.sn ?? unit?.serial_no ?? unit?.psn;
 const canPrintUnit = (unit) => !['completed', 'shipped', 'scrapped'].includes(unit.status);
 const labelPrintLimit = 200;
-const post = async (path, body, method = 'POST', headers) => (await api(path, { method, body, headers })).data;
+const post = async (path, body, method = 'POST', headers) => (await api(path, {
+    method, body, headers,
+    skipSessionExpiry: body instanceof FormData ? body.has('quality_credential') : Object.hasOwn(body, 'quality_credential'),
+})).data;
 const optional = (value) => value === '' ? undefined : value;
 const activeStep = (data) => data.steps?.find((step) => step.state === 'active')?.number
     ?? data.current?.number ?? data.steps?.find((step) => step.state === 'ready')?.number ?? data.steps?.at(-1)?.number;

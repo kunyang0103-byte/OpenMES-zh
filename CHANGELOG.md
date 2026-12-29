@@ -9,6 +9,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- 6 路全站真实浏览器深度前端回归缺陷清零：
+  - **集团 AD 密钥容错与恢复**：`AdDirectoryService` 安全捕获 `bind_password` / `ca_cert_pem` 的 `DecryptException`（支持异机备份恢复与 `APP_KEY` 轮换后页面正常打开、覆盖重建凭据且 SSRF 校验优先返回 422）。
+  - **质量二次签核与多角色工作台**：`api.js` 与 4 处二次电子签核入口识别 `quality_credential` 401 凭据校验失败，不再误触发会话过期强退登录；`resolveRoleHome()` 尊重主管角色下的工艺/仓管服务端 `default_home`；修复旧版 `Error.jsx` 点返回陷入 Inertia `<iframe>` 及售后角色落入 `OperatorLayout` 持续 403 心跳，并为无会话 404 错误页注入中文词典。
+  - **仓储发运、收货与工艺交互**：`/admin/shipments` 支持中文车牌号并中文化 `vehicle_no`/`code` 校验属性；`ReceivingPage` 删除最后一行手工收货保留撤销按钮并在查无单号 404 时展示引导提示；关闭 Reverb 时旧版物料批次冻结/放行即时刷新列表并修正「计量单位」译文；修复 `/admin/shift-monitor` 低速工位 Y 轴重复 `key` 泄漏 DOM 节点；`CommandPalette` 退出立即失焦且遮罩不阻塞点击；工艺路线 SOP 缩略图支持点击放大原图，试制空 BOM 发布校验与跳转对齐。
+  - **旧版管理页安全脱敏、离线化与中文化**：旧版 `/admin/audit-logs` 传给前端的 `before_state`/`after_state` 脱敏敏感键、支持单侧日期与非 CRUD 动作筛选/差异展开及工厂时区格式化；`/api/collections/label_templates` 在 `zh-CN` 下本地化 7 个历史默认模板名；移除 `inertia.blade.php` 外部 Google Fonts CDN 引用；补齐旧版回收站中文实体名、异常类型延迟翻译、MES 审计标签、操作员页 `<Head title>` 与 OEE 空值展示。
+
 - 生产真实数据全链路回归缺陷清零（涵盖 PDF、双库唯一约束、不良品返工、安全与中文化）：
   - **PDF 中文与报表导出**：修复 DomPDF 数字字重（如 `font-weight: 600`）命中 `Times-Bold` 导致 5 类标签 PDF 出现中文乱码 `???????` 的问题，统一支持 `100`–`900` 字重与 OEE 打印页中文字体回退；修复批次生产报告在执行发布及精简 BOM 快照下因缺少 `material_type`/`quantity_per_unit` 报 500；修复 Web 与 v1 审计日志 CSV 导出遇到嵌套数组报 500 并脱敏敏感字段；修复 `production_summary` CSV 导出 0 字节；历史英文默认标签模板名在简体中文下自动展示中文。
   - **PostgreSQL 17 单机唯一性、不良品返工与回收站**：新增单机模式（`tenant_id IS NULL`）10 张核心表部分唯一索引迁移并保留冲突检测与事务回滚；修复已完工上游工序装配组件登记不良品并同步触发 `raise_hold` 报 422 的闭环（增加死锁重试与超长备注截断）；修复回收站恢复与产品新增/改码撞唯一索引返回 500（改为友好 422/提示），支持按物料编码与用户名搜索回收站。

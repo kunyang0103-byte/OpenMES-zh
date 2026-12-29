@@ -36,7 +36,9 @@ class TrashController extends Controller
 
         // Per-type counts feed the filter dropdown; only non-empty types listed.
         $counts = [];
+        $typeLabels = [];
         foreach (SoftDeleteRegistry::all() as $type => $class) {
+            $typeLabels[$type] = $this->ownership->label($type);
             $count = $this->ownership->owned($class::onlyTrashed(), $tenantId)->count();
             if ($count > 0) {
                 $counts[$type] = $count;
@@ -70,6 +72,7 @@ class TrashController extends Controller
         return Inertia::render('admin/trash/Index', [
             'items' => $items->sortByDesc('deleted_at')->take(self::MAX_ROWS)->values(),
             'counts' => $counts,
+            'typeLabels' => $typeLabels,
             'selectedType' => $selected,
         ]);
     }

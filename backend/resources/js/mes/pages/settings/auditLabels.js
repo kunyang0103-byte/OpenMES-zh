@@ -1,5 +1,5 @@
 const entities = {
-    execution_route_version: '工艺路线版本',
+    execution_route_version: '工艺路线版本', execution_craft: '特殊技能',
     AdDirectoryConfig: '集团 AD 配置', AdSyncRun: '集团 AD 同步任务',
     AdditionalCost: '附加成本', AllocationLotPick: '批次拣料', ApiKey: '接口密钥', Attachment: '附件', AuditLog: '审计日志',
     Batch: '生产批次', BatchStep: '批次工序', BatchStepChecklistCompletion: '批次工序检查记录', BatchStepDocument: '批次工序文档',
@@ -44,6 +44,7 @@ const actions = {
     badge_transfer: '刷卡转岗', badge_handover: '刷卡交接', badge_expired: '工牌会话到期', badge_invalidated: '工牌会话失效',
     auto_paused_idle: '空闲自动暂停', webhook_network_allowlist_updated: '更新回调网络白名单',
     'work_order.erp_binding_updated': '更新工单 ERP 绑定', 'process_template.erp_imported': '从 ERP 导入工艺模板',
+    'material.tracking_type_changed': '物料追溯方式变更', 'stock_document.manual_reconcile': '库存人工对账',
     bad_part_evidence_added: '添加不良件凭证', bad_part_evidence_deleted: '删除不良件凭证', change_requested: '申请变更',
     quantity_corrected: '修正数量', reschedule: '重新排程', start: '开始', complete: '完成', skipped: '跳过', undo: '撤销',
     backup_create_data: '备份数据', backup_create_full: '完整备份', backup_delete: '删除备份', backup_restore: '恢复备份',
@@ -79,6 +80,8 @@ const statuses = {
     released: '已下达', draft: '草稿', cancelled: '已取消', active: '启用', inactive: '停用', open: '未关闭', closed: '已关闭',
     accepted: '已接收', done: '已完成', blocked: '已阻塞', running: '运行中', paused: '已暂停', stopped: '已停止',
     approved: '已批准', rejected: '已驳回', failed: '失败', succeeded: '成功', enabled: '已启用', disabled: '已停用',
+    none: '不自动分配', all_lines: '全部产线', selected_lines: '指定产线',
+    dept_whitelist: '按部门白名单', all_ad_users: '全部在职 AD 员工',
 };
 
 const label = (map, key, fallback) => Object.hasOwn(map, key) ? map[key] : fallback;

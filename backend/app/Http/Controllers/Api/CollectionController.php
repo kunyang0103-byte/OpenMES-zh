@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Extension\Contracts\ScopeProvider;
 use App\Http\Controllers\Controller;
+use App\Models\LabelTemplate;
 use App\Support\SoftDeleteRegistry;
 use App\Sync\CollectionBroadcaster;
 use App\Sync\ShapeRegistry;
@@ -76,6 +77,11 @@ class CollectionController extends Controller
             $query->orderByDesc($shape->table().'.id')->limit($limit);
         }
         $rows = $query->get();
+        if ($name === 'label_templates' && app()->getLocale() === 'zh-CN') {
+            foreach ($rows as $row) {
+                $row->name = LabelTemplate::displayName($row->type ?? null, $row->name ?? null, $row->is_default ?? true);
+            }
+        }
 
         return response()->json([
             'rows' => $rows,

@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ImagePlus, Trash2 } from 'lucide-react';
+import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { appPath } from '../../lib/appPath.js';
+import { OverlayPortal } from './route-designer/RoutePopovers.jsx';
+
+const imageLabel = (row) => row.caption || row.original_name || `图 #${row.id}`;
 
 export default function RouteSopMediaSection({ revisionId, stepId, selectedIds = [], readOnly, onChangeIds }) {
     const [media, setMedia] = useState([]);
+    const [previewId, setPreviewId] = useState(null);
     const [loaded, setLoaded] = useState(false);
     const [loading, setLoading] = useState(false);
     const [busy, setBusy] = useState(false);
@@ -19,6 +24,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
     const currentStepId = useRef(stepId);
     const lastFetchKeyRef = useRef('');
     const mediaById = new Map(media.map((row) => [row.id, row]));
+    const preview = mediaById.get(previewId);
     const missing = selectedIds.some((id) => !mediaById.has(id));
     const unlinked = media.filter((row) => !selectedIds.includes(row.id));
 
@@ -50,6 +56,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
     useLayoutEffect(() => {
         currentStepId.current = stepId;
         setMedia([]);
+        setPreviewId(null);
         setLoaded(false);
         setLoading(false);
         setBusy(false);
@@ -120,10 +127,13 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
         const row = mediaById.get(id);
         return (
             <div key={id} className="min-w-0 rounded border border-slate-200 p-2 text-xs grid gap-1">
-                {row?.thumb_url || row?.download_url
-                    ? <img src={appPath(row.thumb_url || row.download_url)} alt={row.caption || row.original_name || `图 #${id}`}
-                        loading="lazy" decoding="async" className="h-20 w-full rounded object-cover" />
-                    : <span className="mes-muted">图片 #{id}</span>}
+                {row?.thumb_url || row?.download_url ? (
+                    <button type="button" className="cursor-zoom-in rounded" aria-haspopup="dialog"
+                        aria-label={`预览图片 ${imageLabel(row)}`} onClick={() => setPreviewId(id)}>
+                        <img src={appPath(row.thumb_url || row.download_url)} alt={imageLabel(row)}
+                            loading="lazy" decoding="async" className="h-20 w-full rounded object-cover" />
+                    </button>
+                ) : <span className="mes-muted">图片 #{id}</span>}
                 <span className="truncate">{row?.caption || row?.original_name || `#${id}`}</span>
                 {!readOnly && (
                     <div className="mes-button-row">
@@ -150,6 +160,15 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
             </div>
             {loading && <p className="mes-muted" role="status">正在加载图片…</p>}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+            <OverlayPortal>
+                <AnimatedModal open={Boolean(preview)} role="dialog" size="xl" title="作业指导图片预览" onClose={() => setPreviewId(null)}>
+                    {preview && <figure>
+                        <img className="mx-auto max-h-[70vh] max-w-full object-contain"
+                            src={appPath(preview.download_url || preview.thumb_url)} alt={imageLabel(preview)} />
+                        <figcaption className="mt-2 break-all text-center text-sm">{imageLabel(preview)}</figcaption>
+                    </figure>}
+                </AnimatedModal>
+            </OverlayPortal>
             {selectedIds.length > 0 && (
                 <div className={gridClass}>{selectedIds.map((id) => mediaCard(id, true))}</div>
             )}

@@ -1,4 +1,4 @@
-import { Head, Link, usePage } from '@inertiajs/react';
+import { Head, usePage } from '@inertiajs/react';
 import AppLayout from '../layouts/AppLayout';
 import OperatorLayout from '../layouts/OperatorLayout';
 import { __ } from '../lib/i18n';
@@ -7,7 +7,7 @@ import { __ } from '../lib/i18n';
  * Friendly error page rendered for production error statuses (see
  * bootstrap/app.php). It wraps itself in the same chrome the viewer already
  * has — admins/supervisors get the admin sidebar, operators their touch
- * layout, guests a standalone card — so the user can navigate away instead of
+ * layout, other viewers a standalone card — so the user can navigate away instead of
  * landing on a bare error screen. The layout is chosen here (not via the
  * static `.layout`) so it reliably reads the shared auth props.
  */
@@ -43,12 +43,12 @@ export default function ErrorPage({ status }) {
                     <h1 className="mt-4 text-xl font-bold text-om-ink">{__(title)}</h1>
                     <p className="mt-2 text-sm text-om-muted">{__(message)}</p>
                     <div className="mt-6 flex items-center justify-center gap-3">
-                        <Link
+                        <a
                             href="/"
                             className="bg-om-ink text-om-on-ink px-4 py-2 rounded-om-sm text-sm font-medium hover:bg-om-ink-hover"
                         >
                             {__('Back to dashboard')}
-                        </Link>
+                        </a>
                         <button
                             type="button"
                             onClick={() => window.location.reload()}
@@ -62,11 +62,8 @@ export default function ErrorPage({ status }) {
         </>
     );
 
-    if (roles.length === 0) {
-        return content;
-    }
-
-    const Layout = roles.includes('Admin') || roles.includes('Supervisor') ? AppLayout : OperatorLayout;
-
-    return <Layout>{content}</Layout>;
+    if (roles.includes('After Sales')) return content;
+    if (roles.includes('Admin') || roles.includes('Supervisor')) return <AppLayout>{content}</AppLayout>;
+    if (roles.includes('Operator')) return <OperatorLayout>{content}</OperatorLayout>;
+    return content;
 }

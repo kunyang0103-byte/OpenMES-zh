@@ -1,5 +1,5 @@
 import { Head, router, usePage } from '@inertiajs/react';
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Button, ConfirmDialog, Dropdown } from '@openmes/ui';
 import AppDataTable from '../../../components/AppDataTable';
 import AppLayout from '../../../layouts/AppLayout';
@@ -11,10 +11,11 @@ import { __, formatDateTime } from '../../../lib/i18n';
  * deleted together with the row). Geist White.
  */
 export default function TrashIndex() {
-    const { items = [], counts = {}, selectedType = null } = usePage().props;
+    const { items = [], counts = {}, typeLabels = {}, selectedType = null } = usePage().props;
     const [toRestore, setToRestore] = useState(null);
 
-    const typeLabel = (type) => type.replaceAll('_', ' ').replace(/^./, (c) => c.toUpperCase());
+    const typeLabel = useCallback((type) => typeLabels[type]
+        ?? __(type.replaceAll('_', ' ').replace(/^./, (c) => c.toUpperCase())), [typeLabels]);
 
     const restore = () => {
         if (toRestore) {
@@ -64,8 +65,7 @@ export default function TrashIndex() {
                 ),
             },
         ],
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-        [],
+        [typeLabel],
     );
 
     return (
