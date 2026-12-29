@@ -111,7 +111,7 @@ class RouteDesignController extends Controller
             ->orderBy('code')->get(['id', 'line_id', 'code', 'name', 'workstation_type_id'])
             ->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name') + [
                 'capability_ids' => $capabilities->whereIn('id', [$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()])
-                    ->modelKeys(),
+                    ->values()->modelKeys(),
             ]);
 
         return [
