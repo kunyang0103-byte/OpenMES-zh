@@ -267,7 +267,7 @@ class QaSecurityAndLocalizationFixesTest extends TestCase
         $this->postJson($root.'holds/clear')->assertForbidden();
         $this->postJson($root.'fqc/reject')->assertUnprocessable()->assertJsonValidationErrors('target_step');
         $this->postJson($root.'fqc', ['operation' => 'invalid'])->assertUnprocessable()
-            ->assertJsonPath('code', 'VALIDATION_FAILED')->assertJsonPath('errors.operation.0', '请填写有效的操作标识（UUID）。');
+            ->assertJsonPath('code', 'VALIDATION_FAILED')->assertJsonPath('errors.operation.0', '请求编号无效，请刷新后重试。');
         $fqc = $this->postJson($root.'fqc/signature')->assertUnprocessable()->assertJsonValidationErrors(['serial', 'checks']);
         $this->assertStringContainsString('终检项目', $fqc->json('errors.checks.0'));
         $this->assertStringContainsString('另有 1 项校验错误', $fqc->json('message'));

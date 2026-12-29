@@ -24,7 +24,7 @@ class ExecutionRequest extends FormRequest
     // The receipt middleware must enforce the same grants before inspecting idempotency keys.
     public static function allowsQualityCommand(Request $request): bool
     {
-        return match ($request->route()->getName()) {
+        return match ($request->route()?->getName()) {
             'mes-execution.clear-hold', 'mes-execution.clear-hold-prepare' => Execution::can($request->user(), Execution::QUALITY),
             'mes-execution.fqc', 'mes-execution.fqc-prepare' => Execution::can($request->user(), Execution::FINAL),
             'mes-execution.fqc-reject' => Execution::can($request->user(), Execution::FINAL) || Execution::can($request->user(), Execution::QUALITY),

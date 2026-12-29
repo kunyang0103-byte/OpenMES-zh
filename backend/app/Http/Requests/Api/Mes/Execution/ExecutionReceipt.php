@@ -49,7 +49,7 @@ class ExecutionReceipt
         }
         abort_unless(ExecutionRequest::allowsQualityCommand($request), 403);
         if (! is_string($key) || ! Str::isUuid($key)) {
-            $message = '请填写有效的操作标识（UUID）。';
+            $message = '请求编号无效，请刷新后重试。';
 
             return ExecutionJson::error('VALIDATION_FAILED', $message, 422, [
                 'errors' => ['operation' => [$message]],
