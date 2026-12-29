@@ -1,5 +1,5 @@
 import {
-    Boxes, CalendarDays, ClipboardCheck, ClipboardList, Cog, Cpu, Factory, FileText, Forklift, GitBranch, HardHat,
+    Boxes, CalendarDays, ClipboardCheck, ClipboardList, Cog, Cpu, Factory, FileText, FolderSync, Forklift, GitBranch, HardHat,
     LayoutDashboard, ListChecks, Monitor, Package, PackageCheck, PackageOpen, ScanBarcode, Search, Settings,
     ShieldCheck, ShoppingCart, Truck, Warehouse, Workflow, Wrench,
 } from 'lucide-react';
@@ -54,6 +54,7 @@ export const pages = {
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
     terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, materialSign, 'execution.device', supervise], roles: ['operator'] },
     wallboard: { path: '/wallboard', title: '电视大屏', icon: Monitor, permissions: [supervise], roles: ['supervisor'] },
+    adDirectory: { path: '/ad-directory', title: '集团 AD 管理', icon: FolderSync, permissions: [], roles: ['admin'] },
     settings: { path: '/settings', title: '系统设置', icon: Settings, permissions: ['manage system settings', supervise], roles: ['admin', 'supervisor'] },
 };
 
@@ -79,6 +80,7 @@ export function canAccessPage(page, { hasAny, role, user }) {
     if (page === pages.preassembly) {
         return hasAny(page.permissions) || (hasAny(['view work orders']) && hasAny([planning, 'edit work orders', supervise]));
     }
+    if (page === pages.adDirectory) return role === 'admin';
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }
 

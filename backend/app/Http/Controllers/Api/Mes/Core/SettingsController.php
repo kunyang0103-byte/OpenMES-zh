@@ -18,6 +18,8 @@ use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\Worker;
 use App\Models\Workstation;
+use App\Services\Ad\AdDirectoryService;
+use App\Services\Auth\CredentialAuthenticator;
 use App\Services\Erp\ErpReadSyncService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PersonnelCapabilities;
@@ -295,9 +297,13 @@ class SettingsController extends Controller
         $actor = $request->user();
         if (! $request->isMethodSafe()) {
             $data = $request->validated();
-            $actor = DB::transaction(function () use ($actor, $data) {
+            $credentials = app(CredentialAuthenticator::class);
+            if (! $credentials->verifyPassword($actor, $data['current_password'])) {
+                throw ValidationException::withMessages(['current_password' => '当前密码错误。']);
+            }
+            $actor = DB::transaction(function () use ($actor, $data, $credentials) {
                 $user = User::whereKey($actor->id)->lockForUpdate()->firstOrFail();
-                if (! Hash::check($data['current_password'], $user->password)) {
+                if (! $credentials->stillValid($actor, $user)) {
                     throw ValidationException::withMessages(['current_password' => '当前密码错误。']);
                 }
 
@@ -480,10 +486,12 @@ class SettingsController extends Controller
         $data = $request->validated();
         try {
             $target = DB::transaction(function () use ($actor, $data, $user) {
+                $policy = isset($data['workbench_login_enabled']) && $user !== null
+                    ? app(AdDirectoryService::class)->loginPolicy($actor->tenant_id, lock: true) : null;
                 $target = $user === null ? null : $this->usersInTenant($actor)->lockForUpdate()->findOrFail($user);
                 $this->authorize($target === null ? 'create' : 'update', $target ?? User::class);
 
-                return $this->persistUser($actor, $target, $data);
+                return $this->persistUser($actor, $target, $data, $policy);
             }, 3);
         } catch (UniqueConstraintViolationException $exception) {
             throw $this->userUniqueError($exception, $data, $user);
@@ -564,10 +572,11 @@ class SettingsController extends Controller
         return $exception;
     }
 
-    private function persistUser(User $actor, ?User $target, array $data): User
+    private function persistUser(User $actor, ?User $target, array $data, ?array $policy = null): User
     {
         $target ??= new User(['tenant_id' => $actor->tenant_id]);
         abort_unless(AccountRights::mayManage($actor, $target), 403);
+        $target->assertAdAccountChanges($data);
         $profile = Arr::only($data, ['name', 'username', 'email', 'worker_id', 'account_type', 'force_password_change', 'workbench_login_enabled']);
         if (! $target->exists) {
             $profile['email'] = $data['email'] ?? null;
@@ -592,7 +601,10 @@ class SettingsController extends Controller
             }
             $profile['pin'] = null;
         }
-        if ($target->exists && ($disableLogin || isset($profile['password']))) {
+        if ($target->isAdUser() && isset($data['workbench_login_enabled'])) {
+            app(AdDirectoryService::class)->updateLoginAccess($actor, $target, $policy, $data);
+            unset($profile['workbench_login_enabled']);
+        } elseif ($target->exists && ($disableLogin || isset($profile['password']))) {
             $target->setRememberToken(null);
             $target->tokens()->delete();
         }
@@ -634,6 +646,8 @@ class SettingsController extends Controller
         if ($accountType === 'workstation' && $target->exists && ! $target->isWorkstationAccount()) {
             $this->capabilities->syncUserCrafts($actor, $target, []);
         }
+        $checkRights = $target->exists && $target->isAdUser() && ($roles !== null || $grants !== null || isset($lines));
+        $previousRights = $checkRights ? AdDirectoryService::managedRights($target) : null;
         $target->fill($profile)->save();
         if ($roles !== null) {
             $target->syncRoles($roles);
@@ -646,6 +660,9 @@ class SettingsController extends Controller
         } else {
             WorkbenchPermissions::syncGrants($actor, $target, $grants, $grantField,
                 $grantField === 'workbench_permissions' ? WorkbenchPermissions::ALL : Execution::GRANTS);
+        }
+        if ($checkRights && $previousRights !== AdDirectoryService::managedRights($target->load(['roles', 'lines', 'permissions']))) {
+            $target->update(['ad_rights_customized' => true, 'ad_matched_rule' => null]);
         }
         if ($accountType === 'user' && (array_key_exists('craft_ids', $data) || $pack['craft_ids'] !== [])) {
             $craftIds = $data['craft_ids'] ?? StationCrafts::personalCraftIds($target)->all();
@@ -765,14 +782,27 @@ class SettingsController extends Controller
     {
         $fields = ['name', 'username', 'status', 'state', 'account_type', 'workstation_id', 'line_id',
             'worker_id', 'force_password_change', 'workbench_login_enabled', 'is_active', 'is_default', 'planned_qty', 'produced_qty',
+            'login_access_policy', 'allowed_dept_prefixes', 'ad_login_override', 'ad_login_override_reason',
             'planned_headcount', 'actual_headcount', 'crew_multiplier', 'target_output', 'size', 'barcode_format',
             'purpose', 'pattern', 'prefix', 'suffix', 'pad_size', 'next_number', 'reset_period', 'product_type_id'];
+        if (str_starts_with($log->action, 'ad_')) {
+            $fields = [...$fields, 'default_role_name', 'default_workbench_permissions', 'default_line_assignment', 'default_line_ids',
+                'role_mapping_rules', 'ad_rights_customized', 'ad_matched_rule', 'workbench_permissions', 'role_ids', 'line_ids',
+                'include_customized', 'applied_count', 'skipped_customized_count', 'skipped_admin_count'];
+        }
         $before = Arr::only($log->before_state ?? [], $fields);
         $after = Arr::only($log->after_state ?? [], $fields);
         $changes = [];
         foreach (array_keys($before + $after) as $field) {
             $old = $before[$field] ?? null;
             $new = $after[$field] ?? null;
+            if ($field === 'role_mapping_rules') {
+                $old = implode('、', array_column($old ?? [], 'name'));
+                $new = implode('、', array_column($new ?? [], 'name'));
+            } elseif (in_array($field, ['allowed_dept_prefixes', 'default_workbench_permissions', 'default_line_ids', 'workbench_permissions', 'role_ids', 'line_ids'], true)) {
+                $old = implode('、', $old ?? []);
+                $new = implode('、', $new ?? []);
+            }
             if ($old !== $new && (is_scalar($old) || $old === null) && (is_scalar($new) || $new === null)) {
                 $changes[] = ['field' => $field, 'before' => $old, 'after' => $new];
             }
@@ -786,7 +816,8 @@ class SettingsController extends Controller
         $directPermissions = $user->getDirectPermissions()->pluck('name')->sort();
 
         return [
-            ...$user->only('id', 'name', 'username', 'email', 'account_type', 'workstation_id', 'worker_id'),
+            ...$user->only('id', 'name', 'username', 'email', 'account_type', 'workstation_id', 'worker_id', 'auth_source', 'ad_disabled', 'ad_login_override',
+                'ad_rights_customized', 'ad_matched_rule'),
             'workbench_login_enabled' => $user->canLoginWorkbench(),
             'badge_assigned' => $user->stationBadge !== null,
             'force_password_change' => (bool) $user->force_password_change, 'line_ids' => $user->lines->modelKeys(),

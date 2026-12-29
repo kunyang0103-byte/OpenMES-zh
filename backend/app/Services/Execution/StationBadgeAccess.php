@@ -92,14 +92,14 @@ class StationBadgeAccess
             Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::SUPERVISE, ...self::CHECKER_GRANTS,
         ]);
 
-        return $users->where('account_type', 'user')
+        return $users->where('account_type', 'user')->where('ad_disabled', false)
             ->whereDoesntHave('roles', fn (Builder $roles) => $roles->whereIn('name', ['Admin', 'Supervisor']))
             ->where(fn (Builder $people) => $people->whereHas('permissions', $grants)->orWhereHas('roles.permissions', $grants));
     }
 
     private function badgeAccount(User $user): bool
     {
-        return $this->operatorAccount($user) || ($user->isUserAccount()
+        return $this->operatorAccount($user) || ($user->isUserAccount() && ! $user->ad_disabled
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL)));
     }
@@ -107,21 +107,21 @@ class StationBadgeAccess
     // A supervisor's secondary badge alone cannot open a terminal session or sign a mutual inspection.
     private function supervisorSignerAccount(User $user): bool
     {
-        return $user->isUserAccount()
+        return $user->isUserAccount() && ! $user->ad_disabled
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && Execution::can($user, Execution::SUPERVISE);
     }
 
     private function materialSignerAccount(User $user): bool
     {
-        return $user->isUserAccount()
+        return $user->isUserAccount() && ! $user->ad_disabled
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && Execution::can($user, Execution::MATERIAL_SIGN);
     }
 
     private function operatorAccount(User $user): bool
     {
-        return $user->isUserAccount()
+        return $user->isUserAccount() && ! $user->ad_disabled
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && Execution::can($user, Execution::OPERATE);
     }
@@ -465,7 +465,7 @@ class StationBadgeAccess
         $badge = StationBadge::where('fingerprint', $this->fingerprint($terminal->tenant_id, $code))
             ->where('tenant_id', $terminal->tenant_id)->first();
         $actor = $badge
-            ? User::where('tenant_id', $terminal->tenant_id)->where('worker_id', $badge->worker_id)->find($badge->user_id)
+            ? User::where('tenant_id', $terminal->tenant_id)->where('ad_disabled', false)->where('worker_id', $badge->worker_id)->find($badge->user_id)
             : null;
         if (! $actor || ! $this->canMaterialSign($actor) || ! $this->hasLineAccess($actor, $terminal)) {
             if ($rateKey !== null) {
@@ -546,7 +546,7 @@ class StationBadgeAccess
         if ($identifying) {
             $this->countSecondaryIdentification($terminal);
         }
-        $users = User::where('tenant_id', $terminal->tenant_id)->where('account_type', 'user');
+        $users = User::where('tenant_id', $terminal->tenant_id)->where('ad_disabled', false)->where('account_type', 'user');
         if ($identifying && $data['method'] === 'badge') {
             $signer = $this->signingUser($terminal->tenant_id, $data['badge_code'], secondary: true);
         } elseif ($identifying) {
@@ -601,7 +601,7 @@ class StationBadgeAccess
             return null;
         }
         $user = $secondary
-            ? User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id)
+            ? User::where('tenant_id', $tenantId)->where('ad_disabled', false)->where('worker_id', $badge->worker_id)->find($badge->user_id)
             : $this->badgeUser($badge, $tenantId, forSigning: true);
 
         return $user?->setRelation('stationBadge', $badge);
@@ -618,7 +618,7 @@ class StationBadgeAccess
 
     private function badgeUser(StationBadge $badge, ?int $tenantId, bool $forSigning = false): ?User
     {
-        $actor = User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id);
+        $actor = User::where('tenant_id', $tenantId)->where('ad_disabled', false)->where('worker_id', $badge->worker_id)->find($badge->user_id);
 
         return $actor && ($forSigning ? $this->canCountersign($actor) : $this->canEnterTerminal($actor)) ? $actor : null;
     }
@@ -679,6 +679,9 @@ class StationBadgeAccess
 
     private function lineAccessEnd(User $actor, StationTerminal $terminal): int
     {
+        if ($actor->ad_disabled) {
+            return 0;
+        }
         $line = $terminal->workstation->line_id;
         if ($this->support->permanent($actor, $line)) {
             return PHP_INT_MAX;
@@ -686,6 +689,17 @@ class StationBadgeAccess
         $grant = $this->support->active($actor)->where('line_id', $line)->orderByDesc('expires_at')->first();
 
         return $grant ? $this->support->expiresAt($grant)->timestamp : 0;
+    }
+
+    /** Called while the account is locked. Serialize with badge scans before closing the sessions. */
+    public function invalidateSessions(User $user): void
+    {
+        StationBadge::where('tenant_id', $user->tenant_id)->where('user_id', $user->id)->lockForUpdate()->first();
+        $terminals = StationTerminal::where('tenant_id', $user->tenant_id)->where('active_user_id', $user->id)
+            ->orderBy('id')->lockForUpdate()->get();
+        foreach ($terminals as $terminal) {
+            $this->close($terminal, 'badge_invalidated');
+        }
     }
 
     private function closeUserTerminal(int $userId, string $reason): void

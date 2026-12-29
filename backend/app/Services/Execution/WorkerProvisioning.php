@@ -126,7 +126,7 @@ class WorkerProvisioning
                 }
                 $assigned = $user->lines()->where('lines.tenant_id', $actor->tenant_id)->pluck('lines.id')->all();
                 $this->lockLines($actor, $data['line_ids'], assigned: $assigned);
-                $user->lines()->sync($data['line_ids']);
+                $this->updateLines($user, 'replace', $data['line_ids']);
             }
             if (isset($data['can_operate_station']) || isset($data['can_material_sign'])) {
                 $this->setBadgeUses($actor, $user, $data);
@@ -145,17 +145,21 @@ class WorkerProvisioning
             if (! array_key_exists($field, $data)) {
                 continue;
             }
+            $assigned = $user->getDirectPermissions()->contains('name', $grant);
             if ($data[$field]) {
                 if ($user->hasRole(ShippedUnitTrace::ROLE)) {
                     throw ValidationException::withMessages([$field => '售后账号不能持有内部工牌权限。']);
                 }
                 abort_unless(AccountRights::mayGrant($actor, $grant, $user), 403);
                 $user->givePermissionTo(Permission::findOrCreate($grant, 'web'));
-            } elseif ($user->getDirectPermissions()->contains('name', $grant)) {
+            } elseif ($assigned) {
                 $user->revokePermissionTo($grant);
             }
             if (! $data[$field] && Execution::can($user, $grant)) {
                 throw ValidationException::withMessages([$field => '该用途由账号角色授予，请先调整工作台角色。']);
+            }
+            if ($assigned !== (bool) $data[$field]) {
+                $this->markCustomized($user);
             }
         }
         if (! Execution::can($user, Execution::OPERATE) && ! Execution::can($user, Execution::MATERIAL_SIGN)
@@ -175,11 +179,7 @@ class WorkerProvisioning
                 }
                 $this->lockLines($actor, $ids, activeOnly: $data['line_mode'] !== 'remove');
                 foreach ($users as $user) {
-                    match ($data['line_mode']) {
-                        'add' => $user->lines()->syncWithoutDetaching($ids),
-                        'remove' => $user->lines()->detach($ids),
-                        'replace' => $user->lines()->sync($ids),
-                    };
+                    $this->updateLines($user, $data['line_mode'], $ids);
                 }
             }
             if (isset($data['craft_mode'])) {
@@ -188,6 +188,25 @@ class WorkerProvisioning
 
             return $users;
         }, 3);
+    }
+
+    private function updateLines(User $user, string $mode, array $ids): void
+    {
+        $changed = match ($mode) {
+            'add' => array_filter($user->lines()->syncWithoutDetaching($ids)),
+            'remove' => $user->lines()->detach($ids),
+            'replace' => array_filter($user->lines()->sync($ids)),
+        };
+        if ($changed) {
+            $this->markCustomized($user);
+        }
+    }
+
+    private function markCustomized(User $user): void
+    {
+        if ($user->isAdUser() && ! $user->ad_rights_customized) {
+            $user->update(['ad_rights_customized' => true, 'ad_matched_rule' => null]);
+        }
     }
 
     private function lockLines(User $actor, array $ids, bool $activeOnly = true, array $assigned = []): void

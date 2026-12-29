@@ -7,11 +7,13 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\PinLoginRequest;
 use App\Models\User;
 use App\Services\Auth\AuthService;
+use App\Services\Auth\CredentialAuthenticator;
 use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\OperatorHandoff;
 use App\Services\Production\OperatorScreens;
 use App\Services\Production\OperatorWorkspace;
 use App\Services\Traceability\ShippedUnitTrace;
+use Illuminate\Auth\Events\Failed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -58,35 +60,28 @@ class AuthController extends Controller
      */
     public function login(Request $request)
     {
+        TwoFactorChallengeController::clear($request);
         $request->validate([
             'username' => 'required|string',
             'password' => 'required|string',
         ]);
         $remember = ! app(OperatorHandoff::class)->pending($request) && $request->filled('remember');
 
-        TwoFactorChallengeController::clear($request);
-
-        // Attempt authentication
-        if (! Auth::attemptWhen([
-            'username' => $request->input('username'),
-            'password' => $request->input('password'),
-        ], fn (User $user) => $user->canLoginWorkbench(), $remember)) {
-            Auth::logout();
+        $user = app(CredentialAuthenticator::class)->authenticate($request->input('username'), $request->input('password'));
+        if (! $user) {
+            event(new Failed('web', null, ['username' => (string) $request->input('username')]));
             throw ValidationException::withMessages([
                 'username' => [__('The provided credentials are incorrect.')],
             ]);
         }
 
-        $user = auth()->user();
-
-        // If 2FA is enabled, log back out and hand off to the challenge page
-        // (the React auth/TwoFactorChallenge flow completes the login).
         if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
-            Auth::logout();
             TwoFactorChallengeController::begin($request, $user, $remember);
 
             return redirect()->route('two-factor.challenge');
         }
+
+        Auth::login($user, $remember);
 
         // Regenerate session to prevent session fixation
         $request->session()->regenerate();

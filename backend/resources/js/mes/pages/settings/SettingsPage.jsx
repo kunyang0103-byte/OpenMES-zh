@@ -189,7 +189,9 @@ function EffectivePermissions({ profile }) {
 function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
     const { user } = useAuth();
     const [accountType, setAccountType] = useState(profile?.account_type ?? 'user');
-    const previouslyEnabled = profile?.workbench_login_enabled !== false;
+    const isAd = profile?.auth_source === 'ad';
+    const disabledByAd = isAd && profile.ad_disabled;
+    const previouslyEnabled = !disabledByAd && profile?.workbench_login_enabled !== false;
     const [loginEnabled, setLoginEnabled] = useState(previouslyEnabled);
     const passwordLogin = accountType === 'workstation' || loginEnabled;
     const needsInitialPassword = !profile || !previouslyEnabled;
@@ -212,12 +214,15 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
         const fields = new FormData(event.currentTarget);
         const body = {
             name: String(fields.get('name')).trim(), username: String(fields.get('username')).trim(), email: String(fields.get('email')).trim() || null,
-            account_type: accountType, line_ids: lines, force_password_change: fields.has('force_password_change'),
+            account_type: accountType, line_ids: lines,
         };
         if (accountType === 'workstation') body.workstation_id = Number(fields.get('workstation_id'));
         else Object.assign(body, { role_ids: selectedRoles, workbench_permissions: grants });
         if (profile && passwordLogin !== previouslyEnabled) body.workbench_login_enabled = passwordLogin;
-        if (fields.get('password')) body.password = fields.get('password');
+        if (!isAd) {
+            body.force_password_change = fields.has('force_password_change');
+            if (fields.get('password')) body.password = fields.get('password');
+        }
         setBusy(true);
         onBusy(true);
         setError(null);
@@ -234,13 +239,14 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
     return <form onSubmit={save} className="grid gap-3">
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         <fieldset disabled={busy} className="grid gap-3">
-            <Select label="账号类型" value={accountType} onChange={(event) => setAccountType(event.target.value)}>
+            {isAd && <InlineAlert>集团 AD 账号密码由集团域控管理。</InlineAlert>}
+            <Select label="账号类型" disabled={isAd} value={accountType} onChange={(event) => setAccountType(event.target.value)}>
                 <option value="user">个人工作台账号</option><option value="workstation">工位账号</option>
             </Select>
             {profile && accountType === 'user' && <div>
-                <label className="flex items-center gap-2"><input type="checkbox" checked={loginEnabled} disabled={ownAccount}
+                <label className="flex items-center gap-2"><input type="checkbox" checked={loginEnabled} disabled={ownAccount || disabledByAd}
                     aria-describedby={loginHint} onChange={(event) => setLoginEnabled(event.target.checked)} />允许密码登录工作台</label>
-                <p className="mes-muted" id={loginHint}>当前状态：{previouslyEnabled ? '已开通密码登录' : '仅工牌'}。
+                <p className="mes-muted" id={loginHint}>当前状态：{disabledByAd ? '集团 AD 账号已停用' : previouslyEnabled ? '已开通密码登录' : '仅工牌'}。
                     {ownAccount && '不能关闭自己的工作台登录。'}</p>
             </div>}
             {profile && previouslyEnabled && !passwordLogin && <InlineAlert tone="warning">
@@ -249,10 +255,10 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
             <div className="grid gap-3 sm:grid-cols-2">
                 <Input label="姓名" name="name" maxLength={255} required defaultValue={profile?.name} />
                 <Input label="登录账号" name="username" maxLength={50} required defaultValue={profile?.username} autoComplete="off" />
-                {passwordLogin && <Input label={needsInitialPassword ? '初始密码' : '重置密码（留空保持原密码）'} name="password" type="password" maxLength={512}
+                {!isAd && passwordLogin && <Input label={needsInitialPassword ? '初始密码' : '重置密码（留空保持原密码）'} name="password" type="password" maxLength={512}
                     required={needsInitialPassword} autoComplete="new-password" />}
                 <Input label="邮箱（可选）" name="email" type="email" maxLength={255} defaultValue={profile?.email ?? ''} />
-                <label className="flex items-center gap-2"><input name="force_password_change" type="checkbox" defaultChecked={profile?.force_password_change ?? true} />下次登录时更新密码</label>
+                {!isAd && <label className="flex items-center gap-2"><input name="force_password_change" type="checkbox" defaultChecked={profile?.force_password_change ?? true} />下次登录时更新密码</label>}
             </div>
             {accountType === 'workstation' ? <>
                 <Select label="固定工位" name="workstation_id" defaultValue={profile?.workstation_id ?? ''} required>
@@ -431,7 +437,7 @@ function AuditLogs() {
 }
 
 function PasswordSettings() {
-    const { acceptSession } = useAuth();
+    const { acceptSession, user } = useAuth();
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
     const [saved, setSaved] = useState(false);
@@ -456,6 +462,12 @@ function PasswordSettings() {
             setSaved(true);
         } catch (failure) { setError(failure); }
         finally { setBusy(false); }
+    }
+
+    if (user?.auth_source === 'ad') {
+        return <Card title="集团 AD 密码">
+            <InlineAlert tone="info">集团 AD 账号不支持在 MES 内修改密码，请通过集团域账号系统修改。</InlineAlert>
+        </Card>;
     }
 
     return <Card title="更改个人密码">

@@ -118,6 +118,9 @@ class MesLoginDestination
             // After-sales accounts have already been restricted to trace destinations.
             return true;
         }
+        if ($path === '/mes/ad-directory') {
+            return $actor->hasRole('Admin');
+        }
         if (preg_match('~^/mes/orders/([1-9][0-9]{0,15})$~D', $path, $parts)) {
             return $this->allowsOrder($actor, (int) $parts[1]);
         }

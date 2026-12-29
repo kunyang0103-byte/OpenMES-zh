@@ -57,6 +57,25 @@ class TokenAndChallengeSecurityTest extends TestCase
         $this->assertSame(0, $user->tokens()->count());
     }
 
+    public function test_retrying_password_or_pin_discards_all_keys_of_the_previous_challenge(): void
+    {
+        $this->freezeTime();
+        [$user, $login] = $this->account();
+        $pin = (string) random_int(100000, 999999);
+        $user->update(['pin' => Hash::make($pin), 'two_factor_enabled' => false]);
+        DB::table('system_settings')->updateOrInsert(['key' => 'pin_login_enabled'], ['value' => 'true']);
+        foreach (['/login' => $login + ['remember' => true], '/login/pin' => ['username' => $user->username, 'pin' => $pin]] as $path => $data) {
+            $this->post($path, $data)->assertRedirect(route('two-factor.challenge'))
+                ->assertSessionHas('2fa_user_id', $user->id)->assertSessionHas('2fa_remember', $path === '/login')
+                ->assertSessionHas('2fa_password_hash', hash('sha256', $user->password))
+                ->assertSessionHas('2fa_expires_at', now()->addMinutes(10)->timestamp);
+            $this->postJson($path, ['username' => Str::random(30)] + $data)->assertUnprocessable()
+                ->assertSessionMissing('2fa_user_id')->assertSessionMissing('2fa_remember')
+                ->assertSessionMissing('2fa_password_hash')->assertSessionMissing('2fa_expires_at');
+            $this->assertGuest();
+        }
+    }
+
     public function test_cookie_session_cannot_be_exchanged_for_a_bearer_token(): void
     {
         $user = User::factory()->operator()->create();

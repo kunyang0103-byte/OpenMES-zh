@@ -38,6 +38,7 @@ const domainRoutes = [
     [pages.quality, lazy(() => import('./pages/quality/QualityPage.jsx'))],
     [pages.shipping, lazy(() => import('./pages/shipping/ShippingPage.jsx'))],
     [pages.trace, lazy(() => import('./pages/trace/TracePage.jsx'))],
+    [pages.adDirectory, lazy(() => import('./pages/ad/AdDirectoryPage.jsx'))],
     [pages.settings, lazy(() => import('./pages/settings/SettingsPage.jsx'))],
 ];
 

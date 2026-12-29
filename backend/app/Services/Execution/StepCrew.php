@@ -28,6 +28,7 @@ class StepCrew
 
         // Accounts without a worker profile can sign by username. A linked profile must still be active in this tenant.
         return User::where('users.tenant_id', $tenantId)->where('users.account_type', 'user')->where('users.force_password_change', false)
+            ->where('users.ad_disabled', false)
             ->leftJoinSub($workers, 'workers', 'workers.id', '=', 'users.worker_id')
             ->where(fn ($users) => $users->whereNull('users.worker_id')->orWhereNotNull('workers.id'));
     }
@@ -66,7 +67,7 @@ class StepCrew
     {
         return DB::transaction(function () use ($unit, $data, $station, $actor, $checkIn, $shiftSupport) {
             Execution::authorize($actor, Execution::OPERATE);
-            abort_unless($actor->isUserAccount() && ! $actor->force_password_change, 403);
+            abort_unless($actor->isUserAccount() && ! $actor->force_password_change && ! $actor->ad_disabled, 403);
             $unit = app(ProcessInspectionService::class)->lockUnit($unit->id, $actor, $shiftSupport);
             $card = Execution::card($unit);
             $number = (int) $data['step'];
@@ -164,7 +165,7 @@ class StepCrew
             $crew = $crew->whereIn('user_id', $this->time->activeCrew($pass));
         }
         $members = User::where('tenant_id', $unit->tenant_id)->whereIn('id', $crew->pluck('user_id'))
-            ->where('account_type', 'user')->where('force_password_change', false)->get();
+            ->where('account_type', 'user')->where('force_password_change', false)->where('ad_disabled', false)->get();
         $qualified = $members->filter(function (User $member) use ($unit, $step, $station, $primary, $shiftSupport) {
             if ($station === null || $member->id === (int) $primary) {
                 return false;

@@ -6,6 +6,8 @@ use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
 
+Schedule::command('mes:sync-ad --trigger=schedule --due-only')->everyMinute()->withoutOverlapping(10);
+
 if (ErpReadSyncService::isScheduleConfigured()) {
     $tenant = config('execution.erp_read_tenant');
     $params = ['--trigger' => 'schedule'];

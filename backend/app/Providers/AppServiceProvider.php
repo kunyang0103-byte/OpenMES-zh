@@ -3,21 +3,76 @@
 namespace App\Providers;
 
 use App\Console\Commands\ResetPackagingShiftCommand;
+use App\Events\Machine\WorkstationStateChanged;
+use App\Events\Resource\ResourceChanged;
+use App\Events\WorkOrder\WorkOrderCompleted;
+use App\Extension\Contracts\Null\NullScopeProvider;
+use App\Extension\Contracts\Null\NullWorkforceProvider;
+use App\Extension\Contracts\ScopeProvider;
+use App\Extension\Contracts\WorkforceCapacityProvider;
+use App\Extension\Contracts\WorkforceProvider;
+use App\Extension\FilterRegistry;
+use App\Extension\HookRegistry;
+use App\Http\Middleware\SetLocale;
+use App\Import\ImportRegistry;
+use App\Listeners\GenerateWorkOrderStockDocuments;
+use App\Listeners\MarkOperatorPanelInactive;
+use App\Listeners\RecordStepMachineTime;
+use App\Models\ApiKey;
+use App\Models\Batch;
+use App\Models\BatchStep;
+use App\Models\Issue;
+use App\Models\Shipment;
+use App\Models\StockDocument;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\WorkOrderPlacement;
+use App\Observers\BatchStepEventObserver;
+use App\Observers\BatchWebhookObserver;
+use App\Observers\IssueWebhookObserver;
+use App\Observers\ScheduledOperationInvalidationObserver;
+use App\Observers\ShipmentWebhookObserver;
+use App\Observers\StockDocumentWebhookObserver;
+use App\Observers\StopTimeOnCancelObserver;
+use App\Observers\WorkOrderEventObserver;
+use App\Observers\WorkOrderOutputObserver;
+use App\Observers\WorkOrderPlacementEventObserver;
+use App\Observers\WorkOrderWebhookObserver;
+use App\Services\Ad\LdapTransportInterface;
+use App\Services\Ad\NativeLdapTransport;
 use App\Services\MenuRegistry;
 use App\Services\ModuleManager;
+use App\Services\Production\OperatorScreens;
+use App\Services\Schedule\Finite\AssignedStaffCapacityProvider;
 use App\Services\WidgetRegistry;
+use App\Support\SoftDeleteRegistry;
+use App\Support\TenantContext;
+use App\Support\TimezoneRegistry;
 use App\Support\UiLocale;
+use App\Support\UnitSerialisation;
+use App\Sync\CollectionBroadcaster;
+use App\Sync\OperatorLineBroadcaster;
+use App\Sync\ShiftMonitorBroadcaster;
+use App\Validation\SoftDeleteAwarePresenceVerifier;
+use Illuminate\Auth\Events\Logout;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Foundation\Vite;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Octane\Events\RequestReceived;
+use Spatie\Permission\PermissionRegistrar;
+use Symfony\Component\HttpFoundation\Response;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -26,11 +81,13 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        $this->app->bind(LdapTransportInterface::class, NativeLdapTransport::class);
+
         $this->app->singleton(ModuleManager::class, fn () => new ModuleManager);
         // Request-scoped: reads its settings once per request, so Octane sees a fresh copy each time.
-        $this->app->scoped(\App\Support\UnitSerialisation::class);
+        $this->app->scoped(UnitSerialisation::class);
         // Request-scoped too: its per-bench cache is shared by the shared prop and the controllers.
-        $this->app->scoped(\App\Services\Production\OperatorScreens::class);
+        $this->app->scoped(OperatorScreens::class);
         $this->app->singleton(MenuRegistry::class, fn () => new MenuRegistry);
         $this->app->singleton(WidgetRegistry::class, fn () => new WidgetRegistry);
         // Singletons, like the two registries above, and for the same Octane
@@ -40,8 +97,8 @@ class AppServiceProvider extends ServiceProvider
         // empty registry on the second request and the module's contributions
         // would silently vanish. Listeners are closures registered at boot, so
         // nothing request-specific accumulates in here.
-        $this->app->singleton(\App\Extension\HookRegistry::class, fn () => new \App\Extension\HookRegistry);
-        $this->app->singleton(\App\Extension\FilterRegistry::class, fn () => new \App\Extension\FilterRegistry);
+        $this->app->singleton(HookRegistry::class, fn () => new HookRegistry);
+        $this->app->singleton(FilterRegistry::class, fn () => new FilterRegistry);
 
         // Questions about people — absence, breaks, pay basis — go through a
         // contract so scheduling and costing do not query workforce tables
@@ -51,8 +108,8 @@ class AppServiceProvider extends ServiceProvider
         // the same answers. bind(), not singleton(): a module rebinding this in
         // its own provider must win, and nothing here holds state.
         $this->app->bind(
-            \App\Extension\Contracts\WorkforceProvider::class,
-            \App\Extension\Contracts\Null\NullWorkforceProvider::class,
+            WorkforceProvider::class,
+            NullWorkforceProvider::class,
         );
         // Operator and qualified-operator counts for finite-capacity scheduling.
         // Its own contract so existing WorkforceProvider implementations keep
@@ -60,27 +117,27 @@ class AppServiceProvider extends ServiceProvider
         // the WorkforceProvider reports); a line nobody is assigned to stays
         // machine-constrained only. A workforce module may bind its own.
         $this->app->bind(
-            \App\Extension\Contracts\WorkforceCapacityProvider::class,
-            \App\Services\Schedule\Finite\AssignedStaffCapacityProvider::class,
+            WorkforceCapacityProvider::class,
+            AssignedStaffCapacityProvider::class,
         );
         // How the installation divides into scopes (plants, …) for the header
         // switcher and live sync. Core has one scope; a module rebinds this.
         // bind(), not singleton(): the module's binding must win and is
         // typically per-request.
         $this->app->bind(
-            \App\Extension\Contracts\ScopeProvider::class,
-            \App\Extension\Contracts\Null\NullScopeProvider::class,
+            ScopeProvider::class,
+            NullScopeProvider::class,
         );
         // Headless tenant context, reset between request and job lifecycles.
-        $this->app->scoped(\App\Support\TenantContext::class, fn () => new \App\Support\TenantContext);
-        $this->app->singleton(\App\Import\ImportRegistry::class, fn () => new \App\Import\ImportRegistry);
+        $this->app->scoped(TenantContext::class, fn () => new TenantContext);
+        $this->app->singleton(ImportRegistry::class, fn () => new ImportRegistry);
 
         // Make SetLocale stateless-safe when attached to the `api` group
         // without modifying the unowned SetLocale middleware directly.
-        $this->app->bind(\App\Http\Middleware\SetLocale::class, function () {
-            return new class extends \App\Http\Middleware\SetLocale
+        $this->app->bind(SetLocale::class, function () {
+            return new class extends SetLocale
             {
-                public function handle(Request $request, \Closure $next): \Symfony\Component\HttpFoundation\Response
+                public function handle(Request $request, \Closure $next): Response
                 {
                     if ($request->hasSession()) {
                         return parent::handle($request, $next);
@@ -155,25 +212,25 @@ class AppServiceProvider extends ServiceProvider
         // and a real environment variable overrides the .env file — so on a Docker
         // install the env route cannot be changed without editing compose files.
         // Absent setting = keep whatever APP_TIMEZONE resolved to.
-        \App\Support\TimezoneRegistry::apply();
+        TimezoneRegistry::apply();
 
         // A queue worker is long-lived too, so the boot-time apply() above would
         // pin it to the zone that was configured when it started. Re-read before
         // each job; web requests get the same treatment in ApplyPlantTimezone.
-        Queue::looping(fn () => \App\Support\TimezoneRegistry::refresh());
+        Queue::looping(fn () => TimezoneRegistry::refresh());
 
         // Reverb sync: register model → collection broadcast listeners.
-        \App\Sync\CollectionBroadcaster::boot();
+        CollectionBroadcaster::boot();
 
         // Reverb push for the live shift monitor: machine state, counters and
         // stops nudge their workstation's channel so the page re-fetches.
-        \App\Sync\ShiftMonitorBroadcaster::boot();
-        \App\Sync\OperatorLineBroadcaster::boot();
+        ShiftMonitorBroadcaster::boot();
+        OperatorLineBroadcaster::boot();
 
         // unique:/exists: validation ignores soft-deleted rows on tables in
         // SoftDeleteRegistry (one hook instead of per-rule whereNull clauses).
         $this->app['validator']->setPresenceVerifier(
-            new \App\Validation\SoftDeleteAwarePresenceVerifier($this->app['db']),
+            new SoftDeleteAwarePresenceVerifier($this->app['db']),
         );
 
         // ERP integration API rate limits, keyed per API key (falling back to
@@ -215,59 +272,59 @@ class AppServiceProvider extends ServiceProvider
         // seen by other workers until they recycle, causing inconsistent 403s.
         // Drop the singleton at the start of each Octane request so it reloads
         // from the shared cache (no cache thrashing, just a per-request re-read).
-        if (class_exists(\Laravel\Octane\Events\RequestReceived::class)) {
-            Event::listen(\Laravel\Octane\Events\RequestReceived::class, function ($event) {
-                $event->sandbox->forgetInstance(\Spatie\Permission\PermissionRegistrar::class);
+        if (class_exists(RequestReceived::class)) {
+            Event::listen(RequestReceived::class, function ($event) {
+                $event->sandbox->forgetInstance(PermissionRegistrar::class);
             });
         }
 
         // Logging out of the operator panel marks its roster row inactive.
         Event::listen(
-            \Illuminate\Auth\Events\Logout::class,
-            \App\Listeners\MarkOperatorPanelInactive::class,
+            Logout::class,
+            MarkOperatorPanelInactive::class,
         );
 
         // Warehousing (#212): a concluded work order owes the warehouse a
         // material release and a product receipt. The listener creates them as
         // drafts and no-ops when the module is off or no warehouse exists.
         Event::listen(
-            \App\Events\WorkOrder\WorkOrderCompleted::class,
-            \App\Listeners\GenerateWorkOrderStockDocuments::class,
+            WorkOrderCompleted::class,
+            GenerateWorkOrderStockDocuments::class,
         );
 
         // Operator and machine time (#400): a workstation's RUNNING state
         // records machine time on the step in progress there.
         Event::listen(
-            \App\Events\Machine\WorkstationStateChanged::class,
-            \App\Listeners\RecordStepMachineTime::class,
+            WorkstationStateChanged::class,
+            RecordStepMachineTime::class,
         );
         // Calling off a batch or an order ends the time still running on it,
         // whichever screen, API call or machine message did it.
-        \App\Models\Batch::observe(\App\Observers\StopTimeOnCancelObserver::class);
-        \App\Models\WorkOrder::observe(\App\Observers\StopTimeOnCancelObserver::class);
+        Batch::observe(StopTimeOnCancelObserver::class);
+        WorkOrder::observe(StopTimeOnCancelObserver::class);
 
         // Outgoing webhooks (#20): observe the source models so a status change /
         // creation fans out to subscribed endpoints. The dispatcher is
         // best-effort and never breaks the underlying write.
-        \App\Models\WorkOrder::observe(\App\Observers\WorkOrderWebhookObserver::class);
-        \App\Models\Issue::observe(\App\Observers\IssueWebhookObserver::class);
-        \App\Models\Batch::observe(\App\Observers\BatchWebhookObserver::class);
-        \App\Models\StockDocument::observe(\App\Observers\StockDocumentWebhookObserver::class);
-        \App\Models\Shipment::observe(\App\Observers\ShipmentWebhookObserver::class);
+        WorkOrder::observe(WorkOrderWebhookObserver::class);
+        Issue::observe(IssueWebhookObserver::class);
+        Batch::observe(BatchWebhookObserver::class);
+        StockDocument::observe(StockDocumentWebhookObserver::class);
+        Shipment::observe(ShipmentWebhookObserver::class);
 
         // Module hook system: dispatch the domain events modules listen to.
         // Typed lifecycle events (previously defined but never fired) — these make
         // WorkOrderCreated/Updated/Completed and StepStarted/Completed real on every
         // save path; BatchCreated is fired via Batch::$dispatchesEvents.
-        \App\Models\WorkOrder::observe(\App\Observers\WorkOrderEventObserver::class);
+        WorkOrder::observe(WorkOrderEventObserver::class);
         // A hand-moved order's committed operation plan no longer describes it.
-        \App\Models\WorkOrder::observe(\App\Observers\ScheduledOperationInvalidationObserver::class);
+        WorkOrder::observe(ScheduledOperationInvalidationObserver::class);
         // Time-stamped ledger of produced_qty changes — the source of output per hour.
-        \App\Models\WorkOrder::observe(\App\Observers\WorkOrderOutputObserver::class);
-        \App\Models\BatchStep::observe(\App\Observers\BatchStepEventObserver::class);
+        WorkOrder::observe(WorkOrderOutputObserver::class);
+        BatchStep::observe(BatchStepEventObserver::class);
         // Extra segments live in their own table, so a segment-only planner edit
         // changes no work_orders column — watch them for the schedule hook too.
-        \App\Models\WorkOrderPlacement::observe(\App\Observers\WorkOrderPlacementEventObserver::class);
+        WorkOrderPlacement::observe(WorkOrderPlacementEventObserver::class);
 
         // Generic CRUD hook: one wildcard Eloquent listener re-dispatches
         // ResourceChanged for every curated resource (SoftDeleteRegistry::MODELS)
@@ -284,15 +341,15 @@ class AppServiceProvider extends ServiceProvider
             static $models = null;
 
             return $models ??= array_diff_key(
-                array_flip(array_values(\App\Support\SoftDeleteRegistry::all())),
-                array_flip([\App\Models\User::class, \App\Models\ApiKey::class]),
+                array_flip(array_values(SoftDeleteRegistry::all())),
+                array_flip([User::class, ApiKey::class]),
             );
         };
         foreach (['created', 'updated', 'deleted'] as $verb) {
             Event::listen("eloquent.{$verb}: *", function (string $eventName, array $data) use ($hookedModels, $verb) {
                 $model = $data[0] ?? null;
                 $hooked = $hookedModels();
-                if ($model instanceof \Illuminate\Database\Eloquent\Model && isset($hooked[$model::class])) {
+                if ($model instanceof Model && isset($hooked[$model::class])) {
                     // Once committed, like webhooks and live broadcasts: a write
                     // that is rolled back (a refused save, a failed transaction)
                     // must not reach a module that may already have told an
@@ -301,13 +358,13 @@ class AppServiceProvider extends ServiceProvider
                     // transaction would otherwise show the listener its changes and
                     // originals instead of this write's (getOriginal, wasChanged).
                     $model = clone $model;
-                    \Illuminate\Support\Facades\DB::afterCommit(function () use ($model, $verb) {
+                    DB::afterCommit(function () use ($model, $verb) {
                         // A throwing module listener must never break the core write
                         // that triggered it (mirrors the best-effort webhook observers).
                         try {
-                            event(new \App\Events\Resource\ResourceChanged($model, $verb));
+                            event(new ResourceChanged($model, $verb));
                         } catch (\Throwable $e) {
-                            \Illuminate\Support\Facades\Log::warning('ResourceChanged hook failed', ['error' => $e->getMessage()]);
+                            Log::warning('ResourceChanged hook failed', ['error' => $e->getMessage()]);
                         }
                     });
                 }
@@ -316,8 +373,8 @@ class AppServiceProvider extends ServiceProvider
 
         $escapeLike = static fn (string $term): string => '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term).'%';
 
-        \Illuminate\Database\Query\Builder::macro('whereContains', function (string $column, mixed $term, string $boolean = 'and') use ($escapeLike) {
-            /** @var \Illuminate\Database\Query\Builder $this */
+        Builder::macro('whereContains', function (string $column, mixed $term, string $boolean = 'and') use ($escapeLike) {
+            /** @var Builder $this */
             $driver = $this->getConnection()->getDriverName();
             $wrapped = $this->getGrammar()->wrap($column);
             $pattern = $escapeLike((string) $term);
@@ -329,13 +386,13 @@ class AppServiceProvider extends ServiceProvider
             return $this->whereRaw("LOWER({$wrapped}) LIKE ? ESCAPE '!'", [mb_strtolower($pattern, 'UTF-8')], $boolean);
         });
 
-        \Illuminate\Database\Query\Builder::macro('orWhereContains', function (string $column, mixed $term) {
-            /** @var \Illuminate\Database\Query\Builder $this */
+        Builder::macro('orWhereContains', function (string $column, mixed $term) {
+            /** @var Builder $this */
             return $this->whereContains($column, $term, 'or');
         });
 
-        \Illuminate\Database\Query\Builder::macro('whereJsonTextContains', function (string $column, mixed $term, string $boolean = 'and') use ($escapeLike) {
-            /** @var \Illuminate\Database\Query\Builder $this */
+        Builder::macro('whereJsonTextContains', function (string $column, mixed $term, string $boolean = 'and') use ($escapeLike) {
+            /** @var Builder $this */
             $driver = $this->getConnection()->getDriverName();
             $wrapped = $this->getGrammar()->wrap($column);
             $rawTerm = (string) $term;
@@ -349,7 +406,7 @@ class AppServiceProvider extends ServiceProvider
                 if ($hasEscapedUnicode) {
                     $unicodePattern = $escapeLike($escapedUnicode);
 
-                    return $this->where(function (\Illuminate\Database\Query\Builder $query) use ($wrapped, $pattern, $unicodePattern) {
+                    return $this->where(function (Builder $query) use ($wrapped, $pattern, $unicodePattern) {
                         $query->whereRaw("CAST({$wrapped} AS TEXT) ILIKE ? ESCAPE '!'", [$pattern])
                             ->orWhereRaw("CAST({$wrapped} AS TEXT) ILIKE ? ESCAPE '!'", [$unicodePattern]);
                     }, null, null, $boolean);
@@ -364,7 +421,7 @@ class AppServiceProvider extends ServiceProvider
             if ($hasEscapedUnicode) {
                 $unicodePattern = mb_strtolower($escapeLike($escapedUnicode), 'UTF-8');
 
-                return $this->where(function (\Illuminate\Database\Query\Builder $query) use ($wrapped, $castType, $lowerPattern, $unicodePattern) {
+                return $this->where(function (Builder $query) use ($wrapped, $castType, $lowerPattern, $unicodePattern) {
                     $query->whereRaw("LOWER(CAST({$wrapped} AS {$castType})) LIKE ? ESCAPE '!'", [$lowerPattern])
                         ->orWhereRaw("LOWER(CAST({$wrapped} AS {$castType})) LIKE ? ESCAPE '!'", [$unicodePattern]);
                 }, null, null, $boolean);
@@ -373,8 +430,8 @@ class AppServiceProvider extends ServiceProvider
             return $this->whereRaw("LOWER(CAST({$wrapped} AS {$castType})) LIKE ? ESCAPE '!'", [$lowerPattern], $boolean);
         });
 
-        \Illuminate\Database\Query\Builder::macro('orWhereJsonTextContains', function (string $column, mixed $term) {
-            /** @var \Illuminate\Database\Query\Builder $this */
+        Builder::macro('orWhereJsonTextContains', function (string $column, mixed $term) {
+            /** @var Builder $this */
             return $this->whereJsonTextContains($column, $term, 'or');
         });
 
@@ -383,9 +440,9 @@ class AppServiceProvider extends ServiceProvider
         // wouldn't appear until workers recycle. When OCTANE_LIVE_RELOAD is set
         // (the dev overlay), clear that static cache before each Octane request so
         // rebuilt .jsx assets show on a plain refresh. No effect in production.
-        if (config('app.octane_live_reload') && class_exists(\Laravel\Octane\Events\RequestReceived::class)) {
-            Event::listen(\Laravel\Octane\Events\RequestReceived::class, function () {
-                $manifests = new \ReflectionProperty(\Illuminate\Foundation\Vite::class, 'manifests');
+        if (config('app.octane_live_reload') && class_exists(RequestReceived::class)) {
+            Event::listen(RequestReceived::class, function () {
+                $manifests = new \ReflectionProperty(Vite::class, 'manifests');
                 $manifests->setAccessible(true);
                 $manifests->setValue(null, []);
             });
