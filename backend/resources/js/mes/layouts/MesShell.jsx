@@ -106,6 +106,7 @@ function SidebarNav({ onNavigate }) {
                         </div>
                     );
                 })}
+                {canAccessPage(pages.adDirectory, { hasAny, role, user }) && <SidebarLink page={pages.adDirectory} pathname={pathname} onNavigate={onNavigate} />}
                 {canAccessPage(pages.settings, { hasAny, role, user }) && <SidebarLink page={pages.settings} pathname={pathname} onNavigate={onNavigate} />}
             </nav>
         </LayoutGroup>
@@ -248,9 +249,9 @@ export default function MesShell() {
                 });
             }
         }
-        for (const item of [pages.settings, pages.ipqc, pages.terminal, pages.wallboard]) {
+        for (const item of [pages.settings, pages.adDirectory, pages.ipqc, pages.terminal, pages.wallboard]) {
             if (!canAccessPage(item, access)) continue;
-            items.push({ id: `page:${item.path}`, group: '页面', title: item.title, hint: item === pages.settings ? undefined : '现场终端', icon: item.icon, run: () => navigate(item.path) });
+            items.push({ id: `page:${item.path}`, group: '页面', title: item.title, hint: [pages.settings, pages.adDirectory].includes(item) ? undefined : '现场终端', icon: item.icon, run: () => navigate(item.path) });
         }
         const pageCommands = workbench.commands.map((command) => ({ ...command, group: command.group ?? '当前页面' }));
         return [

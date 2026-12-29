@@ -3,11 +3,21 @@
 namespace App\Http\Controllers\Web;
 
 use App\Enums\ApiScope;
+use App\Enums\ApiTokenScope;
+use App\Extension\HookRegistry;
+use App\Http\Controllers\Api\V1\ApiKeyController;
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\DynamicCors;
+use App\Http\Requests\CreateApiTokenRequest;
 use App\Http\Requests\ImportSettingsRequest;
+use App\Http\Requests\LoadSampleDataRequest;
+use App\Http\Requests\UpdatePinRequest;
 use App\Http\Requests\UpdateProductionTargetsRequest;
 use App\Http\Requests\UpdateRoleTabAccessRequest;
 use App\Http\Requests\UpdateSystemSettingsRequest;
+use App\Models\User;
+use App\Services\Auth\AuthService;
+use App\Services\Auth\CredentialAuthenticator;
 use App\Services\Dashboard\ProductionTargets;
 use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\OperatorHandoff;
@@ -16,23 +26,40 @@ use App\Services\Quality\FirstPassYieldService;
 use App\Services\Settings\ConfigurationImporter;
 use App\Services\Settings\ProductionScenarioImporter;
 use App\Services\Settings\ScenarioException;
+use App\Services\Telemetry\TelemetrySnapshot;
+use App\Services\Traceability\ShippedUnitTrace;
+use App\Services\Warehouse\PalletStockDocumentService;
+use App\Support\CurrencyRegistry;
+use App\Support\DemoDatasetRegistry;
 use App\Support\InspectionPermissions;
 use App\Support\ModuleRegistry;
+use App\Support\ProductionFlow;
+use App\Support\ProductionRules;
 use App\Support\ProductionTargetSettings;
+use App\Support\SampleDataLock;
 use App\Support\ShiftWindow;
 use App\Support\TabRegistry;
+use App\Support\TelemetryIdentity;
 use App\Support\TimezoneRegistry;
+use App\Support\UnitSerialisation;
+use App\Support\WebhookNetworkAllowlist;
 use App\Sync\CollectionBroadcaster;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Laravel\Sanctum\PersonalAccessToken;
+use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
+use Spatie\Permission\PermissionRegistrar;
 
 class SettingsController extends Controller
 {
@@ -50,7 +77,7 @@ class SettingsController extends Controller
             'twoFactorEnabled' => (bool) auth()->user()->two_factor_enabled,
             // Cards an installed module adds for its own settings page (title,
             // body, href). Asked per user, so a module can leave someone out.
-            'hooks' => app(\App\Extension\HookRegistry::class)->renderMany([
+            'hooks' => app(HookRegistry::class)->renderMany([
                 'display.settings.index.cards',
             ], ['user' => auth()->user()]),
         ]);
@@ -69,6 +96,9 @@ class SettingsController extends Controller
      */
     public function updatePassword(Request $request)
     {
+        if ($request->user()->isAdUser()) {
+            throw ValidationException::withMessages(['current_password' => AuthService::AD_PASSWORD_MESSAGE]);
+        }
         $validated = $request->validate([
             'current_password' => 'required',
             'password' => ['required', 'confirmed', Password::defaults()],
@@ -107,7 +137,7 @@ class SettingsController extends Controller
             }
         }
 
-        return redirect()->route($user->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) ? 'after-sales.index' : 'settings.index')
+        return redirect()->route($user->hasRole(ShippedUnitTrace::ROLE) ? 'after-sales.index' : 'settings.index')
             ->with('success', __('Password changed successfully.'));
     }
 
@@ -147,17 +177,17 @@ class SettingsController extends Controller
         $settings = [
             'production_period' => json_decode($rows['production_period']?->value ?? '"none"', true) ?? 'none',
             // Same reader the production code uses, so the switch shows what is enforced.
-            'allow_overproduction' => \App\Support\ProductionRules::allowOverproduction(),
+            'allow_overproduction' => ProductionRules::allowOverproduction(),
             'block_negative_stock' => json_decode($rows['block_negative_stock']?->value ?? 'false', true) ?? false,
             // Opt-in: an installation that was never asked does not report.
             'telemetry_enabled' => json_decode($rows['telemetry_enabled']?->value ?? 'false', true) ?? false,
             'telemetry_last_sent_at' => json_decode($rows['telemetry_last_sent_at']?->value ?? 'null', true),
             'telemetry_last_status' => json_decode($rows['telemetry_last_status']?->value ?? 'null', true),
-            'force_sequential_steps' => \App\Support\ProductionRules::forceSequentialSteps(),
+            'force_sequential_steps' => ProductionRules::forceSequentialSteps(),
             'workstation_routing_enabled' => json_decode($rows['workstation_routing_enabled']?->value ?? 'false', true) ?? false,
             'backflush_on_pallet_creation' => json_decode($rows['backflush_on_pallet_creation']?->value ?? 'false', true) ?? false,
             'hold_on_material_shortage' => json_decode($rows['hold_on_material_shortage']?->value ?? 'false', true) ?? false,
-            'pallet_stock_documents' => \App\Services\Warehouse\PalletStockDocumentService::mode(),
+            'pallet_stock_documents' => PalletStockDocumentService::mode(),
             'lot_tracking_enabled' => json_decode($rows['lot_tracking_enabled']?->value ?? 'false', true) ?? false,
             'lot_picking_strategy' => json_decode($rows['lot_picking_strategy']?->value ?? '"fefo"', true) ?? 'fefo',
             'workflow_mode' => json_decode($rows['workflow_mode']?->value ?? '"status"', true) ?? 'status',
@@ -171,17 +201,17 @@ class SettingsController extends Controller
             'schedule_show_weekends' => json_decode($rows['schedule_show_weekends']?->value ?? 'true', true) ?? true,
             'realtime_mode' => json_decode($rows['realtime_mode']?->value ?? '"polling"', true) ?? 'polling',
             'production_tracking_mode' => json_decode($rows['production_tracking_mode']?->value ?? '"per_operation"', true) ?? 'per_operation',
-            'production_flow_mode' => \App\Support\ProductionFlow::mode(),
+            'production_flow_mode' => ProductionFlow::mode(),
             // No row means no cross-origin access (DynamicCors): show that, not `*`,
             // or saving the Security tab would open the API to every site.
             'cors_allowed_origins' => json_decode($rows['cors_allowed_origins']?->value ?? '""', true) ?? '',
             'production_qty_edit_policy' => json_decode($rows['production_qty_edit_policy']?->value ?? '"none"', true) ?? 'none',
             'production_qty_edit_window_minutes' => json_decode($rows['production_qty_edit_window_minutes']?->value ?? '1', true) ?? 1,
             'scanner_mode' => json_decode($rows['scanner_mode']?->value ?? '"hid"', true) ?? 'hid',
-            ...app(\App\Support\UnitSerialisation::class)->all(),
+            ...app(UnitSerialisation::class)->all(),
             'standard_weekly_hours' => json_decode($rows['standard_weekly_hours']?->value ?? '40', true) ?? 40,
             // Effective value: a stored code outside the allowlist reads as PLN.
-            'default_currency' => \App\Support\CurrencyRegistry::current(),
+            'default_currency' => CurrencyRegistry::current(),
             'default_pay_type' => json_decode($rows['default_pay_type']?->value ?? '"hourly"', true) ?? 'hourly',
             'default_pay_rate' => json_decode($rows['default_pay_rate']?->value ?? 'null', true),
             // Stored raw (not JSON) by TimezoneRegistry, and falls back to
@@ -222,20 +252,20 @@ class SettingsController extends Controller
             // installer's timezone step uses.
             'timezones' => TimezoneRegistry::grouped(),
             // Same allowlist the Form Request validates against.
-            'currencies' => \App\Support\CurrencyRegistry::options(),
+            'currencies' => CurrencyRegistry::options(),
             'appUrl' => config('app.url'),
-            'modules' => \App\Support\ModuleRegistry::forForm(),
+            'modules' => ModuleRegistry::forForm(),
             'backups' => $backups,
             // The example companies on offer, and which one (if any) is already
             // installed — the picker is a one-time choice per database.
-            'demoDatasets' => \App\Support\DemoDatasetRegistry::forDisplay(),
+            'demoDatasets' => DemoDatasetRegistry::forDisplay(),
             'loadedDemoDataset' => json_decode(
                 DB::table('system_settings')->where('key', 'sample_data_loaded')->value('value') ?? 'null',
                 true,
             ),
             // Tabs a module adds to this page: {slot, title, component} each.
             // The module's component saves through its own route. `{}` when none.
-            'hooks' => app(\App\Extension\HookRegistry::class)->renderMany(['display.settings.system.tabs']),
+            'hooks' => app(HookRegistry::class)->renderMany(['display.settings.system.tabs']),
             // Shift FPY and planned minutes are real queries only the Production
             // tab shows: sent up front when the page opens on that tab, otherwise
             // left out until the tab asks for them with a partial reload.
@@ -311,7 +341,7 @@ class SettingsController extends Controller
     /**
      * Set or update the user's PIN.
      */
-    public function updatePin(\App\Http\Requests\UpdatePinRequest $request)
+    public function updatePin(UpdatePinRequest $request)
     {
         $pinEnabled = json_decode(
             DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false',
@@ -325,7 +355,7 @@ class SettingsController extends Controller
 
         $validated = $request->validated();
 
-        if (! Hash::check($validated['current_password'], auth()->user()->password)) {
+        if (! app(CredentialAuthenticator::class)->verifyPassword($request->user(), $validated['current_password'])) {
             return back()->withErrors(['current_password' => __('Current password is incorrect.')]);
         }
 
@@ -346,7 +376,7 @@ class SettingsController extends Controller
             'current_password' => 'required|string',
         ]);
 
-        if (! Hash::check($validated['current_password'], auth()->user()->password)) {
+        if (! app(CredentialAuthenticator::class)->verifyPassword($request->user(), $validated['current_password'])) {
             return back()->withErrors(['current_password' => __('Current password is incorrect.')]);
         }
 
@@ -374,8 +404,8 @@ class SettingsController extends Controller
                 'id' => $t->id,
                 'name' => $t->name,
                 'tokenable_name' => $t->tokenable?->name ?? 'Unknown',
-                'scope' => \App\Enums\ApiTokenScope::fromAbilities($t->abilities)->value,
-                'scope_label' => \App\Enums\ApiTokenScope::fromAbilities($t->abilities)->label(),
+                'scope' => ApiTokenScope::fromAbilities($t->abilities)->value,
+                'scope_label' => ApiTokenScope::fromAbilities($t->abilities)->label(),
                 'created_at_formatted' => $t->created_at->translatedFormat('d M Y, H:i'),
                 'last_used_at_human' => $t->last_used_at?->diffForHumans(),
             ]);
@@ -389,8 +419,8 @@ class SettingsController extends Controller
             'newTokenScope' => session('new_token_scope'),
             'appUrl' => config('app.url'),
             'scopes' => array_map(
-                fn (\App\Enums\ApiTokenScope $scope) => ['value' => $scope->value, 'label' => $scope->label(), 'description' => $scope->description()],
-                \App\Enums\ApiTokenScope::cases(),
+                fn (ApiTokenScope $scope) => ['value' => $scope->value, 'label' => $scope->label(), 'description' => $scope->description()],
+                ApiTokenScope::cases(),
             ),
             // ERP integration keys are managed client-side against /api/v1/api-keys;
             // the section only exists while the ERP module (and that API) is on.
@@ -399,7 +429,7 @@ class SettingsController extends Controller
             // Fields an installed module adds to the ERP key form (e.g. the
             // plant a key is bound to) — data core renders, `{}` without one.
             'erpKeyHooks' => $erpEnabled
-                ? app(\App\Extension\HookRegistry::class)->renderMany([\App\Http\Controllers\Api\V1\ApiKeyController::FIELDS_HOOK])
+                ? app(HookRegistry::class)->renderMany([ApiKeyController::FIELDS_HOOK])
                 : [],
         ]);
     }
@@ -407,7 +437,7 @@ class SettingsController extends Controller
     /**
      * Create a new API token (admin only).
      */
-    public function createApiToken(\App\Http\Requests\CreateApiTokenRequest $request)
+    public function createApiToken(CreateApiTokenRequest $request)
     {
         $name = $request->validated('name');
         $token = $request->user()->createToken($name, $request->scope()->abilities());
@@ -437,9 +467,9 @@ class SettingsController extends Controller
     /**
      * Load sample data (admin only).
      */
-    public function loadSampleData(\App\Http\Requests\LoadSampleDataRequest $request)
+    public function loadSampleData(LoadSampleDataRequest $request)
     {
-        return \App\Support\SampleDataLock::run(
+        return SampleDataLock::run(
             fn () => $this->loadSampleDataUnderLock($request),
             fn () => redirect()->route('settings.system', ['tab' => 'data'])
                 ->with('info', __('Sample data is already being loaded. Please wait for it to finish.')),
@@ -453,7 +483,7 @@ class SettingsController extends Controller
      * checked outside the lock it could be minutes stale by the time the wipe
      * acts on it.
      */
-    private function loadSampleDataUnderLock(\App\Http\Requests\LoadSampleDataRequest $request)
+    private function loadSampleDataUnderLock(LoadSampleDataRequest $request)
     {
         $alreadyLoaded = DB::table('system_settings')->where('key', 'sample_data_loaded')->exists();
         $replace = (bool) ($request->validated()['replace'] ?? false);
@@ -476,7 +506,7 @@ class SettingsController extends Controller
 
             // Each dataset names its own seeders; the registry is the only
             // place a class name comes from, so the request cannot pick one.
-            \App\Support\DemoDatasetRegistry::seed($dataset);
+            DemoDatasetRegistry::seed($dataset);
         } catch (\Throwable $e) {
             report($e);
 
@@ -491,7 +521,7 @@ class SettingsController extends Controller
 
         return redirect()->route('settings.system', ['tab' => 'data'])->with('success', __(
             'Sample data loaded successfully: :company. Lines, work orders, operators and product types have been created.',
-            ['company' => \App\Support\DemoDatasetRegistry::labelFor($dataset)],
+            ['company' => DemoDatasetRegistry::labelFor($dataset)],
         ));
     }
 
@@ -615,7 +645,7 @@ class SettingsController extends Controller
             );
         }
 
-        $admin = \App\Models\User::create([
+        $admin = User::create([
             'name' => 'Administrator',
             'username' => $username,
             'email' => $email,
@@ -628,7 +658,7 @@ class SettingsController extends Controller
 
         // Sessions are cookie-backed, so the wipe does not end this one — but
         // the user row it points at is gone, so log the new admin in.
-        \Illuminate\Support\Facades\Auth::login($admin);
+        Auth::login($admin);
     }
 
     /**
@@ -652,7 +682,7 @@ class SettingsController extends Controller
             'workstation_routing_enabled' => (bool) ($validated['workstation_routing_enabled'] ?? false),
             'backflush_on_pallet_creation' => (bool) ($validated['backflush_on_pallet_creation'] ?? false),
             'hold_on_material_shortage' => (bool) ($validated['hold_on_material_shortage'] ?? false),
-            'pallet_stock_documents' => $validated['pallet_stock_documents'] ?? \App\Services\Warehouse\PalletStockDocumentService::mode(),
+            'pallet_stock_documents' => $validated['pallet_stock_documents'] ?? PalletStockDocumentService::mode(),
             'lot_tracking_enabled' => (bool) ($validated['lot_tracking_enabled'] ?? false),
             'lot_picking_strategy' => $validated['lot_picking_strategy'] ?? 'fefo',
             'workflow_mode' => $validated['workflow_mode'],
@@ -665,7 +695,7 @@ class SettingsController extends Controller
             'schedule_show_weekends' => (bool) ($validated['schedule_show_weekends'] ?? false),
             'realtime_mode' => $validated['realtime_mode'],
             'production_tracking_mode' => $validated['production_tracking_mode'],
-            'production_flow_mode' => $validated['production_flow_mode'] ?? \App\Support\ProductionFlow::mode(),
+            'production_flow_mode' => $validated['production_flow_mode'] ?? ProductionFlow::mode(),
             // Each only when sent (the page posts them from the Security tab): a
             // form without one must neither clear nor reset what is stored.
             ...($request->has('cors_allowed_origins') ? ['cors_allowed_origins' => trim($validated['cors_allowed_origins'] ?? '') ?: ''] : []),
@@ -683,9 +713,9 @@ class SettingsController extends Controller
             'unit_psn_unique' => (bool) ($validated['unit_psn_unique'] ?? false),
             'unit_pack_requires_serial' => (bool) ($validated['unit_pack_requires_serial'] ?? false),
             'unit_pack_requires_order' => (bool) ($validated['unit_pack_requires_order'] ?? false),
-            'unit_test_fail_policy' => $validated['unit_test_fail_policy'] ?? \App\Support\UnitSerialisation::FAIL_BLOCK,
+            'unit_test_fail_policy' => $validated['unit_test_fail_policy'] ?? UnitSerialisation::FAIL_BLOCK,
             'unit_test_max_attempts' => max(1, (int) ($validated['unit_test_max_attempts'] ?? 1)),
-            'unit_test_attempts_scope' => $validated['unit_test_attempts_scope'] ?? \App\Support\UnitSerialisation::ATTEMPTS_UNIT,
+            'unit_test_attempts_scope' => $validated['unit_test_attempts_scope'] ?? UnitSerialisation::ATTEMPTS_UNIT,
             'standard_weekly_hours' => (float) ($validated['standard_weekly_hours'] ?? 40),
             'default_pay_type' => $validated['default_pay_type'] ?? 'hourly',
             'default_pay_rate' => isset($validated['default_pay_rate']) && $validated['default_pay_rate'] !== null
@@ -701,12 +731,12 @@ class SettingsController extends Controller
         }
 
         // The flow mode is cached per request; this save bypasses ProductionFlow::set().
-        \App\Support\ProductionFlow::forget();
-        app(\App\Support\UnitSerialisation::class)->forget();
+        ProductionFlow::forget();
+        app(UnitSerialisation::class)->forget();
 
         // Installation currency — relabels amounts recorded in the old one.
         if (! empty($validated['default_currency'])) {
-            \App\Support\CurrencyRegistry::change($validated['default_currency']);
+            CurrencyRegistry::change($validated['default_currency']);
         }
 
         // Plant timezone — only when submitted, and applied immediately so the
@@ -720,10 +750,10 @@ class SettingsController extends Controller
         // Optional feature modules (#144) — only when the section was submitted,
         // so saving unrelated settings never resets the module selection.
         if ($request->has('enabled_modules')) {
-            \App\Support\ModuleRegistry::save($validated['enabled_modules'] ?? []);
+            ModuleRegistry::save($validated['enabled_modules'] ?? []);
         }
 
-        Cache::forget(\App\Http\Middleware\DynamicCors::CACHE_KEY);
+        Cache::forget(DynamicCors::CACHE_KEY);
 
         // The page posts the language only from the General tab, where its
         // picker is. Saved there, it shows straight away for this admin — even
@@ -743,7 +773,7 @@ class SettingsController extends Controller
             // In the language the page will load in, not the one it was saved from.
             $request->session()->flash('success', __('System settings updated.', [], $languageChanged ? $map['language'] : null));
 
-            return \Inertia\Inertia::location(route('settings.system', $this->tabSavedFrom()));
+            return Inertia::location(route('settings.system', $this->tabSavedFrom()));
         }
 
         return redirect()->route('settings.system', $this->tabSavedFrom())
@@ -781,7 +811,7 @@ class SettingsController extends Controller
     public function previewTelemetry()
     {
         return response()->json(
-            (new \App\Services\Telemetry\TelemetrySnapshot)->build(),
+            (new TelemetrySnapshot)->build(),
             200,
             [],
             JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
@@ -796,7 +826,7 @@ class SettingsController extends Controller
      */
     public function resetTelemetryId()
     {
-        $ok = \App\Support\TelemetryIdentity::reset();
+        $ok = TelemetryIdentity::reset();
 
         return redirect()->route('settings.system', ['tab' => 'security'])->with(
             $ok ? 'success' : 'error',
@@ -816,7 +846,7 @@ class SettingsController extends Controller
             'version' => config('version.current'),
             // The webhook network allowlist is security config, not portable data.
             'system_settings' => DB::table('system_settings')
-                ->where('key', '!=', \App\Support\WebhookNetworkAllowlist::SETTING_KEY)
+                ->where('key', '!=', WebhookNetworkAllowlist::SETTING_KEY)
                 ->pluck('value', 'key')->toArray(),
         ];
 
@@ -878,7 +908,7 @@ class SettingsController extends Controller
             // Admins only reach this screen: the reason is theirs to see, so a
             // failed import on a server can be read without its logs.
             return back()->with('error', __('Failed to import settings - nothing from the file was saved. :message', [
-                'message' => class_basename($e).': '.\Illuminate\Support\Str::limit($e->getMessage(), 300),
+                'message' => class_basename($e).': '.Str::limit($e->getMessage(), 300),
             ]));
         }
     }
@@ -895,7 +925,7 @@ class SettingsController extends Controller
      */
     public function showAccess()
     {
-        $roles = \Spatie\Permission\Models\Role::with('permissions')->orderBy('name')->get();
+        $roles = Role::with('permissions')->orderBy('name')->get();
 
         $matrix = [];
         foreach ($roles as $role) {
@@ -948,7 +978,7 @@ class SettingsController extends Controller
                 continue; // Admin always keeps full access
             }
 
-            $role = \Spatie\Permission\Models\Role::with('permissions')
+            $role = Role::with('permissions')
                 ->where('name', $roleName)->where('guard_name', 'web')->first();
 
             if (! $role) {
@@ -966,7 +996,7 @@ class SettingsController extends Controller
 
             if (array_key_exists($roleName, $grants)) {
                 foreach ($grants[$roleName] as $name) {
-                    \Spatie\Permission\Models\Permission::findOrCreate($name, 'web');
+                    Permission::findOrCreate($name, 'web');
                 }
                 $names = $names->reject(fn ($p) => in_array($p, InspectionPermissions::STAFF_GRANTS, true))
                     ->merge($grants[$roleName]);
@@ -975,7 +1005,7 @@ class SettingsController extends Controller
             $role->syncPermissions($names->unique()->values()->all());
         }
 
-        app()[\Spatie\Permission\PermissionRegistrar::class]->forgetCachedPermissions();
+        app()[PermissionRegistrar::class]->forgetCachedPermissions();
 
         return back()->with('success', __('Tab access updated successfully.'));
     }

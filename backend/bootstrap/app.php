@@ -1,12 +1,46 @@
 <?php
 
+use App\Http\Middleware\ApplyPlantTimezone;
+use App\Http\Middleware\AuthenticateApiKey;
+use App\Http\Middleware\AuthenticateStationBadge;
+use App\Http\Middleware\DynamicCors;
+use App\Http\Middleware\EnsureAfterSalesScope;
+use App\Http\Middleware\EnsureApiScope;
 use App\Http\Middleware\EnsureMesJsonResponse;
+use App\Http\Middleware\EnsureModuleEnabled;
+use App\Http\Middleware\EnsurePasswordChanged;
+use App\Http\Middleware\HandleInertiaRequests;
+use App\Http\Middleware\LogRequest;
 use App\Http\Middleware\RedirectMesBrowserEntry;
+use App\Http\Middleware\RejectMachineGatewayToken;
+use App\Http\Middleware\RejectMalformedModelKeys;
+use App\Http\Middleware\RejectWritesWithReadOnlyToken;
 use App\Http\Middleware\RequestIdMiddleware;
+use App\Http\Middleware\SetLocale;
+use App\Http\Middleware\TabAccessMiddleware;
+use App\Services\Execution\UnitQualitySignature;
+use App\Services\Logistics\ShipmentLoadingException;
+use App\Services\Telemetry\TelemetryErrorBuffer;
+use App\Services\Traceability\BindingException;
+use Illuminate\Cookie\Middleware\EncryptCookies;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Exceptions\PostTooLargeException;
+use Illuminate\Http\Request;
+use Illuminate\Routing\Middleware\SubstituteBindings;
+use Illuminate\Session\Middleware\AuthenticateSession;
+use Illuminate\Session\Middleware\StartSession;
+use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Env;
+use Inertia\Inertia;
+use Laravel\Sanctum\Http\Middleware\CheckForAnyAbility;
+use Spatie\Permission\Middleware\PermissionMiddleware;
+use Spatie\Permission\Middleware\RoleMiddleware;
+use Spatie\Permission\Middleware\RoleOrPermissionMiddleware;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 $app = Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -18,9 +52,9 @@ $app = Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trimStrings(except: [
-            'quality_credential', 'quality_challenge', 'badge_code', 'credential', 'default_password', 'users.*.password',
+            'bind_password', 'quality_credential', 'quality_challenge', 'badge_code', 'credential', 'default_password', 'users.*.password',
             'employee_code', 'workers.*.employee_code', 'workers.*.badge_code',
-            fn (\Illuminate\Http\Request $request) => $request->is('station-terminal/badge', 'api/mes/v1/auth/change-password'),
+            fn (Request $request) => $request->is('station-terminal/badge', 'api/mes/v1/auth/change-password'),
         ]);
         $middleware->trustProxies(at: ['127.0.0.1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']);
 
@@ -34,7 +68,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // HandleCors. HandleCors short-circuits preflight OPTIONS responses
         // when config/cors.allowed_origins is empty and skips later middleware,
         // so DynamicCors never sees them. Running first lets us own preflight.
-        $middleware->prepend(\App\Http\Middleware\DynamicCors::class);
+        $middleware->prepend(DynamicCors::class);
         // Run even for errors that occur before the router or web session.
         $middleware->prepend(EnsureMesJsonResponse::class);
         $middleware->prepend(RequestIdMiddleware::class);
@@ -49,78 +83,78 @@ $app = Application::configure(basePath: dirname(__DIR__))
             // Plant timezone before anything renders a date: on Octane the
             // provider that applies it boots once per worker, so a zone changed
             // in Settings only reaches this worker via this middleware.
-            \App\Http\Middleware\ApplyPlantTimezone::class,
+            ApplyPlantTimezone::class,
             // SetLocale first so app()->getLocale() is correct by the time
             // HandleInertiaRequests::share() reads it.
-            \App\Http\Middleware\SetLocale::class,
-            \App\Http\Middleware\LogRequest::class,
+            SetLocale::class,
+            LogRequest::class,
             // Ties the session to the password it was created with, so changing
             // a password ends every other session for that account. Without it
             // an administrator can reset a compromised account and the
             // attacker's session survives — the remediation looks done and is
             // not. Runs before the checks below so a session that should be
             // dead never reaches them.
-            \Illuminate\Session\Middleware\AuthenticateSession::class,
+            AuthenticateSession::class,
             // A forced password change has to be checked on every request. As a
             // one-off redirect at login it enforced nothing — the session was
             // already authenticated by then, so any other URL walked past it.
-            \App\Http\Middleware\EnsurePasswordChanged::class,
-            \App\Http\Middleware\EnsureAfterSalesScope::class,
-            \App\Http\Middleware\HandleInertiaRequests::class,
+            EnsurePasswordChanged::class,
+            EnsureAfterSalesScope::class,
+            HandleInertiaRequests::class,
         ]);
 
         // Also log API requests; the middleware resolves the user from the
         // sanctum guard when the default web guard isn't populated.
         $middleware->api(append: [
-            \App\Http\Middleware\ApplyPlantTimezone::class,
-            \App\Http\Middleware\SetLocale::class,
-            \App\Http\Middleware\LogRequest::class,
+            ApplyPlantTimezone::class,
+            SetLocale::class,
+            LogRequest::class,
             // Same rule as the web group. Without it the block would apply to
             // the browser and not to the mobile app or an integration, which
             // is the half that matters least.
-            \App\Http\Middleware\EnsurePasswordChanged::class,
-            \App\Http\Middleware\EnsureAfterSalesScope::class,
+            EnsurePasswordChanged::class,
+            EnsureAfterSalesScope::class,
             // Machine-gateway tokens work on the gateway routes only — applied to
             // the whole group so module route files are covered too (fail closed).
-            \App\Http\Middleware\RejectMachineGatewayToken::class,
+            RejectMachineGatewayToken::class,
             // Read-only tokens may only GET/HEAD/OPTIONS — whole group, same reason.
-            \App\Http\Middleware\RejectWritesWithReadOnlyToken::class,
+            RejectWritesWithReadOnlyToken::class,
         ]);
 
         // `/admin/lines/abc` is a 404, not a PostgreSQL type error (500). Listed
         // in both groups, and sorted right before SubstituteBindings so it runs
         // after authentication (a guest still goes to the login page first).
-        $middleware->appendToGroup('web', \App\Http\Middleware\RejectMalformedModelKeys::class);
-        $middleware->appendToGroup('api', \App\Http\Middleware\RejectMalformedModelKeys::class);
+        $middleware->appendToGroup('web', RejectMalformedModelKeys::class);
+        $middleware->appendToGroup('api', RejectMalformedModelKeys::class);
         $middleware->prependToPriorityList(
-            \Illuminate\Routing\Middleware\SubstituteBindings::class,
-            \App\Http\Middleware\RejectMalformedModelKeys::class,
+            SubstituteBindings::class,
+            RejectMalformedModelKeys::class,
         );
 
         // Register Spatie Permission middleware
         $middleware->alias([
-            'role' => \Spatie\Permission\Middleware\RoleMiddleware::class,
-            'permission' => \Spatie\Permission\Middleware\PermissionMiddleware::class,
-            'role_or_permission' => \Spatie\Permission\Middleware\RoleOrPermissionMiddleware::class,
-            'tab.access' => \App\Http\Middleware\TabAccessMiddleware::class,
+            'role' => RoleMiddleware::class,
+            'permission' => PermissionMiddleware::class,
+            'role_or_permission' => RoleOrPermissionMiddleware::class,
+            'tab.access' => TabAccessMiddleware::class,
             // ERP integration API: key auth + per-endpoint scope check.
-            'auth.apikey' => \App\Http\Middleware\AuthenticateApiKey::class,
-            'station.badge' => \App\Http\Middleware\AuthenticateStationBadge::class,
-            'scope' => \App\Http\Middleware\EnsureApiScope::class,
+            'auth.apikey' => AuthenticateApiKey::class,
+            'station.badge' => AuthenticateStationBadge::class,
+            'scope' => EnsureApiScope::class,
             // Gate a route on an optional feature module (ModuleRegistry) being on.
-            'module' => \App\Http\Middleware\EnsureModuleEnabled::class,
+            'module' => EnsureModuleEnabled::class,
             // Sanctum token abilities (machine-gateway routes).
-            'ability' => \Laravel\Sanctum\Http\Middleware\CheckForAnyAbility::class,
+            'ability' => CheckForAnyAbility::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->dontReport([
-            \App\Services\Traceability\BindingException::class,
-            \App\Services\Logistics\ShipmentLoadingException::class,
+            BindingException::class,
+            ShipmentLoadingException::class,
         ]);
-        $exceptions->shouldRenderJsonWhen(fn (\Illuminate\Http\Request $request, \Throwable $e) => EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
-        $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code', 'credential',
-            'default_password', 'users.*.password', 'users', 'default_pin', 'workers.*.pin', 'workers']);
+        $exceptions->shouldRenderJsonWhen(fn (Request $request, Throwable $e) => EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
+        $exceptions->dontFlash([...UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code', 'credential',
+            'bind_password', 'ca_cert_pem', 'default_password', 'users.*.password', 'users', 'default_pin', 'workers.*.pin', 'workers']);
         // Count faults so we can tell whether a release broke somebody's plant
         // without waiting for them to email us. Only the class, file and line
         // are kept — never the message, which in this system routinely names
@@ -129,11 +163,11 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // Returns nothing, on purpose. Laravel reads `false` from a report
         // callback as "dealt with" and skips the default logger, so returning
         // it here kept every unhandled error out of laravel.log.
-        $exceptions->report(function (\Throwable $e): void {
-            \App\Services\Telemetry\TelemetryErrorBuffer::record($e);
+        $exceptions->report(function (Throwable $e): void {
+            TelemetryErrorBuffer::record($e);
         });
 
-        $exceptions->render(function (\Illuminate\Session\TokenMismatchException $e, \Illuminate\Http\Request $request) {
+        $exceptions->render(function (TokenMismatchException $e, Request $request) {
             if (EnsureMesJsonResponse::appliesTo($request)) {
                 return;
             }
@@ -149,7 +183,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // and ValidatePostSize throws before any Form Request can say "file too
         // large". Turn that into a flash on the page the user submitted from
         // (JSON clients keep the 413) instead of a bare error screen.
-        $exceptions->render(function (\Illuminate\Http\Exceptions\PostTooLargeException $e, \Illuminate\Http\Request $request) {
+        $exceptions->render(function (PostTooLargeException $e, Request $request) {
             $message = __('The uploaded data is too large (limit :limit).', ['limit' => ini_get('post_max_size') ?: '']);
 
             if (EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson()) {
@@ -168,9 +202,9 @@ $app = Application::configure(basePath: dirname(__DIR__))
                 return $redirect();
             }
 
-            return app(\Illuminate\Cookie\Middleware\EncryptCookies::class)->handle(
+            return app(EncryptCookies::class)->handle(
                 $request,
-                fn ($request) => app(\Illuminate\Session\Middleware\StartSession::class)->handle($request, $redirect),
+                fn ($request) => app(StartSession::class)->handle($request, $redirect),
             );
         });
 
@@ -182,8 +216,8 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // the record itself (the framework wraps the original ModelNotFoundException
         // as the previous exception) — so deliberate security-scoping abort(404)s
         // inside controllers (foreign/IDOR paths) keep their 404.
-        $exceptions->render(function (\Symfony\Component\HttpKernel\Exception\NotFoundHttpException $e, \Illuminate\Http\Request $request) {
-            $fromBinding = $e->getPrevious() instanceof \Illuminate\Database\Eloquent\ModelNotFoundException;
+        $exceptions->render(function (NotFoundHttpException $e, Request $request) {
+            $fromBinding = $e->getPrevious() instanceof ModelNotFoundException;
 
             if ($fromBinding && $request->isMethod('DELETE') && $request->is('admin/*')) {
                 return back()->with('info', __('That item was already removed.'));
@@ -195,7 +229,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // navigate away instead of landing on a bare error screen. API/JSON
         // clients keep their normal JSON error; local/testing keep the debug
         // page and untouched test responses.
-        $exceptions->respond(function (\Symfony\Component\HttpFoundation\Response $response, \Throwable $e, \Illuminate\Http\Request $request) {
+        $exceptions->respond(function (Response $response, Throwable $e, Request $request) {
             if (app()->environment(['local', 'testing'])) {
                 return $response;
             }
@@ -211,14 +245,14 @@ $app = Application::configure(basePath: dirname(__DIR__))
                 // keeps the user's sidebar. The share touches the session, which
                 // exists for in-route errors but not a bare routing 404 — there
                 // we skip it and render the page standalone.
-                \Inertia\Inertia::setRootView('inertia');
+                Inertia::setRootView('inertia');
                 if ($request->hasSession() && $request->session()->isStarted()) {
-                    \Inertia\Inertia::share(
-                        app(\App\Http\Middleware\HandleInertiaRequests::class)->share($request)
+                    Inertia::share(
+                        app(HandleInertiaRequests::class)->share($request)
                     );
                 }
 
-                return \Inertia\Inertia::render('Error', ['status' => $response->getStatusCode()])
+                return Inertia::render('Error', ['status' => $response->getStatusCode()])
                     ->toResponse($request)
                     ->setStatusCode($response->getStatusCode());
             }

@@ -67,12 +67,51 @@ Credential = {quality_challenge:Token,quality_method:"pin"|"password",quality_cr
 Signature = {id:ULID,role:"self"|"mutual"|"quality",by:ActorRef,signed_at:Time}
 ```
 
+## 集团 AD 管理
+
+独立页面 `/mes/ad-directory` 仅向管理员开放，登录后可返回该页面。以下接口要求 `auth:web` 和本租户的 `Admin` 角色，工位账号即使持有管理员角色也不能访问。未登录返回 401，无权限返回 403，跨租户或非 AD 目标账号返回 404。未知字段、无效配置、停用自己或给停用的域账号开启登录返回 422。
+
+| 方法 | 相对于 `/api/mes/v1` 的路径 | 请求 | 响应 data |
+| --- | --- | --- | --- |
+| GET | `/settings/ad-directory` | 无 | `{config,stats,recent_runs,roles,lines}`，最近 10 次同步、可分配角色与本租户产线 `{id,code,name,is_active}` |
+| PUT | `/settings/ad-directory/config` | 配置变更字段 | `{config,stats}` |
+| POST | `/settings/ad-directory/test-connection` | 可选配置草稿 | `{ok,protocol,ou_count,sample_active_employees,message,tested_at}`，仅无草稿时更新已保存配置的自检结果 |
+| POST | `/settings/ad-directory/ous` | 与连通性自检相同的可选配置草稿 | `{protocol,sync_base_dn,total_active_employees,items}`，只读获取组织架构，不写入自检或同步记录 |
+| POST | `/settings/ad-directory/sync` | `{}` | `{run,stats}`，同租户并发执行返回 409 `AD_SYNC_IN_PROGRESS` |
+| POST | `/settings/ad-directory/apply-role-rules` | `{include_customized?:boolean}`，默认 `false` | `{applied_count,skipped_customized_count,skipped_admin_count}`，每分钟限 10 次，写入 `ad_role_rules_applied` 审计 |
+| GET | `/settings/ad-directory/users` | 可选 `q,status,dept,page,per_page` | `{items,departments}` 和分页 `meta` |
+| PATCH | `/settings/ad-directory/users/{user}` | 可选 `ad_login_override`、`ad_login_override_reason`、`workbench_login_enabled`、`role_ids` 或 `roles`、`workbench_permissions`、`line_ids`、`reset_rights_to_rules` | `{user}`，关闭登录时吊销令牌并使浏览器会话失效 |
+| GET | `/settings/ad-directory/runs` | 可选 `page,per_page` | 同步任务数组和分页 `meta` |
+
+| 响应结构 | 字段与取值 |
+|---|---|
+| `AdConfig` | `is_enabled,server,port,use_starttls,tls_server_name,ca_file,base_dn,sync_base_dn,bind_dn,require_employee_id,strip_ou_prefix,auto_sync_enabled,sync_cron,default_role_name,default_workbench_permissions,default_line_assignment,default_line_ids,role_mapping_rules,default_workbench_login_enabled,link_existing_by_employee_no,login_access_policy,allowed_dept_prefixes`，另含只读 `has_bind_password,has_ca_cert_pem,config_source,last_tested_at,last_test_ok,last_test_summary,last_synced_at`。来源为 `database/file/env/unconfigured`，端口为空时使用协议默认值。 |
+| `AdRoleMapping` | `{name,dept_prefix?,title_keywords?,role_name,workbench_permissions?,line_ids?}`。名称必填且最多 100 字符，部门前缀最多 512 字符，岗位关键字最多 30 个且各不超过 100 字符。部门与岗位至少配置一项。 |
+| `AdOu` | `items` 的每个元素含部门路径 `path`、组织单元 `dn`、直属在职人数 `direct_active_count` 和包含全部下级的在职人数 `subtree_active_count`，按路径升序排列。协议为 `ldaps` 或 `starttls`。仅统计符合工号要求的在职账号，未归属任何已返回 OU 的员工仍计入总数。 |
+| `AdStats` | 整数 `total_ad_users,active_ad_users,disabled_ad_users,workbench_enabled_users,department_count`。 |
+| `AdUser` | `id,name,username,employee_no,ad_account,email,ad_title,ad_company,ad_manager_name,ad_dept_path,ad_disabled,last_ad_sync_at,auth_source,workbench_login_enabled,ad_login_override,ad_login_override_reason,dept_whitelisted,login_policy_source,role_ids,line_ids,workbench_permissions,ad_rights_customized,ad_matched_rule`，`roles` 为角色名数组，`lines` 为 `{id,code,name}` 数组。`workbench_permissions` 是按名称排序的工作台直接权限列表，`ad_rights_customized` 为布尔值，`ad_matched_rule` 为命中规则名称或 `null`。 |
+| `AdSyncRun` | `id,tenant_id,tenant_key,actor_id,trigger,status,started_at,finished_at,duration_ms,synced_count,created_count,updated_count,linked_count,disabled_count,reenabled_count,skipped_non_employee_count,conflict_count,summary,error_samples,error_message,created_at,updated_at`。历史记录含可空的 `actor{id,name}`，触发方式为 `manual/schedule/cli`，冲突样本为 `{employee_no,reason}`。 |
+
+- 仅单机平台（`tenant_id=null`）可从环境变量或私有文件读取配置和只读账号密码。其他租户只读取本租户数据库记录，未配置时返回 `config_source=unconfigured`、`is_enabled=false` 和空连接信息。即使连接参数相同，也必须单独提供密码。租户管理员在保存、自检和读取组织架构时须使用 `ca_cert_pem`，提交非空 `ca_file` 返回 422。
+- 仅允许 LDAPS 或启用 StartTLS 的 LDAP，必须提供有效 CA。主机名禁止使用 localhost 及其子域，IPv4 地址禁止使用回环、未指定和链路本地网段，允许企业私有网段。服务账号应仅有查询权限。密码 `bind_password` 与证书 `ca_cert_pem` 只写，`clear_ca_cert_pem=true` 清除保存的证书。仅在服务器、有效端口、加密方式、证书主机名、CA 和只读账号均不变时可复用密码。修改上述配置后，测试和启用均需重新填写密码，停用保存时留空将清除原密码。数据库保存的 CA 设置优先，清空后不会恢复环境证书。
+- 集团 AD 账号在「系统设置 → 账号安全」使用域密码设置个人 PIN。车间签核使用 PIN 或获授权的工牌，离职停用时清除 PIN、关闭工位会话并禁止刷卡。
+- 车间花名册只显示已绑定工牌或具备相应车间权限的在职 AD 员工。停用人员不计入物料签收人数，也不进入返工指派列表。车间单人或批量调整产线、单人调整工牌权限时，实际变更的 AD 账号标记为手动调整，后续同步保留这些分配。
+- `login_access_policy` 默认为 `all`，按 `default_workbench_login_enabled` 决定默认权限。`dept_whitelist` 模式只允许命中 `allowed_dept_prefixes` 的部门，空列表默认拒绝。最多 200 条路径，每条不超过 512 字符，去除首尾空白与斜杠后按顺序去重。使用省略组织前缀后的路径，区分大小写，匹配完整路径或以 `/` 分隔的下级路径。策略单独变更无需重填只读账号密码，保存时立即重算，后续同步按调岗后的部门重算。
+- `role_mapping_rules` 为最多 100 条 `AdRoleMapping` 组成的有序数组，首条命中生效。部门匹配完整路径段，岗位按不区分大小写的子串匹配任一关键字。两种条件同时填写时必须同时满足。目标系统角色须为已存在的 `web` 角色，禁止管理员和售后。工作台权限仅接受 `WorkbenchPermissions::ALL`，保留范围外的自定义直接权限。未命中时采用 `default_role_name` 和 `default_workbench_permissions`。单独修改映射策略无需重填服务账号密码。
+- 规则 `line_ids` 非空时使用指定产线，留空沿用 `default_line_assignment`。`none` 不分配，`all_lines` 分配本租户全部启用产线，`selected_lines` 使用 `default_line_ids`。只接受本租户已启用且未删除的产线。已指定产线若随后停用，将在重算时剔除。
+- 保存变更时立即重算本租户在职且未手动调整的 AD 人员。目录同步按最新部门和岗位重算，自动分配始终跳过管理员。批量重算默认保留手动调整，显式传 `include_customized=true` 时在职非管理员将恢复自动分配。此操作与个人登录例外相互独立。
+- 单人编辑角色、直接权限或产线会标记手动调整，后续同步保留。单独修改登录策略不会触发手动调整。传 `reset_rights_to_rules=true` 立即恢复非管理员账号的自动分配，与 `role_ids`、`roles`、`workbench_permissions`、`line_ids` 互斥。
+- `ad_login_override` 接受 `allow` 或 `deny`，可附带最多 255 字符的 `ad_login_override_reason`。显式传 `null` 恢复继承并清空原因。同步保留个人例外，离职停用始终优先。若同时提交个人例外和登录开关，以个人例外为准。单独切换开关时，与部门策略一致则恢复继承，不一致则记录个人例外。策略保存和手动同步均保护当前操作人，个人设置不能关闭自己的登录。
+- `dept_whitelisted` 是白名单模式下的部门命中结果，与个人例外和离职状态无关。`login_policy_source` 的值为 `ad_disabled/override_allow/override_deny/whitelist/outside_whitelist/all`。调岗导致关闭登录时吊销会话及令牌，保留个人 PIN 与工位会话。
+- 组织架构读取、自检和手动同步各限每分钟 10 次。自动同步按已启用租户的五段 Cron 和工厂时区执行。同步状态为 `running/succeeded/partial/failed`，记录新增、更新、关联、停用、复职、跳过与冲突计数及至多 50 条掩码冲突样本。仅明确禁用的账号触发离职停用，目录缺失不会批量停用员工。
+- 人员状态支持 `all/active/ad_disabled/login_enabled/login_disabled/whitelisted/outside_whitelist/override`。白名单命中和未命中筛选仅在白名单模式下返回人员，`override` 筛选所有存在个人例外的账号。分页每页默认 25 条，可选 1–100 条。售后角色必须单独使用。默认角色禁止管理员和售后。
+
 ## Auth and session
 
 | Method | Path relative to `/api/mes/v1` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/me` | — | `Session` |
-| GET | `/csrf-token` | — | `{csrf_token:Token,pin_enabled:boolean}` |
+| GET | `/csrf-token` | — | `{csrf_token:Token,pin_enabled:boolean,ad_enabled:boolean}` |
 | POST | `/auth/login` | `{username:S(255),password:S(512),remember?:boolean}` | `AuthResult` |
 | POST | `/auth/pin` | `{username:S(255),pin:string}` · exactly six digits | `AuthResult` |
 | POST | `/auth/2fa` | `{code:string}` (six digits) or `{recovery_code:S(255)}` · exactly one | `AuthResult` |
@@ -80,12 +119,18 @@ Signature = {id:ULID,role:"self"|"mutual"|"quality",by:ActorRef,signed_at:Time}
 | POST | `/auth/change-password` | `{current_password:S(512),new_password:S(512),new_password_confirmation:S(512)}` · minimum eight for the new password | `Session` |
 
 ```text
-Session = {user:{id:Id,username:string,name:string,badge_assigned:boolean,realtime_enabled:boolean},
+Session = {user:{id:Id,username:string,name:string,badge_assigned:boolean,realtime_enabled:boolean,
+                 auth_source:"local"|"ad",employee_no:string|null},
+           auth_source:"local"|"ad",employee_no:string|null,
            tenant_id:Id|null,roles:string[],permissions:string[],default_path:URL|null,
            force_password_change:boolean,badge_assigned:boolean,realtime_enabled:boolean}
 AuthResult = {state:"two_factor_required",session:null} |
              {state:"authenticated"|"password_change_required",session:Session}
 ```
+
+登录页按 `GET /csrf-token` 的 `ad_enabled` 展示工号提示。`POST /auth/login` 的 `username` 优先匹配精确用户名，然后唯一工号，含 @ 时可匹配邮箱。登录成功与 `GET /me` 的会话及用户均返回 `auth_source` 和 `employee_no`。域账号只校验域密码，禁止在 MES 内改密（422）。目录未配置、私有文件权限异常或连接异常返回脱敏 503，错误码为 `AD_UNCONFIGURED`、`AD_FILE_PERMISSIONS` 或 `AD_UNAVAILABLE`。
+
+本地账号和 AD 账号只要已启用双重验证或存在确认时间，密码和 PIN 登录都须完成二次验证。此时 `POST /api/auth/login` 返回 422，不签发令牌。Web 和 MES 登录完成后清除待验证的挑战信息。
 
 Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA is pending. On successful password/PIN/2FA login regenerate the authenticated session and update last login. Consume a recovery code once. Resolve `default_path` to an authorized `/mes` route using the existing role precedence. A valid forced-change session can read `/me` and CSRF and can change password or log out. Other BFF calls return 403 until the password changes. Invalidate the web session on logout. Reuse configured password rules and PIN feature flag and enforce legacy rate ceilings of 10 password attempts and 5 PIN or 2FA attempts per minute. [Web auth](../backend/app/Http/Controllers/Web/AuthController.php) · [2FA challenge](../backend/app/Http/Controllers/Web/TwoFactorChallengeController.php)
 
@@ -1239,6 +1284,8 @@ Manual test requires the frozen `manual` policy and an authorized actor. Verify 
 ### Tablet process inspection (IPQC)
 
 The tablet has three tabs, `过程巡检 IPQC`, `坏件隔离与拍照` and `返工复检与放行`. The NG hold dialog selects an active defect code. Open unit shortages remain visible during inspection.
+
+巡检详情的 `mutual_reauth_methods` 仅在已配置 PIN 时包含 `pin`，仅允许可登录工作台且未停用的本地账号使用 `password`。AD 账号未设置 PIN 时返回空数组。
 
 The quality workbench and `/mes/ipqc` use the personal session cookie. Queue, lookup and detail require `execution.quality` and respect tenant and work-order line visibility. The quality summary also accepts `execution.fqc` and returns zero for `pending_ipqc` without the quality grant.
 

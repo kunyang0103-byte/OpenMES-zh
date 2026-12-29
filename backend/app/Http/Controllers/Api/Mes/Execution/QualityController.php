@@ -230,7 +230,8 @@ class QualityController
     private function ipqcDetail(User $actor, array $detail)
     {
         $detail['mutual_reauth_methods'] = array_values(array_filter([
-            filled($actor->pin) ? 'pin' : null, $actor->canLoginWorkbench() ? 'password' : null,
+            filled($actor->pin) ? 'pin' : null,
+            $actor->canLoginWorkbench() && ! $actor->isAdUser() && ! $actor->ad_disabled ? 'password' : null,
         ]));
 
         return ExecutionJson::success($detail);
@@ -460,6 +461,7 @@ class QualityController
     public static function reworkOperators(User $actor): Collection
     {
         return User::where('tenant_id', $actor->tenant_id)->where('account_type', 'user')->where('force_password_change', false)
+            ->where('ad_disabled', false)
             ->where(fn ($q) => $q->whereNull('worker_id')->orWhereHas('worker', fn ($worker) => $worker
                 ->where('tenant_id', $actor->tenant_id)->where('is_active', true)))
             ->with(['roles', 'permissions'])->orderBy('name')->orderBy('id')->get(['id', 'name', 'username', 'account_type'])

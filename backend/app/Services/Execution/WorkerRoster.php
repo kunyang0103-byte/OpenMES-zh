@@ -21,6 +21,7 @@ class WorkerRoster
     public function targets(User $actor): Builder
     {
         return User::where('tenant_id', $actor->tenant_id)->where('account_type', 'user')
+            ->where('ad_disabled', false)
             ->whereDoesntHave('roles', fn ($roles) => $roles->whereIn('name', self::EXCLUDED_ROLES));
     }
 
@@ -28,7 +29,7 @@ class WorkerRoster
     {
         $assigned = $this->assignedBadges($actor)->select('user_id');
         $query = $this->targets($actor)
-            ->where(fn ($people) => $people->where('workbench_login_enabled', false)
+            ->where(fn ($people) => $people->where(fn ($local) => $local->where('auth_source', 'local')->where('workbench_login_enabled', false))
                 ->orWhereIn('id', $assigned)->orWhere($this->badges->rosterCandidates(...)));
         if (isset($filters['line_id'])) {
             Line::where('tenant_id', $actor->tenant_id)->findOrFail($filters['line_id']);

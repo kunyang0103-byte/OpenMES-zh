@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\Auth\CredentialAuthenticator;
 use Endroid\QrCode\Builder\Builder;
 use Endroid\QrCode\Encoding\Encoding;
 use Endroid\QrCode\Writer\PngWriter;
@@ -129,9 +130,14 @@ class TwoFactorController extends Controller
             'password' => 'required|string',
         ]);
 
-        return DB::transaction(function () use ($request) {
+        $credentials = app(CredentialAuthenticator::class);
+        if (! $credentials->verifyPassword($request->user(), $request->input('password'))) {
+            return back()->withErrors(['password' => __('Incorrect password.')]);
+        }
+
+        return DB::transaction(function () use ($request, $credentials) {
             $user = $this->lockedUser($request);
-            if (! Hash::check($request->input('password'), $user->password)) {
+            if (! $credentials->stillValid($request->user(), $user)) {
                 return back()->withErrors(['password' => __('Incorrect password.')]);
             }
 
@@ -157,10 +163,14 @@ class TwoFactorController extends Controller
             'password' => 'required|string',
         ]);
 
-        return DB::transaction(function () use ($request) {
-            $user = $this->lockedUser($request);
+        $credentials = app(CredentialAuthenticator::class);
+        if (! $credentials->verifyPassword($request->user(), $request->input('password'))) {
+            return back()->withErrors(['password' => __('Incorrect password.')]);
+        }
 
-            if (! Hash::check($request->input('password'), $user->password)) {
+        return DB::transaction(function () use ($request, $credentials) {
+            $user = $this->lockedUser($request);
+            if (! $credentials->stillValid($request->user(), $user)) {
                 return back()->withErrors(['password' => __('Incorrect password.')]);
             }
 

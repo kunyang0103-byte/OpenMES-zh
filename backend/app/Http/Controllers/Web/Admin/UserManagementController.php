@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Web\Admin;
 
+use App\Extension\Contracts\WorkforceProvider;
 use App\Extension\HookRegistry;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreUserRequest;
@@ -14,6 +15,7 @@ use App\Support\AccountRights;
 use App\Support\InspectionPermissions;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\RedirectResponse;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
@@ -66,9 +68,9 @@ class UserManagementController extends Controller
         return redirect()->route('admin.users.edit', $user);
     }
 
-    private function workforce(): \App\Extension\Contracts\WorkforceProvider
+    private function workforce(): WorkforceProvider
     {
-        return app(\App\Extension\Contracts\WorkforceProvider::class);
+        return app(WorkforceProvider::class);
     }
 
     /**
@@ -124,7 +126,7 @@ class UserManagementController extends Controller
      * Worker codes of linked accounts, keyed by worker id, for the list's
      * Worker column. The synced `users` rows carry only the id.
      */
-    private function linkedWorkerCodes(): \Illuminate\Support\Collection
+    private function linkedWorkerCodes(): Collection
     {
         return Worker::whereIn('id', User::whereNotNull('worker_id')->select('worker_id'))->pluck('code', 'id');
     }
@@ -285,6 +287,8 @@ class UserManagementController extends Controller
         }
 
         $this->guardWorkerLinkRace(fn () => DB::transaction(function () use ($request, $user, $validated, $updateData, $passwordChanged) {
+            $user = User::where('tenant_id', $user->tenant_id)->lockForUpdate()->findOrFail($user->id);
+            $user->assertAdAccountChanges($updateData + ['workbench_login_enabled' => $request->boolean('workbench_login_enabled')]);
             $user->update($updateData);
 
             // An administrator setting somebody's password is almost always a

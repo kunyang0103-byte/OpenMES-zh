@@ -32,6 +32,7 @@ class UnitQualitySignature
     {
         $expires = now()->addSeconds(self::LIFETIME_SECONDS);
         $context = $this->context($request, $actor, $subject, $payload);
+        $this->assertSignerAvailable($actor);
         $methods = $this->inspectionMethods($actor);
         Execution::require($methods !== [], '尚未设置车间签名 PIN，且未开通工作台登录，请联系管理员。');
 
@@ -76,7 +77,6 @@ class UnitQualitySignature
         Execution::require($allowNew, '业务状态已变动，请重新核对。');
 
         $method = $input['quality_method'];
-        Execution::require(in_array($method, $this->inspectionMethods($actor), true), '当前签字核验方式不可用，请重新发起。');
         $this->verifyCredential($actor, $method, $input['quality_credential']);
 
         DB::table('execution_signatures')->insert([
@@ -123,8 +123,7 @@ class UnitQualitySignature
     private function inspectionSigner(User $actor, int $signerId, string $method, string $credential): User
     {
         $signer = User::where('tenant_id', $actor->tenant_id)->find($signerId);
-        if (! $signer || ! $signer->isUserAccount() || $signer->force_password_change
-            || ! in_array($method, $this->inspectionMethods($signer), true)) {
+        if (! $signer || ! $signer->isUserAccount() || $signer->force_password_change) {
             throw ValidationException::withMessages(['quality_credential' => '签名凭据核验未通过。']);
         }
         // signInspection resolves a new verifier for the supervisor. Reuse only this request's exact verification.
@@ -144,6 +143,7 @@ class UnitQualitySignature
 
     public function assertSecondaryCredential(User $signer, string $method, string $credential): void
     {
+        $this->assertSignerAvailable($signer, $method);
         $verified = request()->attributes->get(self::SECONDARY_VERIFICATION);
         abort_unless(is_string($verified) && in_array($method, $this->inspectionMethods($signer), true)
             && hash_equals($verified, $this->secondaryCredentialStamp($signer, $method, $credential)),
@@ -159,11 +159,14 @@ class UnitQualitySignature
 
     private function inspectionMethods(User $signer): array
     {
+        if ($signer->ad_disabled) {
+            return [];
+        }
         $methods = [];
         if (filled($signer->pin)) {
             $methods[] = 'pin';
         }
-        if ($signer->canLoginWorkbench()) {
+        if ($signer->canLoginWorkbench() && ! $signer->isAdUser()) {
             $methods[] = 'password';
         }
 
@@ -190,6 +193,7 @@ class UnitQualitySignature
 
     public function prepareSecondary(StationTerminal $terminal, User $signer, array $focus): array
     {
+        $this->assertSignerAvailable($signer);
         $methods = $this->inspectionMethods($signer);
         Execution::require($methods !== [], '次签人尚未设置车间签名 PIN，且未开通工作台登录，请联系管理员。');
         $expires = now()->addSeconds(self::LIFETIME_SECONDS);
@@ -221,6 +225,7 @@ class UnitQualitySignature
 
     public function prepareTerminalInspection(StationTerminal $terminal, User $operator, User $signer, array $subject): array
     {
+        $this->assertSignerAvailable($signer);
         $methods = $this->inspectionMethods($signer);
         if ($methods === []) {
             throw ValidationException::withMessages(['quality_method' => '该互检员尚未设置车间签名 PIN，请管理员或主管在「系统设置 → 车间工人与工牌」为其配置 4–8 位签名 PIN 后再互检。']);
@@ -265,8 +270,23 @@ class UnitQualitySignature
             ...self::badgeStamp($signer), 'operator' => $operator->id, 'signer' => $signer->id, 'tenant' => $operator->tenant_id, 'subject' => $subject];
     }
 
+    private function assertSignerAvailable(User $signer, ?string $method = null): void
+    {
+        if ($signer->ad_disabled) {
+            throw ValidationException::withMessages(['quality_credential' => '该集团 AD 账号已停用，无法执行签核。']);
+        }
+        if ($signer->isAdUser() && ($method === 'password' || blank($signer->pin))) {
+            throw ValidationException::withMessages(['quality_credential' => '集团 AD 账号进行车间签核请使用个人 PIN 码；如尚未设置，请先在「系统设置 → 账号安全」使用集团域密码设置 PIN 码。']);
+        }
+    }
+
     private function verifyCredential(User $actor, string $method, string $credential): void
     {
+        // Signing runs inside production transactions. Only verify locally stored hashes here.
+        $this->assertSignerAvailable($actor, $method);
+        if (! in_array($method, $this->inspectionMethods($actor), true)) {
+            throw ValidationException::withMessages(['quality_credential' => '签名凭据核验未通过。']);
+        }
         $this->limited('quality-signature:'.$actor->id, function () use ($actor, $method, $credential) {
             $stored = $method === 'pin' ? $actor->pin : $actor->getAuthPassword();
             if (! $stored || ! password_verify($credential, $stored)) {

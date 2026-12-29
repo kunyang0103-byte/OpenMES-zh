@@ -1,4 +1,5 @@
 const entities = {
+    AdDirectoryConfig: '集团 AD 配置', AdSyncRun: '集团 AD 同步任务',
     AdditionalCost: '附加成本', AllocationLotPick: '批次拣料', ApiKey: '接口密钥', Attachment: '附件', AuditLog: '审计日志',
     Batch: '生产批次', BatchStep: '批次工序', BatchStepChecklistCompletion: '批次工序检查记录', BatchStepDocument: '批次工序文档',
     BatchStepLotConsumption: '工序批次消耗', BatchStepOutputValue: '工序产出值', BatchStepTimeEntry: '工序工时记录', BomItem: '物料清单明细',
@@ -35,6 +36,7 @@ const entities = {
 };
 
 const actions = {
+    ad_role_rules_applied: '按集团 AD 规则重算权限', ad_config_updated: '更新集团 AD 配置', ad_directory_synced: '同步集团 AD 目录', ad_user_updated: '更新集团 AD 人员权限',
     created: '新增', updated: '修改', deleted: '删除', restored: '恢复', force_deleted: '永久删除', login: '登录', logout: '退出登录',
     login_failed: '登录失败', terminal_bound: '绑定工位终端', terminal_replaced: '替换工位终端', terminal_unbound: '解绑工位终端',
     badge_assigned: '发放工牌', badge_replaced: '换发工牌', badge_revoked: '吊销工牌', badge_enter: '刷卡上岗', badge_leave: '刷卡离岗',
@@ -48,6 +50,18 @@ const actions = {
 };
 
 const fields = {
+    auth_source: '认证来源', employee_no: '工号', ad_account: '域账号', ad_dept_path: '部门路径', ad_disabled: '域账号已停用',
+    is_enabled: '启用集团 AD', use_starttls: '启用 StartTLS', require_employee_id: '仅同步有工号员工', auto_sync_enabled: '自动同步',
+    sync_cron: '同步周期', default_role_name: '默认系统角色', default_workbench_login_enabled: '新员工允许登录',
+    default_workbench_permissions: '默认工作台权限', default_line_assignment: '默认产线分配方式', default_line_ids: '默认产线',
+    role_mapping_rules: '角色映射规则', ad_rights_customized: '手动调整权限', ad_matched_rule: '命中规则',
+    workbench_permissions: '工作台权限', include_customized: '包含手动调整人员', applied_count: '已分配人数',
+    skipped_customized_count: '跳过手动调整人数', skipped_admin_count: '跳过管理员人数',
+    login_access_policy: '登录准入范围', allowed_dept_prefixes: '部门白名单',
+    ad_login_override: '个人登录例外', ad_login_override_reason: '例外原因',
+    link_existing_by_employee_no: '按工号关联已有账号', synced_count: '同步人数', created_count: '新增人数',
+    updated_count: '更新人数', linked_count: '关联人数', disabled_count: '停用人数', reenabled_count: '复职人数',
+    skipped_non_employee_count: '跳过非员工数', conflict_count: '冲突数',
     name: '名称', username: '登录账号', status: '状态', state: '状态', account_type: '账号类型', workstation_id: '工位编号', line_id: '产线编号',
     worker_id: '工人编号', user_id: '用户编号', force_password_change: '首次登录修改密码', workbench_login_enabled: '允许工作台登录',
     is_active: '已启用', is_default: '默认', planned_qty: '计划数量', produced_qty: '产出数量', planned_headcount: '应到人数',

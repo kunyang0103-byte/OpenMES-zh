@@ -36,6 +36,7 @@ export default function LoginPage() {
     const navigate = useNavigate();
     const [method, setMethod] = useState('password');
     const [pinEnabled, setPinEnabled] = useState(false);
+    const [adEnabled, setAdEnabled] = useState(false);
     const [username, setUsername] = useState('');
     const [twoFactor, setTwoFactor] = useState(false);
     const [recovery, setRecovery] = useState(false);
@@ -54,10 +55,14 @@ export default function LoginPage() {
         if (auth.status !== 'guest') return;
         const controller = new AbortController();
         api(`${MES_API}/csrf-token`, { cache: 'no-store', signal: controller.signal }).then((response) => {
-            const enabled = (response?.data ?? response)?.pin_enabled;
-            if (!controller.signal.aborted) setPinEnabled(enabled === undefined || enabled === true);
+            if (controller.signal.aborted) return;
+            const data = response?.data ?? response;
+            setPinEnabled(data?.pin_enabled === undefined || data.pin_enabled === true);
+            setAdEnabled(data?.ad_enabled === true);
         }).catch(() => {
-            if (!controller.signal.aborted) setPinEnabled(false);
+            if (controller.signal.aborted) return;
+            setPinEnabled(false);
+            setAdEnabled(false);
         });
         return () => controller.abort();
     }, [auth.status]);
@@ -166,8 +171,9 @@ export default function LoginPage() {
                         aria-busy={pending}
                     >
                         {error?.message && <InlineAlert tone="danger">{error.message}</InlineAlert>}
-                        {choosingMethod && <Input label="账号" name="username" autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} error={fieldError('username')} required />}
+                        {choosingMethod && <Input label={adEnabled && mode === 'password' ? '工号 / 账号' : '账号'} name="username" autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} error={fieldError('username')} required />}
                         {mode === 'password' && <>
+                            {adEnabled && <p className="mes-muted">支持集团工号与域密码登录，也兼容本地管理员账号。</p>}
                             <PasswordInput label="密码" name="password" autoComplete="current-password" hint="密码区分大小写。" error={fieldError('password')} />
                             <label className="mes-login__remember"><input type="checkbox" name="remember" />记住登录</label>
                         </>}

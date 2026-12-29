@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\TwoFactorSettingsRequest;
 use App\Models\User;
+use App\Services\Auth\CredentialAuthenticator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -136,9 +137,14 @@ class TwoFactorSettingsController extends Controller
 
     private function changeEnabledAccount(TwoFactorSettingsRequest $request, callable $change): JsonResponse
     {
-        return DB::transaction(function () use ($request, $change) {
+        $credentials = app(CredentialAuthenticator::class);
+        if (! $credentials->verifyPassword($request->user(), $request->validated('current_password'))) {
+            return $this->fail('', '当前密码错误。', errors: ['current_password' => ['当前密码错误。']]);
+        }
+
+        return DB::transaction(function () use ($request, $change, $credentials) {
             $user = $this->lockedUser($request);
-            if (! Hash::check($request->validated('current_password'), $user->password)) {
+            if (! $credentials->stillValid($request->user(), $user)) {
                 return $this->fail('', '当前密码错误。', errors: ['current_password' => ['当前密码错误。']]);
             }
             if (! $user->two_factor_enabled) {

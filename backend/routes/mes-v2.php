@@ -6,6 +6,7 @@ use App\Http\Middleware\HandleInertiaRequests;
 use Illuminate\Support\Facades\Route;
 
 require __DIR__.'/mes-api-core.php';
+require __DIR__.'/mes-api-ad.php';
 require __DIR__.'/mes-api-engineering.php';
 require __DIR__.'/mes-api-warehouse.php';
 require __DIR__.'/mes-api-execution.php';

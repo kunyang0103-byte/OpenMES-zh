@@ -4,10 +4,13 @@ namespace App\Http\Controllers\Api\Mes\Core;
 
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Web\TwoFactorChallengeController;
 use App\Http\Requests\Api\Mes\Core\AuthRequest;
 use App\Models\User;
 use App\Scopes\TenantScope;
+use App\Services\Ad\AdDirectoryService;
 use App\Services\Auth\AuthService;
+use App\Services\Auth\CredentialAuthenticator;
 use App\Services\Auth\MesLoginDestination;
 use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\Execution;
@@ -16,6 +19,7 @@ use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
 use App\Support\LoginPin;
+use App\Support\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -33,7 +37,8 @@ class AuthController extends Controller
 
     public function csrf(Request $request): JsonResponse
     {
-        return $this->ok(['csrf_token' => $request->session()->token(), 'pin_enabled' => LoginPin::enabled()]);
+        return $this->ok(['csrf_token' => $request->session()->token(), 'pin_enabled' => LoginPin::enabled(),
+            'ad_enabled' => app(AdDirectoryService::class)->enabled($request->user()?->tenant_id ?? app(TenantContext::class)->id())]);
     }
 
     public function me(Request $request, StationBadgeAccess $badges): JsonResponse
@@ -55,21 +60,14 @@ class AuthController extends Controller
             return $limited;
         }
 
-        $identifier = $data['username'];
-        $user = User::where('username', $identifier)->first();
-        if ($user === null && str_contains($identifier, '@')) {
-            $user = User::where('email', $identifier)->first();
-        }
-        if (! $user?->canLoginWorkbench() || ! Hash::check($data['password'], $user->password)) {
+        $user = app(CredentialAuthenticator::class)->authenticate($data['username'], $data['password']);
+        if (! $user) {
             RateLimiter::hit($acctKey, 60);
             RateLimiter::hit($ipKey, 60);
 
             return $this->fail('UNAUTHENTICATED', '账号或密码错误。', 401);
         }
         RateLimiter::clear($acctKey);
-        if (Hash::needsRehash($user->password)) {
-            $user->update(['password' => Hash::make($data['password'])]);
-        }
 
         $this->rememberIntended($request);
 
@@ -115,7 +113,8 @@ class AuthController extends Controller
 
         $user = DB::transaction(function () use ($pending, $data) {
             $user = User::whereKey($pending['user_id'])->lockForUpdate()->first();
-            abort_unless($user?->canLoginWorkbench() && $user->two_factor_enabled && $user->two_factor_secret
+            abort_unless($user?->canLoginWorkbench() && ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null)
+                && $user->two_factor_secret
                 && hash_equals($pending['password_hash'], hash('sha256', $user->password)), 401);
 
             if (isset($data['code'])) {
@@ -145,6 +144,9 @@ class AuthController extends Controller
     {
         $data = $request->validated();
         $actor = $request->user();
+        if ($actor->isAdUser()) {
+            return $this->fail('', AuthService::AD_PASSWORD_MESSAGE, errors: ['current_password' => [AuthService::AD_PASSWORD_MESSAGE]]);
+        }
         DB::transaction(function () use ($data, $actor, $auth) {
             $user = User::whereKey($actor->id)->lockForUpdate()->firstOrFail();
             $auth->changePassword($user, $data['current_password'], $data['new_password']);
@@ -202,7 +204,7 @@ class AuthController extends Controller
 
     private function startLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
     {
-        if (! $user->two_factor_enabled) {
+        if (! ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null)) {
             return $this->completeLogin($request, $user, $badges, $remember);
         }
 
@@ -220,7 +222,8 @@ class AuthController extends Controller
 
     private function completeLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
     {
-        $request->session()->forget([self::CHALLENGE, '2fa_user_id', '2fa_remember']);
+        $request->session()->forget(self::CHALLENGE);
+        TwoFactorChallengeController::clear($request);
         Auth::guard('web')->login($user, $remember);
         $request->session()->regenerate(true);
         $user->update(['last_login_at' => now()]);
@@ -273,6 +276,8 @@ class AuthController extends Controller
         $binding = $terminal ? $badges->station($terminal)?->only('id', 'code', 'name', 'line_id') : null;
         $data = [
             ...$user->only('id', 'name', 'username', 'email', 'tenant_id', 'account_type'),
+            'auth_source' => $user->auth_source ?? 'local',
+            'employee_no' => $user->employee_no,
             'tenant_name' => $user->tenant?->name,
             'roles' => $user->getRoleNames()->sort()->values()->all(),
             'permissions' => $user->getAllPermissions()->pluck('name')->sort()->values()->all(),
@@ -281,7 +286,7 @@ class AuthController extends Controller
             'is_after_sales' => $afterSales,
             'requires_password_change' => (bool) $user->force_password_change,
             'force_password_change' => (bool) $user->force_password_change,
-            'two_factor_enabled' => (bool) $user->two_factor_enabled,
+            'two_factor_enabled' => $user->two_factor_enabled || $user->two_factor_confirmed_at !== null,
             'realtime_enabled' => in_array(config('broadcasting.default'), ['reverb', 'pusher'], true),
             'default_home' => $home,
             'default_path' => $home,
