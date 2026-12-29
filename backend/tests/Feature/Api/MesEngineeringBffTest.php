@@ -1396,6 +1396,28 @@ class MesEngineeringBffTest extends TestCase
         $this->assertDatabaseHas('execution_route_versions', ['product_revision_id' => $draft['revision']['id'], 'version' => 0]);
     }
 
+    public function test_route_station_capability_ids_are_json_lists_after_filtering_by_station(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('ROUTE-CAPS')['route_revision_id'];
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        WorkstationType::factory()->create(['tenant_key' => $this->tenant->id, 'code' => 'A-UNUSED']);
+        $second = WorkstationType::factory()->create(['tenant_key' => $this->tenant->id, 'code' => 'B-TEST']);
+        $station = Workstation::factory()->create(['line_id' => $line->id, 'code' => 'BENCH-A']);
+        $station->executionCapabilities()->attach($second);
+        Workstation::factory()->create(['line_id' => $line->id, 'code' => 'BENCH-B']);
+
+        foreach (["/routes/{$revision}", "/routes/{$revision}/options"] as $path) {
+            $response = $this->getJson(self::API.$path)->assertOk()->assertJsonPath('data.stations.0.id', $station->id);
+            $stations = $response->getData()->data->stations;
+            $ids = $stations[0]->capability_ids;
+            $this->assertIsArray($ids);
+            $this->assertTrue(array_is_list($ids));
+            $this->assertSame([$second->id], $ids);
+            $this->assertSame([], $stations[1]->capability_ids);
+        }
+    }
+
     public function test_quick_start_blank_route_preserves_selected_line_id(): void
     {
         $engineer = $this->actor(Execution::ENGINEER);

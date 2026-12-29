@@ -57,6 +57,7 @@ const hasStaffingConfig = (s) => Boolean(
 
 const isActive = (row) => row.is_active == null || Boolean(Number(row.is_active));
 const hasId = (rows, id) => rows.some((row) => Number(row.id) === Number(id));
+const listIds = (value) => (Array.isArray(value) ? value : value && typeof value === 'object' ? Object.values(value) : []);
 
 function buttonHint(label, reason, title = label) {
     const description = reason ? `${label}（${reason}）` : label;
@@ -476,7 +477,7 @@ export default function StepStudioDrawer({
     const lineCapabilities = capabilities.filter((cap) => lineStations.some((st) =>
         (st.capability_ids == null && st.workstation_type_id == null)
         || Number(st.workstation_type_id) === Number(cap.id)
-        || st.capability_ids?.some((id) => Number(id) === Number(cap.id))));
+        || listIds(st.capability_ids).some((id) => Number(id) === Number(cap.id))));
     const taskOptions = { lineStations, stations, lineCapabilities, capabilities, readOnly };
     const defaultBinding = hasId(lineStations, step.station_id) ? { station: step.station_id }
         : hasId(lineCapabilities, step.capability_id) ? { capability_id: step.capability_id }

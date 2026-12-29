@@ -405,7 +405,8 @@ class RouteVersionController extends Controller
         $stations = Workstation::active()->whereIn('line_id', $lines->modelKeys())->with('executionCapabilities')
             ->orderBy('code')->orderBy('id')->get()->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name', 'is_active', 'execution_capacity') + [
                 'workstation_type_id' => $capabilities->find($station->workstation_type_id)?->id,
-                'capability_ids' => $capabilities->whereIn('id', [$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()])->modelKeys(),
+                'capability_ids' => $capabilities->whereIn('id', [$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()])
+                    ->values()->modelKeys(),
             ]);
         $actions = $this->actions->versions($actor, selectable: true);
         $templateBom = $revision->processTemplate?->bomItems()->whereNotNull('material_id')

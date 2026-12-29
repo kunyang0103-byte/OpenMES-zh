@@ -166,6 +166,21 @@ describe('工序协作与测试报告', () => {
     const openCooperation = () => act(async () => container.querySelector('[aria-label="协作设置"]').click());
 
     it.each([
+        [{ 14: 12 }, ['', '12']],
+        ['12', ['']],
+        [null, ['', '11', '12']],
+    ])('工序抽屉按本线工位能力 %j 筛选双签选项', async (capability_ids, expected) => {
+        const dataOverrides = { stations: [
+            { ...baseData.stations[0], capability_ids },
+            { ...baseData.stations[2], capability_ids: [11] },
+        ] };
+        await act(async () => root.render(<Harness initialTab="actions" dataOverrides={dataOverrides} />));
+        await openCooperation();
+        await act(async () => container.querySelector('[aria-label="双人签认"]').click());
+        expect(choices('一签工位能力')).toEqual(expected);
+    });
+
+    it.each([
         [{ station_id: 103 }, { station: 103 }],
         [{ capability_id: 11 }, { capability_id: 11 }],
         [{ station_id: 201 }, { station: 101 }],

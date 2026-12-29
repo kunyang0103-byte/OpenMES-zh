@@ -13,6 +13,7 @@ use App\Services\CustomFieldService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationAssignments;
 use App\Services\Production\OperatorScreens;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
@@ -146,7 +147,7 @@ class WorkstationManagementController extends Controller
         $privateFields = $canAdministerProduction ? ['operator_screens', 'unit_label_actions', 'custom_fields'] : [];
 
         return [...$workstation->only('id', 'code', 'name', 'workstation_type', 'workstation_type_id', 'is_active', 'execution_capacity', ...$privateFields),
-            'execution_capability_ids' => $workstation->executionCapabilities->filter(fn ($type) => $type->is_active)->modelKeys(),
+            'execution_capability_ids' => $workstation->executionCapabilities->filter(fn ($type) => $type->is_active)->values()->modelKeys(),
             'primary_capability' => $workstation->workstationType?->name];
     }
 
@@ -228,7 +229,7 @@ class WorkstationManagementController extends Controller
 
         try {
             $workstation->delete();
-        } catch (\Illuminate\Database\QueryException $e) {
+        } catch (QueryException $e) {
             return redirect()->route('admin.lines.workstations.index', $line)
                 ->with('error', 'Cannot delete: this workstation is still referenced elsewhere. Deactivate it instead.');
         }

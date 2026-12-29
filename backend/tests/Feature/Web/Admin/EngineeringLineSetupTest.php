@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Web\Admin;
 
+use App\Http\Middleware\HandleInertiaRequests;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
@@ -149,6 +150,49 @@ class EngineeringLineSetupTest extends TestCase
         $token = RouteDesignService::versions($revision->id)->where('version', 0)->value('edit_token');
         $this->putJson($draftUrl, ['token' => $token, 'design' => $definition])
             ->assertUnprocessable()->assertJsonValidationErrors('steps.0.capability_id');
+    }
+
+    public function test_workstation_capability_ids_are_json_lists_after_filtering_an_inactive_first_entry(): void
+    {
+        $engineer = User::factory()->create()->givePermissionTo(Execution::ENGINEER);
+        $line = Line::factory()->create();
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $inactive = WorkstationType::factory()->create(['is_active' => false]);
+        $active = WorkstationType::factory()->create(['is_active' => true]);
+        $station->executionCapabilities()->attach([$inactive->id, $active->id]);
+
+        $this->actingAs($engineer);
+        $url = "/admin/lines/{$line->id}/workstations";
+        $index = $this->inertiaProps($url)->workstations[0];
+        $edit = $this->inertiaProps("{$url}/{$station->id}/edit")->workstation;
+        foreach ([$index, $edit] as $form) {
+            $this->assertIsArray($form->execution_capability_ids);
+            $this->assertTrue(array_is_list($form->execution_capability_ids));
+            $this->assertSame([$active->id], $form->execution_capability_ids);
+        }
+    }
+
+    public function test_route_design_capability_ids_are_json_lists_when_only_the_second_type_matches(): void
+    {
+        $engineer = User::factory()->create()->givePermissionTo(Execution::ENGINEER);
+        $revision = ProductRevision::factory()->released()->create();
+        WorkstationType::factory()->create(['name' => 'A-Unused']);
+        $active = WorkstationType::factory()->create(['name' => 'B-Assembly']);
+        Workstation::factory()->create(['line_id' => Line::factory(), 'workstation_type_id' => $active->id]);
+
+        $this->actingAs($engineer);
+        $ids = $this->inertiaProps("/operator/product-routes/{$revision->id}")->stations[0]->capability_ids;
+        $this->assertIsArray($ids);
+        $this->assertTrue(array_is_list($ids));
+        $this->assertSame([$active->id], $ids);
+    }
+
+    private function inertiaProps(string $url): object
+    {
+        return $this->get($url, [
+            'X-Inertia' => 'true',
+            'X-Inertia-Version' => (string) app(HandleInertiaRequests::class)->version(request()),
+        ])->assertOk()->getData()->props;
     }
 
     public function test_engineering_grant_is_scoped_and_excludes_staff_global_dictionaries_and_deletes(): void
