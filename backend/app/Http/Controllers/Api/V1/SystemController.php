@@ -95,7 +95,7 @@ class SystemController extends Controller
             return response()->json(['message' => 'Forbidden'], 403);
         }
 
-        return response()->json(['data' => $manager->discover()]);
+        return response()->json(['data' => $manager->discover()->values()]);
     }
 
     public function enableModule(Request $request, ModuleManager $manager, string $name): JsonResponse
@@ -270,6 +270,8 @@ class SystemController extends Controller
      */
     public function dashboardWidgets(Request $request): JsonResponse
     {
+        abort_unless($request->user()->hasRole('Admin'), 403, '仅管理员可查看看板组件配置。');
+
         $widgets = DashboardWidget::query()
             ->where('enabled', true)
             ->orderBy('sort_order')
@@ -451,8 +453,10 @@ class SystemController extends Controller
 
     // ── Update Check ────────────────────────────────────────────────────────
 
-    public function updateCheck(): JsonResponse
+    public function updateCheck(Request $request): JsonResponse
     {
+        abort_unless($request->user()->hasRole('Admin'), 403, '仅管理员可检查系统更新。');
+
         $current = config('version.current', 'v0.30.0');
 
         return response()->json([

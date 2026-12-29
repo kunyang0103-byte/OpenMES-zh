@@ -3,7 +3,10 @@
 namespace App\Services;
 
 use App\Support\CoreVersionConstraint;
+use App\Support\ModuleProviderGuard;
+use App\Support\ModuleProviders;
 use App\Support\SafeZipExtractor;
+use Illuminate\Foundation\Application;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -70,7 +73,7 @@ class ModuleManager
             $modules->push($manifest);
         }
 
-        return $modules->sortBy('display_name');
+        return $modules->sortBy('display_name')->values();
     }
 
     /**
@@ -485,7 +488,7 @@ class ModuleManager
      * Load all enabled module ServiceProviders into the application.
      * Called from AppServiceProvider::boot().
      */
-    public function loadEnabled(\Illuminate\Foundation\Application $app): void
+    public function loadEnabled(Application $app): void
     {
         $guards = [];
 
@@ -503,7 +506,7 @@ class ModuleManager
                 // provider's boot() is thrown while Laravel boots every provider,
                 // long after this method returned, so the caller's try/catch
                 // cannot see it — and one bad module would 502 the whole app.
-                $guards[] = new \App\Support\ModuleProviderGuard($app, new $provider($app), $name);
+                $guards[] = new ModuleProviderGuard($app, new $provider($app), $name);
             }
         }
 
@@ -511,7 +514,7 @@ class ModuleManager
         // so a guard registered per module would leave only the last one to
         // be booted (see ModuleProviders).
         if ($guards !== []) {
-            $app->register(new \App\Support\ModuleProviders($app, $guards), force: true);
+            $app->register(new ModuleProviders($app, $guards), force: true);
         }
     }
 

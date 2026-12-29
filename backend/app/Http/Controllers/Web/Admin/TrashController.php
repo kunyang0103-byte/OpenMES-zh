@@ -8,6 +8,7 @@ use App\Models\WorkstationType;
 use App\Support\AccountRights;
 use App\Support\SoftDeleteRegistry;
 use App\Support\TrashOwnership;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
@@ -80,17 +81,21 @@ class TrashController extends Controller
 
         $actor = request()->user();
 
-        return DB::transaction(function () use ($class, $id, $actor) {
-            $row = $this->ownership->owned($class::onlyTrashed(), $actor->tenant_id)
-                ->whereKey($id)->lockForUpdate()->firstOrFail();
-            if ($row instanceof User && ! AccountRights::mayManage($actor, $row)) {
-                return back()->with('error', __('This account has rights you do not have. Only an administrator can change it.'));
-            }
-            abort_if($row instanceof WorkstationType && ! $row->isOwnedBy($actor->tenant_id), 403);
-            $this->ownership->checkCascade($row, $actor->tenant_id);
-            $row->restore();
+        try {
+            return DB::transaction(function () use ($class, $id, $actor) {
+                $row = $this->ownership->owned($class::onlyTrashed(), $actor->tenant_id)
+                    ->whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($row instanceof User && ! AccountRights::mayManage($actor, $row)) {
+                    return back()->with('error', __('This account has rights you do not have. Only an administrator can change it.'));
+                }
+                abort_if($row instanceof WorkstationType && ! $row->isOwnedBy($actor->tenant_id), 403);
+                $this->ownership->checkCascade($row, $actor->tenant_id);
+                $row->restore();
 
-            return back()->with('success', __('Item restored (including related records deleted with it).'));
-        }, 3);
+                return back()->with('success', __('Item restored (including related records deleted with it).'));
+            }, 3);
+        } catch (UniqueConstraintViolationException) {
+            return redirect()->route('admin.trash.index')->with('error', SoftDeleteRegistry::RESTORE_CONFLICT);
+        }
     }
 }

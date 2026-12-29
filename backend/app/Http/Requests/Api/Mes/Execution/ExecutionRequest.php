@@ -16,13 +16,28 @@ use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitLabelService;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 
 class ExecutionRequest extends FormRequest
 {
+    // The receipt middleware must enforce the same grants before inspecting idempotency keys.
+    public static function allowsQualityCommand(Request $request): bool
+    {
+        return match ($request->route()->getName()) {
+            'mes-execution.clear-hold', 'mes-execution.clear-hold-prepare' => Execution::can($request->user(), Execution::QUALITY),
+            'mes-execution.fqc', 'mes-execution.fqc-prepare' => Execution::can($request->user(), Execution::FINAL),
+            'mes-execution.fqc-reject' => Execution::can($request->user(), Execution::FINAL) || Execution::can($request->user(), Execution::QUALITY),
+            default => true,
+        };
+    }
+
     public function authorize(): bool
     {
         $route = $this->route();
+        if (! self::allowsQualityCommand($this)) {
+            return false;
+        }
         if ($this->command() === 'semi-finished-store') {
             return SemiFinishedStockService::authorized($this->user());
         }
@@ -403,9 +418,27 @@ class ExecutionRequest extends FormRequest
         return [...$rules, 'operation' => 'sometimes|uuid', 'focus' => 'sometimes|array:unit,step,cycle,release'];
     }
 
+    public function attributes(): array
+    {
+        return [
+            'unit_id' => '整机编号', 'serial' => '整机序列号', 'station_id' => '工位编号',
+            'stop_id' => '批次停用记录', 'hold_id' => '冻结记录', 'reason' => '原因',
+            'disposition' => '处置方式', 'concession_ref' => '让步接收凭证编号',
+            'checks' => '终检项目', 'checks.*' => '终检项目', 'target_step' => '返工工序', 'retest_step' => '复测工序',
+            'recheck_scope' => '复检范围', 'recheck_steps' => '复检工序', 'recheck_steps.*' => '复检工序',
+            'max_rework_override_reason' => '超出返工次数上限的原因',
+            'quality_challenge' => '签字核验请求', 'quality_method' => '签字核验方式', 'quality_credential' => '签字凭据',
+            'operation' => '操作标识', 'focus' => '操作对象',
+        ];
+    }
+
     public function messages(): array
     {
         return match ($this->command()) {
+            'clear-hold-prepare', 'clear-hold' => [
+                'concession_ref.required_if' => '选择让步接收时，请填写让步接收凭证编号。',
+                'concession_ref.prohibited_unless' => '仅选择让步接收时可填写让步接收凭证编号。',
+            ],
             'preassembly-disposition-prepare', 'preassembly-disposition' => [
                 'unit_id.*' => '请选择拆件对应的整机。',
                 'code.*' => '请扫描拆下的通用预装件码。',

@@ -35,7 +35,7 @@
     .qr { width: 18mm; height: 18mm; }
     .line { line-height: 1.25; margin-bottom: 0.4mm; }
     .wo-number { font-weight: bold; font-size: 12pt; }
-    .product { font-size: 10pt; font-weight: 600; }
+    .product { font-size: 10pt; font-weight: bold; }
     .lot { font-size: 9pt; font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace; }
     .muted { color: #555; font-size: 8pt; }
     .barcode-row {

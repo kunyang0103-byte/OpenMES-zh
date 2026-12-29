@@ -47,9 +47,12 @@ class ExecutionReceipt
         if ($key === null) {
             return $this->commitSuccess(fn () => $next($request));
         }
+        abort_unless(ExecutionRequest::allowsQualityCommand($request), 403);
         if (! is_string($key) || ! Str::isUuid($key)) {
-            return ExecutionJson::error('VALIDATION_FAILED', 'Enter a valid command UUID.', 422, [
-                'errors' => ['operation' => ['Enter a valid command UUID.']],
+            $message = '请填写有效的操作标识（UUID）。';
+
+            return ExecutionJson::error('VALIDATION_FAILED', $message, 422, [
+                'errors' => ['operation' => [$message]],
             ]);
         }
 

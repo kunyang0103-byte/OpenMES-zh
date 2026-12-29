@@ -1,4 +1,5 @@
 const entities = {
+    execution_route_version: '工艺路线版本',
     AdDirectoryConfig: '集团 AD 配置', AdSyncRun: '集团 AD 同步任务',
     AdditionalCost: '附加成本', AllocationLotPick: '批次拣料', ApiKey: '接口密钥', Attachment: '附件', AuditLog: '审计日志',
     Batch: '生产批次', BatchStep: '批次工序', BatchStepChecklistCompletion: '批次工序检查记录', BatchStepDocument: '批次工序文档',
@@ -50,6 +51,7 @@ const actions = {
 };
 
 const fields = {
+    scopes: '编辑范围', fields: '路线字段', steps: '工序明细', step_order: '工序顺序',
     auth_source: '认证来源', employee_no: '工号', ad_account: '域账号', ad_dept_path: '部门路径', ad_disabled: '域账号已停用',
     is_enabled: '启用集团 AD', use_starttls: '启用 StartTLS', require_employee_id: '仅同步有工号员工', auto_sync_enabled: '自动同步',
     sync_cron: '同步周期', default_role_name: '默认系统角色', default_workbench_login_enabled: '新员工允许登录',
@@ -72,11 +74,19 @@ const fields = {
     serial_no: '序列号', role_ids: '角色', line_ids: '所属产线', email: '邮箱', created_at: '创建时间', updated_at: '更新时间',
 };
 
+const statuses = {
+    available: '可用', maintenance: '维护中', in_progress: '进行中', completed: '已完成', pending: '待处理',
+    released: '已下达', draft: '草稿', cancelled: '已取消', active: '启用', inactive: '停用', open: '未关闭', closed: '已关闭',
+    accepted: '已接收', done: '已完成', blocked: '已阻塞', running: '运行中', paused: '已暂停', stopped: '已停止',
+    approved: '已批准', rejected: '已驳回', failed: '失败', succeeded: '成功', enabled: '已启用', disabled: '已停用',
+};
+
 const label = (map, key, fallback) => Object.hasOwn(map, key) ? map[key] : fallback;
 export const entityLabel = (type) => type ? label(entities, type.split('\\').pop(), '其他业务对象') : '系统';
 export const actionLabel = (key) => label(actions, key, /^[\p{Script=Han} ]+$/u.test(key) ? key : '其他操作');
 export const fieldLabel = (key) => label(fields, key, '其他字段');
 export function auditValue(value) {
     if (typeof value === 'boolean') return value ? '是' : '否';
+    if (typeof value === 'string' && Object.hasOwn(statuses, value.toLowerCase())) return statuses[value.toLowerCase()];
     return String(value ?? '—').replace(/App\\Models\\[\w\\]+/g, entityLabel);
 }

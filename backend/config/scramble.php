@@ -4,9 +4,9 @@ use Dedoc\Scramble\Http\Middleware\RestrictedDocsAccess;
 
 return [
     /*
-     * Your API path. By default, all routes starting with this path will be added to the docs.
+     * Document the public V1 API only. The MES workbench endpoints are a separate contract.
      */
-    'api_path' => 'api',
+    'api_path' => 'api/v1',
 
     /*
      * Your API domain. By default, app domain is used. This is also a part of the default API routes
@@ -21,7 +21,7 @@ return [
 
     'info' => [
         'version' => env('API_VERSION', '1.0.0'),
-        'description' => 'AxisOne Skip API documentation. Sign in via Sanctum (POST /api/login) and use the returned bearer token to authorise requests.',
+        'description' => 'AxisOne Skip V1 接口文档。请通过 POST /api/auth/login 登录，使用返回的 Bearer 令牌访问接口。',
     ],
 
     /*

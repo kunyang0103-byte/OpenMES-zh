@@ -388,6 +388,12 @@ final class AdDirectoryService
             $settings = $this->applyDraft($baseline, $draft, testing: false);
             if ($settings['is_enabled']) {
                 $this->validateConnection($settings);
+            } elseif (filled($draft['server'] ?? null)) {
+                try {
+                    AdConfigData::parseServer($settings['server'], $settings['use_starttls'] ?? false);
+                } catch (AdDirectoryException) {
+                    throw ValidationException::withMessages(['server' => '请检查集团 AD 服务器的加密协议、主机名和端口。']);
+                }
             }
             $record->fill(Arr::only($settings, AdConfigData::PUBLIC_FIELDS));
             if (filled($draft['bind_password'] ?? null) || blank($settings['bind_password'] ?? null)) {

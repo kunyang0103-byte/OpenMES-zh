@@ -154,7 +154,7 @@
                                     <div class="pareto-fill" style="width: {{ $widthPct }}%; background: {{ $fill }};"></div>
                                 </div>
                             </td>
-                            <td style="width: 90px; text-align: right; font-family: monospace; font-size: 9px;">
+                            <td style="width: 90px; text-align: right; font-family: 'OpenMES Label Sans', monospace; font-size: 9px;">
                                 {{ $item['total_minutes'] }} {{ __('min') }} ({{ $item['count'] }}×)
                             </td>
                         </tr>

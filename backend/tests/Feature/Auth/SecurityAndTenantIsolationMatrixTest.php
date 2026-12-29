@@ -642,6 +642,10 @@ class SecurityAndTenantIsolationMatrixTest extends TestCase
 
         $this->actingAs($this->operatorA, 'sanctum')
             ->getJson('/api/v1/system/update-check')
+            ->assertForbidden();
+
+        $this->actingAs($this->adminA, 'sanctum')
+            ->getJson('/api/v1/system/update-check')
             ->assertOk()
             ->assertJsonPath('data.current_version', config('version.current'));
     }

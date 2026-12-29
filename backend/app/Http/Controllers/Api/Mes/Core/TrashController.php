@@ -53,7 +53,8 @@ class TrashController extends Controller
             foreach ($rows as $row) {
                 $label = SoftDeleteRegistry::labelFor($row);
                 $deletedBy = $row->deletedBy?->name;
-                if ($term !== '' && mb_stripos($label, $term) === false && mb_stripos((string) $deletedBy, $term) === false) {
+                if ($term !== '' && mb_stripos($label, $term) === false && mb_stripos((string) $deletedBy, $term) === false
+                    && ! SoftDeleteRegistry::matchesIdentifier($row, $term)) {
                     continue;
                 }
                 if ($term !== '') {

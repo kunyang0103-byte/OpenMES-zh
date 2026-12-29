@@ -790,25 +790,52 @@ class SettingsController extends Controller
                 'role_mapping_rules', 'ad_rights_customized', 'ad_matched_rule', 'workbench_permissions', 'role_ids', 'line_ids',
                 'include_customized', 'applied_count', 'skipped_customized_count', 'skipped_admin_count'];
         }
+        if ($log->entity_type === 'execution_route_version') {
+            $fields = [...$fields, 'scopes', 'fields', 'steps', 'step_order'];
+        }
         $before = Arr::only($log->before_state ?? [], $fields);
         $after = Arr::only($log->after_state ?? [], $fields);
         $changes = [];
         foreach (array_keys($before + $after) as $field) {
             $old = $before[$field] ?? null;
             $new = $after[$field] ?? null;
-            if ($field === 'role_mapping_rules') {
-                $old = implode('、', array_column($old ?? [], 'name'));
-                $new = implode('、', array_column($new ?? [], 'name'));
-            } elseif (in_array($field, ['allowed_dept_prefixes', 'default_workbench_permissions', 'default_line_ids', 'workbench_permissions', 'role_ids', 'line_ids'], true)) {
-                $old = implode('、', $old ?? []);
-                $new = implode('、', $new ?? []);
+            if ($old === $new) {
+                continue;
             }
-            if ($old !== $new && (is_scalar($old) || $old === null) && (is_scalar($new) || $new === null)) {
+            $old = $this->auditSummary($field, $old);
+            $new = $this->auditSummary($field, $new);
+            if ($old !== $new) {
                 $changes[] = ['field' => $field, 'before' => $old, 'after' => $new];
             }
         }
 
         return $changes;
+    }
+
+    private function auditSummary(string $field, mixed $value): mixed
+    {
+        if (! is_array($value)) {
+            return $value;
+        }
+        if (in_array($field, ['allowed_dept_prefixes', 'default_workbench_permissions', 'default_line_ids', 'workbench_permissions', 'role_ids', 'line_ids'], true)
+            && array_is_list($value) && ! array_filter($value, 'is_array')) {
+            return implode('、', $value);
+        }
+
+        return (string) json_encode($this->redactAuditFields($value), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    }
+
+    private function redactAuditFields(array $items): array
+    {
+        foreach ($items as $key => $item) {
+            if (preg_match('/password|secret|token|credential|private_key|api_key|ca_cert|badge_code|authorization|passphrase|recovery_code|(^|_)pin($|_)/i', (string) $key)) {
+                unset($items[$key]);
+            } elseif (is_array($item)) {
+                $items[$key] = $this->redactAuditFields($item);
+            }
+        }
+
+        return $items;
     }
 
     private function userData(User $user, Collection $crafts): array

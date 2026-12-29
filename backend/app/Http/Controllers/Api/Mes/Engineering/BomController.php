@@ -94,7 +94,7 @@ class BomController extends Controller
         $erp = DB::table('execution_boms')->whereIn('product_revision_id', $revisions->keys())->orderBy('product_revision_id')->get()
             ->map(fn ($row) => [
                 'revision_id' => $row->product_revision_id, 'revision_code' => $revisions[$row->product_revision_id],
-                'source' => 'erp', 'label' => 'Formal ERP BOM snapshot', 'read_only' => true,
+                'source' => 'erp', 'label' => '正式 ERP BOM 快照', 'read_only' => true,
                 'source_ref' => $row->source_ref, 'snapshot_at' => $row->snapshot_at,
                 'rows' => json_decode($row->materials, true, 512, JSON_THROW_ON_ERROR),
             ]);
@@ -102,7 +102,7 @@ class BomController extends Controller
             ->orderBy('product_revision_id')->orderByDesc('version')->get()
             ->map(fn ($row) => [
                 'revision_id' => $row->product_revision_id, 'revision_code' => $revisions[$row->product_revision_id],
-                'source' => 'trial', 'label' => 'Trial route BOM', 'version' => $row->version,
+                'source' => 'trial', 'label' => '试制工艺路线 BOM', 'version' => $row->version,
                 'rows' => TemplateBomSyncService::trialRows($row),
             ]);
 
@@ -231,7 +231,7 @@ class BomController extends Controller
                 $receipt = DB::table('mes_bom_import_commits')->where('receipt_key', $receiptKey)->first();
                 if ($receipt !== null) {
                     if (! hash_equals($receipt->digest, $digest)) {
-                        return Api::error(409, 'IDEMPOTENCY_MISMATCH', 'This key has already committed a different import.');
+                        return Api::error(409, 'IDEMPOTENCY_MISMATCH', '该请求标识已提交过其他导入任务，请刷新后重试。');
                     }
                     $this->templates($request)->findOrFail($receipt->process_template_id);
 
@@ -267,7 +267,7 @@ class BomController extends Controller
                 return $response;
             });
         } catch (LockTimeoutException) {
-            return Api::error(409, 'STATE_CONFLICT', 'The import is already being committed. Retry with the same key.');
+            return Api::error(409, 'STATE_CONFLICT', '导入任务正在提交，请稍后使用相同的请求标识重试。');
         }
     }
 
@@ -398,7 +398,7 @@ class BomController extends Controller
 
     private function stalePreview(): JsonResponse
     {
-        return Api::error(409, 'STALE_PREVIEW', 'The BOM preview expired or its inputs changed. Preview the file again.');
+        return Api::error(409, 'STALE_PREVIEW', 'BOM 预览已过期或文件已变更，请重新预览后再导入。');
     }
 
     private function item(BomItem $item): array

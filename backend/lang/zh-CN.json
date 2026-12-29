@@ -1,4 +1,8 @@
 {
+  "and :count more error": "另有 :count 项校验错误",
+  "and :count more errors": "另有 :count 项校验错误",
+  "(and :count more error)": "（另有 :count 项校验错误）",
+  "(and :count more errors)": "（另有 :count 项校验错误）",
   "AxisOne Skip — Setup Wizard": "AxisOne Skip · 初始化向导",
   "Offline — AxisOne Skip": "离线 · AxisOne Skip",
   "Welcome to AxisOne Skip": "欢迎使用 AxisOne Skip",

@@ -42,6 +42,16 @@ class LabelTemplate extends Model
         self::TYPE_MATERIAL_LOT => 'Material lot (IQC)',
     ];
 
+    private const DEFAULT_TEMPLATES = [
+        self::TYPE_WORK_ORDER => ['name' => '标准工单标签', 'size' => '100x50', 'legacy' => 'Standard Work Order'],
+        self::TYPE_FINISHED_GOODS => ['name' => '标准成品标签', 'size' => '100x50', 'legacy' => 'Standard Finished Goods'],
+        self::TYPE_WORKSTATION_STEP => ['name' => '标准工位工序标签', 'size' => '80x40', 'legacy' => 'Standard Workstation Step'],
+        self::TYPE_PALLET => ['name' => '标准托盘标签', 'size' => '100x100', 'legacy' => 'Standard Pallet'],
+        self::TYPE_SERIAL_UNIT => ['name' => '标准整机标签', 'size' => '80x40', 'legacy' => 'Standard Serial Unit'],
+        self::TYPE_CARTON => ['name' => '标准箱标签', 'size' => '100x100', 'legacy' => 'Standard Carton'],
+        self::TYPE_MATERIAL_LOT => ['name' => '标准来料检验批次标签', 'size' => '100x50', 'legacy' => 'Standard Material Lot (IQC)'],
+    ];
+
     const SIZES = [
         '100x50' => '100 × 50 mm (standard)',
         '80x40' => '80 × 40 mm (small)',
@@ -94,6 +104,18 @@ class LabelTemplate extends Model
             'is_default' => 'boolean',
             'is_active' => 'boolean',
         ];
+    }
+
+    public function getNameAttribute(?string $value): ?string
+    {
+        // Some label pickers select just the type and name. Never rewrite the stored value.
+        $default = self::DEFAULT_TEMPLATES[$this->attributes['type'] ?? ''] ?? null;
+        if (app()->getLocale() === 'zh-CN' && ($this->attributes['is_default'] ?? true)
+            && $default && $value === $default['legacy']) {
+            return $default['name'];
+        }
+
+        return $value;
     }
 
     /**
@@ -221,22 +243,12 @@ class LabelTemplate extends Model
     {
         Cache::lock('label-template-defaults:'.($tenantId ?? 'standalone'), 30)->block(5, function () use ($tenantId) {
             app(TenantContext::class)->within($tenantId, fn () => DB::transaction(function () use ($tenantId) {
-                $defaults = [
-                    self::TYPE_WORK_ORDER => ['标准工单标签', '100x50'],
-                    self::TYPE_FINISHED_GOODS => ['标准成品标签', '100x50'],
-                    self::TYPE_WORKSTATION_STEP => ['标准工位工序标签', '80x40'],
-                    self::TYPE_PALLET => ['标准托盘标签', '100x100'],
-                    self::TYPE_SERIAL_UNIT => ['标准整机标签', '80x40'],
-                    self::TYPE_CARTON => ['标准箱标签', '100x100'],
-                    self::TYPE_MATERIAL_LOT => ['标准来料检验批次标签', '100x50'],
-                ];
-
                 // A customized or deleted template counts as a configured type.
                 $configured = self::forScope($tenantId)->withTrashed()->distinct()->pluck('type')->all();
-                foreach (array_diff_key($defaults, array_flip($configured)) as $type => [$name, $size]) {
+                foreach (array_diff_key(self::DEFAULT_TEMPLATES, array_flip($configured)) as $type => $default) {
                     self::create([
                         'tenant_id' => $tenantId, 'type' => $type, 'is_default' => true,
-                        'name' => $name, 'size' => $size, 'fields_config' => self::defaultFieldsFor($type),
+                        'name' => $default['name'], 'size' => $default['size'], 'fields_config' => self::defaultFieldsFor($type),
                         'barcode_format' => 'code128', 'is_active' => true,
                     ]);
                 }

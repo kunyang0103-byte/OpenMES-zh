@@ -14,6 +14,11 @@ class LdapBerCodecAndTransportTest extends TestCase
 {
     private static ?string $certificate = null;
 
+    private static function resolve(string $host): array
+    {
+        return $host === 'ad.example.invalid' ? ['198.51.100.10'] : [];
+    }
+
     private function settings(): array
     {
         if (! self::$certificate) {
@@ -207,7 +212,7 @@ class LdapBerCodecAndTransportTest extends TestCase
         [$client, $server] = $this->pair($this->response(1, 0x61).$this->response(2, 0x65, 0, '')
             .$this->response(3, 0x65, 0, ''));
         try {
-            $transport = new NativeLdapTransport(fn () => $client, fn () => true);
+            $transport = new NativeLdapTransport(fn () => $client, fn () => true, self::resolve(...));
             $transport->snapshot(new AdConfigData($this->settings()), countsOnly: true);
             $wire = stream_get_contents($server);
             $this->assertStringContainsString(Ber::sequence(Ber::octet('distinguishedName'), Ber::octet('objectGUID')), $wire);
@@ -320,11 +325,11 @@ class LdapBerCodecAndTransportTest extends TestCase
             stream_set_blocking($server, true);
 
             return true;
-        });
+        }, self::resolve(...));
         $result = $transport->snapshot($config);
         $after = stream_get_contents($server);
         fclose($server);
-        $this->assertSame(['tcp://ad.example.invalid:389', 5], $target);
+        $this->assertSame(['tcp://198.51.100.10:389', 5], $target);
         $this->assertTrue($ssl['verify_peer'] && $ssl['verify_peer_name']);
         $this->assertFalse($ssl['allow_self_signed']);
         $this->assertSame('ad.example.invalid', $ssl['peer_name']);
@@ -346,7 +351,7 @@ class LdapBerCodecAndTransportTest extends TestCase
         $streams = [$search, $bind];
         $transport = new NativeLdapTransport(function () use (&$streams) {
             return array_shift($streams);
-        }, fn () => true);
+        }, fn () => true, self::resolve(...));
         $this->assertSame([], $transport->findEmployee($config, 'E1001*'));
         $this->assertFalse($transport->bindUser($config, 'CN=A', bin2hex(random_bytes(8))));
         $wire = stream_get_contents($read);
@@ -369,7 +374,7 @@ class LdapBerCodecAndTransportTest extends TestCase
         }
         stream_socket_shutdown($server, STREAM_SHUT_WR);
         try {
-            $transport = new NativeLdapTransport(fn () => $client, fn () => true);
+            $transport = new NativeLdapTransport(fn () => $client, fn () => true, self::resolve(...));
             $entries = $transport->findEmployee(new AdConfigData($this->settings()), 'E1001');
             $this->assertSame(['CN=A', 'CN=B'], array_column($entries, 'distinguishedName'));
         } finally {
@@ -383,7 +388,7 @@ class LdapBerCodecAndTransportTest extends TestCase
         foreach ([$this->response(2, 0x65, 4), str_repeat($reference, 1001).$this->response(2, 0x65)] as $reply) {
             [$client, $server] = $this->pair($this->response(1, 0x61).$reply);
             try {
-                (new NativeLdapTransport(fn () => $client, fn () => true))->findEmployee(new AdConfigData($this->settings()), 'E1001');
+                (new NativeLdapTransport(fn () => $client, fn () => true, self::resolve(...)))->findEmployee(new AdConfigData($this->settings()), 'E1001');
                 $this->fail('未拒绝异常查询。');
             } catch (AdDirectoryException $error) {
                 $this->assertSame('AD_UNAVAILABLE', $error->errorCode);
@@ -406,7 +411,7 @@ class LdapBerCodecAndTransportTest extends TestCase
             $upgrade = true;
 
             return true;
-        });
+        }, self::resolve(...));
         try {
             $transport->snapshot($config);
             $this->fail('服务器拒绝加密升级后不能继续。');
@@ -431,7 +436,7 @@ class LdapBerCodecAndTransportTest extends TestCase
             [$this->response(1, 0x61).$this->response(2, 0x65, 0, 'more').$this->response(3, 0x65, 4), true],
         ] as [$response, $upgrade]) {
             [$client, $server] = $this->pair($response);
-            $transport = new NativeLdapTransport(fn () => $client, fn () => $upgrade);
+            $transport = new NativeLdapTransport(fn () => $client, fn () => $upgrade, self::resolve(...));
             try {
                 $transport->snapshot($config);
                 $this->fail('不应接受失败或不完整的目录快照。');

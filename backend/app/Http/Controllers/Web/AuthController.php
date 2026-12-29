@@ -263,10 +263,12 @@ class AuthController extends Controller
             }
         }
 
-        // Operators always land on line selection — their primary screen. Any
-        // admin tabs they've been granted are reached from there via the "Panel"
-        // link (OperatorLayout), and the panel sidebar lists "Lines" first so
-        // they can always get back.
-        return route('operator.select-line');
+        if ($user->hasRole('Operator')) {
+            return route('operator.select-line');
+        }
+
+        // Accounts without a legacy web role (e.g., AD-synced users awaiting role assignment)
+        // land cleanly in the MES workbench settings page instead of hitting 403 on operator routes.
+        return '/mes/settings';
     }
 }

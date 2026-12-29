@@ -194,11 +194,11 @@ class RouteVersionController extends Controller
             $lockedTemplate = $this->template($revision, $actor);
             if (! $revision->isReleased() || $lockedTemplate?->id !== $template?->id || ! $lockedTemplate?->is_active
                 || ! $revision->productType->is_active) {
-                return Api::error(409, 'STATE_CONFLICT', 'Release the product revision with an active process template before creating a route draft.');
+                return Api::error(409, 'STATE_CONFLICT', '请先为产品版本关联已启用的工艺模板并发布，再创建工艺路线草稿。');
             }
             $draft = $this->currentDraft($revision);
             if ($draft) {
-                return Api::error(409, 'STATE_CONFLICT', 'This revision already has a route draft.', [
+                return Api::error(409, 'STATE_CONFLICT', '该产品版本已存在工艺路线草稿。', [
                     'details' => ['current_token' => $draft->edit_token],
                 ]);
             }
@@ -223,7 +223,7 @@ class RouteVersionController extends Controller
             $requestId = $request->validated('request_id') ?? (string) Str::ulid();
             $identity = $this->receiptIdentity($revision, $actor, $requestId);
             if (DB::table('mes_route_save_receipts')->where($identity)->exists()) {
-                return Api::error(409, 'IDEMPOTENCY_MISMATCH', 'This request ID already has a save receipt.');
+                return Api::error(409, 'IDEMPOTENCY_MISMATCH', '该保存请求已处理完成，请勿重复提交。');
             }
             $token = $this->designs->save($revision, $request->validated('design'), $draft->edit_token, $actor);
             $saved = $this->currentDraft($revision);
@@ -274,7 +274,7 @@ class RouteVersionController extends Controller
             $fingerprint = $request->validated('fingerprint');
             $inspection = $this->inspect($revision, $draft, $actor);
             if ($inspection['valid'] && ! hash_equals($inspection['fingerprint'], $fingerprint)) {
-                return Api::error(409, 'STALE_FINGERPRINT', 'The reviewed route has changed. Inspect the current draft before approving.');
+                return Api::error(409, 'STALE_FINGERPRINT', '工艺路线草稿已发生变更，请重新核对后再签核。');
             }
             $this->designs->approve($revision, $draft->edit_token, $fingerprint, $actor);
             $approved = $this->currentDraft($revision);
@@ -330,7 +330,7 @@ class RouteVersionController extends Controller
         if ($options !== []) {
             $graphOptions = $design['graph']['options'] ?? [];
             if (array_diff(array_keys($options), array_column($graphOptions, 'id')) !== []) {
-                return Api::ok(['valid' => false, 'errors' => ['options' => ['Choose options defined in the route graph.']]] + $emptyProjection);
+                return Api::ok(['valid' => false, 'errors' => ['options' => ['请选择工艺路线图中已定义的选项。']]] + $emptyProjection);
             }
             $design['graph']['options'] = array_map(fn ($option) => array_key_exists($option['id'], $options)
                 ? [...$option, 'selected' => $options[$option['id']]] : $option, $graphOptions);
@@ -468,7 +468,7 @@ class RouteVersionController extends Controller
                 return $this->conflict($draft);
             }
             if (! $revision->isReleased()) {
-                return Api::error(409, 'STATE_CONFLICT', 'Only released product revisions can change a route draft.');
+                return Api::error(409, 'STATE_CONFLICT', '仅已发布的产品版本允许修改工艺路线草稿。');
             }
 
             return $mutation($revision, $draft, $actor, $lockedTemplate);
@@ -499,7 +499,7 @@ class RouteVersionController extends Controller
     {
         $details = $draft ? ['details' => ['current_token' => $draft->edit_token]] : [];
 
-        return Api::error(409, 'STALE_DRAFT', 'The route draft has changed. Refresh the draft before retrying.', $details);
+        return Api::error(409, 'STALE_DRAFT', '工艺路线草稿版本已更新，请刷新后重试。', $details);
     }
 
     private function workspaceRoute(Request $request): bool

@@ -4,10 +4,11 @@ namespace App\Services\Ad;
 
 use App\Support\WorkbenchPermissions;
 use JsonException;
+use Symfony\Component\HttpFoundation\IpUtils;
 
 final readonly class AdConfigData
 {
-    private const SERVER = '~\A(ldaps?)://([a-z0-9.-]+)(?::([0-9]{1,5}))?\z~i';
+    private const SERVER = '~\A(ldaps?)://([a-z0-9.-]+|\[[a-f0-9:.]+\])(?::([0-9]{1,5}))?\z~i';
 
     public const FLAGS = ['is_enabled', 'use_starttls', 'require_employee_id', 'auto_sync_enabled',
         'default_workbench_login_enabled', 'link_existing_by_employee_no'];
@@ -42,16 +43,11 @@ final readonly class AdConfigData
     {
         $settings = self::normalize($settings);
         $this->useStarttls = $settings['use_starttls'] ?? false;
-        $uri = trim($settings['server'] ?? '');
-        if (! preg_match(self::SERVER, $uri, $parts)
-            || strtolower($parts[1]) !== ($this->useStarttls ? 'ldap' : 'ldaps')) {
-            throw AdDirectoryException::unconfigured();
-        }
-        $this->host = self::host($parts[2]);
+        [$this->host, $uriPort] = self::parseServer($settings['server'] ?? '', $this->useStarttls);
         $name = trim($settings['tls_server_name'] ?? '');
         $this->tlsServerName = self::host($name === '' ? $this->host : $name);
-        $port = $settings['port'] ?? $parts[3] ?? ($this->useStarttls ? 389 : 636);
-        if (! ctype_digit((string) $port) || $port < 1 || $port > 65535 || (isset($parts[3]) && (int) $parts[3] !== (int) $port)) {
+        $port = $settings['port'] ?? $uriPort ?? ($this->useStarttls ? 389 : 636);
+        if (! ctype_digit((string) $port) || $port < 1 || $port > 65535 || ($uriPort !== null && $uriPort !== (int) $port)) {
             throw AdDirectoryException::unconfigured();
         }
         $this->port = (int) $port;
@@ -95,25 +91,60 @@ final readonly class AdConfigData
         $tlsName = strtolower(trim($settings['tls_server_name'] ?? ''));
 
         return [
-            $uri, $port ?? ($starttls ? 389 : 636), $starttls, $tlsName === '' ? $host : $tlsName,
+            $uri, $port ?? ($starttls ? 389 : 636), $starttls, $tlsName === '' ? trim($host, '[]') : $tlsName,
             trim($settings['ca_file'] ?? ''), trim($settings['ca_cert_pem'] ?? ''), trim($settings['bind_dn'] ?? ''),
         ];
     }
 
-    private static function host(string $host): string
+    /** @return array{string, ?int} Validate even an incomplete draft without loading credentials or certificates. */
+    public static function parseServer(string $server, bool $useStarttls): array
     {
-        if (strlen($host) > 253 || str_ends_with($host, '.') || ! filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
-            || preg_match('/(?:^|\.)localhost$/iD', $host)) {
+        if (! preg_match(self::SERVER, trim($server), $parts) || strtolower($parts[1]) !== ($useStarttls ? 'ldap' : 'ldaps')) {
+            throw AdDirectoryException::unconfigured();
+        }
+        $host = trim($parts[2], '[]');
+        $port = isset($parts[3]) ? (int) $parts[3] : null;
+        if (($host !== $parts[2] && ! filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6))
+            || ($port !== null && ($port < 1 || $port > 65535))) {
             throw AdDirectoryException::unconfigured();
         }
 
-        // Only canonical IPv4 literals are allowed. Keep private networks available to domain controllers.
-        if (preg_match('/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*$/iD', $host)
-            && (! filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || preg_match('/^(?:0|127|169\.254)\./', $host))) {
+        return [self::host($host), $port];
+    }
+
+    private static function host(string $host): string
+    {
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            self::assertAllowedAddress($host);
+
+            return $host;
+        }
+
+        // Reject local aliases and non-canonical numeric forms recognized by system resolvers.
+        if (strlen($host) > 253 || str_ends_with($host, '.') || ! filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+            || preg_match('/(?:^|\.)(?:localhost|localdomain|ip6-localhost|ip6-loopback)$/iD', $host)
+            || preg_match('/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*$/iD', $host)) {
             throw AdDirectoryException::unconfigured();
         }
 
         return $host;
+    }
+
+    public static function assertAllowedAddress(string $ip): void
+    {
+        if (! filter_var($ip, FILTER_VALIDATE_IP)) {
+            throw AdDirectoryException::unconfigured();
+        }
+        if (IpUtils::checkIp($ip, '::ffff:0:0/96')) {
+            $ip = inet_ntop(substr(inet_pton($ip), 12));
+        }
+        // Corporate domain controllers commonly use RFC 1918 networks. Block local and metadata targets only.
+        if (IpUtils::checkIp($ip, [
+            '0.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '::/128', '::1/128', 'fe80::/10',
+            '100.100.100.200', 'fd00:ec2::254',
+        ])) {
+            throw AdDirectoryException::unconfigured();
+        }
     }
 
     public static function defaults(): array

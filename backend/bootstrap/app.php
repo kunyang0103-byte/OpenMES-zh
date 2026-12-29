@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Middleware\AddSecurityHeaders;
 use App\Http\Middleware\ApplyPlantTimezone;
 use App\Http\Middleware\AuthenticateApiKey;
 use App\Http\Middleware\AuthenticateStationBadge;
@@ -18,6 +19,7 @@ use App\Http\Middleware\RejectWritesWithReadOnlyToken;
 use App\Http\Middleware\RequestIdMiddleware;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\TabAccessMiddleware;
+use App\Http\Requests\Api\Mes\Execution\ExecutionCsrf;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Logistics\ShipmentLoadingException;
 use App\Services\Telemetry\TelemetryErrorBuffer;
@@ -28,6 +30,7 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Exceptions\PostTooLargeException;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Middleware\SubstituteBindings;
 use Illuminate\Session\Middleware\AuthenticateSession;
@@ -36,10 +39,12 @@ use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Env;
 use Inertia\Inertia;
 use Laravel\Sanctum\Http\Middleware\CheckForAnyAbility;
+use Spatie\Permission\Exceptions\UnauthorizedException;
 use Spatie\Permission\Middleware\PermissionMiddleware;
 use Spatie\Permission\Middleware\RoleMiddleware;
 use Spatie\Permission\Middleware\RoleOrPermissionMiddleware;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 $app = Application::configure(basePath: dirname(__DIR__))
@@ -79,7 +84,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
 
         // Append request logging at the end of the web stack so $request->user()
         // is populated by SubstituteBindings/StartSession/Authenticate before us.
-        $middleware->web(prepend: [RedirectMesBrowserEntry::class], append: [
+        $middleware->web(prepend: [AddSecurityHeaders::class, RedirectMesBrowserEntry::class], append: [
             // Plant timezone before anything renders a date: on Octane the
             // provider that applies it boots once per worker, so a zone changed
             // in Settings only reaches this worker via this middleware.
@@ -152,7 +157,8 @@ $app = Application::configure(basePath: dirname(__DIR__))
             BindingException::class,
             ShipmentLoadingException::class,
         ]);
-        $exceptions->shouldRenderJsonWhen(fn (Request $request, Throwable $e) => EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
+        $exceptions->shouldRenderJsonWhen(fn (Request $request, Throwable $e) => $request->is('api/*')
+            || EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
         $exceptions->dontFlash([...UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code', 'credential',
             'bind_password', 'ca_cert_pem', 'default_password', 'users.*.password', 'users', 'default_pin', 'workers.*.pin', 'workers']);
         // Count faults so we can tell whether a release broke somebody's plant
@@ -167,16 +173,46 @@ $app = Application::configure(basePath: dirname(__DIR__))
             TelemetryErrorBuffer::record($e);
         });
 
-        $exceptions->render(function (TokenMismatchException $e, Request $request) {
-            if (EnsureMesJsonResponse::appliesTo($request)) {
-                return;
+        $stationExpired = static fn (Request $request) => response()->json([
+            'message' => ExecutionCsrf::STATION_EXPIRED,
+            ...(EnsureMesJsonResponse::appliesTo($request) ? ['ok' => false, 'code' => 'CSRF_MISMATCH'] : []),
+        ], 419);
+
+        $handleCsrfMismatch = static function (Request $request) use ($stationExpired) {
+            if ($request->is('station-terminal/*')) {
+                return $stationExpired($request);
+            }
+            if ($request->is('api/*')) {
+                return null;
+            }
+            if ($request->expectsJson() && ! $request->header('X-Inertia')) {
+                return response()->json(['message' => '会话已过期，请刷新页面后重试。'], 419);
             }
 
-            if ($request->is('station-terminal/*') && $request->expectsJson()) {
-                return response()->json(['message' => '工位页面会话已过期，请刷新页面后重新扫描。'], 419);
-            }
+            return redirect()->route('login')->withErrors(['session' => '会话已过期，请重新登录。']);
+        };
 
-            return redirect()->route('login')->withErrors(['session' => 'Your session has expired. Please log in again.']);
+        // Laravel wraps CSRF failures before invoking exception render callbacks.
+        $exceptions->render(function (HttpException $e, Request $request) use ($handleCsrfMismatch) {
+            if ($e->getStatusCode() === 419 || $e->getPrevious() instanceof TokenMismatchException) {
+                return $handleCsrfMismatch($request);
+            }
+        });
+
+        $exceptions->render(function (TokenMismatchException $e, Request $request) use ($handleCsrfMismatch) {
+            return $handleCsrfMismatch($request);
+        });
+
+        $exceptions->render(function (UnauthorizedException $e, Request $request) {
+            if ($request->is('api/*') || EnsureMesJsonResponse::appliesTo($request) || ($request->expectsJson() && ! $request->header('X-Inertia'))) {
+                return response()->json(['message' => '您没有执行此操作的权限。'], 403);
+            }
+        });
+
+        $exceptions->render(function (ThrottleRequestsException $e, Request $request) {
+            if ($request->is('api/*') || EnsureMesJsonResponse::appliesTo($request) || ($request->expectsJson() && ! $request->header('X-Inertia'))) {
+                return response()->json(['message' => '请求过于频繁，请稍后再试。'], 429, $e->getHeaders());
+            }
         });
 
         // A body over PHP's post_max_size never reaches validation — PHP drops it
@@ -186,7 +222,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $exceptions->render(function (PostTooLargeException $e, Request $request) {
             $message = __('The uploaded data is too large (limit :limit).', ['limit' => ini_get('post_max_size') ?: '']);
 
-            if (EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson()) {
+            if ($request->is('api/*') || EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson()) {
                 return response()->json(['message' => $message], 413);
             }
 
@@ -218,6 +254,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // inside controllers (foreign/IDOR paths) keep their 404.
         $exceptions->render(function (NotFoundHttpException $e, Request $request) {
             $fromBinding = $e->getPrevious() instanceof ModelNotFoundException;
+
+            if ($fromBinding && ! config('app.debug') && $request->is('api/*')) {
+                return response()->json(['message' => '请求的资源不存在。'], 404);
+            }
 
             if ($fromBinding && $request->isMethod('DELETE') && $request->is('admin/*')) {
                 return back()->with('info', __('That item was already removed.'));

@@ -27,9 +27,9 @@ class WarehouseRequestMiddleware
         try {
             $response = $this->authenticated($request, $next);
         } catch (AuthenticationException) {
-            $response = self::error(401, 'UNAUTHENTICATED', 'Authentication is required.');
+            $response = self::error(401, 'UNAUTHENTICATED', '请先登录后再操作。');
         } catch (TokenMismatchException) {
-            $response = self::error(419, 'CSRF_MISMATCH', 'Refresh the CSRF token and try again.');
+            $response = self::error(419, 'CSRF_MISMATCH', '页面会话已过期，请刷新后重试。');
         }
 
         if ($response->getStatusCode() >= 400 || $response->isRedirection()) {
@@ -65,13 +65,13 @@ class WarehouseRequestMiddleware
     {
         $actor = $request->user();
         if (! $actor || WorkbenchSession::invalidateIfLoginDisabled($request, $actor)) {
-            return self::error(401, 'UNAUTHENTICATED', 'Authentication is required.');
+            return self::error(401, 'UNAUTHENTICATED', '请先登录后再操作。');
         }
 
         // Keep the web session and CSRF checks inside the JSON boundary.
         return app(AuthenticateSession::class)->handle($request, function (Request $request) use ($actor, $next) {
             if ($actor->force_password_change || $actor->hasRole(ShippedUnitTrace::ROLE) || $actor->isWorkstationAccount()) {
-                return self::error(403, 'FORBIDDEN', 'This account cannot access planning or warehouse operations.');
+                return self::error(403, 'FORBIDDEN', '当前账号无权访问计划或仓储功能。');
             }
 
             return app(ValidateCsrfToken::class)->handle($request, $next);
@@ -86,14 +86,15 @@ class WarehouseRequestMiddleware
         }
 
         return match ($response->getStatusCode()) {
-            401 => self::error(401, 'UNAUTHENTICATED', 'Authentication is required.'),
-            403 => self::error(403, 'FORBIDDEN', 'You do not have permission for this operation.'),
-            404 => self::error(404, 'NOT_FOUND', 'The requested resource was not found.'),
-            409 => self::error(409, 'STATE_CONFLICT', 'The resource is in a conflicting state.'),
-            422 => self::error(422, 'VALIDATION_FAILED', 'The submitted data is invalid.', [
-                'errors' => $body['errors'] ?? ['_' => ['The submitted data is invalid.']],
+            401 => self::error(401, 'UNAUTHENTICATED', '请先登录后再操作。'),
+            403 => self::error(403, 'FORBIDDEN', '您没有执行此操作的权限。'),
+            404 => self::error(404, 'NOT_FOUND', '未找到请求的记录或资源。'),
+            409 => self::error(409, 'STATE_CONFLICT', '当前数据状态已变更或存在冲突，请刷新后重试。'),
+            419 => self::error(419, 'CSRF_MISMATCH', '页面会话已过期，请刷新后重试。'),
+            422 => self::error(422, 'VALIDATION_FAILED', $body['message'] ?? '提交的数据格式或内容无效。', [
+                'errors' => $body['errors'] ?? ['_' => [$body['message'] ?? '提交的数据格式或内容无效。']],
             ]),
-            default => self::error(500, 'SERVER_ERROR', 'The request could not be completed.'),
+            default => self::error(500, 'SERVER_ERROR', '请求处理失败，请稍后重试。'),
         };
     }
 
