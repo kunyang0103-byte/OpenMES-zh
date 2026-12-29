@@ -649,8 +649,15 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         if (barcode) params.set('barcode', barcode);
         if (header.supplier_code.trim()) params.set('supplier_code', header.supplier_code.trim());
         if ((!barcode || locked) && header.delivery_no.trim()) params.set('delivery_no', header.delivery_no.trim());
-        const { data } = await api(`${receiving}/delivery?${params}`, { signal });
+        let response;
+        try {
+            response = await api(`${receiving}/delivery?${params}`, { signal });
+        } catch (err) {
+            if (err?.status === 404 && !signal.aborted && err.name !== 'AbortError') return false;
+            throw err;
+        }
         if (signal.aborted) return false;
+        const { data } = response;
         const recorded = new Set((data.recorded ?? []).map(String));
         const available = (data.rows ?? []).filter((row) => !recorded.has(String(row.delivery_line_no)));
         if (available.length) {
@@ -1046,7 +1053,10 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                         }}>手工录入一行</Button>
                     {header.supplier_code.trim() && header.delivery_no.trim() && (
                         <Button type="button" variant="secondary" disabled={stagingBusy}
-                            onClick={() => runLookup((signal) => findDelivery(signal))}>按抬头查电子送货单</Button>
+                            onClick={() => runLookup(async (signal) => {
+                                const found = await findDelivery(signal);
+                                if (!found && !signal.aborted) notify('error', '未找到匹配的电子送货单，请核对供应商编码和送货单号。');
+                            })}>按抬头查电子送货单</Button>
                     )}
                 </div>}
             </div>
@@ -1062,7 +1072,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
             </form>
         </Card>}
 
-        {(checklistRows.length > 0 || manualRows.length > 0 || feedback) && (
+        {(checklistRows.length > 0 || manualRows.length > 0 || feedback || undo) && (
             <Card title={checklistRows.length > 0
                 ? `${sourceKind === 'delivery' ? '电子送货单' : '采购单'}待收明细${sourceOrderNo ? ` · ${sourceOrderNo}` : ''}`
                 : manualRows.length > 0

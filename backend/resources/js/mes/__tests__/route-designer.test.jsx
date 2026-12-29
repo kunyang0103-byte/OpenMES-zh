@@ -210,6 +210,10 @@ it('publishes directly without quality sign-off, auto-saving dirty changes and s
     const validDesign = {
         ...design,
         line_id: 1,
+        bom: [{
+            id: 1, code: 'M-01', name: '标准辅料', qty: 1, unit: 'pcs',
+            step_id: 'step_a', supply_mode: 'factory_consumable',
+        }],
         steps: [{
             id: 'step_a', number: 10, name: '安装', responsible: '装配员', station_id: 5,
             actions: [
@@ -224,6 +228,7 @@ it('publishes directly without quality sign-off, auto-saving dirty changes and s
     ];
     const validView = {
         ...draftView,
+        materials: [{ id: 1, code: 'M-01', name: '标准辅料', tracking_type: 'batch' }],
         design: validDesign,
         draft: { token: initialToken, design: validDesign },
         actions: validActions,

@@ -185,7 +185,7 @@ export default function OeeIndex() {
                                     <OeeGauge value={oee != null ? Number(oee) : null} />
                                     <div className="w-full grid grid-cols-3 gap-2 mt-4">
                                         <MetricMini label={__("Availability")} value={fmt1(s.avg_availability)} />
-                                        <MetricMini label={__("Performance")} value={s.avg_performance != null ? fmt1(s.avg_performance) : 'N/A'} />
+                                        <MetricMini label={__("Performance")} value={s.avg_performance != null ? fmt1(s.avg_performance) : '—'} />
                                         <MetricMini label={__("Quality")} value={fmt1(s.avg_quality)} />
                                     </div>
                                     <div className="w-full mt-3 pt-3 border-t border-om-line2 flex justify-around text-xs text-om-muted">

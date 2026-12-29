@@ -24,6 +24,7 @@ use App\Services\Execution\UnitQualitySignature;
 use App\Services\Logistics\ShipmentLoadingException;
 use App\Services\Telemetry\TelemetryErrorBuffer;
 use App\Services\Traceability\BindingException;
+use App\Support\UiLocale;
 use Illuminate\Cookie\Middleware\EncryptCookies;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Application;
@@ -37,6 +38,7 @@ use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Session\Middleware\StartSession;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Env;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 use Laravel\Sanctum\Http\Middleware\CheckForAnyAbility;
 use Spatie\Permission\Exceptions\UnauthorizedException;
@@ -283,13 +285,27 @@ $app = Application::configure(basePath: dirname(__DIR__))
                 // Pin the root view (a routing 404 fires before the Inertia
                 // middleware sets it) and (re)share auth/nav so the Error page
                 // keeps the user's sidebar. The share touches the session, which
-                // exists for in-route errors but not a bare routing 404 — there
-                // we skip it and render the page standalone.
+                // exists for in-route errors. A bare routing 404 only needs
+                // the installation's language and dictionary.
                 Inertia::setRootView('inertia');
                 if ($request->hasSession() && $request->session()->isStarted()) {
                     Inertia::share(
                         app(HandleInertiaRequests::class)->share($request)
                     );
+                } else {
+                    $locale = null;
+                    try {
+                        $raw = DB::table('system_settings')->where('key', 'language')->value('value');
+                        $locale = UiLocale::resolve(json_decode((string) $raw, true) ?? $raw);
+                    } catch (Throwable) {
+                        // Error pages must also work before installation or during a database outage.
+                    }
+                    $locale ??= UiLocale::resolve(config('app.locale', 'zh-CN')) ?? 'zh-CN';
+                    app()->setLocale($locale);
+                    Inertia::share([
+                        'locale' => $locale,
+                        'translations' => app('translation.loader')->load($locale, '*', '*'),
+                    ]);
                 }
 
                 return Inertia::render('Error', ['status' => $response->getStatusCode()])

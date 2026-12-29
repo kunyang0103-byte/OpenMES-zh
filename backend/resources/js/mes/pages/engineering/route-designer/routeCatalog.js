@@ -317,6 +317,13 @@ export function validIssueSteps(design, installStepId, catalogMap) {
         .sort((a, b) => (Number(a.number) || 9999) - (Number(b.number) || 9999));
 }
 
+function serverIssueTarget({ field, message, stepId }) {
+    if (field === 'execution' && message?.includes('物料清单')) return { bom: 'all' };
+    if (stepId) return { step: stepId, tab: field?.includes('actions') ? 'actions' : 'basic' };
+    if (field?.includes('bom')) return { bom: 'all' };
+    return field?.includes('fqc') ? { basics: true } : {};
+}
+
 export function computeRouteIssues(design, data, serverErrors = [], readOnly = false) {
     if (!design) return [];
     const out = [];
@@ -444,6 +451,14 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
             }
         }
         const stepMap = new Map(steps.map((s) => [s.id, s]));
+        if (design.source === 'trial' && !bomRows.some((row) => row.stepId && stepMap.has(row.stepId))) {
+            out.push({
+                lv: 'err',
+                t: '试制工艺路线至少需要分配一项物料清单。',
+                d: '请在物料分配中选择物料和安装工序',
+                go: { bom: 'all' },
+            });
+        }
         const condByStep = new Map((design.graph?.conditions ?? []).map((c) => [c.step_id, c]));
         for (const b of bomRows) {
             if (b.captureMode && TRACKING_RANK[b.captureMode] > TRACKING_RANK[b.materialTrackingType]) {
@@ -514,10 +529,7 @@ export function computeRouteIssues(design, data, serverErrors = [], readOnly = f
             t: title,
             d: desc,
             server: true,
-            go: err.stepId
-                ? { step: err.stepId, tab: err.field?.includes('actions') ? 'actions' : 'basic' }
-                : err.field?.includes('bom') ? { bom: 'all' }
-                    : err.field?.includes('fqc') ? { basics: true } : {},
+            go: serverIssueTarget(err),
         });
     }
     return out;

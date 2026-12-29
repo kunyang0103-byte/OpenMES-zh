@@ -85,7 +85,7 @@ function SignatureForm({ summary, endpoint, payload, busy, onVerified }) {
         setError('');
         setCredentialError('');
         try {
-            const { data } = await api(endpoint, { method: 'POST', body: {
+            const { data } = await api(endpoint, { method: 'POST', skipSessionExpiry: true, body: {
                 ...payload,
                 quality_challenge: challenge.token,
                 quality_method: method,

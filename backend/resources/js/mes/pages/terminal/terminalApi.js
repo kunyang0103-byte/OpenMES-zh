@@ -47,7 +47,11 @@ export function stationWrite(session, path, body, method = 'POST') {
     const headers = badge || (secondary && !session.worker?.session_id) ? {} : stationHeaders(session);
     if (inline) headers['Idempotency-Key'] = operation;
     const requestBody = path === '/inline/secondary-sign/execute' || (!inline && !badge) ? { ...body, operation } : body;
-    return () => api(stationRoot + path, { method, stationSession: session, headers, body: requestBody });
+    return () => api(stationRoot + path, {
+        method, stationSession: session, headers, body: requestBody,
+        skipSessionExpiry: requestBody instanceof FormData
+            ? requestBody.has('quality_credential') : Object.hasOwn(requestBody ?? {}, 'quality_credential'),
+    });
 }
 
 export async function materialSignRead(session, path, signToken, signal) {

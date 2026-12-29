@@ -6,6 +6,12 @@ import { appPath } from '../mes/lib/appPath.js';
 // Collections for the same shape share one channel (see sharedChannels.js).
 const channels = createSharedChannels(echo);
 
+// Refresh active snapshots in place, keeping the table's filters and pagination.
+const refreshRequests = new EventTarget();
+export function refreshRealtimeCollection(name) {
+    refreshRequests.dispatchEvent(new Event(name));
+}
+
 const isSeq = (v) => typeof v === 'number' && Number.isFinite(v);
 
 /**
@@ -282,6 +288,7 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                     }
                 };
 
+                refreshRequests.addEventListener(name, load);
                 if (activeChannel) {
                     subscribe(activeChannel);
                 }
@@ -305,6 +312,7 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
 
                 return () => {
                     alive = false;
+                    refreshRequests.removeEventListener(name, load);
                     clearInterval(timer);
                     globalThis.document?.removeEventListener('visibilitychange', fallback);
                     generation++;

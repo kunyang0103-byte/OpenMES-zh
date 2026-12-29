@@ -11,10 +11,6 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
     <link rel="manifest" href="/manifest.json">
     <meta name="theme-color" content="#fe5d02">
-    {{-- Geist + Geist Mono — the design-system typefaces (see packages/ui tokens) --}}
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <script>
         /* Apply dark class before first paint to avoid a flash (mirrors layouts/app.blade.php) */
         (function(){

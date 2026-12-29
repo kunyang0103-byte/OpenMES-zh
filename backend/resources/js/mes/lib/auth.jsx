@@ -35,7 +35,7 @@ export function resolveRoleHome(roles, serverHome, accountType, auth) {
     if (role === 'after-sales') return roleHomes[role][0];
     if (accountType === 'workstation') return '/mes/terminal';
     const roleHome = Object.hasOwn(roleHomes, role) ? roleHomes[role][0] : null;
-    const preferServer = !roleHome || ['operator', 'tester', 'receiving'].includes(role);
+    const preferServer = !roleHome || ['operator', 'tester', 'receiving', 'supervisor'].includes(role);
     const candidates = preferServer ? [serverHome, roleHome] : [roleHome, serverHome];
     return candidates.find((home) => canAccessHome(home, auth)) ?? (canAccessHome('/mes', auth) ? '/mes' : '/mes/settings');
 }

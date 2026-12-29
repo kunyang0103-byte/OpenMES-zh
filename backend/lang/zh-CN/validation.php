@@ -22,6 +22,8 @@ return [
         'password' => '密码',
         'email' => '邮箱',
         'name' => '名称',
+        'code' => '编码',
+        'vehicle_no' => '车牌号',
         'description' => '说明',
         'quantity' => '数量',
         'work_order_id' => '生产工单',

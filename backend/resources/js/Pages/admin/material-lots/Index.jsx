@@ -6,6 +6,7 @@ import ResourceTable from '../../../components/ResourceTable';
 import ResourceFormDrawer, { useResourceDrawer } from '../../../components/ResourceFormDrawer';
 import { STATUS_STYLES, materialLotStatusLabel, materialLotFields, materialLotInitial } from './fields';
 import { __ } from '../../../lib/i18n';
+import { refreshRealtimeCollection } from '../../../lib/realtimeCollection';
 
 export default function MaterialLotsIndex() {
     const { materialNames = {}, sourceNames = {}, materials, sources, statuses } = usePage().props;
@@ -37,7 +38,10 @@ export default function MaterialLotsIndex() {
             { reason: holdReason.trim(), issue_id: holdIssueId.trim() || null },
             {
                 preserveScroll: true,
-                onSuccess: () => setHoldFor(null),
+                onSuccess: () => {
+                    setHoldFor(null);
+                    refreshRealtimeCollection('material_lots');
+                },
                 onError: (errors) => setHoldError(errors.reason ?? errors.issue_id ?? __('Could not place the lot on hold.')),
             },
         );
@@ -47,7 +51,7 @@ export default function MaterialLotsIndex() {
         if (!releaseFor) return;
         router.post(`/admin/material-lots/${releaseFor.id}/release`, {}, {
             preserveScroll: true,
-            onSuccess: () => setReleaseFor(null),
+            onSuccess: () => refreshRealtimeCollection('material_lots'),
         });
         setReleaseFor(null);
     };
@@ -56,7 +60,7 @@ export default function MaterialLotsIndex() {
         { key: 'lot_number', label: __('Lot Number'), className: 'font-mono text-om-muted', filter: 'text', link: true },
         { key: 'material', label: __('Material'), className: 'text-om-muted', value: (r) => materialNames[r.material_id] ?? '—', render: (r) => materialNames[r.material_id] ?? '—' },
         { key: 'qty', label: __('Avail / Recv'), className: 'text-om-muted', value: (r) => Number(r.quantity_available ?? 0), render: (r) => `${r.quantity_available ?? '—'} / ${r.quantity_received ?? '—'}` },
-        { key: 'unit_of_measure', label: __('Unit'), className: 'text-om-muted' },
+        { key: 'unit_of_measure', label: __('Unit of Measure'), className: 'text-om-muted' },
         { key: 'expiry_date', filter: 'date', label: __('Expiry'), className: 'text-om-muted', render: (r) => (r.expiry_date ? r.expiry_date.slice(0, 10) : '—') },
         {
             key: 'status',

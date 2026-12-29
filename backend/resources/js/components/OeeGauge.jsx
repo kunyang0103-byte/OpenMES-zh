@@ -55,7 +55,7 @@ export default function OeeGauge({ value, size = 104 }) {
             </svg>
             <div className="-mt-2 text-center leading-tight">
                 <div className={`font-mono font-medium ${oeeTextClass(hasValue ? p : null)}`} style={{ fontSize: size * 0.18 }}>
-                    {hasValue ? `${p.toFixed(1)}%` : 'N/A'}
+                    {hasValue ? `${p.toFixed(1)}%` : '—'}
                 </div>
                 <div className="font-mono text-om-faint uppercase tracking-[0.08em]" style={{ fontSize: size * 0.085 }}>
                     OEE

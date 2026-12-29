@@ -2304,7 +2304,7 @@ export default function WorkOrderDetail() {
 
     return (
         <>
-            <Head title={`Work Order ${workOrder.order_no}`} />
+            <Head title={`${__('Work Order')} ${workOrder.order_no}`} />
 
             {/* Live-refresh when the work order changes on the line */}
             {(syncLineId || line) && <LineSync lineId={syncLineId ?? line.id} reloadOnly={['workOrder', 'batchableQty']} />}

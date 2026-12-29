@@ -109,13 +109,17 @@ class LabelTemplate extends Model
     public function getNameAttribute(?string $value): ?string
     {
         // Some label pickers select just the type and name. Never rewrite the stored value.
-        $default = self::DEFAULT_TEMPLATES[$this->attributes['type'] ?? ''] ?? null;
-        if (app()->getLocale() === 'zh-CN' && ($this->attributes['is_default'] ?? true)
-            && $default && $value === $default['legacy']) {
+        return self::displayName($this->attributes['type'] ?? null, $value, $this->attributes['is_default'] ?? true);
+    }
+
+    public static function displayName(?string $type, ?string $name, mixed $isDefault = true): ?string
+    {
+        $default = self::DEFAULT_TEMPLATES[$type ?? ''] ?? null;
+        if (app()->getLocale() === 'zh-CN' && $isDefault && $default && $name === $default['legacy']) {
             return $default['name'];
         }
 
-        return $value;
+        return $name;
     }
 
     /**

@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useIsPresent } from 'motion/react';
 import { ArrowDown, ArrowUp, CornerDownLeft, Search, Zap } from 'lucide-react';
 import { useWorkbench } from './WorkbenchContext.jsx';
 
@@ -8,6 +8,36 @@ function Highlight({ text, query }) {
     const index = text.toLowerCase().indexOf(query.toLowerCase());
     if (index < 0) return text;
     return <>{text.slice(0, index)}<mark>{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>;
+}
+
+function PaletteOverlay({ children, onClose }) {
+    // AnimatePresence retains the last open render until the exit finishes.
+    const present = useIsPresent();
+    return (
+        <motion.div
+            className="ws-palette-overlay"
+            inert={!present}
+            style={{ pointerEvents: present ? 'auto' : 'none' }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0, transition: { duration: 0.1 } }}
+            transition={{ duration: 0.14 }}
+            onMouseDown={(event) => { if (present && event.target === event.currentTarget) onClose(); }}
+        >
+            <motion.div
+                className="ws-palette"
+                role="dialog"
+                aria-modal={present}
+                aria-label="命令面板"
+                initial={{ opacity: 0, y: 10, scale: 0.985 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 6, scale: 0.985, transition: { duration: 0.1 } }}
+                transition={{ type: 'spring', damping: 30, stiffness: 420 }}
+            >
+                {children}
+            </motion.div>
+        </motion.div>
+    );
 }
 
 /**
@@ -23,7 +53,22 @@ export default function CommandPalette({ items }) {
     const returnFocus = useRef(null);
     const listId = useId();
 
-    useEffect(() => {
+    const releaseFocus = () => {
+        if (document.activeElement === inputRef.current) {
+            inputRef.current?.blur();
+        }
+        const target = returnFocus.current;
+        if (target instanceof HTMLElement && target !== document.body && target.isConnected && document.activeElement !== target) {
+            target.focus({ preventScroll: true });
+        }
+    };
+
+    const dismiss = () => {
+        releaseFocus();
+        closePalette();
+    };
+
+    useLayoutEffect(() => {
         if (!paletteOpen) return undefined;
         returnFocus.current = document.activeElement;
         setQuery('');
@@ -31,8 +76,7 @@ export default function CommandPalette({ items }) {
         const timer = setTimeout(() => inputRef.current?.focus(), 10);
         return () => {
             clearTimeout(timer);
-            const target = returnFocus.current;
-            if (target instanceof HTMLElement && target.isConnected) target.focus({ preventScroll: true });
+            releaseFocus();
         };
     }, [paletteOpen]);
 
@@ -41,7 +85,7 @@ export default function CommandPalette({ items }) {
         function onEscape(event) {
             if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
             event.preventDefault();
-            closePalette();
+            dismiss();
         }
         window.addEventListener('keydown', onEscape);
         return () => window.removeEventListener('keydown', onEscape);
@@ -61,7 +105,7 @@ export default function CommandPalette({ items }) {
     }, [active]);
 
     function run(item) {
-        closePalette();
+        dismiss();
         // Let the palette unmount before the command opens dialogs or navigates.
         setTimeout(() => item.run(), 0);
     }
@@ -80,7 +124,7 @@ export default function CommandPalette({ items }) {
         } else if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
-            closePalette();
+            dismiss();
         }
     }
 
@@ -88,82 +132,63 @@ export default function CommandPalette({ items }) {
     return (
         <AnimatePresence>
             {paletteOpen && (
-                <motion.div
-                    key="palette"
-                    className="ws-palette-overlay"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.14 }}
-                    onMouseDown={(event) => { if (event.target === event.currentTarget) closePalette(); }}
-                >
-                    <motion.div
-                        className="ws-palette"
-                        role="dialog"
-                        aria-modal="true"
-                        aria-label="命令面板"
-                        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: 6, scale: 0.985 }}
-                        transition={{ type: 'spring', damping: 30, stiffness: 420 }}
-                    >
-                        <div className="ws-palette-search">
-                            <Search size={17} aria-hidden="true" />
-                            <input
-                                ref={inputRef}
-                                role="combobox"
-                                aria-expanded="true"
-                                aria-controls={listId}
-                                aria-activedescendant={results[active] ? `${listId}-${active}` : undefined}
-                                aria-label="搜索页面与命令"
-                                placeholder="搜索页面、视图与命令…"
-                                value={query}
-                                onChange={(event) => setQuery(event.target.value)}
-                                onKeyDown={onKeyDown}
-                            />
-                            <kbd className="mes-kbd">Esc</kbd>
-                        </div>
-                        <div className="ws-palette-list" id={listId} role="listbox" aria-label="搜索结果" ref={listRef}>
-                            {results.length === 0 && (
-                                <div className="ws-palette-empty">
-                                    没有找到“{query.trim()}”相关的页面或命令，换个关键词试试。
-                                </div>
-                            )}
-                            {results.map((item, index) => {
-                                const Icon = item.icon ?? Zap;
-                                const header = item.group !== lastGroup ? item.group : null;
-                                lastGroup = item.group;
-                                return (
-                                    <React.Fragment key={item.id}>
-                                        {header && <div className="ws-palette-group" role="presentation">{header}</div>}
-                                        <button
-                                            type="button"
-                                            id={`${listId}-${index}`}
-                                            role="option"
-                                            aria-selected={index === active}
-                                            className="ws-palette-opt"
-                                            tabIndex={-1}
-                                            onMouseMove={() => setActive(index)}
-                                            onClick={() => run(item)}
-                                        >
-                                            <span className={`av${item.tone === 'brand' ? ' brand' : ''}`}><Icon size={15} aria-hidden="true" /></span>
-                                            <span className="main">
-                                                <b><Highlight text={item.title} query={query.trim()} /></b>
-                                                {item.hint && <span>{item.hint}</span>}
-                                            </span>
-                                            {item.shortcut && <kbd className="mes-kbd">{item.shortcut.toUpperCase()}</kbd>}
-                                        </button>
-                                    </React.Fragment>
-                                );
-                            })}
-                        </div>
-                        <div className="ws-palette-foot" aria-hidden="true">
-                            <span><ArrowUp size={12} /><ArrowDown size={12} />选择</span>
-                            <span><CornerDownLeft size={12} />打开</span>
-                            <span><kbd className="mes-kbd">?</kbd>快捷键</span>
-                        </div>
-                    </motion.div>
-                </motion.div>
+                <PaletteOverlay key="palette" onClose={dismiss}>
+                    <div className="ws-palette-search">
+                        <Search size={17} aria-hidden="true" />
+                        <input
+                            ref={inputRef}
+                            role="combobox"
+                            aria-expanded="true"
+                            aria-controls={listId}
+                            aria-activedescendant={results[active] ? `${listId}-${active}` : undefined}
+                            aria-label="搜索页面与命令"
+                            placeholder="搜索页面、视图与命令…"
+                            value={query}
+                            onChange={(event) => setQuery(event.target.value)}
+                            onKeyDown={onKeyDown}
+                        />
+                        <kbd className="mes-kbd">Esc</kbd>
+                    </div>
+                    <div className="ws-palette-list" id={listId} role="listbox" aria-label="搜索结果" ref={listRef}>
+                        {results.length === 0 && (
+                            <div className="ws-palette-empty">
+                                没有找到“{query.trim()}”相关的页面或命令，换个关键词试试。
+                            </div>
+                        )}
+                        {results.map((item, index) => {
+                            const Icon = item.icon ?? Zap;
+                            const header = item.group !== lastGroup ? item.group : null;
+                            lastGroup = item.group;
+                            return (
+                                <React.Fragment key={item.id}>
+                                    {header && <div className="ws-palette-group" role="presentation">{header}</div>}
+                                    <button
+                                        type="button"
+                                        id={`${listId}-${index}`}
+                                        role="option"
+                                        aria-selected={index === active}
+                                        className="ws-palette-opt"
+                                        tabIndex={-1}
+                                        onMouseMove={() => setActive(index)}
+                                        onClick={() => run(item)}
+                                    >
+                                        <span className={`av${item.tone === 'brand' ? ' brand' : ''}`}><Icon size={15} aria-hidden="true" /></span>
+                                        <span className="main">
+                                            <b><Highlight text={item.title} query={query.trim()} /></b>
+                                            {item.hint && <span>{item.hint}</span>}
+                                        </span>
+                                        {item.shortcut && <kbd className="mes-kbd">{item.shortcut.toUpperCase()}</kbd>}
+                                    </button>
+                                </React.Fragment>
+                            );
+                        })}
+                    </div>
+                    <div className="ws-palette-foot" aria-hidden="true">
+                        <span><ArrowUp size={12} /><ArrowDown size={12} />选择</span>
+                        <span><CornerDownLeft size={12} />打开</span>
+                        <span><kbd className="mes-kbd">?</kbd>快捷键</span>
+                    </div>
+                </PaletteOverlay>
             )}
         </AnimatePresence>
     );

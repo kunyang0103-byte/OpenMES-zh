@@ -1,30 +1,28 @@
 import { __ } from '../../../lib/i18n';
 
+// The shared field descriptors can be imported before the locale has loaded.
+export const SEVERITY_LABELS = {
+    get LOW() { return __('Low'); },
+    get MEDIUM() { return __('Medium'); },
+    get HIGH() { return __('High'); },
+    get CRITICAL() { return __('Critical'); },
+};
+
 export const ISSUE_TYPE_FIELDS = [
-    { name: 'code', label: __('Code'), required: true },
-    { name: 'name', label: __('Name'), required: true },
+    { name: 'code', get label() { return __('Code'); }, required: true },
+    { name: 'name', get label() { return __('Name'); }, required: true },
     {
         name: 'severity',
-        label: __('Severity'),
+        get label() { return __('Severity'); },
         type: 'select',
         required: true,
-        options: [
-            { value: 'LOW', label: __('Low') },
-            { value: 'MEDIUM', label: __('Medium') },
-            { value: 'HIGH', label: __('High') },
-            { value: 'CRITICAL', label: __('Critical') },
-        ],
+        get options() {
+            return Object.entries(SEVERITY_LABELS).map(([value, label]) => ({ value, label }));
+        },
     },
-    { name: 'is_blocking', label: __('Blocking'), type: 'checkbox' },
-    { name: 'is_active', label: __('Active'), type: 'checkbox' },
+    { name: 'is_blocking', get label() { return __('Blocking'); }, type: 'checkbox' },
+    { name: 'is_active', get label() { return __('Active'); }, type: 'checkbox' },
 ];
-
-export const SEVERITY_LABELS = {
-    LOW: __('Low'),
-    MEDIUM: __('Medium'),
-    HIGH: __('High'),
-    CRITICAL: __('Critical'),
-};
 
 /**
  * A record as form values, and with no record an empty form.

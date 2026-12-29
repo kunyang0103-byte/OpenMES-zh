@@ -14,6 +14,7 @@ use App\Support\TenantContext;
 use App\Support\WorkbenchPermissions;
 use Closure;
 use DomainException;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
@@ -238,7 +239,7 @@ final class AdDirectoryService
             return AdConfigData::normalize($record->only($fields));
         }
         try {
-            return Arr::only($this->settings(null, $tenantId), $fields);
+            return Arr::only($this->defaults($tenantId), $fields);
         } catch (AdDirectoryException $error) {
             if ($withMappings) {
                 throw $error;
@@ -290,7 +291,7 @@ final class AdDirectoryService
     public function enabled(?int $tenantId = null): bool
     {
         try {
-            return $this->record($tenantId)?->is_enabled ?? $this->settings(null, $tenantId)['is_enabled'];
+            return $this->record($tenantId)?->is_enabled ?? $this->defaults($tenantId)['is_enabled'];
         } catch (AdDirectoryException) {
             // A broken optional file must never prevent local administrators signing in.
             return false;
@@ -303,25 +304,49 @@ final class AdDirectoryService
             ->where('tenant_key', $tenantId ?? 0)->where('tenant_id', $tenantId)->first();
     }
 
-    private function settings(?AdDirectoryConfig $record, ?int $tenantId = null): array
+    private function defaults(?int $tenantId): array
+    {
+        return $tenantId === null ? AdConfigData::defaults() : self::UNCONFIGURED;
+    }
+
+    /** @return array{array, array<string, true>} Values and the names of secrets that failed to decrypt. */
+    private function readRecordAttributes(AdDirectoryConfig $record): array
+    {
+        $values = $record->only(AdConfigData::PUBLIC_FIELDS);
+        $unreadable = [];
+        foreach (['bind_password', 'ca_cert_pem'] as $field) {
+            try {
+                $values[$field] = $record->getAttribute($field);
+            } catch (DecryptException) {
+                $values[$field] = null;
+                $unreadable[$field] = true;
+            }
+        }
+
+        return [$values, $unreadable];
+    }
+
+    /** @return array{array, array<string, true>} */
+    private function settings(?AdDirectoryConfig $record, ?int $tenantId): array
     {
         if (! $record) {
-            return $tenantId === null ? AdConfigData::defaults() : self::UNCONFIGURED;
+            return [$this->defaults($tenantId), []];
         }
-        $values = AdConfigData::normalize($record->only([...AdConfigData::PUBLIC_FIELDS, 'bind_password', 'ca_cert_pem']));
+        [$values, $unreadable] = $this->readRecordAttributes($record);
+        $values = AdConfigData::normalize($values);
         $values['config_source'] = 'database';
-        // A saved CA (including its explicit absence) is authoritative. Only the secret can be external.
-        if ($tenantId === null && blank($values['bind_password'])) {
+        // A damaged credential is not an invitation to use the platform password or a different CA.
+        if (! $unreadable && $tenantId === null && blank($values['bind_password'])) {
             $defaults = AdConfigData::defaults();
             if (AdConfigData::trustBoundary($values) === AdConfigData::trustBoundary($defaults)) {
                 $values['bind_password'] = $defaults['bind_password'] ?? null;
             }
         }
 
-        return $values;
+        return [$values, $unreadable];
     }
 
-    private function applyDraft(#[\SensitiveParameter] array $values, #[\SensitiveParameter] array $draft, bool $testing): array
+    private function applyDraft(#[\SensitiveParameter] array $values, #[\SensitiveParameter] array $draft, array $unreadable, bool $testing): array
     {
         foreach (['bind_password', 'ca_cert_pem'] as $secret) {
             if (blank($draft[$secret] ?? null)) {
@@ -337,9 +362,37 @@ final class AdDirectoryService
             }
         }
 
-        $settings = AdConfigData::normalize(array_replace($values, Arr::except($draft, ['clear_ca_cert_pem'])));
-        if (! isset($draft['bind_password']) && AdConfigData::trustBoundary($settings) !== AdConfigData::trustBoundary($values)) {
-            if ($testing || $settings['is_enabled']) {
+        try {
+            $settings = AdConfigData::normalize(array_replace($values, Arr::except($draft, ['clear_ca_cert_pem'])));
+            $connecting = $testing || $settings['is_enabled'];
+            // Check submitted targets even when disabled. Check stored targets before requesting a missing secret.
+            $checkTarget = array_key_exists('server', $draft) || $unreadable
+                || (filled($settings['server'] ?? null) && blank($settings['bind_password'] ?? null));
+            if (filled($draft['server'] ?? null) || ($connecting && $checkTarget)) {
+                [, $uriPort] = AdConfigData::parseServer($settings['server'] ?? '', $settings['use_starttls'] ?? false);
+                if ($connecting && isset($uriPort, $settings['port']) && $uriPort !== $settings['port']) {
+                    throw AdDirectoryException::unconfigured();
+                }
+            }
+        } catch (AdDirectoryException $error) {
+            if ($error->errorCode !== 'AD_UNCONFIGURED') {
+                throw $error;
+            }
+            throw ValidationException::withMessages(['server' => '请检查集团 AD 服务器的加密协议、主机名和端口。']);
+        }
+        if ($connecting && isset($unreadable['bind_password']) && ! isset($draft['bind_password'])) {
+            throw ValidationException::withMessages([
+                'bind_password' => $testing
+                    ? '已保存的只读服务账号密码无法解密，请重新填写后再测试连接。'
+                    : '已保存的只读服务账号密码无法解密，请重新填写后再保存。',
+            ]);
+        }
+        $replacingCa = isset($unreadable['ca_cert_pem']) && array_key_exists('ca_cert_pem', $draft);
+        if ($connecting && isset($unreadable['ca_cert_pem']) && ! $replacingCa) {
+            throw ValidationException::withMessages(['ca_cert_pem' => '已保存的 CA 证书无法解密，请重新填写或清空证书。']);
+        }
+        if (! isset($draft['bind_password']) && ($replacingCa || AdConfigData::trustBoundary($settings) !== AdConfigData::trustBoundary($values))) {
+            if ($connecting) {
                 throw ValidationException::withMessages([
                     'bind_password' => '修改服务器、端口、加密方式、证书或只读账号时，必须重新填写只读账号密码。',
                 ]);
@@ -354,12 +407,16 @@ final class AdDirectoryService
     {
         $record = $this->record($tenantId);
         try {
-            $values = $this->settings($record, $tenantId);
+            [$values, $unreadable] = $this->settings($record, $tenantId);
         } catch (AdDirectoryException) {
             // Keep the administration page available. Never use this display fallback to connect.
-            $values = $record
-                ? [...$record->only([...AdConfigData::PUBLIC_FIELDS, 'bind_password', 'ca_cert_pem']), 'config_source' => 'database']
-                : [...self::UNCONFIGURED, 'login_access_policy' => 'dept_whitelist'];
+            if ($record) {
+                [$values, $unreadable] = $this->readRecordAttributes($record);
+                $values['config_source'] = 'database';
+            } else {
+                $values = [...self::UNCONFIGURED, 'login_access_policy' => 'dept_whitelist'];
+                $unreadable = [];
+            }
         }
 
         return [
@@ -372,6 +429,7 @@ final class AdDirectoryService
             'config_source' => $values['config_source'],
             'has_bind_password' => filled($values['bind_password'] ?? null),
             'has_ca_cert_pem' => filled($values['ca_cert_pem'] ?? null),
+            'credentials_unreadable' => (bool) $unreadable,
             'last_tested_at' => $record?->last_tested_at,
             'last_test_ok' => $record?->last_test_ok,
             'last_test_summary' => $record?->last_test_summary,
@@ -384,16 +442,15 @@ final class AdDirectoryService
         DB::transaction(function () use ($actor, $draft) {
             $record = AdDirectoryConfig::where('tenant_key', $actor->tenant_id ?? 0)->where('tenant_id', $actor->tenant_id)->lockForUpdate()->first()
                 ?? new AdDirectoryConfig(['tenant_key' => $actor->tenant_id ?? 0, 'tenant_id' => $actor->tenant_id]);
-            $baseline = $this->settings($record->exists ? $record : null, $actor->tenant_id);
-            $settings = $this->applyDraft($baseline, $draft, testing: false);
+            [$baseline, $unreadable] = $this->settings($record->exists ? $record : null, $actor->tenant_id);
+            $settings = $this->applyDraft($baseline, $draft, $unreadable, testing: false);
             if ($settings['is_enabled']) {
                 $this->validateConnection($settings);
-            } elseif (filled($draft['server'] ?? null)) {
-                try {
-                    AdConfigData::parseServer($settings['server'], $settings['use_starttls'] ?? false);
-                } catch (AdDirectoryException) {
-                    throw ValidationException::withMessages(['server' => '请检查集团 AD 服务器的加密协议、主机名和端口。']);
-                }
+            }
+            if ($unreadable) {
+                // Eloquent compares encrypted casts by decrypting both originals and replacements.
+                // Drop broken originals from this locked instance before assigning any changes.
+                $record->setRawAttributes(array_diff_key($record->getAttributes(), $unreadable), sync: true);
             }
             $record->fill(Arr::only($settings, AdConfigData::PUBLIC_FIELDS));
             if (filled($draft['bind_password'] ?? null) || blank($settings['bind_password'] ?? null)) {
@@ -444,7 +501,8 @@ final class AdDirectoryService
 
     private function readOrganization(?int $tenantId, ?AdDirectoryConfig $record, #[\SensitiveParameter] array $draft): array
     {
-        $settings = $this->applyDraft($this->settings($record, $tenantId), $draft, testing: true);
+        [$baseline, $unreadable] = $this->settings($record, $tenantId);
+        $settings = $this->applyDraft($baseline, $draft, $unreadable, testing: true);
         $config = $draft ? $this->validateConnection($settings) : new AdConfigData($settings);
         $snapshot = $this->transport->snapshot($config, countsOnly: true);
         $active = array_filter($snapshot['users'], static function (array $entry) use ($settings) {
@@ -536,8 +594,8 @@ final class AdDirectoryService
         if ($record && ! $record->is_enabled) {
             throw AdDirectoryException::unconfigured();
         }
-        $settings = $this->settings($record, $tenantId);
-        if (! $settings['is_enabled']) {
+        [$settings, $unreadable] = $this->settings($record, $tenantId);
+        if ($unreadable || ! $settings['is_enabled']) {
             throw AdDirectoryException::unconfigured();
         }
 
@@ -603,7 +661,8 @@ final class AdDirectoryService
 
                     return DB::transaction(function () use ($run, $start, $settings, $snapshot, $ous, $lock) {
                         $record = AdDirectoryConfig::where('tenant_key', $run->tenant_key)->where('tenant_id', $run->tenant_id)->lockForUpdate()->first();
-                        if ($settings !== $this->settings($record, $run->tenant_id)) {
+                        [$current, $unreadable] = $this->settings($record, $run->tenant_id);
+                        if ($unreadable || $settings !== $current) {
                             throw new AdDirectoryException;
                         }
                         [$counts, $samples] = $this->applySnapshot($run, $settings, $snapshot['users'], $ous);
