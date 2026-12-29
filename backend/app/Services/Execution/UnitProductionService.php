@@ -16,6 +16,7 @@ use App\Services\Lot\LotService;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\UnitSerialisation;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -369,6 +370,14 @@ class UnitProductionService
     {
         return ($repair && $work->status === 'claimed' && $work->claimed_by === $actor->id && $work->target_step === $number)
             || ($work->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $work, $number));
+    }
+
+    private function excludeLinkedInspectionHolds(Builder $holds, object $card, object $work): void
+    {
+        // Repeated inspection failures keep earlier holds open until the final clearance.
+        $holds->whereNot(fn ($query) => $query->where([
+            'card_id' => $card->id, 'step_no' => $work->test_step, 'kind' => ProcessInspectionService::HOLD_KIND,
+        ])->orWhere('id', $work->inspection_hold_id));
     }
 
     public function assertAvailable(SerialUnit $unit, object $card, array $plan, array $step, User $actor, bool $repair = false): void

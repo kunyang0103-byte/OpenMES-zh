@@ -196,11 +196,18 @@ class Execution
         }
         $linked = $work->inspection_hold_id ? $holds->firstWhere('id', $work->inspection_hold_id) : null;
         foreach ($holds as $hold) {
-            if ($hold->card_id !== $work->card_id || $hold->step_no !== $work->test_step) {
+            if ($hold->card_id !== $work->card_id) {
+                return true;
+            }
+            // Parallel DAG test failures on the same unit are resolved sequentially (one open rework per unit).
+            if ($hold->kind === 'test') {
+                continue;
+            }
+            if ($hold->step_no !== $work->test_step) {
                 return true;
             }
             // Repeated process failures are cleared together after the final reinspection.
-            if ($hold->kind === 'test' || ($hold->kind === 'fqc' && ! $work->inspection_hold_id)
+            if (($hold->kind === 'fqc' && ! $work->inspection_hold_id)
                 || ($hold->kind === 'ipqc' && $hold->id === $work->inspection_hold_id)
                 || ($hold->kind === ProcessInspectionService::HOLD_KIND && $linked?->kind === $hold->kind && $hold->id <= $linked->id)) {
                 continue;

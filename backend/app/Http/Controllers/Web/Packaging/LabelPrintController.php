@@ -107,6 +107,25 @@ class LabelPrintController extends Controller
         return $pdf->stream('label-carton-'.DownloadName::safe($carton->carton_no).'.pdf');
     }
 
+    /** Render a container label for an already-authorized caller such as the station badge terminal. */
+    public function renderContainerForAuthorized(Request $request, Pallet|UnitCarton $container, string $format)
+    {
+        if ($container instanceof Pallet) {
+            $template = $this->resolveTemplate($request, LabelTemplate::TYPE_PALLET);
+
+            return $format === 'pdf'
+                ? $this->generator->pdfForPallets(collect([$container]), $template)->stream('label-pallet-'.DownloadName::safe($container->pallet_no).'.pdf')
+                : response($this->generator->zplForPallets(collect([$container]), $template), 200, [
+                    'Content-Type' => 'application/zpl',
+                    'Content-Disposition' => 'attachment; filename=label-pallet-'.DownloadName::safe($container->pallet_no).'.zpl',
+                ]);
+        }
+
+        $template = $this->resolveTemplate($request, LabelTemplate::TYPE_CARTON);
+
+        return $this->generator->pdfForCartons(collect([$container]), $template)->stream('label-carton-'.DownloadName::safe($container->carton_no).'.pdf');
+    }
+
     public function palletZpl(PrintMultipleLabelsRequest $request, Pallet $pallet)
     {
         $request->ensureVisible($pallet);

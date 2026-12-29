@@ -693,11 +693,8 @@ class TerminalInlineController
         abort_unless((int) $order->line_id === (int) $station->line_id && $this->container($row)['status'] === 'closed', 404);
         $request->query->remove('template');
         $labels = app(LabelPrintController::class);
-        if ($type === 'pallet') {
-            return $format === 'pdf' ? $labels->palletPdf($request, $row) : $labels->palletZpl($request, $row);
-        }
-        if ($format === 'pdf') {
-            return $labels->cartonPdf($request, $row);
+        if ($type === 'pallet' || $format === 'pdf') {
+            return $labels->renderContainerForAuthorized($request, $row, $format);
         }
 
         $code = str_replace(['^', '~', "\r", "\n"], '', $row->carton_no);

@@ -70,7 +70,12 @@ class PrintMultipleLabelsRequest extends FormRequest
         $shipping = in_array($model, [Pallet::class, UnitCarton::class], true)
             && ($actor->hasAnyRole(['Admin', 'Supervisor']) || $actor->checkPermissionTo(Execution::SHIP));
         if (! $shipping) {
-            app(ShiftSupport::class)->constrainOrders($orders, $actor);
+            $selectedLine = $this->hasSession() ? $this->session()->get('selected_line_id') : null;
+            if (is_numeric($selectedLine) && ! $actor->hasAnyRole(['Admin', 'Supervisor']) && ! $actor->lines()->exists()) {
+                $orders->where('line_id', (int) $selectedLine);
+            } else {
+                app(ShiftSupport::class)->constrainOrders($orders, $actor);
+            }
         }
 
         $orderIds = (clone $orders)->select('id');
