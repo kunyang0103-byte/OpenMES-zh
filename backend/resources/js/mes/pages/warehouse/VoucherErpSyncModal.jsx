@@ -28,6 +28,7 @@ function errorText(error) {
     if (error.status === 403) return '当前账号无权使用此 ERP 发料只读源。';
     if (error.status === 404) return '发料单或同步批次不可用，请刷新后重试。';
     const message = Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+    if (/MES_ERP_|\.env\b/i.test(message)) return '请联系管理员检查 ERP 发料只读数据源配置。';
     return /\p{Script=Han}/u.test(message) ? message : '操作未完成，请刷新后核对发料单与 ERP 凭据。';
 }
 
@@ -157,9 +158,9 @@ export default function VoucherErpSyncModal({ voucher, onClose, onManual, onSave
                 <Button variant="secondary" onClick={() => search(request.term)}>重试</Button>}>{error}</InlineAlert>}
             {submission === 'automatic' || (loading && request.initial)
                 ? <p role="status">{submission === 'automatic' ? '正在自动匹配并同步唯一 ERP 发料单…' : '正在读取 ERP 发料单…'}</p>
-                : data?.configured === false ? <InlineAlert tone="warning" title={data.message || '尚未配置 ERP 发料只读数据源。'}
+                : data?.configured === false ? <InlineAlert tone="warning" title="尚未配置 ERP 发料只读数据源。"
                     actions={<Button variant="secondary" onClick={onManual}>手工登记 ERP 凭证号</Button>}>
-                    请联系管理员配置 MES_ERP_DISPATCH_READ_URL 或 MES_ERP_DISPATCH_READ_FILE。
+                    请联系管理员配置 ERP 发料只读接口或导入文件。
                 </InlineAlert> : <>
                     {reconcile && <InlineAlert tone="info">{voucher.voucher_type === 'emergency_reissue' ? '本单为紧急补发单' : '本发料单已在 MES 完成发料'}，确认后仅关联所选物料的 ERP 发料凭证号，不会重复生成发料批次。全部单据同步后，本单将标记为「ERP 已入账」。</InlineAlert>}
                     {!reconcile && data?.voucher_has_erp_jobs === false && <InlineAlert tone="info">

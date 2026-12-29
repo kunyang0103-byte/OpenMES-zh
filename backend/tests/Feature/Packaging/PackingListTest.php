@@ -54,6 +54,7 @@ class PackingListTest extends TestCase
     public function test_the_document_is_a_pdf_for_signed_in_operators(): void
     {
         $wo = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->attach($wo->line_id);
         $pallet = Pallet::create(['work_order_id' => $wo->id, 'status' => 'open', 'qty' => 0]);
 
         $this->get(route('packaging.labels.pallet.packing-list', $pallet))->assertRedirect('/login');

@@ -477,6 +477,47 @@ describe('电子流转卡', () => {
         expect(saved.items).toEqual([{ item_id: 'visual', value: 'true', note: '无划痕' }]);
     });
 
+    it.each(['open', 'sealed'])('仅质量权限可查询 %s 包装工位并移出容器，不能开箱或封箱', async (state) => {
+        const path = `${base}/orders/units/101/packaging`;
+        const writes = [];
+        await mount('/mes/orders/18?unit=101&step=40&tab=packing', async (url, options) => {
+            if (options.method === 'POST') {
+                writes.push([url.pathname, JSON.parse(options.body)]);
+                return json({});
+            }
+            if (url.pathname === path) return json({ station_id: null, station_choices: [8, 9] });
+            const { data } = await traveler(url).json();
+            data.route.steps[3].traveler = { pack_to_stock: true };
+            Object.assign(data.steps[3], { station_id: null, station_choices: [] });
+            data.packing = { state, carton_id: 4, carton: 'C-4', carton_open: state === 'open' };
+            data.fqc = { passed: true };
+            return json(data);
+        }, ['execution.quality'], 'quality');
+        const station = await find(() => [...container.querySelectorAll('label')].find((label) => label.textContent === '包装工位')?.control);
+        expect(button('开新箱')).toBeUndefined();
+        expect(button('封箱')).toBeUndefined();
+        expect(button('移出容器').disabled).toBe(true);
+        expect(button('移出容器').title).toContain('选择包装工位');
+        expect(container.querySelector('a[href$="/packaging/labels/carton/4/pdf"]')).toBeTruthy();
+        await select(station, '9');
+        await type(container.querySelector('input[name="reason"]'), '质量抽检');
+        await click('移出容器');
+        expect(writes).toEqual([[`${path}/unpack`, { station_id: 9, reason: '质量抽检' }]]);
+    });
+
+    it.each([['execution.device', false], ['execution.ship', true], ['view work orders', true]])('%s 的包装标签按权限展示', async (permission, printable) => {
+        await mount('/mes/orders/18?unit=101&step=40&tab=packing', async (url) => {
+            const { data } = await traveler(url).json();
+            data.packing = { state: 'sealed', carton_id: 7, pallet_id: 8 };
+            return json(data);
+        }, [permission]);
+        const panel = await find(() => container.querySelector('#traveler-panel-packing'));
+        expect(panel.textContent).toContain('包装状态');
+        expect(panel.textContent.includes('打印标签')).toBe(printable);
+        expect(panel.querySelectorAll('a[href*="/packaging/labels/"]')).toHaveLength(printable ? 5 : 0);
+        expect(button('移出容器')).toBeUndefined();
+    });
+
     it('已封箱可选择在用托盘上托、作废其他空箱并填写移出原因', async () => {
         const path = `${base}/orders/units/101/packaging`;
         const posts = [];
@@ -495,6 +536,7 @@ describe('电子流转卡', () => {
             return json(data);
         });
         expect((await find(() => button('本箱上托'))).disabled).toBe(true);
+        expect(button('本箱上托').title).toContain('选择在用托盘');
         const pallet = [...container.querySelectorAll('label')].find((label) => label.textContent === '选择在用托盘').control;
         await select(pallet, '5');
         await click('本箱上托');
@@ -506,6 +548,24 @@ describe('电子流转卡', () => {
             [`${path}/cartons/6/discard`, { station_id: 8 }],
             [`${path}/unpack`, { station_id: 8, reason: '装箱错误' }],
         ]);
+    });
+
+    it('流转卡对建台数量、可放行缺件和检验值分别解释禁用原因', async () => {
+        const inspection = { step: 20, cycle: 2, sheets: [sheet], signatures: [], items: [], gate: { ng_items: [], ng_ipqc_items: [] } };
+        await mount('/mes/orders/18?unit=101&step=20', async (url) => {
+            const { data } = await traveler(url, inspection).json();
+            return json({ ...data, launch_capacity: 0, remaining_bom: [] });
+        });
+        await find(() => button('保存过程检验'));
+        for (const [name, hint] of [['首站发号/建台', '已无可建台数量'], ['新增欠料放行', '没有可放行的缺件'], ['保存过程检验', '录入或修改']]) {
+            expect(button(name).disabled).toBe(true);
+            expect(button(name).title).toContain(hint);
+        }
+        await type(container.querySelector('input[aria-label="实际宽度"]'), 'abc');
+        expect(button('保存过程检验').title).toContain('格式');
+        await type(container.querySelector('input[aria-label="实际宽度"]'), '123456789012.000001');
+        expect(button('保存过程检验').title).toBe('');
+        expect(button('保存过程检验').disabled).toBe(false);
     });
 
     it('让步后保留原始 NG，按当前门禁决定是否提示冻结', async () => {
@@ -712,6 +772,43 @@ describe('电子流转卡', () => {
         });
     });
 
+    it('流转卡先压缩超大检验照片再提交，保持工序和检验项上下文', async () => {
+        const camera = { ...sheet, parameters: { ...sheet.parameters, items: [{ ...sheet.parameters.items[0], photo_policy: 'required' }] } };
+        const inspection = { step: 20, cycle: 2, sheets: [camera], items: [], signatures: [], evidences: [] };
+        const photo = new File(['原始照片'], 'large.png', { type: 'image/png' });
+        Object.defineProperty(photo, 'size', { value: 9 * 1024 * 1024 });
+        const bitmap = { width: 4096, height: 2048, close: vi.fn() };
+        vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
+        // jsdom has no camera picker. Supply the selected File to the form.
+        vi.stubGlobal('FormData', class extends FormData {
+            constructor(form) {
+                super(form);
+                if (form?.elements.namedItem('photo')) this.set('photo', photo);
+            }
+        });
+        const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() });
+        const encoder = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['jpg'], { type })));
+        let uploaded;
+        try {
+            await mount('/mes/orders/18?unit=101&step=20', (url, options) => {
+                if (url.pathname.endsWith('/inspection/evidence')) {
+                    uploaded = options.body;
+                    return json({});
+                }
+                return traveler(url, inspection);
+            });
+            await click('上传照片');
+            const form = (await find(dialog)).querySelector('form');
+            await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+            expect(uploaded.get('photo')).toMatchObject({ name: 'large.jpg', type: 'image/jpeg', size: 3 });
+            expect(Object.fromEntries(uploaded)).toMatchObject({ action_id: sheet.id, item_id: 'width', step: '20', cycle: '2' });
+            expect(bitmap.close).toHaveBeenCalledOnce();
+        } finally {
+            context.mockRestore();
+            encoder.mockRestore();
+        }
+    });
+
     async function openPhotoPreview(setIntervalSpy, lifetime = 60_000) {
         const camera = { ...sheet, parameters: { ...sheet.parameters, items: [{ ...sheet.parameters.items[0], photo_policy: 'required' }] } };
         const photo = { action_id: sheet.id, item_id: 'width', id: 1, filename: 'width.jpg', url: '/width.jpg' };
@@ -870,7 +967,7 @@ describe('办公室工单与预装', () => {
     }
 
     it.each(['工具栏', '命令面板'])('有建单和计划页权限时可从%s下达生产工单', async (entry) => {
-        await openOrders(['create work orders']);
+        await openOrders(['create work orders', 'view work orders']);
         const toolbar = container.querySelector('.ws-topbar');
         const release = button('下达生产工单', toolbar);
         expect(release.classList.contains('mes-button--primary')).toBe(true);
@@ -883,7 +980,7 @@ describe('办公室工单与预装', () => {
     it.each([
         ['仅可查看工单', ['view work orders']],
         ['可编辑但不可创建工单', ['view work orders', 'edit work orders']],
-        ['有建单权限但工位账号不可进入计划页', ['create work orders'], 'workstation'],
+        ['有建单权限但工位账号不可进入计划页', ['create work orders', 'view work orders'], 'workstation'],
     ])('%s时隐藏下达按钮和命令', async (_, permissions, accountType) => {
         await openOrders(permissions, accountType);
         expect(button('下达生产工单', container.querySelector('.ws-topbar'))).toBeUndefined();
@@ -1175,6 +1272,45 @@ describe('办公室工单与预装', () => {
         expect(container.textContent).toContain('PA-B-DEMO · 预装 · 剩余预留 1 件');
     });
 
+    it('仅有操作权限的拆离抽屉使用当前安装记录和主工单产线工位，无需追溯查询', async () => {
+        const batch = { id: 8, code: 'PA-B-8', status: 'released' };
+        const part = { id: 12, code: 'PA-U-12', bound_at: '2026-12-03', target_line_id: 4,
+            binding: { id: 37, step_no: 20, order_no: 'WO-HOST', serial_no: 'HOST-SN', workstation_id: 9 } };
+        const workstations = [{ id: 9, line_id: 4, code: 'WS-9', name: '并入' }, { id: 10, line_id: 5, code: 'WS-10', name: '其他线' }];
+        const writes = [];
+        await mount('/mes/preassembly?tab=parts', (url, options) => {
+            if (options.method === 'POST') {
+                writes.push([url.pathname, JSON.parse(options.body)]);
+                return json({});
+            }
+            if (url.pathname.endsWith('/batches/8')) return json({ ...batch, parts: [part], workstations });
+            return json([batch]);
+        }, ['execution.operate']);
+        await click('解绑/拆除（审计留痕）');
+        const drawer = await find(dialog);
+        expect(drawer.querySelector('[name="binding"]').value).toBe('37');
+        expect(drawer.textContent).toContain('WO-HOST · HOST-SN · 工序 20 · WS-9');
+        expect(drawer.textContent).not.toContain('其他线');
+        expect(drawer.querySelector('[name="serial"]').value).toBe('');
+        await submit({ serial: 'HOST-SN', reason: '返工拆件' });
+        expect(writes).toEqual([[`${base}/preassembly/bindings/37/detach`, {
+            serial: 'HOST-SN', station: '9', code: 'PA-U-12', reason: '返工拆件',
+        }]]);
+        expect(fetch.mock.calls.some(([url]) => url.includes('/trace/search'))).toBe(false);
+    });
+
+    it.each([null, 38])('历史预装单件按已有安装记录编号 %s 决定是否可提交', async (bindingId) => {
+        const batch = { id: 7, code: 'PA-B-7', status: 'released' };
+        const part = { id: 13, code: 'PA-U-13', bound_at: '2026-12-03', target_line_id: 4, binding_id: bindingId, step_no: 20 };
+        await mount('/mes/preassembly?tab=parts', (url) => url.pathname.endsWith('/batches/7')
+            ? json({ ...batch, parts: [part], workstations: [{ id: 9, line_id: 4, code: 'WS-9' }] }) : json([batch]), ['execution.operate']);
+        await click('解绑/拆除（审计留痕）');
+        const drawer = await find(dialog);
+        expect(drawer.textContent).toContain(bindingId ? '记录 #38 · 工序 20' : '未找到可操作的安装记录或工位');
+        expect(drawer.querySelector('button[type="submit"]').disabled).toBe(!bindingId);
+        expect(fetch.mock.calls.some(([url]) => url.includes('/trace/search'))).toBe(false);
+    });
+
     it('工单预留优先显示冻结路线标签，旧记录的默认需求项显示中文', async () => {
         const batch = { id: 8, code: 'PA-B-LABEL', status: 'released' };
         const reservations = [
@@ -1208,6 +1344,37 @@ describe('办公室工单与预装', () => {
         await expectHeading(detail.parts[0].code);
         await click('工单预留分配');
         await expectHeading('主工单 WO-DEMO · 工序 30');
+    });
+
+    it.each(['parts', 'allocations'])('%s 连续输入只发一次请求，取消过期查询且不派发其明细', async (tab) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        let resolve;
+        let signal;
+        const queries = [];
+        try {
+            await mount('/mes/preassembly?tab=' + tab, (url, options) => {
+                queries.push(url.searchParams.get('q') ?? url.pathname.split('/').at(-1));
+                if (url.searchParams.get('q') === 'AB') {
+                    signal = options.signal;
+                    return new Promise((done) => { resolve = done; });
+                }
+                return json([]);
+            }, ['view work orders']);
+            const input = container.querySelector('input[type=search]');
+            await type(input, 'A');
+            await type(input, 'AB');
+            await act(async () => vi.advanceTimersByTimeAsync(299));
+            expect(queries).toEqual(['batches']);
+            await act(async () => vi.advanceTimersByTimeAsync(1));
+            expect(queries).toEqual(['batches', 'AB']);
+            await type(input, 'ABC');
+            expect(signal.aborted).toBe(true);
+            await act(async () => resolve(json([{ id: 9 }])));
+            await act(async () => vi.advanceTimersByTimeAsync(300));
+            expect(queries).toEqual(['batches', 'AB', 'ABC']);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('只读台账保留列表展开，跨页签保留查询并显示库位码和主工单号', async () => {

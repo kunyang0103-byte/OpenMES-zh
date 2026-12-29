@@ -13,6 +13,7 @@ import { canAccessPage, pages } from '../../lib/navigation.js';
 import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { usePolledResource } from '../../lib/realtime.js';
+import { photoAccept, prepareTabletPhoto } from '../../components/inspection/photoUpload.js';
 import {
     AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs,
 } from '../../components/MotionPrimitives.jsx';
@@ -291,6 +292,7 @@ export function ActionDialog({ action, onClose, onDone }) {
         setBusy(true);
         setError('');
         try {
+            if (fields.photo instanceof File) fields.photo = await prepareTabletPhoto(fields.photo);
             if (action.prepare && !challenge) {
                 const body = buildBody();
                 const result = await post(action.prepare, body);
@@ -359,7 +361,8 @@ export function ActionDialog({ action, onClose, onDone }) {
                             <Button variant="secondary" onClick={() => { setError(''); setChallenge(null); }}>重新发起核验</Button>
                         </>
                     ) : !rework && action.fields}
-                    <Button type="submit" disabled={busy || Boolean(challenge && time === 0)}>
+                    <Button type="submit" disabled={busy || Boolean(challenge && time === 0)}
+                        title={busy ? '正在提交，请稍候' : challenge && time === 0 ? '签字核验已过期，请重新发起核验' : undefined}>
                         {busy ? '正在提交…' : action.prepare && !challenge ? action.prepareLabel ?? '发起本人签字核验' : action.submitLabel ?? action.title}
                     </Button>
                 </fieldset>
@@ -408,7 +411,7 @@ function SemiFinishedStock({ unit, locations, loading, setAction }) {
     if (!unit.can_store_semi_finished) return null;
     if (!locations?.length) return <NoSemiFinishedLocations />;
     return <div className="mes-button-row">
-        <Button disabled={loading} onClick={() => setAction({
+        <Button disabled={loading} title={loading ? '正在读取流转卡，请稍候' : undefined} onClick={() => setAction({
             title: '办理半成品入库', context: serial(unit), path: `${MES_API}/execution/units/${unit.id}/semi-finished-store`, receipt: true,
             fields: <SemiFinishedLocationField locations={locations} />,
             body: (fields) => {
@@ -492,9 +495,11 @@ function BatchLabelPicker({ orderId, units, hasTemplate }) {
     return <div className="mes-stack">
         {hasTemplate === false && <InlineAlert tone="warning">请管理员配置包含条码或二维码的整机标签模板。</InlineAlert>}
         <div className="mes-button-row">
-            <Button variant="secondary" disabled={!unconfirmedIds.length} onClick={() => setSelected(new Set(unconfirmedIds))}>全选未贴码</Button>
-            <Button variant="secondary" disabled={!printable.length} onClick={() => setSelected(new Set(printable.map((unit) => unit.id)))}>全选在制</Button>
-            <Button variant="ghost" disabled={!selectedIds.length} onClick={() => setSelected(new Set())}>清空选择</Button>
+            <Button variant="secondary" disabled={!unconfirmedIds.length} title={!unconfirmedIds.length ? '没有可打印的未贴码设备' : undefined}
+                onClick={() => setSelected(new Set(unconfirmedIds))}>全选未贴码</Button>
+            <Button variant="secondary" disabled={!printable.length} title={!printable.length ? '没有可打印的在制设备' : undefined}
+                onClick={() => setSelected(new Set(printable.map((unit) => unit.id)))}>全选在制</Button>
+            <Button variant="ghost" disabled={!selectedIds.length} title={!selectedIds.length ? '尚未选择设备' : undefined} onClick={() => setSelected(new Set())}>清空选择</Button>
         </div>
         <ul className="max-h-64 overflow-y-auto divide-y divide-slate-200 border-y border-slate-200" aria-label="设备标签">
             {units.map((unit) => <li key={unit.id}>
@@ -638,6 +643,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     }
 
     const orderClosed = ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase());
+    const loadingHint = loading ? '正在读取流转卡，请稍候' : undefined;
+    const launchHint = loadingHint ?? (orderClosed ? '工单已结束，不能继续发号建台'
+        : launchLimit === 0 ? '工单已无可建台数量，请核对计划数量和已发号台数' : undefined);
     useWorkbenchCommands([
         ...tabList.map((entry, index) => ({
             id: `traveler:tab:${entry.value}`, group: '电子流转卡 · 页签', title: `切换到「${entry.label}」`, icon: entry.icon,
@@ -681,7 +689,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                                 <div className="mes-button-row" role="group" aria-label="单台快捷切换">
                                     {data.units.map((row) => {
                                         const selected = same(row.id, unit?.id);
-                                        return <Button key={row.id} variant={selected ? 'primary' : 'secondary'} aria-pressed={selected} disabled={loading} onClick={() => selectUnit(row.id)}>
+                                        return <Button key={row.id} variant={selected ? 'primary' : 'secondary'} aria-pressed={selected} disabled={loading} title={loadingHint} onClick={() => selectUnit(row.id)}>
                                             <span className="mes-mono">{serial(row) ?? `#${row.id}`}</span><UnitState unit={row} selected={selected} data={data} />
                                         </Button>;
                                     })}
@@ -693,15 +701,15 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     {unit && tab !== 'packing' && !order.is_preassembly_branch
                         && <SemiFinishedStock locations={data.semi_finished_locations} {...{ unit, loading, setAction }} />}
                     <div className="mes-button-row">
-                        {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}><ScanLine size={14} aria-hidden="true" />批量生成 SN</Button>}
-                        {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} title="批量打印标签（P）" onClick={() => setPrintLabels(true)}><Printer size={14} aria-hidden="true" />批量打印标签</Button>}
+                        {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} title={loadingHint} onClick={openBatchLaunch}><ScanLine size={14} aria-hidden="true" />批量生成 SN</Button>}
+                        {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} title={loadingHint ?? '批量打印标签（P）'} onClick={() => setPrintLabels(true)}><Printer size={14} aria-hidden="true" />批量打印标签</Button>}
                         {!loading && auth.can('view work orders') && (unit?.sn || unit?.serial_no) && (
                             <a className="mes-button mes-button--secondary" target="_blank" rel="noopener"
                                 href={`${MES_API}/trace/factory-test-report?${new URLSearchParams({ q: serial(unit) })}`}>
                                 <Download size={14} aria-hidden="true" />出厂测试报告 PDF
                             </a>
                         )}
-                        {operate && <Button variant="secondary" disabled={loading || launchLimit === 0 || orderClosed} onClick={() => setAction({
+                        {operate && <Button variant="secondary" disabled={Boolean(launchHint)} title={launchHint} onClick={() => setAction({
                             title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
                             fields: <>
                                 <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
@@ -716,27 +724,27 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         })}><ScanLine size={14} aria-hidden="true" />首站发号/建台</Button>}
                         {operate && launchLimit === 0 && <span className="mes-muted">工单已无可建台数量，请核对计划数量和已发号台数。</span>}
                         {label?.can_print && <a className="mes-button mes-button--secondary" href={appPath(`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`)} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
-                        {label?.can_confirm && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
+                        {label?.can_confirm && <Button variant="secondary" disabled={loading} title={loadingHint} onClick={() => labelAction(
                             'label-confirm', '贴码回扫确认', <><StationField choices={label.reprint_stations?.readable} station={label.station_id ?? station} /><Input label="实物标签条码" name="scan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                             (fields) => fields,
                         )}>贴码回扫确认</Button>}
-                        {(label?.can_reprint || label?.can_verify) && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
+                        {(label?.can_reprint || label?.can_verify) && <Button variant="secondary" disabled={loading} title={loadingHint} onClick={() => labelAction(
                             'label-reprint', '授权重打标签', <ReprintFields label={label} station={label.station_id ?? station} />,
                             (fields) => fields, { idempotent: true, onSuccess: (result) => setPreview({ title: '已授权重打标签', links: [['下载 PDF 标签', result.pdf], ['下载 ZPL 标签', result.zpl]] }) },
                         )}>授权重打标签</Button>}
-                        {operate && unit && !unit.sn && !unit.serial_no && bind && !pendingSn && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
+                        {operate && unit && !unit.sn && !unit.serial_no && bind && !pendingSn && <Button variant="secondary" disabled={loading} title={loadingHint} onClick={() => labelAction(
                             'bind-final-sn', '中途绑最终 SN', <>{stationField}<Input label="实物 PSN" name="psn" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                                 <Input label="最终 SN" name="code" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                             (fields) => ({ ...identity, ...fields, action_id: bind.id }),
                         )}>中途绑最终 SN</Button>}
                         {operate && unit && !unit.sn && !unit.serial_no && bind && pendingSn && <>
                             <span>待回扫最终 SN · {pendingSn}</span>
-                            <Button disabled={loading} onClick={() => labelAction(
+                            <Button disabled={loading} title={loadingHint} onClick={() => labelAction(
                                 'bind-final-sn', '回扫确认最终 SN', <>{stationField}
                                     <Input label="最终 SN 回扫" name="rescan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                                 (fields) => ({ ...identity, ...fields, code: pendingSn, action_id: bind.id }),
                             )}>回扫确认最终 SN</Button>
-                            <Button variant="secondary" disabled={loading} onClick={() => setAction({
+                            <Button variant="secondary" disabled={loading} title={loadingHint} onClick={() => setAction({
                                 title: '取消待确认 SN', path: `${unitPath}/label-cancel`, receipt: true,
                                 fields: <>{stationField}<p>确认取消本台预留的最终 SN {pendingSn}？</p></>,
                                 body: (fields) => ({ ...identity, ...fields, kind: 'cancel_bind_final_sn' }),
@@ -759,7 +767,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         <p>{prep.text}</p>
                         {prep.performed_at && <p className="mes-muted">{[prep.person, prep.workstation, formatDateTime(prep.performed_at)].filter(Boolean).join(' · ')}</p>}
                         {operate && prep.current && !prep.performed_at && <div>
-                            <Button variant="secondary" disabled={loading} onClick={() => openPreparation(prep)}>确认准备完成</Button>
+                            <Button variant="secondary" disabled={loading} title={loadingHint} onClick={() => openPreparation(prep)}>确认准备完成</Button>
                         </div>}
                     </li>)}
                 </ul>
@@ -843,9 +851,12 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
     const rows = Array.isArray(resource.data?.data) ? resource.data.data : [];
     const canAuthorize = ['admin', 'supervisor'].includes(auth.role) || auth.can('execution.supervise') || auth.can('execution.quality');
     const canResolve = canAuthorize || auth.can('execution.operate');
-    const unavailable = loading || resource.loading || Boolean(resource.error);
+    const loadingHint = loading || resource.loading ? '正在读取欠料记录，请稍候' : undefined;
+    const unavailableHint = loadingHint ?? (resource.error ? '欠料记录读取失败，请先刷新欠料' : undefined);
+    const unavailable = Boolean(unavailableHint);
     const editable = !['completed', 'scrapped', 'shipped'].includes(unit.status) && !data.packing?.packed_at;
     const options = shortageOptions(data, rows, identity.step);
+    const authorizeHint = unavailableHint ?? (!identity.step ? '请先选择工序' : !options.length ? '当前工序没有可放行的缺件' : undefined);
     const previousCycle = (row) => {
         const step = data.steps?.find((step) => same(step.number, row.step_no));
         return step?.cycle != null && row.cycle != null && !same(step.cycle, row.cycle);
@@ -905,8 +916,8 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
     }
 
     return <Card title="单台欠料与待补录 SN 管控" actions={<div className="mes-button-row">
-        <Button variant="secondary" disabled={loading || resource.loading} onClick={resource.refresh}>刷新欠料</Button>
-        {editable && canAuthorize && <Button disabled={unavailable || !identity.step || !options.length} onClick={authorize}>新增欠料放行</Button>}
+        <Button variant="secondary" disabled={Boolean(loadingHint)} title={loadingHint} onClick={resource.refresh}>刷新欠料</Button>
+        {editable && canAuthorize && <Button disabled={Boolean(authorizeHint)} title={authorizeHint} onClick={authorize}>新增欠料放行</Button>}
     </div>}>
         {resource.error && <InlineAlert tone="danger">读取本台欠料记录失败，请刷新欠料后重试。</InlineAlert>}
         {!unavailable && editable && canAuthorize && <p className="mes-muted">
@@ -928,14 +939,16 @@ function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
             { key: 'reason', label: '原因', render: (row) => <>{row.reason}{row.reject_reason && <p>驳回原因 · {row.reject_reason}</p>}{row.cancel_reason && <p>撤销原因 · {row.cancel_reason}</p>}</> },
             { key: 'actions', label: '操作', sortable: false, render: (row) => row.status === 'pending' && canAuthorize
                 ? <div className="mes-button-row">
-                    <Button disabled={unavailable || !editable || previousCycle(row)} onClick={() => decide(row, true)}>批准放行</Button>
-                    <Button variant="danger" disabled={unavailable} onClick={() => decide(row, false)}>驳回</Button>
+                    <Button disabled={unavailable || !editable || previousCycle(row)}
+                        title={unavailableHint ?? (!editable ? '整机当前状态不允许放行' : previousCycle(row) ? '该申请属于上一轮工序，不能继续放行' : undefined)}
+                        onClick={() => decide(row, true)}>批准放行</Button>
+                    <Button variant="danger" disabled={unavailable} title={unavailableHint} onClick={() => decide(row, false)}>驳回</Button>
                 </div>
                 : row.status === 'open' && canResolve
                 ? <div className="mes-button-row">
                     {previousCycle(row) ? <span>第 {row.cycle} 轮放行已失效，请联系主管撤销。</span>
-                        : editable && <Button disabled={unavailable} onClick={() => change(row, true)}>扫码补齐</Button>}
-                    {canAuthorize && <Button variant="danger" disabled={unavailable} onClick={() => change(row, false)}>撤销放行</Button>}
+                        : editable && <Button disabled={unavailable} title={unavailableHint} onClick={() => change(row, true)}>扫码补齐</Button>}
+                    {canAuthorize && <Button variant="danger" disabled={unavailable} title={unavailableHint} onClick={() => change(row, false)}>撤销放行</Button>}
                 </div> : '—' },
         ]} />}
     </Card>;
@@ -1373,6 +1386,9 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
     const signatures = (state.signatures ?? []).filter((row) => row.action_id === sheet.id);
     const changed = params.items.filter((row) => Object.hasOwn(draft, row.id));
     const ipqcChanged = params.items.filter((row) => row.ipqc_verify && Object.hasOwn(ipqcDraft, row.id));
+    const saveHint = !changed.length ? '请先录入或修改过程检验结果'
+        : changed.some((item) => inspectVerdict(item, draft[item.id].value) === 'invalid') ? '请修正格式有误的检验值' : undefined;
+    const ipqcHint = ipqcChanged.some((item) => inspectVerdict(item, ipqcDraft[item.id].value) === 'invalid') ? '请修正格式有误的复核值' : undefined;
 
     const dirty = changed.length > 0 || ipqcChanged.length > 0;
     const encode = (item, source) => {
@@ -1494,7 +1510,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                                 <div className="mes-button-row">
                                     {item.photo_policy !== 'optional' && <Badge tone="info">{item.photo_policy === 'required' ? '必拍照' : 'NG 必拍照'}</Badge>}
                                     <Button variant="secondary" onClick={() => setAction(actionConfig('evidence', '上传检验照片',
-                                        <>{stationField}<Input name="photo" type="file" label={`${item.label} 照片`} accept="image/jpeg,image/png,image/webp" capture="environment" required /></>,
+                                        <>{stationField}<Input name="photo" type="file" label={`${item.label} 照片`} accept={photoAccept} capture="environment" required /></>,
                                         (values) => {
                                             const form = new FormData();
                                             Object.entries({ ...values, action_id: sheet.id, item_id: item.id }).forEach(([name, entry]) => form.append(name, entry));
@@ -1508,8 +1524,8 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                     );
                 })}
                 <div className="mes-button-row">
-                    {working && <Button disabled={!changed.length || changed.some((item) => inspectVerdict(item, draft[item.id].value) === 'invalid')} onClick={save}>保存过程检验</Button>}
-                    {canIpqc && ipqcChanged.length > 0 && <Button variant="secondary" disabled={ipqcChanged.some((item) => inspectVerdict(item, ipqcDraft[item.id].value) === 'invalid')} onClick={saveIpqc}>保存 IPQC 复核</Button>}
+                    {working && <Button disabled={Boolean(saveHint)} title={saveHint} onClick={save}>保存过程检验</Button>}
+                    {canIpqc && ipqcChanged.length > 0 && <Button variant="secondary" disabled={Boolean(ipqcHint)} title={ipqcHint} onClick={saveIpqc}>保存 IPQC 复核</Button>}
                     {dirty && signatureRoles.length > 0 && <span className="mes-muted">请先保存检验修改后再签认</span>}
                     {signatureRoles.map((role) => {
                         const stale = state.gate?.stale_signatures?.some((ref) => ref.action_id === sheet.id && ref.role_type === role);
@@ -1518,7 +1534,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                         const enabled = role === 'self' ? working : role === 'supervisor' ? canSupervise : mutual;
                         if (!enabled) return null;
                         return (
-                            <Button key={role} variant="secondary" disabled={dirty} onClick={() => setAction(actionConfig(
+                            <Button key={role} variant="secondary" disabled={dirty} title={dirty ? '请先保存检验修改后再签认' : undefined} onClick={() => setAction(actionConfig(
                                 'sign', roleLabel(role), <>
                                     {stationField}
                                     {role === 'mutual' && <MutualSignFields reauth={Boolean(params.mutual_reauth)} />}
@@ -2120,7 +2136,8 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                         <Link className="mes-button mes-button--secondary" to="/quality?tab=bad-parts">不良品台账</Link>
                         {canQuality && !rework && offers.map((offer) => <div key={offer.report_id} className="mes-button-row">
                             <span>工序 {offer.test_step} · 失败报告 #{offer.report_id}</span>
-                            <Button disabled={!offer.can_sign} onClick={() => authorizeRetest(offer)}>授权复测</Button>
+                            <Button disabled={!offer.can_sign} title={!offer.can_sign ? (offer.pending_review ? '请先复核测试报告' : '请核对复测工序状态和签署资格') : undefined}
+                                onClick={() => authorizeRetest(offer)}>授权复测</Button>
                             {!offer.can_sign && <span className="mes-muted">{offer.pending_review
                                 ? '请先复核测试报告。' : '请核对复测工序状态和签署资格。'}</span>}
                         </div>)}
@@ -2167,7 +2184,8 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab 
                     </div>;
                 })() : <div className="mes-button-row">
                     <Badge tone="warning">待终检</Badge>
-                    {canFqc && <Button onClick={fqc} disabled={!data.unit.sn && !data.unit.serial_no}>FQC 终检放行</Button>}
+                    {canFqc && <Button onClick={fqc} disabled={!data.unit.sn && !data.unit.serial_no}
+                        title={!data.unit.sn && !data.unit.serial_no ? '请先绑定最终 SN 再进行终检放行' : undefined}>FQC 终检放行</Button>}
                 </div>}
             </Card>
         </>
@@ -2197,6 +2215,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
     const fields = packStep ? operationFields(packStep, progress?.actions ?? [], record.action_records ?? {}) : { checks: [], fields: [] };
     const feeders = packStep?.traveler?.feeders ?? [];
     const canStore = auth.can('receiving.receive') || (packStep && operate);
+    const canPrint = operate || auth.can('view work orders') || auth.can('execution.ship') || auth.can('execution.quality');
     const canUnpack = (operate || auth.can('execution.quality')) && ['open', 'sealed'].includes(packaging.state);
     const canEditPackaging = Boolean(packStep && !data.unit.semi_finished_stock && (operate || canUnpack) && packaging.state !== 'shipped');
     const canScan = canStore && data.fqc?.passed && !data.putaway && (!packStep || packaging.state === 'sealed');
@@ -2225,6 +2244,9 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
 
     const openCartons = inlineState?.cartons ?? [];
     const openPallets = inlineState?.pallets ?? [];
+    const stationHint = busy ? '正在更新包装状态，请稍候' : !effectiveStation ? '请先选择包装工位' : undefined;
+    const packHint = stationHint ?? (!selectedCarton && !selectedPallet ? '请先选择在用包装箱或托盘' : undefined);
+    const palletHint = stationHint ?? (!openPallets.some((row) => same(row.id, selectedPallet)) ? '请先选择在用托盘' : undefined);
     const canPalletize = Boolean(packaging.carton_id && !packaging.pallet_id);
     const stationOptions = stationChoices.map((id) => {
         const ws = wsMap.get(String(id));
@@ -2282,7 +2304,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                                             options={[{ value: '', label: '不使用包装箱 / 待选' }, ...openCartons.map((c) => ({ value: String(c.id), label: `${c.carton_no} · ${c.qty} 台` }))]} />
                                         <div className="flex flex-wrap items-end gap-2 [&>.mes-field]:flex-1">
                                             <Input label="新箱号（选填）" className="min-w-0 flex-1" value={cartonCode} maxLength={30} onChange={(event) => setCartonCode(event.target.value)} />
-                                            <Button variant="secondary" className="shrink-0" disabled={busy || !effectiveStation} onClick={async () => {
+                                            <Button variant="secondary" className="shrink-0" disabled={Boolean(stationHint)} title={stationHint} onClick={async () => {
                                                 const created = await callPack('/cartons', {
                                                     ...(cartonCode.trim() ? { code: cartonCode.trim() } : {}),
                                                     ...(selectedPallet ? { pallet_id: Number(selectedPallet) } : {}),
@@ -2299,7 +2321,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                                             options={[{ value: '', label: '不装托盘 / 待选' }, ...openPallets.map((p) => ({ value: String(p.id), label: `${p.pallet_no} · ${p.qty} 台` }))]} />
                                         <div className="flex flex-wrap items-end gap-2 [&>.mes-field]:flex-1">
                                             <Input label="新托号（选填）" className="min-w-0 flex-1" value={palletCode} maxLength={30} onChange={(event) => setPalletCode(event.target.value)} />
-                                            <Button variant="secondary" className="shrink-0" disabled={busy || !effectiveStation} onClick={async () => {
+                                            <Button variant="secondary" className="shrink-0" disabled={Boolean(stationHint)} title={stationHint} onClick={async () => {
                                                 const created = await callPack('/pallets', {
                                                     ...(palletCode.trim() ? { code: palletCode.trim() } : {}),
                                                 }, '已创建托盘。');
@@ -2314,21 +2336,21 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                             )}
                             <div className="mes-button-row">
                                 {packaging.state === 'unassigned' && (
-                                    <Button disabled={busy || !effectiveStation || (!selectedCarton && !selectedPallet)} onClick={() => callPack('/pack', {
+                                    <Button disabled={Boolean(packHint)} title={packHint} onClick={() => callPack('/pack', {
                                         ...(selectedCarton ? { carton_id: Number(selectedCarton) } : {}),
                                         ...(selectedPallet ? { pallet_id: Number(selectedPallet) } : {}),
                                     }, '整机已装入容器。')}>确认装入容器</Button>
                                 )}
                                 {canPalletize && openPallets.length > 0 && (
-                                    <Button variant="secondary" disabled={busy || !effectiveStation || !openPallets.some((p) => same(p.id, selectedPallet))}
+                                    <Button variant="secondary" disabled={Boolean(palletHint)} title={palletHint}
                                         onClick={() => callPack(`/cartons/${packaging.carton_id}/pallet`, { pallet_id: Number(selectedPallet) }, '包装箱已关联到托盘。')}>本箱上托</Button>
                                 )}
                                 {packaging.carton_open && packaging.carton_id && (
-                                    <Button disabled={busy || !effectiveStation}
+                                    <Button disabled={Boolean(stationHint)} title={stationHint}
                                         onClick={() => callPack(`/cartons/${packaging.carton_id}/close`, {}, '包装箱已封箱。')}>封箱</Button>
                                 )}
                                 {packaging.pallet_id && !packaging.carton_open && packaging.state === 'open' && (
-                                    <Button disabled={busy || !effectiveStation}
+                                    <Button disabled={Boolean(stationHint)} title={stationHint}
                                         onClick={() => callPack(`/pallets/${packaging.pallet_id}/close`, {}, '托盘已封托。')}>封托</Button>
                                 )}
                             </div>
@@ -2336,7 +2358,7 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                         {operate && openCartons.filter((row) => Number(row.qty) === 0).map((row) =>
                             <div className="mes-button-row" key={row.id}>
                                 <span>空箱 {row.carton_no}</span>
-                                <Button variant="ghost" disabled={busy || !effectiveStation} onClick={async () => {
+                                <Button variant="ghost" disabled={Boolean(stationHint)} title={stationHint} onClick={async () => {
                                     const result = await callPack(`/cartons/${row.id}/discard`, {}, '已作废空箱。');
                                     if (result && same(selectedCarton, row.id)) setSelectedCarton('');
                                 }}>作废空箱</Button>
@@ -2347,11 +2369,11 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                             if (reason) callPack('/unpack', { reason }, '整机已移出容器。');
                         }}>
                             <Input label="移出原因" name="reason" required pattern=".*\S.*" maxLength={1500} />
-                            <Button type="submit" variant="secondary" disabled={busy || !effectiveStation}>移出容器</Button>
+                            <Button type="submit" variant="secondary" disabled={Boolean(stationHint)} title={stationHint}>移出容器</Button>
                         </form>}
                     </div>
                 )}
-                {labelLinks.length > 0 && <details className="mt-3">
+                {canPrint && labelLinks.length > 0 && <details className="mt-3">
                     <summary className="w-fit cursor-pointer font-semibold text-teal-800"><Printer size={16} className="mr-2 inline" />打印标签</summary>
                     <div className="mes-button-row mt-2">{labelLinks.map(([name, url]) => <a className="mes-button mes-button--secondary" key={name}
                         href={appPath(url)} target="_blank" rel="noreferrer">{name}</a>)}</div>

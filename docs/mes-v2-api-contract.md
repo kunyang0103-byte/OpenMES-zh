@@ -816,6 +816,8 @@ StocktakeDetail = StocktakeHeader & {lines:[{id,balance_id,material_code,materia
 | POST | `/preassembly/batches/{id}/inspect` | `Key`, `{passed:boolean,note:S(1500)}` | `PreassemblyBatch` |
 | POST | `/preassembly/allocations` | `{batch:Id,request_id:UUID,quantity:Id,reason:S(1500),from?:Id} & (PreassemblyTarget\|{from:Id})` | `{batch:PreassemblyBatch,reservations:PreassemblyReservation[]}` |
 | POST | `/preassembly/bindings/{id}/detach` | `Key`, `{serial:S(100),code:S(32),station:Id,reason:S(1000)}` | `{binding_id:Id,detached_at:Time,part:PreassemblyPart}` |
+| POST | `/preassembly/bindings/{id}/disposition/signature` | `PreassemblyDisposition` | `Challenge` |
+| POST | `/preassembly/bindings/{id}/disposition` | `PreassemblyDisposition & Credential` | `{binding_id:Id,recovery_id:Id,decision:"recover"\|"quarantine",decided_at:Time}` |
 | GET | `/preassembly/labels/{code}` | — | `image/svg+xml` |
 
 ```text
@@ -867,6 +869,7 @@ PreassemblyState = "open"|"inspection"|"released"|"rejected"
 PreassemblyBatch = {id:Id,code:string,work_order_id:Id,revision_id:Id,item:string,revision:string,location:Id,
                     status:PreassemblyState,quantity:Count,received:Count,available:Count}
 PreassemblyPart = {id:Id,code:string,source_unit:Unit,recorded_at:Time,bound_at:Time|null,detached_at:Time|null,label_url:URL}
+PreassemblyDisposition = {unit_id:Id,code:S(32),decision:"recover"|"quarantine",reason:S(1000)}
 PreassemblyTarget = {target_order:Id,release:Id,step:Id,feeder:S(48)}
 PreassemblyDemand = PreassemblyTarget & {revision_id:Id,station_id:Id,quantity:Count,requires_quality:boolean}
 PreassemblyReservation = PreassemblyTarget & {id:Id,batch_id:Id,quantity:Count}
@@ -881,6 +884,8 @@ An explicit unit outside the selected order returns 404. Use the selected unit's
 For FQC, open `GET /api/mes/v1/orders/{workOrder}/traveler?unit_id={unitId}`. Match self and IPQC results to sheet definitions by `action_id` and `item_id`. Both current and previous cycles include `recorded_by_name` for each result, `signer_name` on signatures and authorized photo URLs. Exclude invalidated photos and signatures from current totals. Group the unit's `ipqc_records` by `step_no`, including spot checks on steps without a sheet.
 
 Each `materials.*.recovery` is the recovery record for that component binding or `null` before recovery starts. On a scrapped unit, only an installed binding with no recovery can start approval. Use `approved_at`, `removed_at` and `decided_at` to distinguish pending removal, pending inspection and a final decision.
+
+An independent quality signer with `execution.quality` scans the detached stock preassembly code and requests a disposition challenge for the original unit and binding. Submit the same decision and reason with the credential. `recover` releases the part for a fresh scan on the original unit, step and feeder without consuming another reservation. `quarantine` rejects reuse and allows a replacement. Both decisions preserve the removal record and signature.
 
 A step with `needs_resume:true` accepts a fresh physical scan through `start`. Use the same binding receipt key when retrying identical input. Before step completion, `restore_quota:true` or the terminal action `unbind_mistake` restores signed lot availability and line-side stock for a mistaken batch or lot-issued part SN scan. The part SN must be completed and free of holds. The terminal exposes `installed_components[].can_undo_mistake` and excludes bindings linked to bad parts or credited to non-cancelled shortages. Ordinary component removal retains consumption. A sealed carton without a pallet can still join an open pallet. Only empty open cartons can be discarded.
 

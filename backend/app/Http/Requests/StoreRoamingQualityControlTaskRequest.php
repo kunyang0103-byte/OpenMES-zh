@@ -18,11 +18,11 @@ class StoreRoamingQualityControlTaskRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'quality_control_trigger_id' => ['required', 'integer', 'exists:quality_control_triggers,id'],
-            'line_id' => ['nullable', 'integer', 'exists:lines,id'],
-            'workstation_id' => ['nullable', 'integer', 'exists:workstations,id'],
-            'work_order_id' => ['nullable', 'integer', 'exists:work_orders,id'],
-            'batch_id' => ['nullable', 'integer', 'exists:batches,id'],
+            'quality_control_trigger_id' => ['required', 'integer', 'min:1'],
+            'line_id' => ['nullable', 'integer', 'min:1'],
+            'workstation_id' => ['nullable', 'integer', 'min:1'],
+            'work_order_id' => ['nullable', 'integer', 'min:1'],
+            'batch_id' => ['nullable', 'integer', 'min:1'],
         ];
     }
 }

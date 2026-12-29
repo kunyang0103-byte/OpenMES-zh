@@ -82,7 +82,6 @@ Route::prefix('api/mes/v1/engineering')
                 Route::get('warehouses', 'warehouses');
                 Route::get('workstations', 'stationIndex');
                 Route::get('workstations/{workstation}', 'stationShow');
-                Route::get('capabilities', 'capabilityIndex');
                 Route::get('crafts', 'crafts');
             });
             Route::middleware(EngineeringEndpoint::class.':configure')->group(function () {
@@ -99,6 +98,7 @@ Route::prefix('api/mes/v1/engineering')
                 Route::delete('lines/{line}', 'destroy');
                 Route::delete('workstations/{workstation}', 'stationDestroy');
             });
+            Route::get('capabilities', 'capabilityIndex')->middleware(EngineeringEndpoint::class.':capability-read');
             Route::middleware(EngineeringEndpoint::class.':capability')->group(function () {
                 Route::post('capabilities', 'capabilityStore');
                 Route::match(['put', 'patch'], 'capabilities/{capability}', 'capabilityUpdate');

@@ -2,12 +2,19 @@
 
 namespace Tests\Feature\Api;
 
+use App\Jobs\ProcessCsvImport;
+use App\Models\CsvImport;
 use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\TemplateStep;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\CsvImport\CsvParserService;
+use App\Services\CsvImport\WorkOrderImportService;
+use App\Support\TenantContext;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Queue;
@@ -28,7 +35,7 @@ class CsvImportTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
 
         $this->user = User::factory()->admin()->create();
 
@@ -52,6 +59,53 @@ class CsvImportTest extends TestCase
             'step_number' => 2,
             'name' => 'Assemble',
         ]);
+    }
+
+    public function test_job_claims_once_scopes_the_import_and_clears_the_context(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $line = Line::factory()->create(['tenant_id' => $tenant->id]);
+        $run = CsvImport::factory()->create(['tenant_id' => $tenant->id]);
+        $parser = $this->mock(CsvParserService::class);
+        $importer = $this->mock(WorkOrderImportService::class);
+        $parser->shouldReceive('parseWithMapping')->once()->andReturnUsing(function () use ($run, $line) {
+            $this->assertSame(CsvImport::STATUS_PROCESSING, $run->fresh()->status);
+            $this->assertSame([$line->id], Line::pluck('id')->all());
+
+            return [];
+        });
+        $parser->shouldReceive('cleanupTemporary')->once();
+        $importer->shouldReceive('import')->once()->andReturn([
+            'successful' => 0, 'skipped' => 0, 'failed' => 0, 'error_log' => [],
+        ]);
+        $job = new ProcessCsvImport($run->id, 'sample.csv', ['columns' => [], 'import_strategy' => 'skip_existing']);
+        $job->handle($parser, $importer);
+        $job->handle($parser, $importer);
+        $this->assertFalse(app(TenantContext::class)->isEstablished());
+        $this->assertSame(CsvImport::STATUS_COMPLETED, $run->fresh()->status);
+        $this->assertGreaterThan(1800, config('queue.connections.database.retry_after'));
+    }
+
+    public function test_failed_job_never_stores_exception_details_or_leaks_context(): void
+    {
+        $run = CsvImport::factory()->create(['tenant_id' => Tenant::factory()]);
+        $parser = $this->mock(CsvParserService::class);
+        $parser->shouldReceive('parseWithMapping')->once()->andThrow(new \RuntimeException('parser-internal-detail'));
+        $parser->shouldReceive('cleanupTemporary')->once();
+        $importer = $this->mock(WorkOrderImportService::class);
+        $importer->shouldNotReceive('import');
+        $job = new ProcessCsvImport($run->id, 'fixture.csv', ['columns' => []]);
+        try {
+            $job->handle($parser, $importer);
+            $this->fail('Expected the parser exception to reach the queue.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('parser-internal-detail', $e->getMessage());
+        }
+        $job->handle($parser, $importer);
+        $this->assertFalse(app(TenantContext::class)->isEstablished());
+        $this->assertSame(CsvImport::STATUS_FAILED, $run->refresh()->status);
+        $this->assertArrayNotHasKey('trace', $run->error_log[0]);
+        $this->assertStringNotContainsString('parser-internal-detail', json_encode($run->error_log));
     }
 
     public function test_it_can_upload_csv_file()
@@ -132,7 +186,19 @@ class CsvImportTest extends TestCase
             'status' => 'PENDING',
         ]);
 
-        Queue::assertPushed(\App\Jobs\ProcessCsvImport::class);
+        $this->postJson('/api/v1/csv-imports/execute', [
+            'upload_id' => $uploadId,
+            'mapping' => [
+                'import_strategy' => 'update_or_create',
+                'columns' => [
+                    'order_no' => ['csv_column' => 'Order Number'],
+                    'line_code' => ['csv_column' => 'Line'],
+                    'product_type_code' => ['csv_column' => 'Product'],
+                    'planned_qty' => ['csv_column' => 'Quantity'],
+                ],
+            ],
+        ])->assertConflict();
+        Queue::assertPushed(ProcessCsvImport::class, 1);
     }
 
     public function test_it_validates_required_column_mapping()
@@ -236,10 +302,10 @@ class CsvImportTest extends TestCase
             ]);
 
         // Process the job synchronously for testing
-        $import = \App\Models\CsvImport::latest()->first();
+        $import = CsvImport::latest()->first();
         $uploadData = cache()->get("csv_upload_{$uploadId}");
 
-        $job = new \App\Jobs\ProcessCsvImport(
+        $job = new ProcessCsvImport(
             $import->id,
             $uploadData['file_path'],
             [
@@ -254,8 +320,8 @@ class CsvImportTest extends TestCase
         );
 
         $job->handle(
-            app(\App\Services\CsvImport\CsvParserService::class),
-            app(\App\Services\CsvImport\WorkOrderImportService::class)
+            app(CsvParserService::class),
+            app(WorkOrderImportService::class)
         );
 
         // Check that work order was updated, not duplicated
@@ -308,10 +374,10 @@ class CsvImportTest extends TestCase
                 ],
             ]);
 
-        $import = \App\Models\CsvImport::latest()->first();
+        $import = CsvImport::latest()->first();
         $uploadData = cache()->get("csv_upload_{$uploadId}");
 
-        $job = new \App\Jobs\ProcessCsvImport(
+        $job = new ProcessCsvImport(
             $import->id,
             $uploadData['file_path'],
             [
@@ -326,8 +392,8 @@ class CsvImportTest extends TestCase
         );
 
         $job->handle(
-            app(\App\Services\CsvImport\CsvParserService::class),
-            app(\App\Services\CsvImport\WorkOrderImportService::class)
+            app(CsvParserService::class),
+            app(WorkOrderImportService::class)
         );
 
         // Check that work order was NOT updated
@@ -340,7 +406,7 @@ class CsvImportTest extends TestCase
         // The CSV references a line code that does not exist; the import would
         // normally fail. With target_line_id set, every row is assigned to that
         // line instead (mirrors the web "Assign all rows to line" override).
-        $targetLine = \App\Models\Line::factory()->create(['code' => 'OVERRIDE-LINE']);
+        $targetLine = Line::factory()->create(['code' => 'OVERRIDE-LINE']);
 
         // No "Line" column at all — line_code can't be mapped, but the target
         // override supplies the line, so validation must still pass.
@@ -368,10 +434,10 @@ class CsvImportTest extends TestCase
             ->postJson('/api/v1/csv-imports/execute', ['upload_id' => $uploadId, 'mapping' => $mapping])
             ->assertStatus(202);
 
-        $import = \App\Models\CsvImport::latest()->first();
-        (new \App\Jobs\ProcessCsvImport($import->id, $uploadData['file_path'], $mapping))->handle(
-            app(\App\Services\CsvImport\CsvParserService::class),
-            app(\App\Services\CsvImport\WorkOrderImportService::class)
+        $import = CsvImport::latest()->first();
+        (new ProcessCsvImport($import->id, $uploadData['file_path'], $mapping))->handle(
+            app(CsvParserService::class),
+            app(WorkOrderImportService::class)
         );
 
         $wo = WorkOrder::where('order_no', 'WO-OVR')->first();

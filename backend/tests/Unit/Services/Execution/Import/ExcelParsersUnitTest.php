@@ -402,31 +402,31 @@ class ExcelParsersUnitTest extends TestCase
     public static function malformedWorkbookProvider(): array
     {
         return [
-            'non-zip random file' => ['raw', 'not a zip archive', 'The file is not a valid XLSX archive.'],
-            'missing workbook.xml' => ['zip', ['xl/_rels/workbook.xml.rels' => '<Relationships/>'], 'missing a required XML part'],
-            'missing workbook.xml.rels' => ['zip', ['xl/workbook.xml' => '<workbook/>'], 'missing a required XML part'],
-            'xml nul byte forbidden' => ['workbook_xml', "<?xml version=\"1.0\"?><workbook>\0</workbook>", 'forbidden declaration'],
-            'doctype forbidden' => ['workbook_xml', '<?xml version="1.0"?><!DOCTYPE foo><workbook/>', 'forbidden declaration'],
-            'entity forbidden' => ['sheet_xml', '<?xml version="1.0"?><!ENTITY x "1"><worksheet/>', 'forbidden declaration'],
-            'malformed unclosed xml' => ['sheet_xml', '<?xml version="1.0"?><worksheet><sheetData>', 'malformed XML'],
-            'path traversal worksheet target' => ['rels_target', '../secret/sheet.xml', 'invalid worksheet reference'],
-            'invalid cell coordinate syntax' => ['sheet_cell', 'A0', 'invalid cell reference'],
-            'column index exceeds excel max 16384' => ['sheet_cell', 'XFE1', 'out-of-bounds cell reference'],
-            'row index exceeds excel max 1048576' => ['sheet_cell', 'A1048577', 'out-of-bounds cell reference'],
+            'non-zip random file' => ['raw', 'not a zip archive', '文件不是有效的 XLSX 工作簿，请检查文件格式或重新导出。'],
+            'missing workbook.xml' => ['zip', ['xl/_rels/workbook.xml.rels' => '<Relationships/>'], '工作簿缺少必要的 XML 文件，或该文件超过大小限制。'],
+            'missing workbook.xml.rels' => ['zip', ['xl/workbook.xml' => '<workbook/>'], '工作簿缺少必要的 XML 文件，或该文件超过大小限制。'],
+            'xml nul byte forbidden' => ['workbook_xml', "<?xml version=\"1.0\"?><workbook>\0</workbook>", '工作簿的 XML 中含有不允许的声明或编码，请重新导出。'],
+            'doctype forbidden' => ['workbook_xml', '<?xml version="1.0"?><!DOCTYPE foo><workbook/>', '工作簿的 XML 中含有不允许的声明或编码，请重新导出。'],
+            'entity forbidden' => ['sheet_xml', '<?xml version="1.0"?><!ENTITY x "1"><worksheet/>', '工作簿的 XML 中含有不允许的声明或编码，请重新导出。'],
+            'malformed unclosed xml' => ['sheet_xml', '<?xml version="1.0"?><worksheet><sheetData>', '工作簿中的 XML 格式错误，请重新导出。'],
+            'path traversal worksheet target' => ['rels_target', '../secret/sheet.xml', '工作簿中的工作表引用无效，请重新导出。'],
+            'invalid cell coordinate syntax' => ['sheet_cell', 'A0', '工作表中的单元格引用格式无效。'],
+            'column index exceeds excel max 16384' => ['sheet_cell', 'XFE1', '工作表中的单元格引用超出行列范围。'],
+            'row index exceeds excel max 1048576' => ['sheet_cell', 'A1048577', '工作表中的单元格引用超出行列范围。'],
             'invalid shared string index' => [
                 'entries',
                 [
                     'xl/sharedStrings.xml' => '<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>OnlyZero</t></si></sst>',
                     'sheet' => '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>9</v></c></row></sheetData></worksheet>',
                 ],
-                'invalid shared string reference',
+                '工作簿中的共享字符串引用无效，请重新导出。',
             ],
             'inverted merge cell range' => [
                 'sheet_xml',
                 '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
                 .'<sheetData><row r="3"><c r="C3" t="inlineStr"><is><t>X</t></is></c></row></sheetData>'
                 .'<mergeCells><mergeCell ref="C3:A1"/></mergeCells></worksheet>',
-                'invalid or oversized merged range',
+                '工作表中的合并单元格范围无效或过大，请检查后重试。',
             ],
         ];
     }
@@ -478,7 +478,7 @@ class ExcelParsersUnitTest extends TestCase
             $reader->read(sys_get_temp_dir().'/does_not_exist_'.uniqid('', true).'.xlsx');
             $this->fail('Expected InvalidArgumentException for missing file.');
         } catch (InvalidArgumentException $e) {
-            $this->assertStringContainsString('no larger than 15 MB', $e->getMessage());
+            $this->assertStringContainsString('请上传可读取且大小不超过 15 MB 的工作簿。', $e->getMessage());
         }
 
         // > 15MB sparse file
@@ -491,7 +491,7 @@ class ExcelParsersUnitTest extends TestCase
             $reader->read($hugePath);
             $this->fail('Expected InvalidArgumentException for >15MB file.');
         } catch (InvalidArgumentException $e) {
-            $this->assertStringContainsString('no larger than 15 MB', $e->getMessage());
+            $this->assertStringContainsString('请上传可读取且大小不超过 15 MB 的工作簿。', $e->getMessage());
         }
 
         // Strict OOXML + rich shared string + boolean + error + merged cells + hidden sheet
@@ -530,7 +530,7 @@ class ExcelParsersUnitTest extends TestCase
 
         // Select unknown sheet
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('selected worksheet could not be found');
+        $this->expectExceptionMessage('未找到指定的工作表，请检查名称或确认工作表是否隐藏。');
         $reader->read($path, 'MissingSheet');
     }
 }

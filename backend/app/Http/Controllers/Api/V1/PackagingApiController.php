@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Models\PackagingScanLog;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderEan;
+use App\Rules\VisibleToCaller;
+use App\Sync\CollectionBroadcaster;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,7 +18,7 @@ class PackagingApiController extends Controller
 
     public function listEans(Request $request): JsonResponse
     {
-        $query = WorkOrderEan::query()->with('workOrder.productType');
+        $query = WorkOrderEan::whereHas('workOrder')->with('workOrder.productType');
 
         if ($woId = $request->query('work_order_id')) {
             $query->where('work_order_id', $woId);
@@ -55,7 +57,7 @@ class PackagingApiController extends Controller
         }
 
         $validated = $request->validate([
-            'work_order_id' => ['required', 'integer', 'exists:work_orders,id'],
+            'work_order_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => WorkOrder::query())],
             'ean' => ['required', 'string', 'max:100', 'unique:work_order_eans,ean'],
         ]);
 
@@ -115,7 +117,7 @@ class PackagingApiController extends Controller
         }
 
         $workOrder->increment('packed_qty');
-        \App\Sync\CollectionBroadcaster::flush($workOrder); // increment() bypasses model events
+        CollectionBroadcaster::flush($workOrder); // increment() bypasses model events
         $workOrder->refresh();
 
         $log = PackagingScanLog::create([
@@ -150,7 +152,7 @@ class PackagingApiController extends Controller
 
     public function scanLogs(Request $request): JsonResponse
     {
-        $query = PackagingScanLog::query()->with('user', 'workOrder');
+        $query = PackagingScanLog::whereHas('workOrder')->with('user', 'workOrder');
 
         if ($woId = $request->query('work_order_id')) {
             $query->where('work_order_id', $woId);
@@ -183,44 +185,47 @@ class PackagingApiController extends Controller
 
     // ── Packaging dashboard data ────────────────────────────────────────────
 
-    public function items(): JsonResponse
+    public function items(Request $request): JsonResponse
     {
-        $eansByWorkOrder = WorkOrderEan::select('work_order_id', 'ean')
-            ->get()
-            ->groupBy('work_order_id');
-
-        $items = WorkOrder::whereIn('status', [WorkOrder::STATUS_DONE, WorkOrder::STATUS_IN_PROGRESS])
-            ->with('productType', 'line')
+        $page = WorkOrder::whereIn('status', [WorkOrder::STATUS_DONE, WorkOrder::STATUS_IN_PROGRESS])
+            ->whereHas('eans')
+            ->with('productType', 'line', 'eans:work_order_id,ean')
             ->orderByDesc('priority')
-            ->get()
-            ->filter(fn ($wo) => $eansByWorkOrder->has($wo->id))
-            ->map(function ($wo) use ($eansByWorkOrder) {
-                $planned = (int) $wo->planned_qty;
-                $packed = (int) $wo->packed_qty;
+            ->orderByDesc('id')
+            ->paginate(max(1, min($request->integer('per_page', 50), 100)));
 
-                return [
-                    'id' => $wo->id,
-                    'order_no' => $wo->order_no,
-                    'product' => $this->productLabel($wo),
-                    'line' => $wo->line?->name,
-                    'planned_qty' => $planned,
-                    'packed_qty' => $packed,
-                    'progress' => $planned > 0 ? min(100, (int) round($packed / $planned * 100)) : 0,
-                    'done' => $planned > 0 && $packed >= $planned,
-                    'eans' => $eansByWorkOrder[$wo->id]->pluck('ean')->values(),
-                    'status' => $wo->status,
-                ];
-            })
+        $items = $page->getCollection()->map(function ($wo) {
+            $planned = (int) $wo->planned_qty;
+            $packed = (int) $wo->packed_qty;
+
+            return [
+                'id' => $wo->id,
+                'order_no' => $wo->order_no,
+                'product' => $this->productLabel($wo),
+                'line' => $wo->line?->name,
+                'planned_qty' => $planned,
+                'packed_qty' => $packed,
+                'progress' => $planned > 0 ? min(100, (int) round($packed / $planned * 100)) : 0,
+                'done' => $planned > 0 && $packed >= $planned,
+                'eans' => $wo->eans->pluck('ean')->values(),
+                'status' => $wo->status,
+            ];
+        })
             ->values()
             ->toArray();
 
-        return response()->json(['data' => $items]);
+        return response()->json(['data' => $items, 'meta' => [
+            'current_page' => $page->currentPage(),
+            'per_page' => $page->perPage(),
+            'total' => $page->total(),
+            'last_page' => $page->lastPage(),
+        ]]);
     }
 
     public function stats(): JsonResponse
     {
         $shiftStart = $this->currentShiftStart();
-        $todayPacked = PackagingScanLog::where('scanned_at', '>=', $shiftStart)->count();
+        $todayPacked = PackagingScanLog::whereHas('workOrder')->where('scanned_at', '>=', $shiftStart)->count();
 
         $plan = WorkOrder::whereIn('status', [WorkOrder::STATUS_DONE, WorkOrder::STATUS_IN_PROGRESS])
             ->whereHas('eans')

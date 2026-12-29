@@ -202,7 +202,7 @@ function SnapshotGroup({ title, description, snapshots, trial, onSync, disabled 
     );
 }
 
-export default function BomManagerDrawer({ open, template, products, onClose }) {
+export default function BomManagerDrawer({ open, template, products, onClose, onTemplatesChanged }) {
     const inRouter = useInRouterContext();
     const permissions = useEngineeringPermissions();
     const mutation = useEngineeringMutation();
@@ -273,7 +273,10 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                 body: { source: selected.source, revision_id: selected.revision_id, version: selected.version ?? null, mode: syncMode },
             });
             const skipped = Object.values(result.skipped ?? {}).reduce((sum, count) => sum + count, 0);
-            if (Array.isArray(result.steps)) setSteps(result.steps);
+            if (Array.isArray(result.steps)) {
+                setSteps(result.steps);
+                onTemplatesChanged?.();
+            }
             setFilters(emptyFilters);
             const added = result.steps_created ? `已补充 ${result.steps_created} 道工序。` : '';
             setSyncNotice(`已从「${result.source_label ?? snapshotLabel(selected)}」同步：新增 ${result.created} 项，更新 ${result.updated} 项，移除 ${result.removed ?? 0} 项，跳过 ${skipped} 行。${added}`);

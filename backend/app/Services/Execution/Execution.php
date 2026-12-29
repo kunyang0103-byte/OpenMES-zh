@@ -2,10 +2,14 @@
 
 namespace App\Services\Execution;
 
+use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Quality\MaterialLotStopService;
+use App\Support\UnitSerialisation;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -143,7 +147,7 @@ class Execution
 
     public static function lookup(string $code, User $actor): ?SerialUnit
     {
-        $code = app(\App\Support\UnitSerialisation::class)->normalize($code);
+        $code = app(UnitSerialisation::class)->normalize($code);
         if ($code === null || $code === '') {
             return null;
         }
@@ -158,7 +162,7 @@ class Execution
         abort_unless($unit && $unit->tenant_id === $actor->tenant_id, 404);
         self::order((int) $unit->work_order_id, $actor, lock: $lockOrder, shiftSupport: $shiftSupport);
         if ($lockOrder && $unit->batch_id !== null) {
-            self::lockForNoKeyUpdate(\App\Models\Batch::whereKey($unit->batch_id))->first();
+            self::lockForNoKeyUpdate(Batch::whereKey($unit->batch_id))->first();
         }
 
         return self::lockForNoKeyUpdate(SerialUnit::query())->findOrFail($unit->id);
@@ -184,9 +188,41 @@ class Execution
             ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id));
     }
 
+    /** The rework ticket only authorizes work under its own unit's failed inspection. */
+    public static function hasUnrelatedReworkHold(Collection $holds, object $work, mixed $extraHold): bool
+    {
+        if (! empty($extraHold) && ($extraHold['source'] ?? null) !== 'test') {
+            return true;
+        }
+        $linked = $work->inspection_hold_id ? $holds->firstWhere('id', $work->inspection_hold_id) : null;
+        foreach ($holds as $hold) {
+            if ($hold->card_id !== $work->card_id || $hold->step_no !== $work->test_step) {
+                return true;
+            }
+            // Repeated process failures are cleared together after the final reinspection.
+            if ($hold->kind === 'test' || ($hold->kind === 'fqc' && ! $work->inspection_hold_id)
+                || ($hold->kind === 'ipqc' && $hold->id === $work->inspection_hold_id)
+                || ($hold->kind === ProcessInspectionService::HOLD_KIND && $linked?->kind === $hold->kind && $hold->id <= $linked->id)) {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    public static function assertReworkHolds(SerialUnit $unit, object $card, object $work): void
+    {
+        self::require(! MaterialLotStopService::holds($unit), MaterialLotStopService::MESSAGE);
+        $holds = self::holds($card)->get(['id', 'card_id', 'step_no', 'kind']);
+        self::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
+            && ! self::hasUnrelatedReworkHold($holds, $work, $unit->extra_data['hold'] ?? null), '仍有其他冻结，应先由质量确认。');
+    }
+
     public static function eligible(SerialUnit $unit, object $card): void
     {
-        self::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
+        self::require(! MaterialLotStopService::holds($unit), MaterialLotStopService::MESSAGE);
         self::require(! in_array($unit->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true)
             && ! self::holds($card)->exists() && ! self::openRework($card), '该台存在冻结、未结束返工或终态记录。');
         $blocker = self::orderBlocker($unit->workOrder);

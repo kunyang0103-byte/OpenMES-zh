@@ -14,9 +14,12 @@ use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
 use App\Scopes\TenantScope;
 use App\Services\Execution\EngineeringChangeService;
+use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Material\MaterialAllocationService;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -150,6 +153,7 @@ class ChangeRequestService
                 throw new \DomainException('A change request must propose at least one change.');
             }
 
+            $this->assertReleasedFields($this->workOrderOf($locked), $proposed);
             $attributes = [
                 'proposed' => $proposed,
                 'impact' => $this->analyzeImpact($this->workOrderOf($locked), $proposed),
@@ -221,6 +225,9 @@ class ChangeRequestService
     private function insert(WorkOrder $workOrder, array $data, array $proposed, array $requester): WorkOrderChangeRequest
     {
         return DB::transaction(function () use ($workOrder, $data, $proposed, $requester) {
+            if (($requester['status'] ?? null) === ChangeRequestStatus::Submitted) {
+                $this->assertReleasedFields($workOrder, $proposed);
+            }
             $changeRequest = new WorkOrderChangeRequest([
                 'code' => $this->generateCode($workOrder),
                 'work_order_id' => $workOrder->id,
@@ -302,6 +309,10 @@ class ChangeRequestService
                 throw new \DomainException('The work order this change belongs to no longer exists.');
             }
 
+            if ($workOrder->execution_release_id && ! EngineeringChangeService::isSerialChange($locked)) {
+                $this->assertReleasedFields($workOrder, $locked->proposedChanges());
+            }
+
             // Refresh the impact at submission: batches ran and material moved while the
             // draft sat there, and the approver must review the current picture.
             $locked->update([
@@ -318,7 +329,7 @@ class ChangeRequestService
     {
         return DB::transaction(function () use ($changeRequest, $user) {
             if (EngineeringChangeService::isSerialChange($changeRequest)) {
-                \App\Services\Execution\Execution::order($changeRequest->work_order_id, $user);
+                Execution::order($changeRequest->work_order_id, $user);
                 $locked = WorkOrderChangeRequest::lockForUpdate()->findOrFail($changeRequest->id);
                 abort_unless($user->can('approve', $locked), 403);
 
@@ -444,6 +455,7 @@ class ChangeRequestService
             }
 
             $changes = $changeRequest->proposedChanges();
+            $this->assertReleasedFields($workOrder, $changes);
             // The effective point may be confirmed or overridden at apply time;
             // without an override the request's own choice stands.
             $chosen = $data['effective_from'] ?? $changeRequest->effective_from;
@@ -577,8 +589,14 @@ class ChangeRequestService
         ];
 
         $planService = app(WorkOrderPlanService::class);
-        $allocations = app(\App\Services\Material\MaterialAllocationService::class);
+        $allocations = app(MaterialAllocationService::class);
         $launched = $planService->launchedSlots($workOrder);
+
+        try {
+            $planService->assertCancellable($workOrder, $launched);
+        } catch (ValidationException $exception) {
+            throw new \DomainException($exception->getMessage(), previous: $exception);
+        }
 
         if ($launched === 0) {
             foreach ($workOrder->batches()->orderBy('id')->lockForUpdate()->get() as $batch) {
@@ -760,7 +778,7 @@ class ChangeRequestService
      * where apply() enforces them as hard rules.
      *
      * @param  array<string, mixed>  $proposed
-     * @param  \Illuminate\Support\Collection<int, Batch>  $batches
+     * @param  Collection<int, Batch>  $batches
      * @return array<int, string>
      */
     protected function warnings(WorkOrder $workOrder, array $proposed, $batches, float $consumed): array
@@ -1038,6 +1056,22 @@ class ChangeRequestService
     protected function sanitizeProposed(array $proposed): array
     {
         return array_intersect_key($proposed, array_flip(WorkOrderChangeRequest::CHANGEABLE_FIELDS));
+    }
+
+    private function assertReleasedFields(WorkOrder $order, array $changes): void
+    {
+        if (! $order->execution_release_id) {
+            return;
+        }
+        if (array_intersect(['line_id', 'product_revision_id', 'bom_template_ids'], array_keys($changes))) {
+            throw new \DomainException('逐台工单已锁版，不能直接修改产线、产品版本或物料清单，请走工程变更流程。');
+        }
+        if (array_key_exists('planned_qty', $changes)) {
+            $quantity = $changes['planned_qty'];
+            if (! is_numeric($quantity) || (float) $quantity !== (float) (int) $quantity || $quantity < 0 || $quantity > $order->planned_qty) {
+                throw new \DomainException('逐台工单只允许减量，计划台数必须为非负整数。');
+            }
+        }
     }
 
     /**

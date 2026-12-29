@@ -3,9 +3,13 @@
 namespace Tests\Feature\Api;
 
 use App\Models\Batch;
+use App\Models\Line;
 use App\Models\QualityControlTask;
 use App\Models\QualityControlTrigger;
+use App\Models\Tenant;
 use App\Models\User;
+use App\Models\WorkOrder;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -20,7 +24,7 @@ class QualityControlTaskTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->user = User::factory()->create();
         $this->user->assignRole('Operator');
         $this->supervisor = User::factory()->create();
@@ -29,8 +33,10 @@ class QualityControlTaskTest extends TestCase
 
     public function test_authenticated_user_can_list_open_quality_tasks(): void
     {
-        QualityControlTask::factory()->create(['status' => QualityControlTask::STATUS_DUE]);
-        QualityControlTask::factory()->create(['status' => QualityControlTask::STATUS_DONE]); // excluded
+        $line = Line::factory()->create();
+        $this->user->lines()->attach($line->id);
+        QualityControlTask::factory()->create(['line_id' => $line->id, 'status' => QualityControlTask::STATUS_DUE]);
+        QualityControlTask::factory()->create(['line_id' => $line->id, 'status' => QualityControlTask::STATUS_DONE]); // excluded
 
         $this->actingAs($this->user, 'sanctum')
             ->getJson('/api/v1/quality-control-tasks')
@@ -51,9 +57,11 @@ class QualityControlTaskTest extends TestCase
     {
         $task = QualityControlTask::factory()->create(['status' => QualityControlTask::STATUS_DUE]);
 
-        $this->actingAs($this->user, 'sanctum')
-            ->postJson("/api/v1/quality-control-tasks/{$task->id}/skip")
-            ->assertStatus(200);
+        $url = "/api/v1/quality-control-tasks/{$task->id}/skip";
+        $this->actingAs($this->user, 'sanctum')->postJson($url)->assertForbidden();
+        $this->assertSame(QualityControlTask::STATUS_DUE, $task->fresh()->status);
+        $this->actingAs($this->supervisor, 'sanctum')->postJson($url)->assertOk();
+        $this->postJson($url)->assertUnprocessable();
 
         $this->assertEquals(QualityControlTask::STATUS_SKIPPED, $task->fresh()->status);
     }
@@ -174,5 +182,47 @@ class QualityControlTaskTest extends TestCase
             ->postJson('/api/v1/quality-control-tasks', [])
             ->assertStatus(422)
             ->assertJsonValidationErrors('quality_control_trigger_id');
+    }
+
+    public function test_perform_and_roaming_do_not_leak_cross_tenant_ids(): void
+    {
+        $tenantA = Tenant::factory()->create();
+        $tenantB = Tenant::factory()->create();
+        $supA = User::factory()->supervisor()->create(['tenant_id' => $tenantA->id]);
+        $lineB = Line::factory()->create(['tenant_id' => $tenantB->id]);
+        $orderB = WorkOrder::factory()->create(['tenant_id' => $tenantB->id, 'line_id' => $lineB->id]);
+        $batchB = Batch::factory()->inProgress()->create(['work_order_id' => $orderB->id]);
+        $triggerB = QualityControlTrigger::factory()->create([
+            'trigger_type' => QualityControlTrigger::TYPE_ROAMING,
+            'line_id' => $lineB->id,
+            'is_active' => true,
+        ]);
+        $taskB = QualityControlTask::factory()->create([
+            'quality_control_trigger_id' => $triggerB->id,
+            'line_id' => $lineB->id,
+            'work_order_id' => $orderB->id,
+            'batch_id' => null,
+        ]);
+
+        // Cross-tenant task (even with batch_id=null) must return 404, never 422.
+        $this->actingAs($supA, 'sanctum')
+            ->postJson("/api/v1/quality-control-tasks/{$taskB->id}/perform", [
+                'samples' => [['sample_number' => 1, 'parameter_name' => '外观', 'parameter_type' => 'pass_fail', 'is_passed' => true]],
+            ])
+            ->assertNotFound();
+
+        // Both cross-tenant and non-existent roaming triggers return identical 404 (no oracle).
+        $this->actingAs($supA, 'sanctum')
+            ->postJson('/api/v1/quality-control-tasks', [
+                'quality_control_trigger_id' => $triggerB->id,
+                'batch_id' => $batchB->id,
+            ])
+            ->assertNotFound();
+        $this->actingAs($supA, 'sanctum')
+            ->postJson('/api/v1/quality-control-tasks', [
+                'quality_control_trigger_id' => 999999,
+                'batch_id' => 999999,
+            ])
+            ->assertNotFound();
     }
 }

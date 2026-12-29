@@ -118,11 +118,6 @@ class MesLoginDestination
             // After-sales accounts have already been restricted to trace destinations.
             return true;
         }
-        if ($path === '/mes/orders') {
-            return $actor->can('approve work order changes')
-                || ($actor->can('view work orders')
-                    && ($actor->can('viewAny', WorkOrder::class) || Execution::can($actor, Execution::DEVICE)));
-        }
         if (preg_match('~^/mes/orders/([1-9][0-9]{0,15})$~D', $path, $parts)) {
             return $this->allowsOrder($actor, (int) $parts[1]);
         }
@@ -131,9 +126,11 @@ class MesLoginDestination
             $path === '/mes/engineering/products' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production', 'tab:product_engineering'],
             $path === '/mes/engineering/lines' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production', 'tab:structure'],
             $path === '/mes/engineering/materials' => [Execution::ENGINEER, Execution::QUALITY, 'tab:materials'],
-            preg_match('~^/mes/engineering/routes(?:/[1-9][0-9]{0,15})?$~D', $path) === 1 => [Execution::ENGINEER, Execution::QUALITY],
+            preg_match('~^/mes/engineering/routes(?:/[1-9][0-9]{0,15})?$~D', $path) === 1 => [Execution::ENGINEER, Execution::QUALITY, ...Execution::ROUTE_EDIT_GRANTS],
             $path === '/mes/maintenance' => [Execution::ENGINEER, Execution::SUPERVISE, Execution::QUALITY, 'manage system settings'],
             $path === '/mes/planning' => ['create work orders', 'edit work orders'],
+            // WorkOrderControlRequest also allows the change queue without list access.
+            $path === '/mes/orders' => ['view work orders', 'create work orders', 'edit work orders', 'approve work order changes', Execution::SUPERVISE],
             $path === '/mes/quality' => [Execution::QUALITY, Execution::FINAL, Execution::SUPERVISE, InspectionPermissions::PERFORM, InspectionPermissions::DISPOSITION],
             $path === '/mes/ipqc' => [Execution::QUALITY],
             $path === '/mes/shipping' => [Execution::SHIP],
@@ -155,7 +152,7 @@ class MesLoginDestination
         };
 
         return $actor->hasAnyPermission($permissions)
-            || (in_array($path, ['/mes', '/mes/maintenance', '/mes/connectivity', '/mes/quality'], true) && $actor->hasAnyRole(['Admin', 'Supervisor']))
+            || (in_array($path, ['/mes', '/mes/maintenance', '/mes/connectivity', '/mes/quality', '/mes/orders'], true) && $actor->hasAnyRole(['Admin', 'Supervisor']))
             || ($path === '/mes/terminal' && $actor->hasRole('Operator'))
             || ($path === '/mes/wallboard' && $actor->hasRole('Supervisor'))
             || ($path === '/mes/warehouse/inventory' && $actor->hasRole('Warehouse Manager'))

@@ -8,7 +8,7 @@ import {
 import { CaptureModeSelect, LineSignSwitch } from './BomWorkspaceV2.jsx';
 import ConsumableCombobox from './ConsumableCombobox.jsx';
 import { ContextMenu, PopoverBox, SearchableCombo, rectFromElement } from './RoutePopovers.jsx';
-import { ActionPickerModal, InspectionSheetModal } from './RouteModalsV2.jsx';
+import { ActionPickerModal, InspectionSheetModal, IntegerDraftInput } from './RouteModalsV2.jsx';
 import {
     ACTION_CATALOG, ACTION_GROUPS, ACTION_SCENES, CERT_PRESETS, PPE_PRESETS, STEP_CLASSES,
     SUPPLY_MODE_SHORT, TRACKING_META, canAddAction, canRouteFailure, createActionEntry,
@@ -28,6 +28,24 @@ const omitEmpty = (obj, key, val) => {
     return { ...obj, [key]: val };
 };
 
+// Both ends of the path are valid rechecks. Parallel branches must meet both reachability tests.
+function cascadeStepIds(edges, stepId, targetId) {
+    if (targetId === stepId) return new Set([stepId]);
+    const before = upstreamSteps(edges, stepId);
+    if (!targetId || !before.has(targetId)) return new Set();
+    const reversed = edges.map(({ from, to }) => ({ from: to, to: from }));
+    const after = upstreamSteps(reversed, targetId);
+    return new Set([targetId, stepId, ...[...before].filter((id) => after.has(id))]);
+}
+
+export function cleanFailureRouting(edges, stepId, rule) {
+    const ids = rule?.cascade_recheck_step_ids;
+    if (!ids?.length) return rule;
+    const valid = cascadeStepIds(edges, stepId, rule.mode === 'route_back' ? rule.target_step_id : stepId);
+    const retained = ids.filter((id) => valid.has(id));
+    return retained.length === ids.length ? rule : omitEmpty(rule, 'cascade_recheck_step_ids', retained);
+}
+
 const hasStaffingConfig = (s) => Boolean(
     s && (
         (s.min_operators ?? 1) > 1
@@ -36,6 +54,91 @@ const hasStaffingConfig = (s) => Boolean(
         || Boolean(s.role_headcount)
     ),
 );
+
+const isActive = (row) => row.is_active == null || Boolean(Number(row.is_active));
+const hasId = (rows, id) => rows.some((row) => Number(row.id) === Number(id));
+
+function buttonHint(label, reason, title = label) {
+    const description = reason ? `${label}（${reason}）` : label;
+    return { title: reason ? description : title, 'aria-label': description };
+}
+
+function CooperationTask({ task, signer, quantityKey, lineStations, stations, lineCapabilities, capabilities, readOnly, onChange }) {
+    const preassembly = !signer;
+    const stock = preassembly && Boolean(task.item_code?.trim());
+    const label = signer || '预装';
+    const stationOptions = stock ? stations : lineStations;
+    const capabilityOptions = stock ? capabilities : lineCapabilities;
+
+    function changeCode(item_code) {
+        const changes = { item_code };
+        if (!item_code.trim()) {
+            if (task.station && !hasId(lineStations, task.station)) changes.station = null;
+            if (task.capability_id && !hasId(lineCapabilities, task.capability_id)) changes.capability_id = null;
+            if (task.station && hasId(lineStations, task.station)) changes.capability_id = null;
+        }
+        onChange(changes);
+    }
+
+    return (
+        <div className="rd2-grid-2" style={{ gap: 8 }}>
+            <label className="rd2-field">{label}作业名称
+                <input className="rd2-input rd2-input-sm" disabled={readOnly} maxLength={100} value={task.label ?? ''}
+                    onChange={(e) => onChange({ label: e.target.value })} />
+            </label>
+            <label className="rd2-field">{label}责任岗位
+                <input className="rd2-input rd2-input-sm" disabled={readOnly} maxLength={100} value={task.responsible ?? ''}
+                    onChange={(e) => onChange({ responsible: e.target.value })} />
+            </label>
+            {preassembly && <>
+                <label className="rd2-field">预装供料模式
+                    <select className="rd2-select rd2-input-sm" disabled={readOnly} value={task.bom_mode ?? 'module'}
+                        onChange={(e) => onChange({ bom_mode: e.target.value })}>
+                        <option value="module">模块入库</option><option value="expanded">物料展开</option>
+                    </select>
+                </label>
+                <label className="rd2-field">预装件编码
+                    <input className="rd2-input rd2-input-sm rd2-mono" disabled={readOnly} maxLength={100} value={task.item_code ?? ''}
+                        placeholder="备库预装件请填写" onChange={(e) => changeCode(e.target.value)} />
+                </label>
+            </>}
+            <label className="rd2-field">{label}工位
+                <select className="rd2-select rd2-input-sm" disabled={readOnly} value={task.station ?? ''}
+                    onChange={(e) => {
+                        const station = Number(e.target.value) || null;
+                        onChange({ station, ...(!stock && station ? { capability_id: null } : {}) });
+                    }}>
+                    <option value="">{stock ? '请选择全厂启用工位（必选）' : '请选择工位或工位能力'}</option>
+                    {stationOptions.map((st) => <option key={st.id} value={st.id}>{st.code} · {st.name}</option>)}
+                </select>
+            </label>
+            <label className="rd2-field">{label}工位能力
+                <select className="rd2-select rd2-input-sm" disabled={readOnly} value={task.capability_id ?? ''}
+                    onChange={(e) => {
+                        const capability_id = Number(e.target.value) || null;
+                        onChange({ capability_id, ...(!stock && capability_id ? { station: null } : {}) });
+                    }}>
+                    <option value="">{stock ? '可选' : '按具体工位执行'}</option>
+                    {capabilityOptions.map((cap) => <option key={cap.id} value={cap.id}>{cap.code} · {cap.name}</option>)}
+                </select>
+            </label>
+            {preassembly && <>
+                <label className="rd2-field">预装数量
+                    <IntegerDraftInput key={quantityKey} className="rd2-input rd2-input-sm" min={1} max={20} disabled={readOnly}
+                        value={task.quantity ?? 1} onChange={(quantity) => onChange({ quantity })} />
+                </label>
+                <label className="rd2-field">预装件版本
+                    <input className="rd2-input rd2-input-sm" disabled={readOnly} maxLength={80} value={task.revision ?? ''}
+                        placeholder={stock ? '备库预装件必填' : '可选'} onChange={(e) => onChange({ revision: e.target.value })} />
+                </label>
+                <label className="rd2-row">
+                    <input type="checkbox" disabled={readOnly} checked={Boolean(task.requires_quality)}
+                        onChange={(e) => onChange({ requires_quality: e.target.checked })} />预装件需要质检
+                </label>
+            </>}
+        </div>
+    );
+}
 
 function stdSummary(it) {
     if (it.type === 'numeric') {
@@ -170,7 +273,7 @@ function StepConditionCard({ step, design, readOnly, onCondition }) {
                             <label>条件匹配方式</label>
                             <div className="rd2-seg">
                                 {[['all', '全部满足 (AND)'], ['any', '任一满足 (OR)']].map(([v, t]) => (
-                                    <button key={v} type="button" disabled={readOnly} className={(condition?.match ?? 'all') === v ? 'on' : ''}
+                                    <button key={v} type="button" disabled={readOnly} {...buttonHint(t, readOnly && '工序条件只读')} className={(condition?.match ?? 'all') === v ? 'on' : ''}
                                         onClick={() => applyRules(rules, v)}>{t}</button>
                                 ))}
                             </div>
@@ -197,7 +300,7 @@ function StepConditionCard({ step, design, readOnly, onCondition }) {
                                         {(opt?.values ?? []).map((v) => <option key={v.id} value={v.id}>{v.label || v.id}</option>)}
                                     </select>
                                     {!readOnly && (
-                                        <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => applyRules(rules.filter((_, i) => i !== idx))}>
+                                        <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" {...buttonHint('删除条件')} onClick={() => applyRules(rules.filter((_, i) => i !== idx))}>
                                             <Trash2 size={13} />
                                         </button>
                                     )}
@@ -267,7 +370,6 @@ export default function StepStudioDrawer({
     const [customCross, setCustomCross] = useState('');
     const [dragActIdx, setDragActIdx] = useState(null);
     const [overActIdx, setOverActIdx] = useState(null);
-    const [reportDrafts, setReportDrafts] = useState({});
     const [closingStep, setClosingStep] = useState(null);
     const drawerRef = useRef(null);
     const lastStepRef = useRef(null);
@@ -357,6 +459,9 @@ export default function StepStudioDrawer({
     }
 
     const stepIndex = sortedSteps.findIndex((item) => item.id === step.id);
+    const waitReason = busy ? '正在处理，请稍候' : '';
+    const readOnlyReason = waitReason || (readOnly && '当前工序结构只读');
+    const qualityReason = waitReason || (!canEditQuality && '当前质量配置只读');
     const stepById = new Map(steps.map((s) => [s.id, s]));
     const stepBom = bomRows.filter((b) => b.stepId === step.id);
     const bindBom = stepBom.filter((b) => b.mode === 'factory_bind');
@@ -365,17 +470,33 @@ export default function StepStudioDrawer({
     const allowedIssueIds = new Set(allowedIssueSteps.map((s) => s.id));
     const stepIss = issues.filter((it) => it.go?.step === step.id);
     const stepActions = step.actions ?? [];
-    const lineStations = (data?.stations ?? []).filter((st) => !design?.line_id || Number(st.line_id) === Number(design.line_id));
+    const stations = (data?.stations ?? []).filter(isActive);
+    const lineStations = design?.line_id ? stations.filter((st) => Number(st.line_id) === Number(design.line_id)) : stations;
+    const capabilities = (data?.capabilities ?? []).filter(isActive);
+    const lineCapabilities = capabilities.filter((cap) => lineStations.some((st) =>
+        (st.capability_ids == null && st.workstation_type_id == null)
+        || Number(st.workstation_type_id) === Number(cap.id)
+        || st.capability_ids?.some((id) => Number(id) === Number(cap.id))));
+    const taskOptions = { lineStations, stations, lineCapabilities, capabilities, readOnly };
+    const defaultBinding = hasId(lineStations, step.station_id) ? { station: step.station_id }
+        : hasId(lineCapabilities, step.capability_id) ? { capability_id: step.capability_id }
+            : { station: lineStations[0]?.id ?? null };
     const currentStation = (data?.stations ?? []).find((st) => Number(st.id) === Number(step.station_id));
     const currentCap = (data?.capabilities ?? []).find((c) => Number(c.id) === Number(step.capability_id));
     const bindingMode = step.capability_id ? 'capability' : step.station_id ? 'station' : preferredBindingMode;
     const bindingDisplay = currentCap ? `能力 · ${currentCap.name}` : currentStation ? `工位 · ${currentStation.name}` : '';
     const linesById = new Map((data?.lines ?? []).map((l) => [Number(l.id), l.name]));
 
-    const patch = (changes) => onChangeStep?.((curr) => ({
-        ...curr,
-        ...(typeof changes === 'function' ? changes(curr) : changes),
-    }));
+    const isDeviceTest = (action) => resolveActionKind(action, catalogMap) === 'device_test';
+    const hasTestReport = (actions) => actions.some((a) => isDeviceTest(a) && a.test_report?.mode);
+    const patch = (changes) => onChangeStep?.((curr) => {
+        const fields = typeof changes === 'function' ? changes(curr) : changes;
+        const next = { ...curr, ...fields };
+        if (!readOnly && next.quality_disposition && fields.actions && curr.actions?.some(isDeviceTest) && !hasTestReport(fields.actions)) {
+            delete next.quality_disposition;
+        }
+        return next;
+    });
     const patchClean = (key, val) => onChangeStep?.((curr) => omitEmpty(curr, key, val));
 
     const updateAction = (actId, changes) => patch((curr) => ({
@@ -469,7 +590,7 @@ export default function StepStudioDrawer({
         if (readOnly) return;
         const items = [];
         if (!onlyMode || onlyMode === 'capability') {
-            (data?.capabilities ?? []).forEach((c) => {
+            capabilities.forEach((c) => {
                 items.push({
                     v: `cap:${c.id}`,
                     g: '按工位设备能力（多工位并行分流推荐）',
@@ -708,7 +829,8 @@ export default function StepStudioDrawer({
             items: [
                 ...(!readOnly ? [
                     { t: '复制此工序', Icon: Layers, onClick: () => onCopyStep?.(step.id) },
-                    { t: '保存为工序模板', Icon: Layers, disabled: !stepActions.length || !step.name?.trim(), onClick: () => onSaveTemplate?.(step) },
+                    { t: '保存为工序模板', Icon: Layers, disabled: !stepActions.length || !step.name?.trim(),
+                        title: !step.name?.trim() ? '请先填写工序名称' : !stepActions.length ? '请先添加作业动作' : undefined, onClick: () => onSaveTemplate?.(step) },
                     '-',
                     { t: '删除工序', Icon: Trash2, danger: true, r: 'Delete', onClick: () => onRequestDeleteStep?.(step.id) },
                 ] : [{ label: (canEditQuality || canEditEhs || canEditTools) ? '协同维护模式（工序结构只读）' : '只读快照模式' }]),
@@ -721,10 +843,9 @@ export default function StepStudioDrawer({
     const outSteps = edges.filter((e) => e.from === step.id).map((e) => steps.find((s) => s.id === e.to)).filter(Boolean).sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
     const priorNgSteps = validNgTargets(design, step.id, catalogMap);
     const supportsFailure = canRouteFailure(frozen?.actions ?? stepActions, catalogMap);
-    const failureRouting = step.failure_routing;
-    const targetStepId = failureRouting?.target_step_id;
-    const upstreamSet = upstreamSteps(edges, step.id);
-    const cascadeSteps = steps.filter(({ id }) => id === step.id || (upstreamSet.has(id) && (id === targetStepId || upstreamSteps(edges, id).has(targetStepId))));
+    const failureRouting = cleanFailureRouting(edges, step.id, step.failure_routing);
+    const cascadeIds = cascadeStepIds(edges, step.id, failureRouting?.target_step_id);
+    const cascadeSteps = steps.filter(({ id }) => cascadeIds.has(id));
     const tools = step.tools ?? [];
     const consumables = step.consumables ?? [];
     const ppeList = step.ppe ?? [];
@@ -762,14 +883,16 @@ export default function StepStudioDrawer({
                         </div>
                         <div className="rd2-dr-nav">
                             <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-sm" disabled={stepIndex <= 0}
-                                onClick={() => onSelectStep?.(sortedSteps[stepIndex - 1]?.id)} title="上一道工序 [">
+                                {...buttonHint('上一道工序', stepIndex <= 0 && '已是第一道工序', '上一道工序 [')}
+                                onClick={() => onSelectStep?.(sortedSteps[stepIndex - 1]?.id)}>
                                 <ChevronLeft size={16} />
                             </button>
                             <span className="rd2-faint rd2-mono" style={{ fontSize: 11.5, minWidth: 38, textAlign: 'center' }}>
                                 {stepIndex + 1} / {sortedSteps.length}
                             </span>
                             <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-sm" disabled={stepIndex >= sortedSteps.length - 1}
-                                onClick={() => onSelectStep?.(sortedSteps[stepIndex + 1]?.id)} title="下一道工序 ]">
+                                {...buttonHint('下一道工序', stepIndex >= sortedSteps.length - 1 && '已是最后一道工序', '下一道工序 ]')}
+                                onClick={() => onSelectStep?.(sortedSteps[stepIndex + 1]?.id)}>
                                 <ChevronRight size={16} />
                             </button>
                             <div className="rd2-divider-v" />
@@ -784,7 +907,7 @@ export default function StepStudioDrawer({
                                 <MoreHorizontal size={15} />
                             </button>
                             <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-sm"
-                                disabled={busy} onClick={onClose} title="关闭（Esc）" aria-label="关闭工序属性">
+                                disabled={busy} onClick={onClose} {...buttonHint('关闭工序属性', waitReason, '关闭（Esc）')}>
                                 <X size={16} />
                             </button>
                         </div>
@@ -792,6 +915,7 @@ export default function StepStudioDrawer({
 
                     <div className="rd2-dr-meta">
                         <button type="button" className={`rd2-meta-btn ${bindingDisplay ? '' : 'warn'}`} disabled={readOnly}
+                            {...buttonHint(bindingDisplay || '选择工位 / 能力', readOnlyReason)}
                             onClick={(e) => openStationOrCapPicker(e.currentTarget)}>
                             <MapPin size={12} />{bindingDisplay || '选择工位 / 能力'}<ChevronDown size={12} />
                         </button>
@@ -805,7 +929,7 @@ export default function StepStudioDrawer({
                             type="button"
                             className="rd2-meta-btn"
                             disabled={readOnly}
-                            title="点击切换在线 / 线下预装"
+                            {...buttonHint(step.stage === 'offline' ? '线下预装' : '在线工序', readOnlyReason, '点击切换在线 / 线下预装')}
                             onClick={() => patchClean('stage', step.stage === 'offline' ? null : 'offline')}
                         >
                             {step.stage === 'offline' ? '线下预装' : '在线工序'}
@@ -902,6 +1026,8 @@ export default function StepStudioDrawer({
                                     const Icon = meta.Icon;
                                     const isSel = selActId === action.id;
                                     const isLast = idx === stepActions.length - 1;
+                                    const moveDownReason = isLast ? '已是最后一个动作'
+                                        : ACTION_CATALOG[resolveActionKind(stepActions[idx + 1], catalogMap)]?.pin ? '下一动作固定在末尾' : '';
                                     const isPinned = Boolean(meta.pin);
                                     const version = catalogMap.get(action.action_version_id);
                                     const params = frozen?.actions?.find((x) => x.id === action.id)?.parameters
@@ -909,7 +1035,7 @@ export default function StepStudioDrawer({
                                     const [feeder] = action.parallel_preassembly ?? [];
                                     const signers = action.dual_sign ?? [];
                                     const supportsCoop = kind && !['order_preparation', 'unit_label_confirm'].includes(kind);
-                                    const testReport = frozen?.test_report ?? action.test_report;
+                                    const testReport = data?.selected_version > 0 ? frozen?.test_report ?? action.test_report : action.test_report;
 
                                     return (
                                         <div
@@ -947,12 +1073,13 @@ export default function StepStudioDrawer({
                                                     <div className="rd2-ac-tools" onClick={(e) => e.stopPropagation()}>
                                                         {!readOnly && !isPinned && (
                                                             <>
-                                                                <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" title="上移" disabled={idx === 0}
+                                                                <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" disabled={idx === 0}
+                                                                    {...buttonHint('上移动作', idx === 0 && '已是第一个动作', '上移')}
                                                                     onClick={() => moveAction(idx, idx - 1)}>
                                                                     <ChevronUp size={14} />
                                                                 </button>
-                                                                <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" title="下移"
-                                                                    disabled={isLast || Boolean(ACTION_CATALOG[resolveActionKind(stepActions[idx + 1], catalogMap)]?.pin)}
+                                                                <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs"
+                                                                    disabled={Boolean(moveDownReason)} {...buttonHint('下移动作', moveDownReason, '下移')}
                                                                     onClick={() => moveAction(idx, idx + 1)}>
                                                                     <ChevronDown size={14} />
                                                                 </button>
@@ -963,8 +1090,12 @@ export default function StepStudioDrawer({
                                                                 type="button"
                                                                 className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs"
                                                                 title="协作：双签 / 并行预装"
+                                                                aria-label="协作设置"
                                                                 style={(signers.length || feeder) ? { color: 'var(--rd-indigo)' } : undefined}
-                                                                onClick={(e) => setCoopPop({ actId: action.id, anchorRect: rectFromElement(e.currentTarget, true) })}
+                                                                onClick={(e) => {
+                                                                    setSelActId(action.id);
+                                                                    setCoopPop({ actId: action.id, anchorRect: rectFromElement(e.currentTarget, true) });
+                                                                }}
                                                             >
                                                                 <Users size={14} />
                                                             </button>
@@ -972,7 +1103,7 @@ export default function StepStudioDrawer({
                                                         <button
                                                             type="button"
                                                             className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs"
-                                                            title="更多"
+                                                            {...buttonHint('更多动作操作', readOnlyReason, '更多')}
                                                             disabled={readOnly}
                                                             onClick={(e) => openActMoreMenu(e.currentTarget, action)}
                                                         >
@@ -1155,6 +1286,7 @@ export default function StepStudioDrawer({
                                                                             key={v}
                                                                             type="button"
                                                                             disabled={readOnly}
+                                                                            {...buttonHint(t, readOnlyReason)}
                                                                             className={(testReport?.mode ?? '') === v ? 'on' : ''}
                                                                             onClick={() => {
                                                                                 if (!v) updateAction(action.id, { test_report: null });
@@ -1166,25 +1298,11 @@ export default function StepStudioDrawer({
                                                                 {testReport?.mode && (
                                                                     <label className="rd2-row" style={{ fontSize: 12, gap: 6 }}>
                                                                         <span className="rd2-muted">最少报告份数</span>
-                                                                        <input
+                                                                        <IntegerDraftInput
                                                                             className="rd2-input rd2-input-sm rd2-mono"
-                                                                            style={{ width: 58 }}
-                                                                            type="number"
-                                                                            min={1}
-                                                                            max={20}
-                                                                            disabled={readOnly}
-                                                                            value={reportDrafts[action.id] ?? testReport.min_reports ?? 1}
-                                                                            onBlur={() => setReportDrafts((prev) => { const next = { ...prev }; delete next[action.id]; return next; })}
-                                                                            onChange={(e) => {
-                                                                                const raw = e.target.value;
-                                                                                const n = Number(raw);
-                                                                                if (raw === '' || !Number.isInteger(n) || n < 1 || n > 20) {
-                                                                                    setReportDrafts((prev) => ({ ...prev, [action.id]: raw }));
-                                                                                    return;
-                                                                                }
-                                                                                setReportDrafts((prev) => { const next = { ...prev }; delete next[action.id]; return next; });
-                                                                                updateAction(action.id, { test_report: { ...testReport, min_reports: n } });
-                                                                            }}
+                                                                            style={{ width: 58 }} min={1} max={20} disabled={readOnly}
+                                                                            value={testReport.min_reports ?? 1}
+                                                                            onChange={(min_reports) => updateAction(action.id, { test_report: { ...testReport, min_reports } })}
                                                                         />
                                                                     </label>
                                                                 )}
@@ -1212,7 +1330,7 @@ export default function StepStudioDrawer({
                                                                                             <td style={{ padding: 3 }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={readOnly} value={m.unit ?? ''} placeholder="单位" onChange={(e) => setM('unit', e.target.value)} /></td>
                                                                                             {!readOnly && (
                                                                                                 <td style={{ padding: 3 }}>
-                                                                                                    <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => updateAction(action.id, {
+                                                                                                    <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" {...buttonHint('删除测项')} onClick={() => updateAction(action.id, {
                                                                                                         test_report: { ...testReport, measurements: testReport.measurements.filter((_, j) => j !== mi) },
                                                                                                     })}><Trash2 size={12} /></button>
                                                                                                 </td>
@@ -1241,6 +1359,7 @@ export default function StepStudioDrawer({
                                                             <span className="rd2-muted">铭牌 SN 与整机码自动关联</span>
                                                             <label className="rd2-row" style={{ gap: 6, marginLeft: 8 }}>
                                                                 <button type="button" className={`rd2-switch sm ${params.rescan ? 'on' : ''}`} disabled={readOnly}
+                                                                    {...buttonHint('要求回扫核对', readOnlyReason)} aria-pressed={Boolean(params.rescan)}
                                                                     onClick={() => setActionParam(action.id, 'rescan', !params.rescan)} />
                                                                 <span>要求回扫核对</span>
                                                             </label>
@@ -1289,41 +1408,19 @@ export default function StepStudioDrawer({
                                                             {isSel && feeder && (
                                                                 <div style={{ padding: 10, borderRadius: 8, background: 'var(--rd-surface-2)', border: '1px solid var(--rd-line)' }}>
                                                                     <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--rd-indigo)', marginBottom: 8 }}>并行预装配置</div>
-                                                                    <div className="rd2-grid-2" style={{ gap: 8 }}>
-                                                                        <div className="rd2-field"><label>作业名称</label><input className="rd2-input rd2-input-sm" disabled={readOnly} value={feeder.label ?? ''}
-                                                                            onChange={(e) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, label: e.target.value }] })} /></div>
-                                                                        <div className="rd2-field"><label>责任岗位</label><input className="rd2-input rd2-input-sm" disabled={readOnly} value={feeder.responsible ?? ''}
-                                                                            onChange={(e) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, responsible: e.target.value }] })} /></div>
-                                                                        <div className="rd2-field"><label>预装供料模式</label>
-                                                                            <select className="rd2-select rd2-input-sm" disabled={readOnly} value={feeder.bom_mode ?? 'module'}
-                                                                                onChange={(e) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, bom_mode: e.target.value }] })}>
-                                                                                <option value="module">模块入库</option><option value="expanded">物料展开</option>
-                                                                            </select></div>
-                                                                        <div className="rd2-field"><label>预装件编码</label><input className="rd2-input rd2-input-sm rd2-mono" disabled={readOnly} value={feeder.item_code ?? ''}
-                                                                            onChange={(e) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, item_code: e.target.value }] })} /></div>
-                                                                        <div className="rd2-field"><label>预装工位</label>
-                                                                            <select className="rd2-select rd2-input-sm" disabled={readOnly} value={feeder.station ?? ''}
-                                                                                onChange={(e) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, station: e.target.value ? Number(e.target.value) : null }] })}>
-                                                                                <option value="">请选择</option>
-                                                                                {(data?.stations ?? []).map((st) => <option key={st.id} value={st.id}>{st.code} · {st.name}</option>)}
-                                                                            </select></div>
-                                                                        <div className="rd2-field"><label>数量</label><input className="rd2-input rd2-input-sm" type="number" min={1} max={20} disabled={readOnly} value={feeder.quantity ?? 1}
-                                                                            onChange={(e) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, quantity: Math.max(1, Number(e.target.value) || 1) }] })} /></div>
-                                                                    </div>
+                                                                    <CooperationTask {...taskOptions} task={feeder} quantityKey={`${step.id}:${action.id}`}
+                                                                        onChange={(changes) => updateAction(action.id, { parallel_preassembly: [{ ...feeder, ...changes }] })} />
                                                                 </div>
                                                             )}
                                                             {isSel && signers.length > 0 && (
                                                                 <div style={{ padding: 10, borderRadius: 8, background: 'var(--rd-surface-2)', border: '1px solid var(--rd-line)' }}>
                                                                     <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--rd-indigo)', marginBottom: 8 }}>双人签认岗位</div>
-                                                                    <div className="rd2-grid-2" style={{ gap: 8 }}>
+                                                                    <div className="rd2-stack">
                                                                         {signers.map((sig, si) => (
-                                                                            <div key={si} className="rd2-field">
-                                                                                <label>{si === 0 ? '一签名称 / 岗位' : '二签名称 / 岗位'}</label>
-                                                                                <input className="rd2-input rd2-input-sm" disabled={readOnly} value={sig.responsible ?? sig.label ?? ''}
-                                                                                    onChange={(e) => updateAction(action.id, {
-                                                                                        dual_sign: signers.map((x, j) => (j === si ? { ...x, responsible: e.target.value } : x)),
-                                                                                    })} />
-                                                                            </div>
+                                                                            <CooperationTask key={si} {...taskOptions} task={sig} signer={si === 0 ? '一签' : '二签'}
+                                                                                onChange={(changes) => updateAction(action.id, {
+                                                                                    dual_sign: signers.map((row, index) => index === si ? { ...row, ...changes } : row),
+                                                                                })} />
                                                                         ))}
                                                                     </div>
                                                                 </div>
@@ -1350,6 +1447,7 @@ export default function StepStudioDrawer({
                                     type="button"
                                     className="rd2-add-act"
                                     disabled={stepActions.length >= 24}
+                                    {...buttonHint('添加动作', stepActions.length >= 24 && '每道工序最多配置 24 个动作')}
                                     onClick={() => setPickerState({ open: true, at: null })}
                                 >
                                     <Plus size={15} />添加动作<span className="rd2-faint" style={{ fontWeight: 500 }}>· 12 种动作按用途分类</span>
@@ -1406,6 +1504,7 @@ export default function StepStudioDrawer({
                                                                             <button
                                                                                 type="button"
                                                                                 disabled={readOnly}
+                                                                                {...buttonHint(`提前领料：${stepById.get(b.issueStepId)?.name || b.issueStepId}`, readOnlyReason)}
                                                                                 className="rd2-badge rd2-b-amber"
                                                                                 style={{ border: 0, cursor: readOnly ? 'default' : 'pointer' }}
                                                                                 onClick={(e) => openIssueStepPicker(e.currentTarget, b)}
@@ -1680,14 +1779,17 @@ export default function StepStudioDrawer({
                                         <div className="rd2-row" style={{ gap: 10, flexWrap: 'wrap' }}>
                                             <div className="rd2-seg">
                                                 <button type="button" disabled={readOnly} className={bindingMode === 'capability' ? 'on' : ''}
+                                                    {...buttonHint('按工位设备能力映射', readOnlyReason)}
                                                     onClick={() => { setPreferredBindingMode('capability'); patch({ station_id: null }); }}>按工位设备能力映射</button>
                                                 <button type="button" disabled={readOnly} className={bindingMode === 'station' ? 'on' : ''}
+                                                    {...buttonHint('指定具体工位', readOnlyReason)}
                                                     onClick={() => { setPreferredBindingMode('station'); patch({ capability_id: null }); }}>指定具体工位</button>
                                             </div>
                                             <button
                                                 type="button"
                                                 className={`rd2-combo-trigger rd2-grow ${bindingDisplay ? '' : 'empty'}`}
                                                 disabled={readOnly}
+                                                {...buttonHint(bindingDisplay || '选择工位或设备能力', readOnlyReason)}
                                                 onClick={(e) => openStationOrCapPicker(e.currentTarget, bindingMode)}
                                             >
                                                 <MapPin size={14} />
@@ -1703,6 +1805,7 @@ export default function StepStudioDrawer({
                                         <div className="rd2-seg">
                                             {[['online', '在线工序'], ['offline', '线下预装']].map(([v, t]) => (
                                                 <button key={v} type="button" disabled={readOnly} className={(step.stage ?? 'online') === v ? 'on' : ''}
+                                                    {...buttonHint(t, readOnlyReason)}
                                                     onClick={() => patchClean('stage', v === 'online' ? null : v)}>{t}</button>
                                             ))}
                                         </div>
@@ -1731,22 +1834,15 @@ export default function StepStudioDrawer({
                                                 <div className="rd2-seg">
                                                     {[[0, '不抽检'], [1, '每台'], [5, '每 5 台']].map(([v, t]) => (
                                                         <button key={v} type="button" disabled={!canEditQuality} className={(step.ipqc_every ?? 0) === v ? 'on' : ''}
+                                                            {...buttonHint(t, qualityReason)}
                                                             onClick={() => patch({ ipqc_every: v })}>{t}</button>
                                                     ))}
                                                 </div>
-                                                <input
-                                                    className="rd2-input rd2-input-sm rd2-mono"
-                                                    style={{ width: 72 }}
-                                                    type="number"
-                                                    min={0}
-                                                    max={999999}
-                                                    disabled={!canEditQuality}
-                                                    aria-label="IPQC 巡检频率"
-                                                    value={step.ipqc_every ?? 0}
-                                                    onChange={(e) => {
-                                                        const n = Number(e.target.value);
-                                                        if (Number.isInteger(n) && n >= 0) patch({ ipqc_every: n });
-                                                    }}
+                                                <IntegerDraftInput
+                                                    key={step.id} className="rd2-input rd2-input-sm rd2-mono"
+                                                    style={{ width: 92 }} min={0} max={999999} disabled={!canEditQuality}
+                                                    aria-label="IPQC 巡检频率" value={step.ipqc_every ?? 0}
+                                                    onChange={(ipqc_every) => patch({ ipqc_every })}
                                                 />
                                             </div>
                                             <label className="rd2-row">
@@ -1796,10 +1892,8 @@ export default function StepStudioDrawer({
                                                     disabled={!canEditQuality}
                                                     value={failureRouting.target_step_id ?? ''}
                                                     onChange={(e) => {
-                                                        const tid = e.target.value;
-                                                        const retained = failureRouting.cascade_recheck_step_ids?.filter((key) =>
-                                                            key === step.id || key === tid || upstreamSteps(edges, key).has(tid));
-                                                        patchClean('failure_routing', omitEmpty({ ...failureRouting, cascade_recheck_step_ids: retained }, 'target_step_id', tid));
+                                                        const next = omitEmpty(failureRouting, 'target_step_id', e.target.value);
+                                                        patchClean('failure_routing', cleanFailureRouting(edges, step.id, next));
                                                     }}
                                                 >
                                                     <option value="">请选择目标工序</option>
@@ -1818,6 +1912,7 @@ export default function StepStudioDrawer({
                                                                 key={other.id}
                                                                 type="button"
                                                                 disabled={!canEditQuality || (!on && list.length >= 20)}
+                                                                {...buttonHint(`联动重检 ${other.name || other.id}`, qualityReason || (!on && list.length >= 20 && '最多选择 20 道工序'))}
                                                                 className={`rd2-chip ${on ? 'on' : ''}`}
                                                                 onClick={() => {
                                                                     const next = on ? list.filter((id) => id !== other.id) : [...list, other.id];
@@ -1839,13 +1934,14 @@ export default function StepStudioDrawer({
                                                 type="button"
                                                 className={`rd2-switch sm ${failureRouting.allow_concession ? 'on' : ''}`}
                                                 disabled={!canEditQuality}
+                                                {...buttonHint('允许受控让步放行', qualityReason)} aria-pressed={Boolean(failureRouting.allow_concession)}
                                                 onClick={() => patchClean('failure_routing', { ...failureRouting, allow_concession: !failureRouting.allow_concession })}
                                             />
                                             允许主管 / 质量凭证受控让步放行（需写审批单号）
                                         </label>
                                     )}
 
-                                    {(step.quality_disposition || stepActions.some((a) => a.test_report)) && (
+                                    {(step.quality_disposition || hasTestReport(stepActions)) && (
                                         <div className="rd2-field">
                                             <label htmlFor="rd2-f-retest-mode">设备测试不合格处置</label>
                                             <select id="rd2-f-retest-mode" className="rd2-select" disabled={!canEditQuality}
@@ -1897,19 +1993,8 @@ export default function StepStudioDrawer({
                                     <div className="rd2-grid-2">
                                         <div className="rd2-field">
                                             <label htmlFor="rd2-f-min-op">最少上岗人数（双人监护设为 2）</label>
-                                            <input id="rd2-f-min-op" className="rd2-input rd2-input-sm" type="number" min={1} max={10} disabled={readOnly}
-                                                value={step.min_operators ?? 1}
-                                                onChange={(e) => {
-                                                    const raw = e.target.value;
-                                                    if (raw === '') {
-                                                        patchClean('min_operators', null);
-                                                        return;
-                                                    }
-                                                    const n = Number(raw);
-                                                    if (Number.isInteger(n) && n <= 10) {
-                                                        patchClean('min_operators', n <= 1 ? null : n);
-                                                    }
-                                                }} />
+                                            <IntegerDraftInput key={step.id} id="rd2-f-min-op" className="rd2-input rd2-input-sm" min={1} max={10} disabled={readOnly}
+                                                value={step.min_operators ?? 1} onChange={(n) => patchClean('min_operators', n === 1 ? null : n)} />
                                         </div>
                                         <div className="rd2-field">
                                             <label htmlFor="rd2-f-headcount">岗位定编人数（可选）</label>
@@ -1929,6 +2014,7 @@ export default function StepStudioDrawer({
                                                 const on = certList.includes(cert);
                                                 return (
                                                     <button key={cert} type="button" disabled={readOnly} className={on ? 'on' : ''}
+                                                        {...buttonHint(cert, readOnlyReason)}
                                                         onClick={() => patchClean('required_certifications', on ? certList.filter((x) => x !== cert) : [...certList, cert])}>
                                                         {on ? <Check size={12} /> : <Plus size={12} />}{cert}
                                                     </button>
@@ -1955,7 +2041,7 @@ export default function StepStudioDrawer({
                                             {crossList.map((c) => (
                                                 <span key={c} className="rd2-opt-chip">
                                                     {c}
-                                                    {!readOnly && <button type="button" onClick={() => patchClean('cross_role_stations', crossList.filter((x) => x !== c))}><X size={12} /></button>}
+                                                    {!readOnly && <button type="button" {...buttonHint(`移除跨岗工位 ${c}`)} onClick={() => patchClean('cross_role_stations', crossList.filter((x) => x !== c))}><X size={12} /></button>}
                                                 </span>
                                             ))}
                                             {!readOnly && (
@@ -1985,7 +2071,8 @@ export default function StepStudioDrawer({
                                     <div><h3>SOP 图片</h3><p>{(step.sop_media_ids ?? []).length} 张 · 工位端作业指导中轮播展示</p></div>
                                 </div>
                                 <div className="rd2-card-b">
-                                    <RouteSopMediaSection
+                                    {isOpen && <RouteSopMediaSection
+                                        key={step.id}
                                         revisionId={revisionId}
                                         stepId={step.id}
                                         selectedIds={step.sop_media_ids ?? []}
@@ -1995,7 +2082,7 @@ export default function StepStudioDrawer({
                                             'sop_media_ids',
                                             typeof next === 'function' ? next(curr.sop_media_ids ?? []) : next,
                                         ))}
-                                    />
+                                    />}
                                 </div>
                             </div>
 
@@ -2015,6 +2102,7 @@ export default function StepStudioDrawer({
                                                 const on = ppeList.includes(p);
                                                 return (
                                                     <button key={p} type="button" disabled={!canEditEhs} className={on ? 'on' : ''}
+                                                        {...buttonHint(p, waitReason || (!canEditEhs && '当前安全防护配置只读'))}
                                                         onClick={() => patchClean('ppe', on ? ppeList.filter((x) => x !== p) : [...ppeList, p])}>
                                                         {on ? <Check size={12} /> : <HardHat size={12} />}{p}
                                                     </button>
@@ -2043,6 +2131,7 @@ export default function StepStudioDrawer({
                                     <div className="rd2-grow"><h3>工装工具</h3></div>
                                     {canEditTools && (
                                         <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-xs" disabled={tools.length >= 30}
+                                            {...buttonHint('添加工装工具', tools.length >= 30 && '每道工序最多添加 30 项工装工具')}
                                             onClick={() => patchClean('tools', [...tools, { name: '', quantity: 1 }])}>
                                             <Plus size={12} />添加
                                         </button>
@@ -2061,13 +2150,11 @@ export default function StepStudioDrawer({
                                                             onChange={(e) => patchClean('tools', tools.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))} /></td>
                                                         <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost" disabled={!canEditTools} value={t.model ?? ''} placeholder="规格"
                                                             onChange={(e) => patchClean('tools', tools.map((x, idx) => (idx === i ? omitEmpty(x, 'model', e.target.value) : x)))} /></td>
-                                                        <td style={{ padding: '3px 4px' }}><input className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono" type="number" min={1} max={999} disabled={!canEditTools} value={t.quantity ?? 1}
-                                                            onChange={(e) => {
-                                                                const n = Number(e.target.value);
-                                                                if (Number.isInteger(n) && n >= 1) patchClean('tools', tools.map((x, idx) => (idx === i ? { ...x, quantity: n } : x)));
-                                                            }} /></td>
+                                                        <td style={{ padding: '3px 4px' }}><IntegerDraftInput key={step.id} className="rd2-input rd2-input-sm rd2-input-ghost rd2-mono"
+                                                            min={1} max={999} disabled={!canEditTools} aria-label={`工装数量 ${i + 1}`} value={t.quantity ?? 1}
+                                                            onChange={(quantity) => patchClean('tools', tools.map((x, idx) => idx === i ? { ...x, quantity } : x))} /></td>
                                                         {canEditTools && (
-                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" onClick={() => patchClean('tools', tools.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
+                                                            <td><button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs" {...buttonHint('删除工装工具')} onClick={() => patchClean('tools', tools.filter((_, idx) => idx !== i))}><Trash2 size={12} /></button></td>
                                                         )}
                                                     </tr>
                                                 ))}
@@ -2085,6 +2172,7 @@ export default function StepStudioDrawer({
                                     </div>
                                     {!readOnly && (
                                         <button type="button" className="rd2-btn rd2-btn-ghost rd2-btn-xs" disabled={consumables.length >= 40}
+                                            {...buttonHint('添加辅料', consumables.length >= 40 && '每道工序最多添加 40 项辅料')}
                                             onClick={() => patchClean('consumables', [...consumables, { name: '' }])}>
                                             <Plus size={12} />添加
                                         </button>
@@ -2111,11 +2199,11 @@ export default function StepStudioDrawer({
                                                                 )}
                                                                 onSelectMaterial={(material) => patchClean(
                                                                     'consumables',
-                                                                    consumables.map((x, idx) => (
-                                                                        idx === i
-                                                                            ? omitEmpty({ ...x, name: material.name ?? '' }, 'code', material.code ?? '')
-                                                                            : x
-                                                                    )),
+                                                                    consumables.map((x, idx) => {
+                                                                        if (idx !== i) return x;
+                                                                        const { material_id, ...row } = x;
+                                                                        return omitEmpty({ ...row, name: material.name ?? '' }, 'code', material.code);
+                                                                    }),
                                                                 )}
                                                             />
                                                         </td>
@@ -2153,8 +2241,11 @@ export default function StepStudioDrawer({
                         <button
                             type="button"
                             className={`rd2-switch sm ${(coopAction.dual_sign?.length ?? 0) > 0 ? 'on' : ''}`}
+                            aria-label="双人签认" aria-pressed={Boolean(coopAction.dual_sign?.length)}
                             onClick={() => updateAction(coopAction.id, {
-                                dual_sign: (coopAction.dual_sign?.length ?? 0) > 0 ? [] : [{ label: '一签' }, { label: '二签' }],
+                                dual_sign: coopAction.dual_sign?.length ? [] : ['一签', '二签'].map((label) => ({
+                                    label, responsible: label, ...defaultBinding,
+                                })),
                             })}
                         />
                     </div>
@@ -2166,8 +2257,9 @@ export default function StepStudioDrawer({
                         <button
                             type="button"
                             className={`rd2-switch sm ${(coopAction.parallel_preassembly?.length ?? 0) > 0 ? 'on' : ''}`}
+                            aria-label="允许并行预装" aria-pressed={Boolean(coopAction.parallel_preassembly?.length)}
                             onClick={() => updateAction(coopAction.id, {
-                                parallel_preassembly: (coopAction.parallel_preassembly?.length ?? 0) > 0 ? [] : [{ quantity: 1, bom_mode: 'module' }],
+                                parallel_preassembly: coopAction.parallel_preassembly?.length ? [] : [{ quantity: 1, bom_mode: 'module', ...defaultBinding }],
                             })}
                         />
                     </div>

@@ -39,36 +39,43 @@ class SweepPendingWebhooksCommand extends Command
             ->update(['status' => WebhookDelivery::STATUS_PENDING]);
 
         $cutoff = now()->subSeconds($seconds);
-        $pendingIds = WebhookDelivery::query()
+        // The queue owns retries, including the entire longest backoff. Only
+        // recover an orphan after that window, with the same unique job key.
+        $retryCutoff = now()->subSeconds(max(DeliverWebhookJob::BACKOFF));
+        $pending = WebhookDelivery::query()
             ->where('status', WebhookDelivery::STATUS_PENDING)
             ->where('updated_at', '<=', $cutoff)
+            ->where(fn ($query) => $query->where('attempts', 0)->orWhere('updated_at', '<', $retryCutoff))
             ->orderBy('id')
             ->limit($limit)
-            ->pluck('id')
-            ->all();
+            ->get(['id', 'attempts', 'updated_at']);
 
-        $dispatchedIds = [];
-        foreach ($pendingIds as $deliveryId) {
+        $dispatchedCount = 0;
+        foreach ($pending as $delivery) {
+            // Recheck the snapshot before dispatch. A live job may have
+            // claimed, completed or failed again while we scanned the batch.
+            $reserved = DB::table('webhook_deliveries')
+                ->where('id', $delivery->id)
+                ->where('status', WebhookDelivery::STATUS_PENDING)
+                ->where('attempts', $delivery->attempts)
+                ->where('updated_at', $delivery->getRawOriginal('updated_at'))
+                ->update(['updated_at' => now()]);
+            if (! $reserved) {
+                continue;
+            }
+
             try {
-                DeliverWebhookJob::dispatch((int) $deliveryId);
-                $dispatchedIds[] = (int) $deliveryId;
+                DeliverWebhookJob::dispatch($delivery->id);
+                $dispatchedCount++;
             } catch (\Throwable $e) {
                 Log::warning('SweepPendingWebhooksCommand failed to dispatch delivery', [
-                    'delivery_id' => $deliveryId,
+                    'delivery_id' => $delivery->id,
                     'error' => $e->getMessage(),
                 ]);
             }
         }
 
-        if ($dispatchedIds !== []) {
-            DB::table('webhook_deliveries')
-                ->whereIn('id', $dispatchedIds)
-                ->where('status', WebhookDelivery::STATUS_PENDING)
-                ->update(['updated_at' => now()]);
-        }
-
-        $dispatchedCount = count($dispatchedIds);
-        $this->info("Released {$released} stale claims and re-dispatched {$dispatchedCount} pending webhook deliveries.");
+        $this->info("释放过期占用 {$released} 条，尝试补派待投递记录 {$dispatchedCount} 条。");
 
         return self::SUCCESS;
     }

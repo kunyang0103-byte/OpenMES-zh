@@ -42,7 +42,9 @@ class SchedulePlannerRequest extends CoreRequest
         $line = ['bail', 'integer', Rule::in($this->accessibleLines()->keys()->all())];
         $window = [
             'planned_start_at' => 'sometimes|required|string|date',
-            'planned_end_at' => 'sometimes|required|string|date',
+            'planned_end_at' => $this->filled('planned_start_at')
+                ? 'sometimes|required|string|date|after:planned_start_at'
+                : 'sometimes|required|string|date',
             'end_date' => 'nullable|date_format:Y-m-d',
             'end_shift_number' => 'nullable|integer|between:1,10',
             'force_conflict' => 'sometimes|boolean:strict',
@@ -117,6 +119,7 @@ class SchedulePlannerRequest extends CoreRequest
             'priority.*' => '优先级须为 1 至 5 的整数。',
             'force_conflict.*' => '请确认是否强制排入。',
             'planned_start_at.*' => '请填写有效的计划开始时间。',
+            'planned_end_at.after' => '计划结束时间必须晚于开始时间。',
             'planned_end_at.*' => '请填写有效的计划结束时间。',
             'due_date.*' => '请填写有效的交期。',
             'end_date.*' => '请填写有效的结束日期。',

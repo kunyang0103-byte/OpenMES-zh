@@ -5,6 +5,8 @@ namespace Tests\Feature\Web\Admin;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\User;
+use App\Models\Warehouse;
+use App\Models\WarehouseStock;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia;
 use Spatie\Permission\Models\Role;
@@ -207,5 +209,19 @@ class MaterialLotControllerTest extends TestCase
             ]))
             ->assertOk()
             ->assertInertia(fn (AssertableInertia $page) => $page->component('admin/material-lots/Index'));
+    }
+
+    public function test_expired_release_and_deletion_with_live_stock_are_refused(): void
+    {
+        $payload = $this->validPayload(['status' => MaterialLot::STATUS_RELEASED]);
+        $this->actingAs($this->admin)->post(route('admin.material-lots.store'), $payload + ['expiry_date' => today()->subDay()->toDateString()])
+            ->assertSessionHasErrors('expiry_date');
+        $this->post(route('admin.material-lots.store'), $payload + ['expiry_date' => today()->toDateString()])
+            ->assertSessionHasNoErrors();
+        $lot = MaterialLot::where('lot_number', $payload['lot_number'])->sole();
+        WarehouseStock::factory()->create(['material_id' => $lot->material_id, 'material_lot_id' => $lot->id,
+            'warehouse_id' => Warehouse::factory()->rawMaterial()->create()->id, 'quantity' => 100]);
+        $this->delete(route('admin.material-lots.destroy', $lot))->assertSessionHas('error');
+        $this->assertNotSoftDeleted($lot);
     }
 }

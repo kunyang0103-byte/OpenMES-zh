@@ -2,12 +2,16 @@
 
 namespace App\Http\Controllers\Web;
 
+use App\Extension\HookRegistry;
 use App\Http\Controllers\Controller;
+use App\Http\Requests\PinLoginRequest;
 use App\Models\User;
 use App\Services\Auth\AuthService;
 use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\OperatorHandoff;
+use App\Services\Production\OperatorScreens;
 use App\Services\Production\OperatorWorkspace;
+use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -42,7 +46,7 @@ class AuthController extends Controller
             'sharedStationLogin' => app(OperatorHandoff::class)->pending(request()),
             // What a module adds around the form: above it and below it. No
             // context, because nobody is signed in yet. `{}` when none.
-            'hooks' => app(\App\Extension\HookRegistry::class)->renderMany([
+            'hooks' => app(HookRegistry::class)->renderMany([
                 'display.auth.login.before',
                 'display.auth.login.after',
             ]),
@@ -60,6 +64,8 @@ class AuthController extends Controller
         ]);
         $remember = ! app(OperatorHandoff::class)->pending($request) && $request->filled('remember');
 
+        TwoFactorChallengeController::clear($request);
+
         // Attempt authentication
         if (! Auth::attemptWhen([
             'username' => $request->input('username'),
@@ -75,10 +81,9 @@ class AuthController extends Controller
 
         // If 2FA is enabled, log back out and hand off to the challenge page
         // (the React auth/TwoFactorChallenge flow completes the login).
-        if ($user->two_factor_enabled) {
+        if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
             Auth::logout();
-            $request->session()->put('2fa_user_id', $user->id);
-            $request->session()->put('2fa_remember', $remember);
+            TwoFactorChallengeController::begin($request, $user, $remember);
 
             return redirect()->route('two-factor.challenge');
         }
@@ -102,8 +107,9 @@ class AuthController extends Controller
     /**
      * Handle PIN login request.
      */
-    public function loginWithPin(\App\Http\Requests\PinLoginRequest $request)
+    public function loginWithPin(PinLoginRequest $request)
     {
+        TwoFactorChallengeController::clear($request);
         $pinEnabled = json_decode(
             DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false',
             true
@@ -130,9 +136,8 @@ class AuthController extends Controller
 
         // If 2FA is enabled, hand off to the challenge before establishing the
         // session (mirrors login()). PIN login has no "remember me".
-        if ($user->two_factor_enabled) {
-            $request->session()->put('2fa_user_id', $user->id);
-            $request->session()->put('2fa_remember', false);
+        if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
+            TwoFactorChallengeController::begin($request, $user, false);
 
             return redirect()->route('two-factor.challenge');
         }
@@ -246,7 +251,7 @@ class AuthController extends Controller
             return route('supervisor.dashboard');
         }
 
-        if ($user->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE)) {
+        if ($user->hasRole(ShippedUnitTrace::ROLE)) {
             return route('after-sales.index');
         }
 
@@ -256,7 +261,7 @@ class AuthController extends Controller
             $workstation = $user->workstation;
             if ($workstation?->line_id) {
                 session(['selected_line_id' => $workstation->line_id, 'selected_workstation_id' => $workstation->id]);
-                $screens = app(\App\Services\Production\OperatorScreens::class);
+                $screens = app(OperatorScreens::class);
                 $route = $screens->landingRoute($screens->for($user, $workstation), $workstation->line?->default_operator_view ?? 'queue');
 
                 return route($route, ['line' => $workstation->line_id]);

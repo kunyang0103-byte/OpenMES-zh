@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, MES_API, setApiSession } from './api.js';
-import { currentPage, toMesRoute } from './navigation.js';
+import { api, MES_API, SESSION_EXPIRED, setApiSession } from './api.js';
+import { canAccessHome } from './navigation.js';
 
 const AuthContext = createContext(null);
 
@@ -30,16 +30,14 @@ export function resolvePrimaryRole(roles) {
     return Object.keys(roleHomes).find((role) => names.includes(role)) ?? names.find(Boolean) ?? '';
 }
 
-export function resolveRoleHome(roles, serverHome, accountType) {
+export function resolveRoleHome(roles, serverHome, accountType, auth) {
     const role = resolvePrimaryRole(roles);
     if (role === 'after-sales') return roleHomes[role][0];
-    const functionalHome = !Object.hasOwn(roleHomes, role) || ['operator', 'tester', 'receiving'].includes(role)
-        || accountType === 'workstation';
-    if (functionalHome && typeof serverHome === 'string') {
-        const path = serverHome.split(/[?#]/, 1)[0];
-        if (/^\/mes\/[a-z0-9-]+(?:\/[a-z0-9-]+)*\/?$/.test(path) && currentPage(toMesRoute(path))) return serverHome;
-    }
-    return Object.hasOwn(roleHomes, role) ? roleHomes[role][0] : '/mes';
+    if (accountType === 'workstation') return '/mes/terminal';
+    const roleHome = Object.hasOwn(roleHomes, role) ? roleHomes[role][0] : null;
+    const preferServer = !roleHome || ['operator', 'tester', 'receiving'].includes(role);
+    const candidates = preferServer ? [serverHome, roleHome] : [roleHome, serverHome];
+    return candidates.find((home) => canAccessHome(home, auth)) ?? (canAccessHome('/mes', auth) ? '/mes' : '/mes/settings');
 }
 
 export function roleLabel(role) {
@@ -63,8 +61,12 @@ function normalizeSession(response) {
     const afterSales = data.is_after_sales || user.is_after_sales || (Array.isArray(roles) ? roles : [roles]).some((role) => roleName(role) === 'after-sales');
     const role = afterSales ? 'after-sales' : resolvePrimaryRole(roles);
     const serverHome = data.default_home ?? data.default_path ?? user.default_home ?? user.default_path;
-    const home = resolveRoleHome(role, serverHome, user.account_type ?? data.account_type);
-    const permissions = data.permissions ?? user.permissions ?? [];
+    const permissions = new Set((data.permissions ?? user.permissions ?? []).map((permission) => (
+        typeof permission === 'string' ? permission : permission?.key ?? permission?.name
+    )).filter((permission) => permission && (!afterSales || permission === 'trace.after-sales')));
+    const home = resolveRoleHome(role, serverHome, user.account_type ?? data.account_type, {
+        role, user, hasAny: (grants) => hasAny(grants, permissions),
+    });
     return {
         status: data.force_password_change || user.force_password_change ? 'password-change' : 'authenticated',
         user,
@@ -73,9 +75,7 @@ function normalizeSession(response) {
         resumePath: data.resume_path,
         org: data.tenant_name ?? user.tenant_name ?? data.organization ?? data.org ?? data.tenant ?? user.organization ?? user.org ?? user.tenant
             ?? (data.tenant_id ? `组织 #${data.tenant_id}` : null),
-        permissions: new Set(permissions.map((permission) => (
-            typeof permission === 'string' ? permission : permission?.key ?? permission?.name
-        )).filter((permission) => permission && (!afterSales || permission === 'trace.after-sales'))),
+        permissions,
     };
 }
 
@@ -123,8 +123,18 @@ export function AuthProvider({ children, enabled = true }) {
     }, []);
 
     useEffect(() => {
-        if (enabled) refresh().catch(() => {});
-        return () => request.current?.abort();
+        if (!enabled) return;
+        function expired(event) {
+            request.current?.abort();
+            setSession({ ...guestSession, expiredFrom: event.detail.source });
+        }
+        window.addEventListener(SESSION_EXPIRED, expired);
+        refresh().catch(() => {});
+        return () => {
+            window.removeEventListener(SESSION_EXPIRED, expired);
+            request.current?.abort();
+            setApiSession();
+        };
     }, [enabled, refresh]);
 
     const requirePasswordChange = useCallback(() => {

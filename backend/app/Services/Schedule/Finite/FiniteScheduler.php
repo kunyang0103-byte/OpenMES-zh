@@ -8,6 +8,7 @@ use App\Extension\Contracts\WorkforceCapacityProvider;
 use App\Extension\Contracts\WorkforceProvider;
 use App\Extension\Contracts\WorkforceRosterAware;
 use App\Models\Batch;
+use App\Models\ChangeoverRule;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialAllocation;
@@ -381,11 +382,11 @@ class FiniteScheduler
             ResourceCalendar::maintenanceFor($start, $end)->map(fn ($m) => [$m->id, $m->line_id, $m->workstation_id, $iso($m->scheduled_at), $iso($m->scheduled_end_at), $m->status])->all(),
             // A module's line group joins the fingerprint only when there is one,
             // so drafts generated before groups existed still apply.
-            \App\Models\Shift::where('is_active', true)->orderBy('id')->get()->map(fn ($sh) => [
+            Shift::where('is_active', true)->orderBy('id')->get()->map(fn ($sh) => [
                 $sh->id, $sh->line_id, $sh->start_time, $sh->end_time, $sh->days_of_week,
                 ...(in_array($sh->coverage()['key'], ['all', 'line:'.$sh->line_id], true) ? [] : [$sh->lineIds()]),
             ])->all(),
-            \App\Models\ChangeoverRule::where('is_active', true)->orderBy('id')->get()->map(fn ($r) => [$r->id, $r->attribute, $r->from_value, $r->to_value, $r->workstation_type_id, $r->workstation_id, $r->setup_minutes])->all(),
+            ChangeoverRule::where('is_active', true)->orderBy('id')->get()->map(fn ($r) => [$r->id, $r->attribute, $r->from_value, $r->to_value, $r->workstation_type_id, $r->workstation_id, $r->setup_minutes])->all(),
             Line::where('is_active', true)->orderBy('id')->get()->map(fn ($l) => [$l->id, (string) $l->planning_efficiency_pct])->all(),
             Workstation::where('is_active', true)->orderBy('id')->get()->map(fn ($w) => [$w->id, $w->line_id, $w->workstation_type_id])->all(),
             $respectQuality ? $this->quality->fingerprint($runIds) : null,
@@ -1685,7 +1686,8 @@ class FiniteScheduler
 
             $windows = $this->calendar->windows($lineId, $station?->id);
             $busy = array_sum(array_map(fn ($s) => ResourceCalendar::workingMinutesBetween($windows, $s['start'], $s['end']), $slots));
-            $available = (int) round($this->calendar->availableMinutes($lineId, $station?->id) * $line->planningEfficiencyFactor());
+            // The booked duration already includes the inverse efficiency factor.
+            $available = $this->calendar->availableMinutes($lineId, $station?->id);
 
             $out[] = [
                 'key' => $key,

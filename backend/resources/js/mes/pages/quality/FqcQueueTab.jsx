@@ -468,6 +468,8 @@ function FqcChecklist({ row, onVerified, canViewOrders }) {
             {stations.length > 0 && <Select id={selectId} disabled={blocked} label="终检工位（可选）" value={station} onChange={(event) => setStation(event.target.value)}
                 options={[{ value: '', label: '无需指定工位（独立 FQC 放行）' }, ...stations.map((id) => ({ value: id, label: stationLabel(id) }))]} />}
             <Button disabled={blocked || rejecting || checked.length !== checks.length}
+                title={blocked ? '请先补齐欠料并刷新终检队列。' : rejecting ? '正在打回返工，请稍候。'
+                    : checked.length !== checks.length ? '请先逐项勾选全部终检要求。' : undefined}
                 onClick={() => setSigning({ unit_id: row.unit_id, checks: checked, ...(station ? { station_id: Number(station) } : {}) })}>
                 确认清单并进入签署
             </Button>

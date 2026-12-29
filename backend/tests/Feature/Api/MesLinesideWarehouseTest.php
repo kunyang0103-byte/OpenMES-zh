@@ -27,6 +27,7 @@ use App\Services\Warehouse\StockDocumentService;
 use App\Support\TenantContext;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -899,6 +900,12 @@ class MesLinesideWarehouseTest extends TestCase
         $this->postJson(self::API.'/warehouses', ['name' => '误传产线', 'scope' => 'workshop', 'line_ids' => [$line2->id]])->assertUnprocessable();
         $this->postJson(self::API.'/warehouses', ['code' => $origWh1->code, 'name' => '重复编码', 'scope' => 'lines', 'line_ids' => [$line3->id]])->assertUnprocessable();
 
+        $this->postJson(self::API.'/warehouses', ['name' => '不可带余额迁仓', 'scope' => 'lines',
+            'line_ids' => [$this->line->id, $line2->id]])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->assertDatabaseHas('lineside_warehouse_lines', ['line_id' => $this->line->id, 'lineside_warehouse_id' => $origWh1->id]);
+        $this->getJson(self::API.'/summary?lineside_warehouse_id='.$origWh1->id)->assertOk()
+            ->assertJsonPath('data.balances.0.on_hand_qty', '4.0000');
+        $this->record(['quantity' => 4, 'movement_type' => 'manual_consume', 'reason' => '迁仓前结清']);
         $shared = $this->postJson(self::API.'/warehouses', [
             'code' => 'LS-GROUP-A',
             'name' => '一二线共用仓',
@@ -918,7 +925,9 @@ class MesLinesideWarehouseTest extends TestCase
 
         // Historical warehouse remains readable by lineside_warehouse_id.
         $this->getJson(self::API.'/summary?lineside_warehouse_id='.$origWh1->id)->assertOk()
-            ->assertJsonPath('data.balances.0.on_hand_qty', '4.0000');
+            ->assertJsonPath('data.balances.0.on_hand_qty', '0.0000');
+        $this->assertDatabaseHas('lineside_balances', ['lineside_warehouse_id' => $origWh1->id,
+            'on_hand_qty' => 0, 'total_received_qty' => 4, 'total_consumed_qty' => 4]);
 
         // Shared warehouse works via both lineside_warehouse_id and either bound line_id; mismatched pair returns 422.
         $this->postJson(self::API.'/movements', $this->movement([
@@ -1106,5 +1115,91 @@ class MesLinesideWarehouseTest extends TestCase
             'quantity_delta' => '1.0000',
             'balance_after' => '2.0000',
         ]);
+    }
+
+    public function test_expired_transfer_cannot_be_signed_or_supplemented_but_return_unblocks_stock(): void
+    {
+        $order = $this->releaseOrder(10);
+        $lot = $this->stockLot('EXPIRY-HANDOFF');
+        $lot->update(['expiry_date' => today()]);
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $line = $voucher->lines()->sole();
+        $url = self::WAREHOUSE."/vouchers/$voucher->id/lines/$line->id";
+        $id = $this->useFixtureRole('receiving')->postJson("$url/issue", [
+            'lot' => $lot->lot_number, 'quantity' => 10, 'reference' => 'LAST-DAY',
+        ])->assertOk()->json('data.execution_transfers.0.id');
+        $this->assertSame('consumed', $lot->refresh()->status);
+        $receipt = ['lot' => $lot->lot_number, 'transfer_id' => $id, 'quantity' => 9, 'discrepancy_reason' => '少一件'];
+        $lot->update(['expiry_date' => today()->subDay()]);
+        $this->useFixtureRole('operator')->postJson("$url/receive", $receipt)->assertUnprocessable();
+        $this->assertDatabaseCount('lineside_movements', 0);
+        $lot->update(['expiry_date' => today()]);
+        $this->postJson("$url/receive", $receipt)->assertOk();
+        $lot->update(['expiry_date' => today()->subDay()]);
+        $this->postJson(self::WAREHOUSE."/transfers/$id/supplement", [
+            'lot' => $lot->lot_number, 'quantity' => 1, 'reference' => 'EXPIRED', 'reason' => '补签',
+        ])->assertUnprocessable();
+        $this->useFixtureRole('receiving')->postJson(self::WAREHOUSE.'/returns', [
+            'transfer_id' => $id, 'voucher_id' => $voucher->id, 'lot' => $lot->lot_number,
+            'quantity' => 1, 'reference' => 'EXPIRED-RETURN', 'reason' => '过期退料',
+        ])->assertCreated();
+        $this->assertSame('expired', $lot->refresh()->status);
+        $this->assertSame('1.0000', $lot->quantity_available);
+        $this->assertDatabaseHas('lineside_balances', ['material_id' => $lot->material_id, 'on_hand_qty' => 8]);
+    }
+
+    public function test_return_of_erp_booked_issue_only_debits_lineside_once(): void
+    {
+        $this->enableAutoReceipt();
+        $order = $this->releaseOrder(2);
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $lot = $this->stockLot('ERP-BOOKED');
+        $before = $this->physicalStock();
+        $report = app(ErpMaterialDispatchService::class)->import([[
+            'external_reference' => 'LS-ERP-RETURN', 'work_order_no' => $order->order_no,
+            'material_code' => $this->material->code, 'lot_number' => $lot->lot_number,
+            'quantity' => '2.000', 'unit_of_measure' => '件', 'issued_at' => '2026-12-10T01:00:00Z',
+        ]]);
+        $this->assertSame([], $report['errors']);
+        $transfer = DB::table('execution_transfers')->sole();
+        $this->assertSame(Carbon::parse('2026-12-10T01:00:00Z')->setTimezone(config('app.timezone'))->toDateTimeString(),
+            $transfer->created_at);
+        $input = ['transfer_id' => $transfer->id, 'voucher_id' => $voucher->id, 'lot' => $lot->lot_number,
+            'quantity' => 1, 'reference' => 'ERP-RETURN', 'reason' => '退回剩余材料'];
+        $this->useFixtureRole('receiving')->postJson(self::WAREHOUSE.'/returns', $input)->assertCreated();
+        $this->postJson(self::WAREHOUSE.'/returns', $input)->assertOk();
+        $return = DB::table('execution_returns')->sole();
+        $this->assertDatabaseHas('stock_document_lines', ['stock_document_id' => $return->stock_document_id,
+            'material_lot_id' => $lot->id, 'booked_at_source' => true]);
+        $this->assertDatabaseHas('lineside_balances', ['material_id' => $lot->material_id, 'on_hand_qty' => 1]);
+        // The two trace documents are new. Stock, reservations and physical movements must be identical.
+        $before[3] += 2;
+        $this->assertSame($before, $this->physicalStock());
+        $this->assertSame('10.0000', $lot->refresh()->quantity_available);
+    }
+
+    public function test_line_assignment_survives_soft_delete_and_restore_but_is_removed_on_force_delete(): void
+    {
+        $id = $this->useFixtureRole('supervisor')->getJson(self::API.'/warehouses')->assertOk()->json('data.warehouses.0.id');
+        $warehouse = LinesideWarehouse::findOrFail($id);
+        $assignment = ['lineside_warehouse_id' => $id, 'line_id' => $this->line->id];
+        $warehouse->delete();
+        $this->assertDatabaseHas('lineside_warehouse_lines', $assignment);
+        $warehouse->restore();
+        $this->assertSame([$this->line->id], $warehouse->lines()->get()->modelKeys());
+        $warehouse->forceDelete();
+        $this->assertDatabaseMissing('lineside_warehouse_lines', $assignment);
+    }
+
+    public function test_resolving_line_warehouse_recovers_cleanly_after_soft_delete(): void
+    {
+        $id = $this->useFixtureRole('supervisor')->getJson(self::API.'/warehouses')->assertOk()->json('data.warehouses.0.id');
+        $warehouse = LinesideWarehouse::findOrFail($id);
+        $warehouse->delete();
+
+        $replacement = app(LinesideWarehouseService::class)->resolveForLine($this->line);
+        $this->assertNotSame($warehouse->id, $replacement->id);
+        $this->assertSame([$this->line->id], $replacement->lines()->get()->modelKeys());
+        $this->assertNull($warehouse->fresh()->line_id);
     }
 }

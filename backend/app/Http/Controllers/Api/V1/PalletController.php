@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\PalletRequest;
 use App\Models\Pallet;
 use App\Models\WorkOrder;
+use App\Services\Execution\FinishedGoodsService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -105,7 +106,7 @@ class PalletController extends Controller
 
     public function destroy(Pallet $pallet): JsonResponse
     {
-        $pallet->delete();
+        app(FinishedGoodsService::class)->deletePallet($pallet);
 
         return response()->json(null, 204);
     }

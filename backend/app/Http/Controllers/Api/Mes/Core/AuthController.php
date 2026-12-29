@@ -241,6 +241,7 @@ class AuthController extends Controller
         $afterSales = $user->hasRole(ShippedUnitTrace::ROLE);
         $home = match (true) {
             $afterSales => '/mes/trace?view=after-sales',
+            $user->isWorkstationAccount() => '/mes/terminal',
             $user->hasRole('Admin') => '/mes',
             EngineeringWorkspace::homeRoute($user) !== null => '/mes/engineering/products',
             $user->checkPermissionTo(InspectionPermissions::RECEIVE) => '/mes/warehouse/receiving',
@@ -251,9 +252,22 @@ class AuthController extends Controller
             $user->checkPermissionTo(InspectionPermissions::PERFORM), $user->checkPermissionTo(InspectionPermissions::DISPOSITION) => '/mes/quality',
             Execution::can($user, Execution::ENGINEER) => '/mes/engineering/products',
             Execution::can($user, Execution::MATERIAL_SIGN) && ! Execution::can($user, Execution::OPERATE) => '/mes/warehouse/issues',
-            $user->isWorkstationAccount() => '/mes/terminal',
-            $user->hasAnyRole(['Operator', 'Tester']), Execution::can($user, Execution::DEVICE) => '/mes/orders',
-            default => '/mes',
+            $user->hasAnyRole(['Operator', 'Tester']) && $user->can('view work orders') => '/mes/orders',
+            $user->can('manage system settings') => '/mes',
+            $user->hasAnyPermission(['tab:production', 'tab:product_engineering']) => '/mes/engineering/products',
+            $user->can('tab:materials') => '/mes/engineering/materials',
+            $user->hasAnyPermission(Execution::ROUTE_EDIT_GRANTS) => '/mes/engineering/routes',
+            $user->can('tab:structure') => '/mes/engineering/lines',
+            $user->hasAnyPermission(['tab:warehouse', 'warehouse.issue']) => '/mes/warehouse/issues',
+            $user->hasRole('Warehouse Manager'), $user->can('warehouse.inventory') => '/mes/warehouse/inventory',
+            $user->can(InspectionPermissions::CLOSE_RECEIVING) => '/mes/warehouse/receiving',
+            $user->hasAnyPermission(['tab:connectivity', 'tab:machine_counters']) => '/mes/connectivity',
+            $user->can('edit work orders') => '/mes/planning',
+            $user->hasAnyPermission(['view work orders', 'approve work order changes']) => '/mes/orders',
+            Execution::can($user, Execution::OPERATE) => '/mes/preassembly',
+            Execution::can($user, Execution::DEVICE) => '/mes/terminal',
+            $user->can(ShippedUnitTrace::PERMISSION) => '/mes/trace?view=after-sales',
+            default => '/mes/settings',
         };
         $terminal = $badges->binding($request->cookie(StationBadgeAccess::COOKIE))->where('tenant_id', $user->tenant_id)->first();
         $binding = $terminal ? $badges->station($terminal)?->only('id', 'code', 'name', 'line_id') : null;

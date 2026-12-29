@@ -6,7 +6,7 @@ use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 /**
- * A new installation reports by default; an existing one keeps its answer.
+ * Docker installations require explicit consent before reporting.
  *
  * The decision lives in the Docker entrypoint, which is a shell script and not
  * reachable from a normal test. So this runs the entrypoint's own usage-report
@@ -32,13 +32,15 @@ class TelemetryInstallDefaultTest extends TestCase
         parent::tearDown();
     }
 
-    public function test_fresh_install_without_env_records_on(): void
+    public function test_fresh_install_without_explicit_true_records_off(): void
     {
-        $out = $this->runBlock(freshInstall: true, env: null);
+        foreach ([null, '', 'on', 'yes', '1', 'invalid'] as $env) {
+            $out = $this->runBlock(freshInstall: true, env: $env);
 
-        $this->assertStringContainsString('Recording usage-report choice: true', $out);
-        $this->assertStringContainsString('STORE=true', $out);
-        $this->assertStringContainsString('Anonymous usage reports are ON', $out);
+            $this->assertStringContainsString('Recording usage-report choice: false', $out);
+            $this->assertStringContainsString('STORE=false', $out);
+            $this->assertStringNotContainsString('Anonymous usage reports are ON', $out);
+        }
     }
 
     public function test_env_false_records_off_on_a_fresh_install(): void
@@ -52,6 +54,11 @@ class TelemetryInstallDefaultTest extends TestCase
 
     public function test_env_true_records_on(): void
     {
+        $fresh = $this->runBlock(freshInstall: true, env: 'true');
+        $this->assertStringContainsString('Recording usage-report choice: true', $fresh);
+        $this->assertStringContainsString('STORE=true', $fresh);
+        $this->assertStringContainsString('Anonymous usage reports are ON', $fresh);
+
         $out = $this->runBlock(freshInstall: false, env: 'TRUE');
 
         $this->assertStringContainsString('STORE=true', $out);

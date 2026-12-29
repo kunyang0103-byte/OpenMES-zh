@@ -64,7 +64,7 @@ class ReportController extends Controller
             ],
             'by_product_type' => $workOrders->groupBy('product_type_id')->map(function ($orders) {
                 return [
-                    'product_type' => $orders->first()->productType->name,
+                    'product_type' => $orders->first()->productType?->name,
                     'total_orders' => $orders->count(),
                     'planned_qty' => $orders->sum('planned_qty'),
                     'produced_qty' => $orders->sum('produced_qty'),
@@ -117,9 +117,9 @@ class ReportController extends Controller
                 return [
                     'batch_id' => $batch->id,
                     'batch_number' => $batch->batch_number,
-                    'work_order_no' => $batch->workOrder->order_no,
-                    'product_type' => $batch->workOrder->productType->name,
-                    'line' => $batch->workOrder->line->name,
+                    'work_order_no' => $batch->workOrder?->order_no,
+                    'product_type' => $batch->workOrder?->productType?->name,
+                    'line' => $batch->workOrder?->line?->name,
                     'target_qty' => $batch->target_qty,
                     'produced_qty' => $batch->produced_qty,
                     'started_at' => $batch->started_at,

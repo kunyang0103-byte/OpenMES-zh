@@ -15,9 +15,12 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\IpqcQueueService;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\ProductionDispatchQueue;
+use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\StationCrafts;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualityService;
+use App\Services\Execution\UnitWorklist;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -25,6 +28,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
@@ -638,6 +642,118 @@ class MesIpqcTabletTest extends TestCase
         $first = $this->deleteJson($photo['url'], $data, $headers)->assertOk();
         $this->deleteJson($photo['url'], $data, $headers)->assertOk()->assertExactJson($first->json());
         $this->assertNotNull(DB::table(ProcessInspectionService::EVIDENCE)->find($photo['id'])->invalidated_at);
+    }
+
+    #[TestWith(['ipqc'])]
+    #[TestWith(['process_inspection'])]
+    #[TestWith(['fqc'])]
+    public function test_rework_feeder_and_cosigner_are_visible_only_under_their_own_hold(string $kind): void
+    {
+        $task = ['station' => $this->station, 'responsible' => '作业员'];
+        $unit = $this->unit('COSIGN', ['actions' => [], 'critical' => false, 'traveler' => [
+            'feeders' => [['key' => 'part', 'label' => '绝缘套预装'] + $task],
+            'signers' => [['key' => 'verify', 'label' => '绝缘套会签'] + $task],
+        ]]);
+        $unit->forceFill(['status' => SerialUnit::STATUS_BLOCKED, 'extra_data' => ['hold' => ['source' => 'test']]])->save();
+        $card = Execution::card($unit);
+        DB::table('execution_cards')->where('id', $card->id)->update(['cycle' => 2]);
+        $hold = ['batch_id' => $card->batch_id, 'step_no' => 90, 'inspection_cycle' => 1,
+            'reason' => '绝缘破损', 'raised_by' => $this->quality->id, 'created_at' => now()];
+        $id = DB::table('execution_holds')->insertGetId(['card_id' => $card->id, 'kind' => $kind] + $hold);
+        $work = DB::table('execution_reworks')->insertGetId(['card_id' => $card->id, 'target_step' => 90, 'test_step' => 90,
+            'inspection_hold_id' => $kind === 'fqc' ? null : $id, 'status' => 'claimed', 'reason' => '换件',
+            'opened_by' => $this->quality->id, 'claimed_by' => $this->operator->id]);
+        $requirements = app(RouteRequirements::class);
+        $requirements->record($unit, 90, 'feeder', 'part', $this->station, 'SUB-NEW', null, $this->operator);
+        DB::table('execution_reworks')->where('id', $work)->update(['status' => 'awaiting_retest']);
+        $tasks = fn () => app(UnitWorklist::class)->forOrder($unit->workOrder, $this->operator)['tasks'];
+        $this->assertSame('绝缘套会签', collect($tasks())->firstWhere('reinspection', true)['action']);
+        $queue = app(ProductionDispatchQueue::class)->forOrders(collect([$unit->workOrder]), $this->operator);
+        $this->assertStringContainsString('返工复检 · 绝缘套会签', $queue['ready'][0]['reason']);
+
+        $other = DB::table('execution_holds')->insertGetId(['kind' => 'ipqc'] + $hold);
+        $sign = fn () => $requirements->record($unit, 90, 'signer', 'verify', $this->station, null, null, $this->operator);
+        $this->assertSame([], $tasks());
+        try {
+            $sign();
+            $this->fail('独立冻结未阻止会签');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('其他冻结', $e->getMessage());
+        }
+        DB::table('execution_holds')->where('id', $other)->update(['cleared_at' => now()]);
+        $sign();
+        $sign();
+        $this->assertSame(2, DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'cycle' => 2])->count());
+    }
+
+    #[TestWith([false, 1])]
+    #[TestWith([false, 2])]
+    #[TestWith([true, 2])]
+    public function test_batch_clear_uses_each_siblings_current_cycle(bool $concession, int $sampleCycle): void
+    {
+        $first = $this->unit('MIX-A', ['actions' => [], 'critical' => false, 'failure_routing' => ['allow_concession' => true]]);
+        $card = Execution::card($first);
+        $keys = ['work_order_id' => $card->work_order_id, 'batch_id' => $card->batch_id];
+        $second = SerialUnit::create($keys + ['psn' => 'PSN-MIX-B', 'serial_no' => 'SN-MIX-B', 'status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        DB::table('execution_cards')->insert($keys + ['release_id' => $card->release_id, 'serial_unit_id' => $second->id,
+            'ordinal' => 2, 'created_at' => now()]);
+        $quality = app(UnitQualityService::class);
+        $quality->ipqc($first, 90, true, false, '上轮合格', $this->quality);
+        DB::table('execution_cards')->where('id', $card->id)->update(['cycle' => 2]);
+        $sample = $sampleCycle === 2 ? $first : $second;
+        $quality->ipqc($sample, 90, false, true, '整批绝缘异常', $this->quality);
+        $hold = DB::table('execution_holds')->whereNull('card_id')->where('batch_id', $card->batch_id)->sole();
+        $this->assertSame($sampleCycle, $hold->inspection_cycle);
+        $this->loginAsUser($this->quality);
+        $url = self::API.'/holds/clear';
+        $body = ['unit_id' => $sample->id, 'hold_id' => $hold->id, 'reason' => '整批复核绝缘'];
+        $this->postJson($url.'/signature', $body)->assertUnprocessable();
+        if ($concession) {
+            $body += ['disposition' => 'concession', 'concession_ref' => 'APPROVED-02'];
+            $this->postJson($url.'/signature', $body)->assertUnprocessable();
+            $this->loginAsUser($this->onlyPermission('supervisor', Execution::QUALITY));
+        } else {
+            $quality->ipqc($second->fresh(), 90, true, false, '本轮合格', $this->quality);
+            $this->postJson($url.'/signature', $body)->assertUnprocessable();
+            $quality->ipqc($first->fresh(), 90, true, false, '本轮合格', $this->quality);
+            $this->getJson(self::API.'/holds?active=1')->assertOk()->assertJsonPath('data.0.can_standard_clear', true);
+        }
+        $challenge = $this->postJson($url.'/signature', $body)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), $this->app['session']->getId());
+        $this->postJson($url, $body + ['quality_challenge' => $challenge, 'quality_method' => 'password',
+            'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertOk();
+        $this->assertNotNull(DB::table('execution_holds')->find($hold->id)->cleared_at);
+        foreach ([$first, $second] as $unit) {
+            $this->assertNotSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
+        }
+    }
+
+    public function test_summary_reads_fqc_passes_and_plans_in_batches_and_skips_completed_ipqc_details(): void
+    {
+        $finish = function (string $name) {
+            $card = Execution::card($this->unit($name));
+            $this->finishFirstStep($card);
+            DB::table('execution_cards')->where('id', $card->id)->update(['completed_at' => now()]);
+        };
+        $finish('ONE');
+        $this->loginAsUser($this->quality);
+        $reads = [];
+        DB::listen(function ($query) use (&$reads) {
+            if (str_starts_with($query->sql, 'select') && preg_match('/from "(execution_passes|execution_releases|execution_inspection_evidences)"/', $query->sql, $match)) {
+                $reads[] = $match[1];
+            }
+        });
+        $url = self::API.'/summary';
+        $this->getJson($url)->assertOk()->assertJsonPath('data.pending_fqc', 1);
+        $one = $reads;
+        $this->assertContains('execution_passes', $one);
+        $this->assertNotContains('execution_inspection_evidences', $one);
+        foreach (range(2, 8) as $number) {
+            $finish('MORE-'.$number);
+        }
+        $reads = [];
+        $this->getJson($url)->assertOk()->assertJsonPath('data.pending_fqc', 8)->assertJsonPath('data.pending_ipqc', 0);
+        $this->assertSame($one, $reads);
     }
 
     private function key(): array

@@ -1134,4 +1134,28 @@ class ProductSubassemblyTreeTest extends TestCase
         $this->assertEquals(2.5, $suppReverse[0]['quantity_per_unit']);
         $this->assertSame(['工序 20 · 中装'], $suppReverse[0]['step_labels']);
     }
+
+    public function test_inactive_option_removes_bom_and_feeders_in_both_directions_for_draft_and_publication(): void
+    {
+        $this->actingAs($this->engineer);
+        $parent = ProductType::factory()->create(['tenant_id' => $this->tenant->id, 'code' => 'OPTION-PARENT']);
+        $revision = ProductRevision::factory()->released()->create(['product_type_id' => $parent->id]);
+        $child = ProductType::factory()->create(['tenant_id' => $this->tenant->id, 'code' => 'OPTION-PART',
+            'product_kind' => ProductType::KIND_SEMI_FINISHED]);
+        $material = Material::factory()->manufactured()->create(['tenant_id' => $this->tenant->id, 'code' => $child->code]);
+        foreach ([0, 1, 2] as $version) {
+            $entry = ['item_code' => $child->code, 'quantity' => 1];
+            $design = [
+                'graph' => ['options' => [['id' => 'size', 'selected' => $version === 2 ? 'large' : 'small']],
+                    'conditions' => [['step_id' => 'fit', 'option' => 'size', 'equals' => 'large']]],
+                'steps' => [['number' => 10, 'id' => 'fit', 'name' => '装配',
+                    'actions' => [['parallel_preassembly' => [$entry]]], 'traveler' => ['stock_feeders' => [$entry]]]],
+                'bom' => [['id' => $material->id, 'qty' => 1, 'step' => 10, 'step_id' => 'fit', 'supply_mode' => 'factory_bind']],
+            ];
+            $this->insertRouteVersion($revision->id, $version, 'trial', $design, $version ? $design : null);
+            $count = $version === 2 ? 1 : 0;
+            $this->getJson(self::API."/{$parent->id}/subassembly-tree")->assertOk()->assertJsonCount($count, 'data.children');
+            $this->getJson(self::API."/{$child->id}/subassembly-tree")->assertOk()->assertJsonCount($count, 'data.used_in_parents');
+        }
+    }
 }

@@ -11,6 +11,7 @@ import { api } from '../../lib/api.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 import { readRecheckFields, RecheckSignatureSummary, ReworkFields, ReworkScopeBadge } from './ReworkScopePicker.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
+import PreassemblyDisposition, { PreassemblyAction } from './PreassemblyDisposition.jsx';
 
 const stages = {
     open_rework: '待发起返工', claim_rework: '待签收返工', repair_rework: '待修复', awaiting_reinspection: '待复检',
@@ -44,7 +45,7 @@ function reworkError(failure) {
     return /\p{Script=Han}/u.test(message) ? message : '操作未完成，请核对当前冻结、返工或拆件状态后重试。';
 }
 
-export default function IpqcReworkVerifyPanel({ onChange, onBusyChange }) {
+export default function IpqcReworkVerifyPanel({ onChange, onBusyChange, userId }) {
     const [page, setPage] = useState(1);
     const [revision, setRevision] = useState(0);
     const [notice, setNotice] = useState('');
@@ -72,7 +73,8 @@ export default function IpqcReworkVerifyPanel({ onChange, onBusyChange }) {
     function complete(result) {
         const { kind, row } = action;
         const lot = kind === 'release' && result?.recovered_lot_id ? `回收批次 REC-${result.id}` : '';
-        setNotice(describe(row.binding_id ? recoveryLabel(row) : unitLabel(row), `${actions[kind].title}完成`, lot));
+        const title = kind === 'preassembly' ? '预装件处置签核' : actions[kind].title;
+        setNotice(describe(row.binding_id || row.preassembly_binding_id ? recoveryLabel(row) : unitLabel(row), `${title}完成`, lot));
         setAction(null);
         setRevision((value) => value + 1);
         onChange?.();
@@ -101,10 +103,11 @@ export default function IpqcReworkVerifyPanel({ onChange, onBusyChange }) {
             <h3>待判定拆回件（REC）</h3>
             {!holds.loading && !holds.error && !recoveries.length && <EmptyState title="暂无待判定拆回件" />}
             <div className="ipqc-cards">
-                {recoveries.map((row) => <RecoveryCard key={row.id ?? row.binding_id} row={row} disabled={holds.loading} start={start} />)}
+                {recoveries.map((row) => <RecoveryCard key={row.id ?? row.binding_id} row={row} userId={userId} disabled={holds.loading} start={start} />)}
             </div>
         </section>
-        {action && <ActionDialog {...action} operators={holds.meta?.rework_operators ?? []} bins={holds.meta?.recovery_bins ?? []}
+        {action?.kind === 'preassembly' ? <PreassemblyDisposition row={action.row} onClose={() => setAction(null)} onDone={complete} />
+            : action && <ActionDialog {...action} operators={holds.meta?.rework_operators ?? []} bins={holds.meta?.recovery_bins ?? []}
             onClose={() => setAction(null)} onDone={complete} />}
     </div>;
 }
@@ -210,7 +213,7 @@ function HoldCard({ row, disabled, start }) {
     </article>;
 }
 
-function RecoveryCard({ row, disabled, start }) {
+function RecoveryCard({ row, disabled, start, userId }) {
     return <article className="mes-card ipqc-stack" aria-label={recoveryLabel(row)}>
         <header className="ipqc-between">
             <h4>{recoveryLabel(row)}</h4>
@@ -218,7 +221,8 @@ function RecoveryCard({ row, disabled, start }) {
         </header>
         <p>{describe(row.order_no, row.serial_no ?? row.psn, row.quantity && `数量 ${row.quantity}`,
             row.binding_id && `绑定 #${row.binding_id}`)}</p>
-        {!row.binding_id ? <p className="mes-muted">该记录没有整机部件绑定，请按预装件回收流程处理。</p>
+        {row.preassembly_binding_id ? <PreassemblyAction row={row} userId={userId} disabled={disabled} onOpen={() => start('preassembly', row)} />
+            : !row.binding_id ? <p className="mes-muted">该记录没有整机部件绑定，请按预装件回收流程处理。</p>
             : row.removed_at === null ? <p className="mes-muted">请先在工位登记拆件，再进行质量判定。</p>
                 : <div className="ipqc-controls">
                     <Button disabled={disabled} onClick={() => start('release', row)}>质量放行回库</Button>

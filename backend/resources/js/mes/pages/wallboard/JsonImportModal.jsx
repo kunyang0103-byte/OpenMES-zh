@@ -113,6 +113,10 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
         });
     }
 
+    const importHint = busy ? '正在处理，请稍候。' : receipt ? '本次导入已完成，请选择新文件或修改内容。'
+        : preview && !preview.can_import ? '请修正全部错误后重新预览。'
+            : !preview?.token ? '请先完成预览校验。' : undefined;
+
     return <div className="mes-staffing-json grid gap-4">
         <style>{'.mes-staffing-json { grid-template-columns: minmax(0, 1fr); min-width: 0; }'}</style>
         <div className="flex flex-wrap items-center gap-2">
@@ -146,7 +150,7 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
         {receipt && <InlineAlert tone="ok">导入完成。新增 {receipt.inserted} 行，更新 {receipt.updated} 行，无改动 {receipt.unchanged} 行。</InlineAlert>}
         <div className="mes-dialog-actions">
             <Button variant="secondary" onClick={validate} disabled={Boolean(busy) || (!file && !text.trim())}>{busy === 'preview' ? '正在校验…' : '预览校验'}</Button>
-            <Button onClick={commit} disabled={Boolean(busy) || !preview?.can_import || !preview.token || Boolean(receipt)}>{busy === 'commit' ? '正在导入…' : '确认原子导入'}</Button>
+            <Button onClick={commit} disabled={Boolean(importHint)} title={importHint}>{busy === 'commit' ? '正在导入…' : '确认原子导入'}</Button>
         </div>
     </div>;
 }

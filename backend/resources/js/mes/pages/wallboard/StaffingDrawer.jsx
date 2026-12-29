@@ -93,7 +93,8 @@ function StaffingEditor({ lines, businessDate, lineId: preferredLine, shift: pre
                 <Input label="生产日期" type="date" required value={date} onChange={(event) => setDate(event.target.value)} />
                 <Input label="班次" list={shiftsId} placeholder="当前班次" maxLength={64} value={shiftInput} onChange={(event) => setShiftInput(event.target.value)} />
                 <datalist id={shiftsId}>{shiftNames.map((name) => <option value={name} key={name} />)}</datalist>
-                <Button type="submit" variant="secondary" disabled={shiftInput.trim() === shift}>读取所选班次</Button>
+                <Button type="submit" variant="secondary" disabled={shiftInput.trim() === shift}
+                    title={busy ? '正在保存出勤记录，请稍候。' : shiftInput.trim() === shift ? '请先选择或输入其他班次。' : undefined}>读取所选班次</Button>
             </fieldset>
         </form>
         {resource.loading && <p role="status">正在读取出勤记录…</p>}

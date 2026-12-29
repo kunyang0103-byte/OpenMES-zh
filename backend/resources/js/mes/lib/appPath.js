@@ -1,7 +1,11 @@
-// The gateway strips its mount before forwarding. Only the browser sees it.
-// Keep application routes and permission checks in their original namespace.
+// Trust a server-provided mount only when it matches the loaded shell.
+// Older gateways strip their mount without forwarding a prefix header.
 const pathname = globalThis.location?.pathname ?? '';
-export const APP_PREFIX = pathname.match(/^(\/app(?:-test)?\/[a-z0-9][a-z0-9-]*)(?=\/mes(?:\/|$))/)?.[1] ?? '';
+const mount = globalThis.document?.querySelector('meta[name="mes-prefix"]')?.content;
+export const APP_PREFIX = mount && /^(?:\/[a-zA-Z0-9_-]+)+$/.test(mount)
+    && (pathname === mount + '/mes' || pathname.startsWith(mount + '/mes/'))
+    ? mount : pathname.match(/^(\/app(?:-test)?\/[a-z0-9][a-z0-9-]*)(?=\/mes(?:\/|$))/)?.[1]
+        ?? pathname.match(/^(\/app(?:-test)?\/mes)(?=\/(?!mes))/)?.[1] ?? '';
 
 export function localPath(path) {
     return APP_PREFIX && typeof path === 'string' && path.startsWith(APP_PREFIX + '/')

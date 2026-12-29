@@ -23,15 +23,18 @@ export function useEngineeringPermissions() {
     const engineer = can('execution.engineer');
     const quality = can('execution.quality');
     const production = can('tab:production');
+    const read = engineer || quality || production;
+    const capabilityWrite = engineer || can('tab:structure');
     return {
-        read: engineer || quality || production,
+        read,
         configure: engineer || production,
         production,
         productEngineering: engineer || can('tab:product_engineering'),
         materialRead: engineer || quality || can('tab:materials'),
         materialWrite: engineer || can('tab:materials'),
         routeRead: engineer || quality,
-        capabilityWrite: engineer || can('tab:structure'),
+        capabilityRead: read || capabilityWrite,
+        capabilityWrite,
         supervise: can('execution.supervise'),
     };
 }

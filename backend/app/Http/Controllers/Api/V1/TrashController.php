@@ -3,10 +3,14 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use App\Models\WorkstationType;
+use App\Support\AccountRights;
 use App\Support\SoftDeleteRegistry;
+use App\Support\TrashOwnership;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Admin Trash for the mobile app, mirroring the web TrashController: every
@@ -19,16 +23,19 @@ class TrashController extends Controller
 
     private const MAX_ROWS = 100;
 
+    public function __construct(private readonly TrashOwnership $ownership) {}
+
     public function index(Request $request): JsonResponse
     {
+        $tenantId = $request->user()->tenant_id;
         $selected = $request->query('type');
-        if ($selected !== null && SoftDeleteRegistry::modelFor($selected) === null) {
+        if ($selected !== null && (! is_string($selected) || SoftDeleteRegistry::modelFor($selected) === null)) {
             abort(404);
         }
 
         $counts = [];
         foreach (SoftDeleteRegistry::all() as $type => $class) {
-            $count = $class::onlyTrashed()->count();
+            $count = $this->ownership->owned($class::onlyTrashed(), $tenantId)->count();
             if ($count > 0) {
                 $counts[$type] = $count;
             }
@@ -42,8 +49,8 @@ class TrashController extends Controller
                 continue;
             }
 
-            $rows = $class::onlyTrashed()
-                ->with('deletedBy:id,name')
+            $rows = $this->ownership->owned($class::onlyTrashed(), $tenantId)
+                ->with(['deletedBy' => fn ($user) => $user->select('id', 'name')->where('tenant_id', $tenantId)])
                 ->orderByDesc('deleted_at')
                 ->limit($selected ? self::MAX_ROWS : self::PER_TYPE_PREVIEW)
                 ->get()
@@ -70,12 +77,24 @@ class TrashController extends Controller
         $class = SoftDeleteRegistry::modelFor($type);
         abort_unless($class, 404);
 
-        $row = $class::onlyTrashed()->findOrFail($id);
-        if ($row instanceof WorkstationType) {
-            $this->authorize('update', $row);
-        }
-        $row->restore();
+        $actor = request()->user();
 
-        return response()->json(['message' => 'Item restored (including related records deleted with it).']);
+        // Shared types are visible to named tenants but only the platform may restore them.
+        if ($class === WorkstationType::class && $actor->tenant_id !== null) {
+            abort_if(WorkstationType::onlyTrashed()->whereNull('tenant_key')->whereKey($id)->exists(), 403);
+        }
+
+        return DB::transaction(function () use ($class, $id, $actor) {
+            $row = $this->ownership->owned($class::onlyTrashed(), $actor->tenant_id)
+                ->whereKey($id)->lockForUpdate()->firstOrFail();
+            abort_if($row instanceof User && ! AccountRights::mayManage($actor, $row), 403);
+            if ($row instanceof WorkstationType) {
+                $this->authorize('update', $row);
+            }
+            $this->ownership->checkCascade($row, $actor->tenant_id);
+            $row->restore();
+
+            return response()->json(['message' => 'Item restored (including related records deleted with it).']);
+        }, 3);
     }
 }

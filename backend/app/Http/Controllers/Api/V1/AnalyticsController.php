@@ -142,8 +142,8 @@ class AnalyticsController extends Controller
 
             return [
                 'batch_id' => $batch->id,
-                'work_order_no' => $batch->workOrder->order_no,
-                'product_type' => $batch->workOrder->productType->name,
+                'work_order_no' => $batch->workOrder?->order_no,
+                'product_type' => $batch->workOrder?->productType?->name,
                 'target_qty' => $batch->target_qty,
                 'produced_qty' => $batch->produced_qty,
                 'cycle_time_minutes' => $cycleTimeMinutes,

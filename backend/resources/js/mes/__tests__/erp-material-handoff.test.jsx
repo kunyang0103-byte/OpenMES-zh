@@ -20,6 +20,7 @@ let restoreDialog;
 const json = (data) => Response.json({ ok: true, data });
 const ordersPath = '/api/mes/v1/planning/orders';
 const previewPath = '/api/mes/v1/planning/readiness-preview?';
+const orderNoPreviewPath = '/api/mes/v1/planning/order-no-preview';
 const vouchersPath = '/api/mes/v1/warehouse/vouchers';
 const scanPath = '/station-terminal/material-sign/scan';
 const project = 'PRJ-DEMO-01';
@@ -168,8 +169,9 @@ describe('计划排产与 ERP 关联', () => {
         await change(jobsLabel, `${jobs[0]} ${jobs[0]};${jobs[1]}`, modal);
         const beforeSave = requests.length;
         await click('保存关联', modal);
-        // 下达抽屉退出动画期间，延迟的齐套预检可能与保存请求交错。
-        expect(requests.slice(beforeSave).filter(({ path }) => !path.startsWith(previewPath))).toEqual([
+        // 下达抽屉退出动画期间，延迟的齐套和工单号预检可能与保存请求交错。
+        expect(requests.slice(beforeSave).filter(({ path, method }) => method !== 'GET'
+            || (!path.startsWith(previewPath) && path.split('?')[0] !== orderNoPreviewPath))).toEqual([
             { method: 'PATCH', path: ordersPath + '/11/erp-binding',
                 body: { erp_project_no: 'PRJ-DEMO-02', erp_job_nos: jobs.slice(0, 2) } },
             { method: 'GET', path: ordersPath + '?page=1' },

@@ -4,7 +4,9 @@ namespace Tests\Feature\Api\V1;
 
 use App\Models\EngineeringDocument;
 use App\Models\Material;
+use App\Models\Tenant;
 use App\Models\User;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -27,7 +29,7 @@ class EngineeringDocumentTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         Storage::fake('local');
 
         $this->admin = User::factory()->create();
@@ -47,6 +49,25 @@ class EngineeringDocumentTest extends TestCase
             'revision' => 'A',
             'document_type' => 'model',
         ], $overrides);
+    }
+
+    public function test_foreign_document_and_owner_are_hidden_on_every_api_path(): void
+    {
+        $other = Material::factory()->create(['tenant_id' => Tenant::factory()]);
+        $document = EngineeringDocument::factory()->create(['entity_type' => 'material', 'entity_id' => $other->id]);
+        $base = '/api/v1/engineering-documents';
+        $this->actingAs($this->admin)->getJson($base)->assertOk()->assertJsonCount(0, 'data.data');
+        foreach (['', '/download', '/viewer-url'] as $path) {
+            $this->getJson("$base/$document->id$path")->assertNotFound();
+        }
+        foreach (['release', 'obsolete'] as $action) {
+            $this->postJson("$base/$document->id/$action")->assertNotFound();
+        }
+        $this->deleteJson("$base/$document->id")->assertNotFound();
+        $this->postJson($base, $this->payload(['entity_id' => $other->id]))->assertUnprocessable()->assertJsonValidationErrors('entity_id');
+        $this->postJson($base, $this->payload(['entity_type' => ['material']]))->assertUnprocessable()->assertJsonValidationErrors('entity_type');
+        $this->assertNotSoftDeleted($document);
+        $this->assertDatabaseCount('engineering_documents', 1);
     }
 
     public function test_admin_uploads_a_document_and_checksum_is_stored(): void

@@ -18,11 +18,12 @@ class VoucherRequest extends WarehouseRequest
         $permissions = match ($this->route()->getActionMethod()) {
             'erpDispatches', 'syncErpDispatches', 'rollbackErpDispatches' => [Permissions::RECEIVE],
             'prepList', 'exportPrepList', 'outboundPdf' => MaterialPrepListService::VIEW_PERMISSIONS,
-            'index', 'show' => [...MaterialPrepListService::VIEW_PERMISSIONS, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
+            'index', 'show', 'extraRequests', 'substitutes' => [
+                ...MaterialPrepListService::VIEW_PERMISSIONS, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY,
+            ],
             'cancel' => [Permissions::RECEIVE, Execution::OPERATE, Execution::MATERIAL_SIGN],
             'receive', 'batchReceive', 'supplement' => [Execution::MATERIAL_SIGN],
             'store', 'createExtra' => [Execution::OPERATE, Execution::MATERIAL_SIGN],
-            'extraRequests', 'substitutes' => [Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY, Permissions::RECEIVE],
             'approveExtra', 'revokeSubstitute' => [Execution::ENGINEER, Execution::QUALITY],
             'createSubstitute' => [Execution::ENGINEER],
             'confirmSubstitute' => [Execution::QUALITY],

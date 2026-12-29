@@ -29,6 +29,7 @@ use App\Services\ModuleManager;
 use App\Services\OctaneReloader;
 use App\Support\SafeZipExtractor;
 use App\Support\SoftDeleteRegistry;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Route;
@@ -71,7 +72,7 @@ class SecurityAndTenantIsolationMatrixTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
 
         $this->tenantA = Tenant::factory()->create(['name' => 'Tenant A']);
         $this->tenantB = Tenant::factory()->create(['name' => 'Tenant B']);
@@ -570,6 +571,9 @@ class SecurityAndTenantIsolationMatrixTest extends TestCase
             $this->assertNull($resolve->invoke($controller, '..\\backups_sibling_test\\leak.zip'));
 
             $this->actingAs($this->adminA, 'web')
+                ->get('/settings/backups/download/nonexistent-backup.zip')
+                ->assertForbidden();
+            $this->actingAs($this->standaloneAdmin, 'web')
                 ->get('/settings/backups/download/nonexistent-backup.zip')
                 ->assertStatus(400);
         } finally {

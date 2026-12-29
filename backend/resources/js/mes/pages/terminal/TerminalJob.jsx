@@ -228,6 +228,11 @@ const gapLabels = {
     missing_signatures: '缺少签认', stale_signatures: '签认已过期', unrecorded: '尚未保存', invalid_values: '数值格式有误',
 };
 
+function operatorNgHint(pending) {
+    return pending ? '存在 NG 检验项，请先保存检验记录并通知质量员现场复判。'
+        : '已记录 NG 检验结果，请通知质量员现场复判并执行冻结。等待期间如需暂停计时，可点击「异常 / 停工」，或刷卡交接、离岗处理其他任务。';
+}
+
 function FinishBar({ job, worker, model, flow, busy, goToGap, request, openBadPart, focusScanner, scanMode, saveRecords }) {
     const [holdOpen, setHoldOpen] = useState(false);
     const autoCommitted = (type, ref) => job.mine && job.next?.kind === 'inspection_sheet' && job.next.action_id === ref.action_id
@@ -268,11 +273,7 @@ function FinishBar({ job, worker, model, flow, busy, goToGap, request, openBadPa
                         onClick={() => setHoldOpen(true)}>提交 NG 冻结并登记异常</Button>}
                     <Button variant="secondary" onClick={openBadPart}>登记坏件</Button>
                 </div>
-                {!mayNgHold && (
-                    <p className="mes-muted">
-                        {pending ? '存在 NG 检验项，请先保存检验记录并通知质量员复判处理。' : '已记录 NG 检验结果，请通知质量员复判处理。'}
-                    </p>
-                )}
+                {!mayNgHold && <p className="mes-muted">{operatorNgHint(pending)}</p>}
                 {holdOpen && canHold && <NgHoldModal {...{ job, request, busy }} close={() => setHoldOpen(false)} />}
             </>}
         {gaps.length > 0 && <InlineAlert tone="warning" title="完工前还需">
@@ -426,7 +427,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
         const mayNgHold = Boolean(job.next?.can_ng_hold ?? job.can_ng_hold ?? worker?.can_quality);
         if (ng.length) return stop(ng[0], mayNgHold
             ? `「${label(ng[0])}」不合格，不能完工。请提交 NG 冻结或登记坏件。`
-            : `「${label(ng[0])}」不合格，不能完工。已记录 NG 检验结果，请通知质量员复判处理或登记坏件。`);
+            : `「${label(ng[0])}」不合格，不能完工。${operatorNgHint(model.unrecorded.length)}`);
         const elsewhere = model.unrecorded.find((ref) => ref.action_id !== inspectionAction);
         if (elsewhere) return stop(elsewhere, `「${label(elsewhere)}」的修改尚未保存，请先保存该检验表。`);
         if (next?.kind !== 'inspection_sheet' || !flow) return { ok: true };

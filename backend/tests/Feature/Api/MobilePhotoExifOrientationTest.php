@@ -6,10 +6,12 @@ use App\Models\InspectionPlan;
 use App\Models\IssueType;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
+use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionSampleTemplates;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Media\ExifOrientation;
+use App\Services\Media\ImageSanitizer;
 use App\Services\Quality\ReceivingSamplingService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -144,6 +146,20 @@ class MobilePhotoExifOrientationTest extends TestCase
     {
         [$unitId, $step, $cycle, $releaseId, $stationId, $order] = $this->prepareInspectionUnit();
 
+        $images = new class extends ImageSanitizer
+        {
+            public array $levels = [];
+
+            public function sanitize(string $sourcePath): array
+            {
+                $this->levels[] = DB::transactionLevel();
+
+                return parent::sanitize($sourcePath);
+            }
+        };
+        $this->app->instance(ImageSanitizer::class, $images);
+        $baseline = DB::transactionLevel();
+
         $portraitBytes = ExifJpegFixture::quadrantJpegBytes(ExifOrientation::ROTATE_90_CW, 40, 20);
         $expectedPortrait = [
             'width' => 20,
@@ -163,7 +179,7 @@ class MobilePhotoExifOrientationTest extends TestCase
             'action_id' => 'water',
             'item_id' => 'visual_check',
             'photo' => ExifJpegFixture::uploadedFile($portraitBytes, 'traveler-portrait.jpg', 'image/jpeg'),
-        ], ['Accept' => 'application/json'])->assertCreated()->json('data.evidence.id');
+        ], ['Accept' => 'application/json', 'Idempotency-Key' => (string) Str::uuid()])->assertCreated()->json('data.evidence.id');
 
         $directBytes = $this->useFixtureRole('operator')
             ->get(self::API."/orders/units/{$unitId}/inspection/evidence/{$directId}")
@@ -184,7 +200,8 @@ class MobilePhotoExifOrientationTest extends TestCase
 
         $badPartEvidenceId = $this->useFixtureRole('operator')->post(self::API."/quality/bad-parts/{$caseId}/evidences", [
             'photo' => ExifJpegFixture::uploadedFile($portraitBytes, 'bad-part-portrait.jpg', 'image/jpeg'),
-        ], ['Accept' => 'application/json'])->assertCreated()->json('data.id');
+        ], ['Accept' => 'application/json', 'Idempotency-Key' => (string) Str::uuid()])->assertCreated()->json('data.id');
+        $this->assertSame([$baseline, $baseline], $images->levels);
 
         $badPartBytes = $this->useFixtureRole('operator')
             ->get(self::API."/quality/bad-parts/{$caseId}/evidences/{$badPartEvidenceId}")
@@ -285,7 +302,7 @@ class MobilePhotoExifOrientationTest extends TestCase
     }
 
     /**
-     * @return array{int, int, int, int, int, \App\Models\WorkOrder}
+     * @return array{int, int, int, int, int, WorkOrder}
      */
     private function prepareInspectionUnit(): array
     {

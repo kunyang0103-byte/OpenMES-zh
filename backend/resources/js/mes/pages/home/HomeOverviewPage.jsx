@@ -31,6 +31,20 @@ const indicators = [
 const workflow = [pages.products, pages.routes, pages.planning, pages.receiving, pages.issues, pages.preassembly, pages.orders, pages.quality, pages.shipping, pages.trace];
 const orderStatuses = { PENDING: '待接单', ACCEPTED: '已接单', IN_PROGRESS: '生产中', BLOCKED: '已冻结', PAUSED: '已暂停', CHANGE_HOLD: '变更冻结', DONE: '已完成' };
 
+const qualityTabPermissions = {
+    holds: ['execution.quality'],
+    iqc: ['execution.quality', 'inspections.perform', 'inspections.disposition'],
+    'bad-parts': ['execution.quality', 'execution.operate', 'execution.supervise', 'receiving.receive'],
+    fqc: ['execution.fqc'],
+};
+
+function indicatorTarget({ page, tab }, auth) {
+    if (!canAccessPage(page, auth)) return null;
+    if (page === pages.orders && !canAccessPage(pages.order, auth)) return null;
+    if (page === pages.quality && !auth.hasAny(qualityTabPermissions[tab] ?? [])) return null;
+    return page.path + (tab ? `?tab=${tab}` : '');
+}
+
 function LoadingRows() {
     return <div className="grid gap-5 py-3" aria-hidden="true">
         <span className="mes-skeleton" /><span className="mes-skeleton w-full" /><span className="mes-skeleton" />
@@ -130,9 +144,7 @@ export default function HomeOverviewPage() {
     const organization = (typeof org === 'string' ? org : org?.name ?? org?.code) || (user?.tenant_id ? `组织 #${user.tenant_id}` : '默认组织');
     const stages = workflow.filter((page) => canAccessPage(page, auth));
     const orders = data?.recent_active_work_orders ?? [];
-    const metrics = indicators.map((item) => ({
-        ...item, to: canAccessPage(item.page, auth) ? item.page.path + (item.tab ? `?tab=${item.tab}` : '') : null,
-    }));
+    const metrics = indicators.map((item) => ({ ...item, to: indicatorTarget(item, auth) }));
     const pending = metrics.filter(({ key, notice }) => notice && Number(data?.[key]) > 0);
 
     const issueTone = { danger: 'err', warning: 'warn', ok: 'ok' };

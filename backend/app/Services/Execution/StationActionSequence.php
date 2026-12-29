@@ -136,7 +136,8 @@ class StationActionSequence
         $predecessorPasses = DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $earlierSteps)
             ->whereNull('invalidated_at');
         if (Execution::hasGraph($plan) && ($step['join_mode'] ?? 'all') === 'any') {
-            $doneAtTest = $predecessorPasses->where('finished_at', '<=', $tested->copy()->endOfSecond())->pluck('step_no')->all();
+            $wallTime = $tested->copy()->setTimezone(config('app.timezone'))->endOfSecond();
+            $doneAtTest = $predecessorPasses->where('finished_at', '<=', $wallTime)->pluck('step_no')->all();
             Execution::require(collect(Execution::readyAfter($plan, $doneAtTest))->contains('number', $step['number']),
                 '测试实际时间早于前序动作的完成时间。');
         } else {
@@ -172,7 +173,7 @@ class StationActionSequence
         $signers = $prerequisites->flatMap(fn ($action) => [$action['id'].'_1', $action['id'].'_2'])->all();
         $dates->push(DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
             'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'signer'])->whereIn('task_key', $signers)->max('performed_at'));
-        Execution::require($dates->filter()->every(fn ($date) => $tested->gte(Carbon::parse($date)->startOfSecond())),
+        Execution::require($dates->filter()->every(fn ($date) => $tested->gte(Carbon::parse($date, config('app.timezone'))->startOfSecond())),
             '测试实际时间早于前序动作的完成时间。');
     }
 

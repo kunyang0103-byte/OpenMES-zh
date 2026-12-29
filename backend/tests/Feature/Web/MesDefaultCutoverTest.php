@@ -65,6 +65,26 @@ class MesDefaultCutoverTest extends TestCase
         $this->actingAs($actor)->get('/login')->assertRedirect('/mes/login');
     }
 
+    public function test_shell_and_browser_aliases_keep_one_proxy_mount_and_direct_links_stay_at_root(): void
+    {
+        $this->withoutVite();
+        $origin = 'https://mes.example.test';
+        foreach ([
+            ['/app/mes', ['X-Forwarded-Prefix' => '/app/mes'], '/app/mes'],
+            ['/factory', ['X-Forwarded-Prefix' => '/factory'], '/'],
+            ['/app-test/mes', [], '/app-test/mes/'],
+            ['', [], '/'],
+        ] as [$prefix, $headers, $cookiePath]) {
+            config(['session.path' => $cookiePath]);
+            $this->get($origin.'/mes/orders', $headers)->assertOk()
+                ->assertSee('<meta name="mes-prefix" content="'.$prefix.'">', false)
+                ->assertSee('href="'.$origin.$prefix.'/favicon.ico"', false);
+            $this->get($origin.'/operator', ['Accept' => 'text/html', ...$headers])
+                ->assertHeader('Location', $origin.$prefix.'/mes/terminal');
+            $this->getJson($origin.'/station-terminal/session', $headers)->assertOk()->assertJsonPath('personal_login', false);
+        }
+    }
+
     public function test_legacy_mode_preserves_the_previous_browser_entries(): void
     {
         config(['execution.default_ui' => 'legacy']);

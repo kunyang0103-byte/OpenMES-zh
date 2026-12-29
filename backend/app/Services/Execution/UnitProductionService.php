@@ -11,10 +11,11 @@ use App\Models\SerialUnitComponent;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Testing\TestReportService;
 use App\Services\Lot\LotService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\UnitSerialisation;
-use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -43,7 +44,7 @@ class UnitProductionService
             [$card, , $step] = $this->station($unit, $number, $station, $actor, shiftSupport: $shiftSupport);
             $action = collect(StationActionSequence::actions($step))->firstWhere('kind', self::BIND_FINAL_SN);
             Execution::require($action !== null && filled($unit->psn), 'This operation does not bind a final serial number.');
-            $serials = app(\App\Support\UnitSerialisation::class);
+            $serials = app(UnitSerialisation::class);
             $normalized = $serials->normalize($serial);
             Execution::require($normalized !== null, 'Enter the final serial number.');
             if ($unit->serial_no !== null) {
@@ -138,7 +139,7 @@ class UnitProductionService
                 Execution::require(app(LotService::class)->previewNext($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no) !== null, '请配置过程码发号规则，或扫描已有的过程码。');
             }
             $psn = $psn === '' ? app(LotService::class)->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no)
-                : app(\App\Support\UnitSerialisation::class)->normalize($psn);
+                : app(UnitSerialisation::class)->normalize($psn);
             Execution::require(filled($psn), '请扫描过程码或配置产品过程码发号规则。');
             if ($existing = Execution::lookup($psn, $actor)) {
                 Execution::require($existing->work_order_id === $order->id && $existing->psn === $psn, '该编号已用于其他整机。');
@@ -152,8 +153,13 @@ class UnitProductionService
         $capacity = $planning->launchCapacity($order);
         Execution::require($capacity > 0, '上线台数已达到工单计划，请核对补投授权。');
         $this->assertNoMaterialShortages($this->launchShortages($order, $plan));
-        $batches = $order->batches()->where('snapshot_version', $plan['version'])
-            ->whereNotIn('status', [Batch::STATUS_CANCELLED, Batch::STATUS_DONE])->orderBy('id')->get();
+        $snapshotVersion = (int) ($order->snapshot_version ?? $plan['version']);
+        $batches = $order->batches()->where('snapshot_version', $snapshotVersion)
+            ->whereNotIn('status', [Batch::STATUS_CANCELLED, Batch::STATUS_DONE])
+            ->whereNotExists(fn ($q) => $q->from('execution_cards')
+                ->whereColumn('execution_cards.batch_id', 'batches.id')
+                ->where('execution_cards.release_id', '!=', $order->execution_release_id))
+            ->orderBy('id')->get();
         $batch = $batches->first(fn ($b) => DB::table('execution_cards')->where('batch_id', $b->id)->count() < $b->target_qty);
         $batch ??= app(WorkOrderService::class)->createBatch($order, $capacity, $station);
         Execution::require(! DB::table('execution_holds')->where('batch_id', $batch->id)->whereNull('card_id')->whereNull('cleared_at')->exists(), '该生产批次正处于巡检冻结。');
@@ -233,8 +239,13 @@ class UnitProductionService
             $units = collect();
             $count = DB::table('execution_cards')->where('work_order_id', $order->id)->count();
             $batchCardCount = DB::table('execution_cards')->selectRaw('count(*)')->whereColumn('batch_id', 'batches.id');
-            $batches = $order->batches()->where('snapshot_version', $plan['version'])
-                ->whereNotIn('status', [Batch::STATUS_CANCELLED, Batch::STATUS_DONE])->orderBy('id')
+            $snapshotVersion = (int) ($order->snapshot_version ?? $plan['version']);
+            $batches = $order->batches()->where('snapshot_version', $snapshotVersion)
+                ->whereNotIn('status', [Batch::STATUS_CANCELLED, Batch::STATUS_DONE])
+                ->whereNotExists(fn ($q) => $q->from('execution_cards')
+                    ->whereColumn('execution_cards.batch_id', 'batches.id')
+                    ->where('execution_cards.release_id', '!=', $order->execution_release_id))
+                ->orderBy('id')
                 ->select('batches.*')->selectSub($batchCardCount, 'card_count')->get();
             $batchCounts = $batches->pluck('card_count', 'id')->all();
             $namespace = Uuid::fromString($baseKey);
@@ -360,28 +371,13 @@ class UnitProductionService
             || ($work->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $work, $number));
     }
 
-    private function excludeLinkedInspectionHolds(Builder $holds, object $card, object $work): void
-    {
-        // Repeated inspection failures keep earlier holds open until the final clearance.
-        $holds->whereNot(fn ($query) => $query->where([
-            'card_id' => $card->id, 'step_no' => $work->test_step, 'kind' => ProcessInspectionService::HOLD_KIND,
-        ])->orWhere('id', $work->inspection_hold_id));
-    }
-
     public function assertAvailable(SerialUnit $unit, object $card, array $plan, array $step, User $actor, bool $repair = false): void
     {
         $number = $step['number'];
         $rw = Execution::openRework($card);
         if ($rw && self::allowsReworkStep($plan, $rw, $number, $actor, $repair)) {
             Execution::assertReworkTargetFinished($card, $rw, $number);
-            $otherHolds = Execution::holds($card)->where('kind', '!=', 'test')
-                ->whereNot(fn ($q) => $q->where(['kind' => 'fqc', 'card_id' => $card->id, 'step_no' => $rw->test_step]));
-            if ($rw->inspection_hold_id) {
-                $this->excludeLinkedInspectionHolds($otherHolds, $card, $rw);
-            }
-            Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
-            Execution::require(empty($unit->extra_data['hold']) && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
-                && ! $otherHolds->exists(), '仍有其他冻结，应先由质量确认。');
+            Execution::assertReworkHolds($unit, $card, $rw);
         } else {
             Execution::eligible($unit, $card);
         }
@@ -529,7 +525,14 @@ class UnitProductionService
     public function shouldLockOrderForFinish(SerialUnit $unit, ?int $number = null): bool
     {
         $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
-        if (! $card || $card->completed_at !== null) {
+        if (! $card) {
+            return false;
+        }
+        // A retained downstream pass can make a non-leaf rework step the last one.
+        if (Execution::openRework($card)) {
+            return true;
+        }
+        if ($card->completed_at !== null) {
             return false;
         }
         $plan = Execution::plan($card->release_id);
@@ -742,7 +745,7 @@ class UnitProductionService
                     $q->orWhereIn('step_no', [...Execution::predecessorNumbers($plan, $step['number']), $step['number']]);
                 }
             })->exists();
-            if (! \App\Services\Execution\Testing\TestReportService::requirementsMet($card, $step) || $hold) {
+            if (! TestReportService::requirementsMet($card, $step) || $hold) {
                 $blockers[] = '等待本工位的合格测试结果。';
             }
         }
@@ -851,15 +854,16 @@ class UnitProductionService
         if ($shortage instanceof ExecutionUnitShortage) {
             Execution::require($shortage->exists && $shortage->status === ExecutionUnitShortage::STATUS_OPEN
                 && $shortage->tenant_id === $actor->tenant_id && (int) $shortage->serial_unit_id === $unit->id
-                && (int) $shortage->card_id === (int) $card->id && (int) $shortage->step_no === $number
-                && (int) $shortage->cycle === Execution::stepCycle($card, $number), '欠料记录与当前设备、工序或轮次不符。');
+                && (int) $shortage->card_id === (int) $card->id && (int) $shortage->step_no === $number,
+                '欠料记录与当前设备、工序或轮次不符。');
             if ($ready === []) {
                 $step = Execution::unitStep($plan, $number);
-                Execution::require(StationActionSequence::pass($card, $step)->whereNotNull('finished_at')->exists(),
+                Execution::require(UnitShortageService::hasRetainedPass($shortage),
                     '尚未到达欠料工序，不能提前补料。');
 
                 return $step;
             }
+            Execution::require((int) $shortage->cycle === Execution::stepCycle($card, $number), '欠料记录与当前设备、工序或轮次不符。');
         }
         Execution::require(count($ready) === 1, '请确认本台在当前工位已到达指定工序，再扫码绑定。');
 
@@ -889,9 +893,9 @@ class UnitProductionService
             : $this->substitutes->line($plan, $next['number'], (int) $actual, $revision);
         Execution::require((bool) $item, '实物料号或版本与当前锁定工序不符。存在差异时请注明原因，交工艺按原渠道办理。');
         Execution::require(Execution::requiresMaterialBinding($item), '此物料无须逐台扫码安装。');
-        app(RouteRequirements::class)->assertFeedersReady($card, $next);
         $shortage = $context['shortage'] ?? null;
         $resolving = $shortage instanceof ExecutionUnitShortage;
+        app(RouteRequirements::class)->assertFeedersReady($card, $next, $resolving ? (int) $shortage->cycle : null);
         $station = (int) ($context['workstation_id'] ?? $actor->workstation_id);
         if ($resolving) {
             $manager = UnitShortageService::canAuthorize($actor);
@@ -961,7 +965,7 @@ class UnitProductionService
         foreach ($unit->components()->installed()->with('materialLot')->get() as $bound) {
             if ($lot = $bound->materialLot) {
                 Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
-                    && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '在装件的来源批次已被冻结或拒收。');
+                    && ! MaterialLotStopService::isStopped($lot->id), '在装件的来源批次已被冻结或拒收。');
             }
         }
     }

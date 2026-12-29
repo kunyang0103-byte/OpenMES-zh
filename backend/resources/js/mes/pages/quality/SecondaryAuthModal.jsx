@@ -140,7 +140,11 @@ function SignatureForm({ summary, endpoint, payload, busy, onVerified }) {
                     inputMode={method === 'pin' ? 'numeric' : undefined}
                     value={credential} error={credentialError} onChange={(event) => { setCredential(event.target.value); setCredentialError(''); }} required />
             </fieldset>}
-            <Button type="submit" disabled={preparing || submitting || remaining === 0 || !credential}><ShieldCheck size={15} aria-hidden="true" />确认签署</Button>
+            <Button type="submit" disabled={preparing || submitting || remaining === 0 || !credential}
+                title={preparing || submitting ? '正在处理签署请求，请稍候。' : remaining === 0 ? '请重新获取签字挑战。'
+                    : !credential ? '请先输入本人的签字凭据。' : undefined}>
+                <ShieldCheck size={15} aria-hidden="true" />确认签署
+            </Button>
         </form>
     );
 }

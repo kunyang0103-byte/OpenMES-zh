@@ -5,6 +5,7 @@ import {
     Send, ShieldCheck, SlidersHorizontal, Trash2, User, Workflow, Zap,
 } from 'lucide-react';
 import { newOperationId } from '../../../lib/api.js';
+import { verdictFor } from '../../terminal/inspectionState.js';
 import { HighlightText, ModalCloseButton, RouteModal } from './RoutePopovers.jsx';
 import {
     ACTION_CATALOG, ACTION_GROUPS, TRACKING_META, canAddAction, resolveActionKind, resolvedBomRows,
@@ -141,6 +142,35 @@ const cleanFlag = (obj, key, val, def = false) => {
     return { ...obj, [key]: val };
 };
 
+// Invalid and incomplete keystrokes never enter the route or its undo history.
+export function IntegerDraftInput({ value, min, max, onChange, ...props }) {
+    const [draft, setDraft] = useState(null);
+    const invalid = draft !== null && draft !== '';
+    return <input {...props} type="number" min={min} max={max} step={1} value={draft ?? value ?? ''}
+        aria-invalid={invalid || undefined} title={invalid ? `请输入 ${min} 至 ${max} 之间的整数` : props.title}
+        onBlur={(event) => {
+            setDraft(null);
+            props.onBlur?.(event);
+        }}
+        onChange={(event) => {
+            const { value: raw, valueAsNumber: number } = event.target;
+            if (raw === '' || !Number.isInteger(number) || number < min || number > max) {
+                setDraft(raw);
+                return;
+            }
+            setDraft(null);
+            onChange(number);
+        }} />;
+}
+
+function commitOptions(item) {
+    if (item.optionsText == null) return item;
+    const { optionsText, ...rest } = item;
+    const options = optionsText.split(/[、,，]/).map((option) => option.trim()).filter(Boolean);
+    const accepted = (item.ok_values ?? []).filter((value) => options.includes(value));
+    return { ...rest, options, ok_values: accepted.length ? accepted : options.slice(0, 1) };
+}
+
 export function InspectionSheetModal({
     open,
     step,
@@ -243,7 +273,10 @@ export function InspectionSheetModal({
                     {readOnly ? '关闭' : '放弃修改'}
                 </button>
                 {!readOnly && (
-                    <button type="button" className="rd2-btn rd2-btn-primary" onClick={() => { onSave?.(sheet); onClose?.(); }}>
+                    <button type="button" className="rd2-btn rd2-btn-primary" onClick={() => {
+                        onSave?.({ ...sheet, items: items.map(commitOptions) });
+                        onClose?.();
+                    }}>
                         <Check size={15} />完成
                     </button>
                 )}
@@ -339,7 +372,7 @@ export function InspectionSheetModal({
                                                 value={it.type ?? 'boolean'}
                                                 onChange={(e) => {
                                                     const nextType = e.target.value;
-                                                    const { min, max, min_inclusive, max_inclusive, nominal, tolerance, precision, options, ok_values, ...base } = it;
+                                                    const { min, max, min_inclusive, max_inclusive, nominal, tolerance, precision, unit, options, ok_values, optionsText, ...base } = it;
                                                     setItem(idx, {
                                                         ...base,
                                                         type: nextType,
@@ -356,7 +389,7 @@ export function InspectionSheetModal({
                                         </td>
                                         <td>
                                             {it.type === 'numeric' ? (
-                                                <div className="rd2-std">
+                                                <div className="rd2-std" style={{ flexWrap: 'wrap' }}>
                                                     <input
                                                         className="rd2-input rd2-input-sm rd2-mono"
                                                         style={{ width: 64 }}
@@ -382,18 +415,21 @@ export function InspectionSheetModal({
                                                         value={it.unit ?? ''}
                                                         onChange={(e) => setItem(idx, cleanOpt(it, 'unit', e.target.value))}
                                                     />
+                                                    {verdictFor({ ...it, precision: 6 }, it.nominal) === 'ng' && (
+                                                        <span role="alert" style={{ color: 'var(--rd-red)', width: '100%' }}>
+                                                            标称值超出允许范围，请检查上下限及是否包含边界。
+                                                        </span>
+                                                    )}
                                                 </div>
                                             ) : it.type === 'enum' ? (
                                                 <input
                                                     className="rd2-input rd2-input-sm"
                                                     disabled={readOnly}
                                                     placeholder="选项用、分隔，首项默认合格"
-                                                    value={(it.options ?? []).map((o) => o ?? '').join('、')}
-                                                    onChange={(e) => {
-                                                        const opts = e.target.value.split(/[、,，]/).map((x) => x.trim()).filter(Boolean);
-                                                        const prevOk = (it.ok_values ?? []).filter((v) => opts.includes(v));
-                                                        updateItem(idx, { options: opts, ok_values: prevOk.length ? prevOk : opts.slice(0, 1) });
-                                                    }}
+                                                    aria-label={`检验项 ${idx + 1} 枚举选项`}
+                                                    value={it.optionsText ?? (it.options ?? []).join('、')}
+                                                    onChange={(e) => updateItem(idx, { optionsText: e.target.value })}
+                                                    onBlur={() => { if (it.optionsText != null) setItem(idx, commitOptions(it)); }}
                                                 />
                                             ) : it.type === 'text' ? (
                                                 <span className="rd2-faint" style={{ fontSize: 12 }}>仅记录，不判定</span>
@@ -420,6 +456,7 @@ export function InspectionSheetModal({
                                                 className={`rd2-switch sm ${it.ipqc_verify ? 'on' : ''}`}
                                                 disabled={readOnly}
                                                 aria-label={`检验项 ${idx + 1} IPQC专检`}
+                                                title={readOnly ? '检验表只读，无法修改专检设置' : '切换专检设置'}
                                                 onClick={(e) => {
                                                     e.stopPropagation();
                                                     setItem(idx, cleanFlag(it, 'ipqc_verify', !it.ipqc_verify, false));
@@ -445,7 +482,8 @@ export function InspectionSheetModal({
                                                             type="button"
                                                             className="rd2-btn rd2-btn-ghost rd2-btn-icon rd2-btn-xs"
                                                             disabled={idx === 0}
-                                                            title="上移"
+                                                            title={idx === 0 ? '已是首个检验项，无法上移' : '上移'}
+                                                            aria-label={`上移检验项 ${idx + 1}`}
                                                             onClick={(e) => { e.stopPropagation(); moveItem(idx, idx - 1); }}
                                                         >
                                                             <ChevronUp size={13} />
@@ -484,11 +522,8 @@ export function InspectionSheetModal({
                                                             </div>
                                                             <div className="rd2-field">
                                                                 <label>小数位数 (0-6)</label>
-                                                                <input className="rd2-input rd2-input-sm rd2-mono" type="number" min={0} max={6} disabled={readOnly} value={it.precision ?? 6}
-                                                                    onChange={(e) => {
-                                                                        const n = Number(e.target.value);
-                                                                        if (Number.isInteger(n) && n >= 0 && n <= 6) updateItem(idx, { precision: n });
-                                                                    }} />
+                                                                <IntegerDraftInput key={`${step.id}:${it.id ?? idx}`} className="rd2-input rd2-input-sm rd2-mono" min={0} max={6} disabled={readOnly}
+                                                                    aria-label="小数位数" value={it.precision ?? 6} onChange={(precision) => updateItem(idx, { precision })} />
                                                             </div>
                                                             <label className="rd2-row" style={{ fontSize: 12 }}>
                                                                 <input type="checkbox" disabled={readOnly} checked={it.min_inclusive !== false}
@@ -600,11 +635,13 @@ export function InspectionSheetModal({
                             <div className="rd2-row" style={{ gap: 20, flexWrap: 'wrap' }}>
                                 <label className="rd2-row" style={{ fontSize: 12.5 }}>
                                     <button type="button" className={`rd2-switch sm ${sheet.mutual_reauth ? 'on' : ''}`} disabled={readOnly}
+                                        aria-label="互检身份复核" title={readOnly ? '检验表只读，无法修改互检身份复核' : '切换互检身份复核'}
                                         onClick={() => patch({ mutual_reauth: !sheet.mutual_reauth })} />
                                     个人登录页面互检时需重新刷卡 / 密码认证
                                 </label>
                                 <label className="rd2-row" style={{ fontSize: 12.5 }}>
                                     <button type="button" className={`rd2-switch sm ${sheet.supervisor_sign ? 'on' : ''}`} disabled={readOnly}
+                                        aria-label="主管三级签认" title={readOnly ? '检验表只读，无法修改主管签认' : '切换主管三级签认'}
                                         onClick={() => setSheet((curr) => cleanFlag(curr, 'supervisor_sign', !curr.supervisor_sign, false))} />
                                     需主管三级签认
                                 </label>

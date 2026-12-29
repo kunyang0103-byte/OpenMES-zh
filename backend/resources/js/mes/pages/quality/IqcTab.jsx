@@ -428,6 +428,12 @@ function PlanEditor({ path, plan, onDone }) {
                 }),
             })),
         };
+        const reversed = body.criteria?.findIndex(({ spec_min, spec_max }) => spec_min != null && spec_max != null
+            && Number(spec_max) < Number(spec_min));
+        if (reversed >= 0) {
+            setError(`第 ${reversed + 1} 个检验项上限不能小于下限。`);
+            return;
+        }
         setBusy(true);
         setError('');
         try {

@@ -283,7 +283,7 @@ class BomController extends Controller
         $productCode = $template->productType->code;
         $seen = [];
 
-        return array_map(function (array $row) use ($template, $materials, $products, $existing, $steps, $productCode, &$seen) {
+        return array_map(function (array $row) use ($template, $materials, $products, $existing, $steps, $productCode, $lock, &$seen) {
             $data = $row['values'];
             $errors = $row['errors'];
             $item = null;
@@ -297,10 +297,12 @@ class BomController extends Controller
                     $errors[$componentField][] = '请选择当前组织内有效的物料或子产品编码。';
                 } elseif (isset($seen[$key])) {
                     $errors[$componentField][] = '此组件在导入文件中重复出现。';
-                } elseif ($material && $this->explosion->wouldCreateCycle($template, $material)) {
+                } elseif ($material && $this->bom->wouldCreateMaterialCycle($template, $material, $lock)) {
                     $errors['material_code'][] = '此物料会导致 BOM 循环引用。';
                 } elseif ($product && $product->id === $template->product_type_id) {
                     $errors['component_product_code'][] = '产品不能作为自身的组件。';
+                } elseif ($product && $this->bom->wouldCreateProductCycle($template, $product->id, $lock)) {
+                    $errors['component_product_code'][] = '此子产品会导致 BOM 循环引用。';
                 }
                 if ($material || $product) {
                     $seen[$key] = true;

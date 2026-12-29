@@ -11,7 +11,10 @@ use App\Services\Machine\Modbus\ModbusReader;
 use App\Services\Machine\RuntimeMonitor;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use ModbusTcpClient\Network\IOException;
+use PDOException;
 
 /**
  * Long-running Modbus TCP poller: every poll_interval_ms, all active tags of a
@@ -65,25 +68,6 @@ class ModbusPollCommand extends Command
         $handle = $this->option('connection');
         $once = (bool) $this->option('once');
 
-        if ($handle !== null && $handle !== '') {
-            $connection = $this->resolveConnection((string) $handle);
-
-            if (! $connection || ! $connection->modbusConnection) {
-                $this->error('Modbus connection not found.');
-
-                return self::FAILURE;
-            }
-
-            // Refusing at startup as well as mid-run: a container restarted
-            // while its machine is switched off would otherwise come straight
-            // back up and resume ingesting.
-            if (! $connection->is_active) {
-                $this->error("{$connection->name} is not active — nothing to poll.");
-
-                return self::FAILURE;
-            }
-        }
-
         if (function_exists('pcntl_signal')) {
             pcntl_signal(SIGTERM, fn () => $this->shouldStop = true);
             pcntl_signal(SIGINT, fn () => $this->shouldStop = true);
@@ -93,12 +77,8 @@ class ModbusPollCommand extends Command
             return $this->supervise();
         }
 
-        $this->reconcile($handle);
-        if ($this->managed === [] && ! $once) {
-            $this->line('No active Modbus connections yet — waiting for one to be added.');
-        }
-
-        $lastRefresh = microtime(true);
+        $initial = true;
+        $lastRefresh = 0.0;
         $lastHeartbeat = 0.0;
         $failed = false;
 
@@ -109,32 +89,58 @@ class ModbusPollCommand extends Command
 
             $now = microtime(true);
 
-            // On its own clock, not once per poll: poll_interval_ms can be longer
-            // than RuntimeMonitor::STALE_AFTER, and a slow-polled machine would
-            // then read as "not running" for part of every cycle. Sent for every
-            // connection, reachable or not, so an unreachable machine shows its
-            // error rather than a dead poller.
-            if ($now - $lastHeartbeat >= self::HEARTBEAT_SECONDS) {
-                $lastHeartbeat = $now;
-                foreach ($this->managed as $entry) {
-                    $runtime->heartbeat($entry['connection']->protocol, $entry['connection']->id);
-                }
+            if (! $this->backoff->ready('database', $now)) {
+                usleep(200_000);
+
+                continue;
             }
 
-            if ($now - $lastRefresh >= self::REFRESH_SECONDS) {
-                $lastRefresh = $now;
-                $this->reconcile($handle);
+            try {
+                if ($initial && $handle !== null && $handle !== '') {
+                    $connection = $this->resolveConnection((string) $handle);
+                    if (! $connection || ! $connection->modbusConnection) {
+                        $this->error('Modbus connection not found.');
 
-                // A single pinned connection that was switched off ends the run.
-                if ($handle && $this->managed === []) {
-                    return self::SUCCESS;
-                }
-            }
+                        return self::FAILURE;
+                    }
+                    if (! $connection->is_active) {
+                        $this->error("{$connection->name} is not active — nothing to poll.");
 
-            foreach (array_keys($this->managed) as $id) {
-                if ($once || microtime(true) >= $this->managed[$id]['next_poll_at']) {
-                    $failed = ! $this->poll($id, $ingestor) || $failed;
+                        return self::FAILURE;
+                    }
                 }
+
+                if ($now - $lastRefresh >= self::REFRESH_SECONDS) {
+                    $this->reconcile($handle);
+                    $lastRefresh = $now;
+                    $initial = false;
+                    if ($handle && $this->managed === []) {
+                        break;
+                    }
+                }
+
+                // Heartbeats must continue even with long PLC poll intervals.
+                if ($now - $lastHeartbeat >= self::HEARTBEAT_SECONDS) {
+                    foreach ($this->managed as $entry) {
+                        $runtime->heartbeat($entry['connection']->protocol, $entry['connection']->id);
+                    }
+                    $lastHeartbeat = $now;
+                }
+
+                foreach (array_keys($this->managed) as $id) {
+                    if ($once || microtime(true) >= $this->managed[$id]['next_poll_at']) {
+                        $failed = ! $this->poll($id, $ingestor) || $failed;
+                    }
+                }
+                $this->backoff->succeeded('database');
+            } catch (PDOException $e) {
+                if ($once) {
+                    $this->error('Modbus 数据库访问失败。');
+                    $failed = true;
+                    break;
+                }
+                $this->databaseFailure($e);
+                $lastRefresh = $lastHeartbeat = 0.0;
             }
 
             if ($once) {
@@ -149,11 +155,25 @@ class ModbusPollCommand extends Command
         return $once && $failed ? self::FAILURE : self::SUCCESS;
     }
 
+    private function databaseFailure(PDOException $e): void
+    {
+        $wait = $this->backoff->failed('database', microtime(true));
+        Log::warning('Modbus 数据库访问失败，将重试。', ['delay_seconds' => $wait, 'code' => $e->getCode()]);
+        DB::disconnect();
+    }
+
+    private function workerCommand(int $id): array
+    {
+        $ini = php_ini_loaded_file();
+
+        return [PHP_BINARY, ...($ini ? ['-c', $ini] : []), base_path('artisan'), 'modbus:poll', '--connection='.$id];
+    }
+
     /** One worker per active Modbus connection, until stopped. */
     private function supervise(): int
     {
         $pool = new WorkerPool(
-            fn (int $id) => [PHP_BINARY, base_path('artisan'), 'modbus:poll', '--connection='.$id],
+            $this->workerCommand(...),
             fn (int $id, string $line) => $this->line("[{$id}] {$line}"),
         );
         $this->info('Modbus supervisor started: one worker per active connection.');
@@ -166,21 +186,27 @@ class ModbusPollCommand extends Command
             }
 
             $now = microtime(true);
-            if ($now - $lastSync >= self::SUPERVISE_SECONDS) {
-                $lastSync = $now;
-                $ids = MachineConnection::query()
-                    ->where('protocol', MachineConnection::PROTOCOL_MODBUS)
-                    ->where('is_active', true)
-                    ->whereHas('modbusConnection')
-                    ->pluck('id')
-                    ->all();
-                $pool->sync($ids, $now);
+            if ($now - $lastSync >= self::SUPERVISE_SECONDS && $this->backoff->ready('database', $now)) {
+                try {
+                    $ids = MachineConnection::query()
+                        ->where('protocol', MachineConnection::PROTOCOL_MODBUS)
+                        ->where('is_active', true)
+                        ->whereHas('modbusConnection')
+                        ->pluck('id')
+                        ->all();
+                    $this->backoff->succeeded('database');
+                    $lastSync = $now;
+                    $pool->sync($ids, $now);
 
-                if (($ids === []) !== $announced) {
-                    $announced = $ids === [];
-                    if ($announced) {
-                        $this->line('No active Modbus connections yet — waiting for one to be added.');
+                    if (($ids === []) !== $announced) {
+                        $announced = $ids === [];
+                        if ($announced) {
+                            $this->line('No active Modbus connections yet — waiting for one to be added.');
+                        }
                     }
+                } catch (PDOException $e) {
+                    // Keep pumping existing workers while discovery backs off.
+                    $this->databaseFailure($e);
                 }
             }
 
@@ -291,7 +317,7 @@ class ModbusPollCommand extends Command
                     $value = $entry['reader']->readTag($tag);
                     $ingestor->ingest($tag, $value, $acquiredAt, null, $modbus->only(['host', 'port', 'unit_id', 'byte_order', 'word_order']));
                     $connection->increment('messages_received');
-                } catch (IOException $e) {
+                } catch (IOException|PDOException $e) {
                     // The link to the machine is gone (PLC restarted, cable
                     // pulled, read timed out). Reading on would fail every tag
                     // while the page still says "connected", and after a
@@ -310,6 +336,10 @@ class ModbusPollCommand extends Command
             $this->backoff->succeeded($id);
 
             return true;
+        } catch (PDOException $e) {
+            $entry['reader']?->close();
+            $entry['reader'] = null;
+            throw $e;
         } catch (\Throwable $e) {
             $entry['reader']?->close();
             $entry['reader'] = null;
@@ -348,7 +378,11 @@ class ModbusPollCommand extends Command
             $connection = $this->managed[$id]['connection'];
             $this->drop($id);
             if (! $this->option('once')) {
-                $connection->markDisconnected('Poller stopped');
+                try {
+                    $connection->markDisconnected('Poller stopped');
+                } catch (PDOException) {
+                    Log::warning('Modbus 停机时无法更新连接状态。', ['connection_id' => $id]);
+                }
             }
         }
     }

@@ -126,7 +126,10 @@ function ScanBar({ mode, onSelect, disabled, camera, setCamera, setBusy }) {
         }}>
             <Input scanner label="扫描或输入 SN / PSN" placeholder="扫描单台条码后回车" autoComplete="off"
                 value={code} disabled={disabled || looking} onChange={(event) => setCode(event.target.value)} />
-            <Button type="submit" disabled={disabled || looking || !code.trim()}><ScanBarcode size={20} />{looking ? '查询中…' : '查找单台'}</Button>
+            <Button type="submit" disabled={disabled || looking || !code.trim()}
+                title={disabled || looking ? '正在处理，请稍候。' : !code.trim() ? '请先扫描或输入整机 SN / PSN。' : undefined}>
+                <ScanBarcode size={20} />{looking ? '查询中…' : '查找单台'}
+            </Button>
             {canScan && <Button variant="secondary" disabled={disabled || looking} onClick={() => setCamera(true)}>相机扫码</Button>}
         </form>
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
@@ -372,9 +375,12 @@ function SheetSignatures({ signatures }) {
     </div>;
 }
 
-function canSign(id, model) {
-    return ['missing_items', 'missing_ipqc_items', 'missing_photos', 'invalid_evidence', 'ipqc_unrecorded']
-        .every((key) => !model[key].some((entry) => entry.action_id === id));
+function mutualSignHint(id, model) {
+    const has = (key) => model[key].some((entry) => entry.action_id === id);
+    if (has('missing_items')) return '请先完成本表自检记录。';
+    if (has('missing_ipqc_items') || has('ipqc_unrecorded')) return '请先完成并保存本表的 IPQC 复核。';
+    if (has('invalid_evidence')) return '请先作废无法核验的照片并重新拍摄。';
+    if (has('missing_photos')) return '请先补齐本表必拍照片。';
 }
 
 function SpotCheckList({ entries, showStep = false }) {
@@ -461,7 +467,8 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh, ope
                 ]} />}
             <Input label="现场抽检说明" value={spotNotes} disabled={busy} onChange={(event) => setSpotNotes(event.target.value)}
                 placeholder="填写核对结果、实测复查值或异常原因" maxLength={1500} required />
-            <Button type="submit" variant={spotPassed ? 'primary' : 'danger'} disabled={disabled}>提交现场抽检</Button>
+            <Button type="submit" variant={spotPassed ? 'primary' : 'danger'} disabled={disabled}
+                title={busy || (!detail && query.loading) ? '正在处理，请稍候。' : !spotNotes.trim() ? '请先填写现场抽检说明。' : undefined}>提交现场抽检</Button>
         </form>}
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         {result && <InlineAlert tone="ok">{result === 'passed' ? '现场抽检合格，已登记。' : <>
@@ -487,7 +494,7 @@ function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy
     const previousCycle = useRef(null);
     useEffect(() => {
         // A failed poll has no cycle. Keep the draft until the server confirms a different round.
-        if (query.error) {
+        if (query.error && !detail) {
             setModal(null);
             setViewer(null);
         }
@@ -500,15 +507,18 @@ function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy
             setMessage({ text: '检验轮次已更新，请重新填写本轮复核值。' });
         }
         previousCycle.current = cycle;
-    }, [cycle, query.error, setModal]);
+    }, [cycle, query.error, detail, setModal]);
 
-    if (query.error) return <InlineAlert tone="danger" title="巡检详情读取失败">{qualityError(query.error)}</InlineAlert>;
+    const readError = query.error && <InlineAlert tone="danger" title="巡检详情读取失败">
+        {detail && '已保留上次结果与未保存的输入，请刷新后核对。'}{qualityError(query.error)}
+    </InlineAlert>;
+    if (readError && !detail) return readError;
     const hasShortages = summaries.some((item) => item?.open_shortages_count > 0 || item?.open_shortages?.length > 0)
         || shortages.data?.length > 0;
     const warning = hasShortages ? <InlineAlert tone="warning" title="本台仍有未关闭的欠料或待补录 SN">
         请在 FQC 终检前完成补料或补录序列号，并关闭相关记录。
     </InlineAlert> : shortages.error && <InlineAlert tone="info">暂时无法核对欠料和待补录 SN，请刷新后重试。</InlineAlert>;
-    if (!step) return query.loading ? <p role="status">正在读取巡检详情…</p> : <>{warning}<EmptyState title="本台暂无可巡检工序" /></>;
+    if (!step) return query.loading ? <p role="status">正在读取巡检详情…</p> : <>{readError}{warning}<EmptyState title="本台暂无可巡检工序" /></>;
 
     const { unitId } = selected;
     const state = step.inspection ?? {};
@@ -531,6 +541,8 @@ function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy
         const key = itemKey(action_id, item_id);
         return !['ok', 'ng'].includes(model.ipqcItems[key].verdict) || model.items[key].verdict === 'pending';
     });
+    const saveHint = disabled ? '正在处理，请稍候。' : !hasDrafts ? '请先填写或修改 IPQC 复核值。'
+        : incomplete ? '请核对自检记录并补全有效的复核值。' : undefined;
     const missing = new Set();
     for (const sheet of model.sheets) {
         for (const item of sheet.parameters.items) {
@@ -633,6 +645,7 @@ function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy
     }
 
     return <>
+        {readError}
         <header className="mes-card ipqc-stack">
             <div className="ipqc-between">
                 <Serial unit={detail.unit} />
@@ -688,15 +701,18 @@ function UnitDetail({ selected, select, nextUnit, query, revision, refresh, busy
                 {incomplete && <span className="mes-muted">请检查未保存的复核值。</span>}
             </div>
             {editable && <div className="mes-button-row">
-                <Button className="ipqc-save" disabled={disabled || !hasDrafts || incomplete} onClick={save}>保存 IPQC 复核</Button>
-                {model.sheets.filter((sheet) => needsMutual(sheet, signatures)).map((sheet) => <Button key={sheet.id}
-                    variant="secondary" disabled={disabled || !canSign(sheet.id, model)}
-                    onClick={() => sheet.parameters.mutual_reauth ? open({ kind: 'sign', sheet, methods: detail.mutual_reauth_methods }) : sign(sheet)}>
-                    {model.sheets.length > 1 && (sheet.parameters.title || sheet.name) + ' · '}互检签字
-                </Button>)}
+                <Button className="ipqc-save" disabled={Boolean(saveHint)} title={saveHint} onClick={save}>保存 IPQC 复核</Button>
+                {model.sheets.filter((sheet) => needsMutual(sheet, signatures)).map((sheet) => {
+                    const hint = disabled ? '正在处理，请稍候。' : mutualSignHint(sheet.id, model);
+                    return <Button key={sheet.id} variant="secondary" disabled={Boolean(hint)} title={hint}
+                        onClick={() => sheet.parameters.mutual_reauth ? open({ kind: 'sign', sheet, methods: detail.mutual_reauth_methods }) : sign(sheet)}>
+                        {model.sheets.length > 1 && (sheet.parameters.title || sheet.name) + ' · '}互检签字
+                    </Button>;
+                })}
                 {hasDrafts && (model.ng_items.length + model.ng_ipqc_items.length > 0 || failed.length > 0)
                     && <span className="text-amber-800">请先保存 IPQC 复核，再执行一键 NG 冻结。</span>}
                 {failed.length > 0 && <Button variant="danger" disabled={disabled || hasDrafts}
+                    title={disabled ? '正在处理，请稍候。' : hasDrafts ? '请先保存当前检验草稿后再冻结。' : undefined}
                     onClick={() => open({ kind: 'hold' })}>一键 NG 冻结</Button>}
             </div>}
         </footer>}
@@ -743,7 +759,7 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
             {tab === 'bad-parts' && <IpqcBadPartPanel onChange={onChange} onBusyChange={setBusy} />}
         </section>
         <section role="tabpanel" hidden={tab !== 'rework'} id={`${tabId}-panel-rework`} aria-labelledby={`${tabId}-tab-rework`}>
-            {tab === 'rework' && <IpqcReworkVerifyPanel onChange={onChange} onBusyChange={setBusy} />}
+            {tab === 'rework' && <IpqcReworkVerifyPanel userId={user?.id} onChange={onChange} onBusyChange={setBusy} />}
         </section>
     </div>;
 }
@@ -794,10 +810,15 @@ function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevisio
         onChange();
     }
     useEffect(() => {
-        if (!active || busy || modal || camera) return;
-        const timer = setInterval(() => setRevision((value) => value + 1), 15_000);
-        return () => clearInterval(timer);
-    }, [active, busy, modal, camera, setRevision]);
+        if (!active || busy || modal || camera || queue.loading || detail.loading) return;
+        const poll = () => { if (!document.hidden) setRevision((value) => value + 1); };
+        const timer = setInterval(poll, 15_000);
+        document.addEventListener('visibilitychange', poll);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', poll);
+        };
+    }, [active, busy, modal, camera, queue.loading, detail.loading, setRevision]);
 
     return <div className="ipqc-stack" data-view={showList ? 'queue' : 'detail'}>
         <div className="mes-card ipqc-stack ipqc-toolbar">

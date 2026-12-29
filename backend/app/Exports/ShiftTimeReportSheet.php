@@ -41,7 +41,7 @@ class ShiftTimeReportSheet extends DefaultValueBinder implements FromArray, Shou
 
     public function bindValue(Cell $cell, $value): bool
     {
-        if (is_string($value) && strlen($value) > 15 && ctype_digit($value)) {
+        if (is_string($value)) {
             $cell->setValueExplicit($value, DataType::TYPE_STRING);
 
             return true;

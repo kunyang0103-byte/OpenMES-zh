@@ -85,14 +85,14 @@ class PhaseOneExcelBlueprintsTest extends TestCase
     public static function rejectedArchives(): array
     {
         return [
-            'external entity' => ['entity', 'forbidden declaration'],
-            'entity only' => ['entity_only', 'forbidden declaration'],
-            'entry count' => ['entries', 'too many archive entries'],
-            'entry bytes' => ['entry_size', 'archive expansion'],
-            'total bytes' => ['total_size', 'archive expansion'],
-            'compression ratio' => ['ratio', 'archive expansion'],
+            'external entity' => ['entity', '工作簿的 XML 中含有不允许的声明或编码，请重新导出。'],
+            'entity only' => ['entity_only', '工作簿的 XML 中含有不允许的声明或编码，请重新导出。'],
+            'entry count' => ['entries', '工作簿内的文件数量超过 500 个，请精简后重试。'],
+            'entry bytes' => ['entry_size', '工作簿解压后的大小或压缩比超出限制，请拆分后重试。'],
+            'total bytes' => ['total_size', '工作簿解压后的大小或压缩比超出限制，请拆分后重试。'],
+            'compression ratio' => ['ratio', '工作簿解压后的大小或压缩比超出限制，请拆分后重试。'],
             'uploaded bytes' => ['upload', '15 MB'],
-            'merged area' => ['merge', 'oversized merged range'],
+            'merged area' => ['merge', '工作表中的合并单元格范围无效或过大，请检查后重试。'],
         ];
     }
 

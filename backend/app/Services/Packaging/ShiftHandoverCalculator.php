@@ -6,40 +6,50 @@ use App\Enums\PalletStatus;
 use App\Models\PackagingScanLog;
 use App\Models\Pallet;
 use App\Models\ScrapEntry;
+use App\Models\SerialUnit;
+use App\Models\Shift;
+use App\Models\WorkOrder;
 use App\Models\WorkOrderShiftEntry;
 use App\Support\ShiftWindow;
 
 /**
- * Reconciles a shift's flow for the handover screen: produced (shift entries)
+ * Reconciles a shift's flow for the handover screen: produced (shift entries and serial completions)
  * minus scrap = good, vs packed (scan logs) vs WIP (open pallets + unpacked)
  * vs shipped (shipped pallets), with the differences flagged. All figures are
  * scoped to the active shift window (ShiftWindow) and an optional production line.
  */
 class ShiftHandoverCalculator
 {
-    public function compute(?int $lineId = null): array
+    public function compute(?int $lineId = null, ?int $tenantId = null): array
     {
-        $window = ShiftWindow::current($lineId);
+        $tenantId ??= auth()->user()?->tenant_id;
+        $window = ShiftWindow::current($lineId, Shift::forActiveTenantLines($tenantId));
         $start = $window->start;
         $end = $window->end;
         $shiftId = $window->shift?->id;
+        $orders = WorkOrder::where('tenant_id', $tenantId)->when($lineId, fn ($q) => $q->where('line_id', $lineId))->select('id');
+        $byLine = fn ($query) => $query->whereIn('work_order_id', clone $orders);
 
-        // Restrict a query to a line via its work order, when a line is selected.
-        $byLine = fn ($query) => $lineId
-            ? $query->whereHas('workOrder', fn ($q) => $q->where('line_id', $lineId))
-            : $query;
-
-        // Produced — operator shift entries for this shift's business date.
-        $produced = (int) round((float) $byLine(
-            WorkOrderShiftEntry::query()
-                ->whereDate('production_date', $window->businessDate)
-                ->when($shiftId, fn ($q) => $q->where('shift_id', $shiftId))
-        )->sum('quantity'));
+        // A released serial order may still have legacy shift entries. Count each unit once,
+        // preferring the card timestamp and falling back to the serial's production stamp.
+        $legacy = WorkOrderShiftEntry::whereIn('work_order_id', (clone $orders)->whereNull('execution_release_id'))
+            ->whereDate('production_date', $window->businessDate)
+            ->when($shiftId, fn ($q) => $q->where('shift_id', $shiftId))->sum('quantity');
+        $serial = SerialUnit::where('serial_units.tenant_id', $tenantId)
+            ->whereIn('serial_units.work_order_id', (clone $orders)->whereNotNull('execution_release_id'))
+            ->leftJoin('execution_cards as c', fn ($join) => $join->on('c.serial_unit_id', '=', 'serial_units.id')
+                ->on('c.work_order_id', '=', 'serial_units.work_order_id'))
+            ->where('serial_units.status', '!=', SerialUnit::STATUS_SCRAPPED)
+            ->where(fn ($q) => $q->where(fn ($card) => $card->where('c.completed_at', '>=', $start)->where('c.completed_at', '<', $end))
+                ->orWhere(fn ($unit) => $unit->whereNull('c.completed_at')
+                    ->where('serial_units.produced_at', '>=', $start)->where('serial_units.produced_at', '<', $end)))
+            ->distinct()->count('serial_units.id');
+        $produced = (int) round((float) $legacy) + $serial;
 
         // Scrap reported during the window.
         $scrap = (int) round((float) $byLine(
             ScrapEntry::query()
-                ->whereBetween('reported_at', [$start, $end])
+                ->where('reported_at', '>=', $start)->where('reported_at', '<', $end)
                 ->when($shiftId, fn ($q) => $q->where('shift_id', $shiftId))
         )->sum('quantity'));
 
@@ -47,11 +57,11 @@ class ShiftHandoverCalculator
 
         // Packed — pieces scanned at the packing station during the window.
         $packed = (int) $byLine(
-            PackagingScanLog::query()->whereBetween('scanned_at', [$start, $end])
+            PackagingScanLog::query()->where('scanned_at', '>=', $start)->where('scanned_at', '<', $end)
         )->count();
 
         // WIP — open pallets (their accumulated qty) + still-unpacked good output.
-        $openPalletsQuery = $byLine(Pallet::query()->where('status', PalletStatus::Open->value));
+        $openPalletsQuery = $byLine(Pallet::where('tenant_id', $tenantId)->where('status', PalletStatus::Open->value));
         $openPalletsQty = (int) $openPalletsQuery->sum('qty');
         $openPalletsCount = (int) $openPalletsQuery->count();
         $unpacked = max(0, $good - $packed);
@@ -60,15 +70,15 @@ class ShiftHandoverCalculator
         // Shipped — pallets dispatched during the window. Attributed by the
         // one-time shipped_at stamp (not updated_at, which any later edit moves).
         $shipped = (int) $byLine(
-            Pallet::query()
+            Pallet::where('tenant_id', $tenantId)
                 ->where('status', PalletStatus::Shipped->value)
-                ->whereBetween('shipped_at', [$start, $end])
+                ->where('shipped_at', '>=', $start)->where('shipped_at', '<', $end)
         )->sum('qty');
 
         $discrepancies = $this->discrepancies($good, $packed, $shipped, $unpacked);
 
         $openPallets = $byLine(
-            Pallet::query()
+            Pallet::where('tenant_id', $tenantId)
                 ->where('status', PalletStatus::Open->value)
                 ->with('workOrder:id,order_no')
         )->orderByDesc('updated_at')->limit(100)->get()

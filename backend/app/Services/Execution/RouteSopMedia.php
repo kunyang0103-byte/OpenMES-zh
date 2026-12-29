@@ -6,6 +6,7 @@ use App\Services\Media\ImageSanitizer;
 use Closure;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -51,15 +52,17 @@ class RouteSopMedia
         return array_keys($referenced);
     }
 
-    public static function pruneDetached(int $revision, ?int $tenantId): void
+    public static function pruneDetached(int $revision, ?int $tenantId, bool $includeAttached = false): void
     {
-        $detached = self::forRevision($revision, $tenantId)->where('step_id', '')->get(['id', 'disk', 'path']);
-        if ($detached->isEmpty()) {
+        // Keep step uploads available for undo until the draft is published or discarded.
+        $candidates = self::forRevision($revision, $tenantId)
+            ->unless($includeAttached, fn ($q) => $q->where('step_id', ''))->get(['id', 'disk', 'path']);
+        if ($candidates->isEmpty()) {
             return;
         }
 
         $referenced = array_flip(self::referencedIds($revision));
-        $unused = $detached->reject(fn ($row) => isset($referenced[(int) $row->id]));
+        $unused = $candidates->reject(fn ($row) => isset($referenced[(int) $row->id]));
         if ($unused->isEmpty()) {
             return;
         }
@@ -104,27 +107,11 @@ class RouteSopMedia
         $mime = $media->mime_type;
         if ($thumb && in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)
             && function_exists('imagecreatefromstring') && function_exists('imagepng')) {
-            $dimensions = @getimagesizefromstring($bytes);
-            if ($dimensions && $dimensions[0] > 0 && $dimensions[1] > 0
-                && max($dimensions[0], $dimensions[1]) > 320 && max($dimensions[0], $dimensions[1]) <= ImageSanitizer::MAX_DIMENSION
-                && $dimensions[0] * $dimensions[1] <= ImageSanitizer::MAX_PIXELS) {
-                $scale = 320 / max($dimensions[0], $dimensions[1]);
-                $width = max(1, (int) round($dimensions[0] * $scale));
-                $height = max(1, (int) round($dimensions[1] * $scale));
-                if (($source = @imagecreatefromstring($bytes)) !== false && ($image = @imagecreatetruecolor($width, $height)) !== false) {
-                    imagealphablending($image, false);
-                    imagesavealpha($image, true);
-                    imagecopyresampled($image, $source, 0, 0, 0, 0, $width, $height, $dimensions[0], $dimensions[1]);
-                    ob_start();
-                    try {
-                        if (imagepng($image) && ob_get_length() > 0) {
-                            $bytes = ob_get_contents();
-                            $mime = 'image/png';
-                        }
-                    } finally {
-                        ob_end_clean();
-                    }
-                }
+            $key = 'sop-thumb:320:'.($media->tenant_id ?? 0).':'.$media->sha256;
+            $thumbnail = Cache::remember($key, now()->addDay(), fn () => self::thumbnail($bytes));
+            if (is_string($thumbnail)) {
+                $bytes = $thumbnail;
+                $mime = 'image/png';
             }
         }
 
@@ -134,5 +121,32 @@ class RouteSopMedia
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'private, no-store',
         ]);
+    }
+
+    private static function thumbnail(string $bytes): ?string
+    {
+        $dimensions = @getimagesizefromstring($bytes);
+        if ($dimensions && $dimensions[0] > 0 && $dimensions[1] > 0
+            && max($dimensions[0], $dimensions[1]) > 320 && max($dimensions[0], $dimensions[1]) <= ImageSanitizer::MAX_DIMENSION
+            && $dimensions[0] * $dimensions[1] <= ImageSanitizer::MAX_PIXELS) {
+            $scale = 320 / max($dimensions[0], $dimensions[1]);
+            $width = max(1, (int) round($dimensions[0] * $scale));
+            $height = max(1, (int) round($dimensions[1] * $scale));
+            if (($source = @imagecreatefromstring($bytes)) !== false && ($image = @imagecreatetruecolor($width, $height)) !== false) {
+                imagealphablending($image, false);
+                imagesavealpha($image, true);
+                imagecopyresampled($image, $source, 0, 0, 0, 0, $width, $height, $dimensions[0], $dimensions[1]);
+                ob_start();
+                try {
+                    if (imagepng($image) && ob_get_length() > 0) {
+                        return ob_get_contents();
+                    }
+                } finally {
+                    ob_end_clean();
+                }
+            }
+        }
+
+        return null;
     }
 }

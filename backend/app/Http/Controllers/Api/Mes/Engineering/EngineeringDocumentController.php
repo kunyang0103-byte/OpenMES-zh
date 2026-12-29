@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Mes\Engineering;
 use App\Enums\EngineeringDocumentLifecycle;
 use App\Enums\EngineeringPackageType;
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\RedirectMesBrowserEntry;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringDocumentRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint;
 use App\Models\EngineeringDocument;
@@ -165,7 +166,9 @@ class EngineeringDocumentController extends Controller
             'engineeringDocument' => $doc->id, 'path' => $doc->entry_point,
         ]);
 
-        return EngineeringEndpoint::ok(['url' => $url, 'entry_point' => $doc->entry_point])->withHeaders(self::HEADERS);
+        return EngineeringEndpoint::ok([
+            'url' => RedirectMesBrowserEntry::browserUrl(request(), $url), 'entry_point' => $doc->entry_point,
+        ])->withHeaders(self::HEADERS);
     }
 
     private function file(EngineeringDocument $doc): StreamedResponse

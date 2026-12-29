@@ -43,7 +43,7 @@ export async function run(ctx, fixtures) {
             if (type === 'serial') {
                 // A standalone trace run can precede the new terminal bindings.
                 await shot('unit');
-                await tab(p, '平铺清单');
+                await tab(p, '平铺明细表');
                 const tree = card(p, '实际用料与预装追溯');
                 installedPump = (await tree.innerText()).match(/PUMP-SN-[A-Z0-9-]+/)?.[0];
             }
@@ -57,12 +57,14 @@ export async function run(ctx, fixtures) {
     });
 
     await dossier('07-tree', '售后出厂档案与嵌套用料去向', async (p, shot) => {
-        await tab(p, '嵌套 BOM 树');
+        await tab(p, '核心件与半成品树');
         const tree = card(p, '实际用料与预装追溯');
-        const branch = tree.locator('li button[aria-expanded=false]').first();
+        const table = tree.getByRole('table', { name: '核心件与半成品树' });
+        await seen(table);
+        const branch = table.locator('button[aria-expanded=false]').first();
         while (await branch.isVisible()) await branch.click();
         await shot('expanded');
-        await tab(p, '平铺清单');
+        await tab(p, '平铺明细表');
         await seen(tree.getByRole('table', { name: '用料清单' }));
     });
     await dossier('08-photos', '展开过程检验并查看和缩放原图', async (p, shot) => {

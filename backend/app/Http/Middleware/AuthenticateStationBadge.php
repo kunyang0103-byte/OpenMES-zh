@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Http\Requests\Api\Mes\Execution\ExecutionReceipt;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\StationBadgeAccess;
 use Closure;
@@ -21,12 +22,18 @@ class AuthenticateStationBadge
         }
 
         $photo = null;
-        if ($request->routeIs('station-terminal.action') && $request->input('kind') === 'inspection_photo') {
+        $inlineEvidence = $request->routeIs('mes-inline.evidence-upload', 'mes-inline.bad-part-evidence-upload');
+        if ($inlineEvidence || ($request->routeIs('station-terminal.action') && $request->input('kind') === 'inspection_photo')) {
             $binding = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))->first();
             if ($binding?->active_user_id && $binding->session_id === $request->header('X-Station-Session')
                 && $this->badges->station($binding) && $this->badges->currentUser($binding, persist: false)) {
-                $photo = app(ProcessInspectionService::class)->preparePhoto($request->file('photo'));
-                $request->attributes->set('inspectionPhotoUpload', $photo);
+                if ($inlineEvidence) {
+                    ExecutionReceipt::prepareEvidence($request);
+                    $photo = $request->attributes->get('inspectionPhotoUpload');
+                } else {
+                    $photo = app(ProcessInspectionService::class)->preparePhoto($request->file('photo'));
+                    $request->attributes->set('inspectionPhotoUpload', $photo);
+                }
             }
         }
 

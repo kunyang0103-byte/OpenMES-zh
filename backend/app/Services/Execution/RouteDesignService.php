@@ -2,12 +2,16 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionMaterialVoucher;
 use App\Models\Line;
+use App\Models\LinesideBalance;
+use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Material\TemplateBomSyncService;
 use App\Support\TabRegistry;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Query\Builder;
@@ -18,6 +22,67 @@ use Illuminate\Validation\ValidationException;
 class RouteDesignService
 {
     public function __construct(private RouteCompiler $compiler, private RouteBlueprintLibrary $blueprints) {}
+
+    private static function tenantRoutes(?int $tenant): Builder
+    {
+        return DB::table('execution_route_versions as rv')
+            ->whereIn('rv.product_revision_id', ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $tenant))->select('id'));
+    }
+
+    /** Caller holds the material lock. Shared by the three material deletion entry points. */
+    public static function materialDeletionBlocker(Material $material): ?string
+    {
+        $tenant = $material->tenant_id;
+        if (LinesideBalance::where('tenant_id', $tenant)->where('material_id', $material->id)->where('on_hand_qty', '!=', 0)->exists()) {
+            return '该物料仍有线边库存，无法删除，请先结清库存。';
+        }
+        if (ExecutionMaterialVoucher::where('tenant_id', $tenant)
+            ->whereNotIn('status', [ExecutionMaterialVoucher::CLOSED, ExecutionMaterialVoucher::CANCELLED])
+            ->whereHas('lines', fn ($q) => $q->where('material_id', $material->id))->exists()) {
+            return '该物料存在未结发料单，无法删除。';
+        }
+
+        $routes = self::tenantRoutes($tenant)
+            ->leftJoin('execution_boms as b', fn ($join) => $join->on('b.product_revision_id', '=', 'rv.product_revision_id')
+                ->where('rv.version', 0)->where('rv.source', 'erp'))
+            ->select('b.materials', 'rv.definition', 'rv.frozen');
+        foreach ($routes->cursor() as $route) {
+            $design = json_decode($route->frozen ?? $route->definition, true, flags: JSON_THROW_ON_ERROR);
+            $erp = json_decode($route->materials ?? '[]', true, flags: JSON_THROW_ON_ERROR);
+            foreach ([...($design['bom'] ?? []), ...($design['direct_bom'] ?? []), ...$erp] as $row) {
+                if (TemplateBomSyncService::materialId($row) === $material->id
+                    || str_starts_with($row['key'] ?? '', 'm'.$material->id.'_s')
+                    || ($row['code'] ?? null) === $material->code) {
+                    return '该物料仍被已发布工艺或工艺草稿引用，无法删除，请改为停用。';
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public static function referencesStations(?int $tenant, array $stationIds, ?int $lineId = null): bool
+    {
+        $ids = array_fill_keys($stationIds, true);
+        foreach (self::tenantRoutes($tenant)->select('rv.line_id', 'rv.definition', 'rv.frozen')->cursor() as $route) {
+            $design = json_decode($route->frozen ?? $route->definition, true, flags: JSON_THROW_ON_ERROR);
+            if ($lineId !== null && ($route->line_id === $lineId || (int) ($design['line_id'] ?? 0) === $lineId)) {
+                return true;
+            }
+            $found = false;
+            $steps = $design['steps'] ?? [];
+            array_walk_recursive($steps, function ($value, $key) use ($ids, &$found) {
+                if (in_array($key, ['station', 'station_id', 'workstation_id'], true) && isset($ids[(int) $value])) {
+                    $found = true;
+                }
+            });
+            if ($found) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     public static function versions(int $revisionId): Builder
     {
@@ -265,7 +330,7 @@ class RouteDesignService
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
             DB::table('execution_route_versions')->where('id', $draft->id)->delete();
-            RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id);
+            RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id, includeAttached: true);
         });
     }
 
@@ -334,6 +399,7 @@ class RouteDesignService
                 'quality_fingerprint' => $fingerprint, 'published_by' => $actor->id,
                 'published_at' => now(), 'updated_at' => now(),
             ]);
+            RouteSopMedia::pruneDetached($revision->id, $actor->tenant_id, includeAttached: true);
 
             return $version;
         });
@@ -370,10 +436,10 @@ class RouteDesignService
         return $draft;
     }
 
-    public static function assign(WorkOrder $order, array $steps): array
+    public static function assign(WorkOrder $order, array $steps, ?array $stations = null): array
     {
         foreach ($steps as &$step) {
-            $step = array_replace($step, self::freezeStation($order, $step));
+            $step = array_replace($step, self::freezeStation($order, $step, $stations));
             foreach ($step['traveler']['stock_feeders'] ?? [] as $feeder) {
                 Execution::require(! in_array((int) $feeder['station'], StationAssignments::stationIds($step), true),
                     '预装支线必须使用与主工序不同的工位。');
@@ -390,7 +456,7 @@ class RouteDesignService
                         $capability = (int) ($task['capability_id'] ?? 0);
                         $resolved = self::freezeStation($order, [
                             'number' => $step['number'], 'name' => $task['label'], 'station' => $station, 'capability_id' => $capability ?: null,
-                        ]);
+                        ], $stations);
                         $step['traveler'][$list][$target]['station'] = $resolved['station'];
                     }
                 }
@@ -400,9 +466,16 @@ class RouteDesignService
         return $steps;
     }
 
-    private static function freezeStation(WorkOrder $order, array $requirement): array
+    private static function freezeStation(WorkOrder $order, array $requirement, ?array $stations): array
     {
-        $resolved = app(StationAssignments::class)->freeze($order, $requirement);
+        if ($stations === null) {
+            $resolved = app(StationAssignments::class)->freeze($order, $requirement);
+        } else {
+            $type = (int) ($requirement['capability_id'] ?? 0);
+            $ids = $type ? ($stations['types'][$type] ?? []) : ($stations['fixed'][$requirement['station']] ?? []);
+            Execution::require($ids !== [], '该产线没有符合工艺要求的工位。');
+            $resolved = $type ? ['station' => $ids[0], 'stations' => $ids, 'capability_id' => $type] : ['station' => $ids[0]];
+        }
         if (in_array($requirement['station'], $resolved['stations'] ?? [], true)) {
             $resolved['station'] = $requirement['station'];
         }

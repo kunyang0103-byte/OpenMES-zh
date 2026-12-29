@@ -168,7 +168,9 @@ describe('平板过程巡检', () => {
         expect(Object.fromEntries(requests.at(-1).query)).toEqual({ all_steps: '1' });
         await click(button('4 · 复查'));
         expect(Object.fromEntries(requests.at(-1).query)).toEqual({ step: '4', all_steps: '1' });
+        expect(button('查找单台').title).toContain('扫描或输入整机');
         await change(find('.mes-input--scanner'), '试装-17 +号');
+        expect(button('查找单台').title).toBe('');
         await click(button('查找单台'));
         const lookup = requests.find(({ path }) => path.endsWith('/ipqc-lookup'));
         expect(Object.fromEntries(lookup.query)).toEqual({ q: '试装-17 +号', all_steps: '1' });
@@ -179,6 +181,7 @@ describe('平板过程巡检', () => {
         }
         expect(find('.ipqc-sheet, .ipqc-actions')).toBeNull();
         expect(button('提交现场抽检').disabled).toBe(true);
+        expect(button('提交现场抽检').title).toContain('填写现场抽检说明');
         await click(button('抽检合格（继续流转）'));
         await change(field('现场抽检说明'), '  实物复查合格  ');
         await click(button('提交现场抽检'));
@@ -269,9 +272,12 @@ describe('平板过程巡检', () => {
         expect(width().inputMode).toBe('decimal');
         expect(button('合格 / OK').getAttribute('aria-pressed')).toBe('false');
         expect(button('保存 IPQC 复核').disabled).toBe(true);
+        expect(button('保存 IPQC 复核').title).toContain('填写或修改 IPQC 复核值');
         await change(width(), '2.125');
         expect(button('保存 IPQC 复核').disabled).toBe(true);
+        expect(button('保存 IPQC 复核').title).toContain('补全有效的复核值');
         await change(width(), '2.20');
+        expect(button('保存 IPQC 复核').title).toBe('');
         await change(note(), '  复测两次  ');
         await click(button('不合格 / NG'));
         expect(container.textContent).toContain('请先保存 IPQC 复核，再执行一键 NG 冻结。');
@@ -290,6 +296,27 @@ describe('平板过程巡检', () => {
             ],
         } });
         expect(button('保存 IPQC 复核').disabled).toBe(true);
+    });
+
+    it('隐藏时暂停轮询，恢复后刷新失败仍保留复核值和抽检备注', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        step.can_spot_check = true;
+        await open();
+        await change(width(), '2.21');
+        const text = find('[aria-label="现场抽检（不阻塞工序）"] input');
+        await change(text, '保留抽检');
+        const count = requests.length;
+        hidden.mockReturnValue(true);
+        await act(async () => vi.advanceTimersByTimeAsync(45_000));
+        expect(requests).toHaveLength(count);
+        respond = ({ path }) => path.endsWith('/ipqc-units/17') && Response.json({ message: '服务繁忙' }, { status: 503 });
+        hidden.mockReturnValue(false);
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        expect(container.textContent).toContain('巡检详情读取失败');
+        expect(width().value).toBe('2.21');
+        expect(find('[aria-label="现场抽检（不阻塞工序）"] input')).toBe(text);
+        expect(text.value).toBe('保留抽检');
     });
 
     it('15 秒轮询保留已有详情，复核和抽检仍可提交', async () => {
@@ -570,9 +597,11 @@ describe('平板过程巡检', () => {
         state.sheets[0].parameters.mutual_reauth = reauth;
         await open();
         expect(button('互检签字').disabled).toBe(true);
+        expect(button('互检签字').title).toContain('保存本表的 IPQC 复核');
         state.gate.missing_ipqc_items = [];
         state.ipqc_items = [...state.items];
         await click(button('刷新'));
+        expect(button('互检签字').title).toBe('');
         await click(button('互检签字'));
         if (reauth) {
             expect(writes()).toHaveLength(0);

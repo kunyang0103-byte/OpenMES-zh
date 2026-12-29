@@ -2,15 +2,21 @@
 
 namespace Tests\Feature;
 
+use App\Enums\ApiTokenScope;
 use App\Models\Line;
 use App\Models\MachineConnection;
 use App\Models\MachineEvent;
 use App\Models\MachineTag;
+use App\Models\OpcuaConnection;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationState;
+use App\Services\Machine\MachineCounterService;
 use App\Services\Machine\RuntimeMonitor;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Route;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -34,7 +40,7 @@ class MachineGatewayTest extends TestCase
         $conn = MachineConnection::create([
             'name' => 'Line A PLC', 'protocol' => 'opcua', 'is_active' => true, 'status' => 'disconnected',
         ]);
-        \App\Models\OpcuaConnection::create([
+        OpcuaConnection::create([
             'machine_connection_id' => $conn->id,
             'endpoint_url' => 'opc.tcp://plc:4840',
             'security_policy' => 'None', 'security_mode' => 'None', 'auth_mode' => 'anonymous',
@@ -90,7 +96,7 @@ class MachineGatewayTest extends TestCase
         $conn = $this->opcuaConnection();
         $conn->opcuaConnection->update([
             'auth_mode' => 'username', 'username' => 'mes',
-            'password_encrypted' => \Illuminate\Support\Facades\Crypt::encryptString('plc-secret'),
+            'password_encrypted' => Crypt::encryptString('plc-secret'),
         ]);
 
         return $conn;
@@ -114,17 +120,33 @@ class MachineGatewayTest extends TestCase
         $operator = User::factory()->create();
         $operator->assignRole('Operator');
 
-        // A session, and an operator's full-access token, both pass the route.
-        $this->actingAs($operator)
-            ->getJson("/api/v1/machine-connections/{$conn->id}/gateway-config")
-            ->assertOk()
-            ->assertJsonPath('opcua.password', null);
+        $base = "/api/v1/machine-connections/{$conn->id}";
+        $this->actingAs($operator);
+        foreach (['session', 'full'] as $mode) {
+            if ($mode === 'full') {
+                $this->app['auth']->forgetGuards();
+                $this->withToken($operator->createToken('full')->plainTextToken);
+            }
+            $this->getJson("$base/gateway-config")->assertForbidden()->assertJsonMissingPath('opcua');
+            $this->postJson("$base/heartbeat")->assertForbidden();
+            $this->postJson("$base/signals", ['readings' => [['value' => 1]]])->assertForbidden();
+        }
+        $this->assertFalse(app(RuntimeMonitor::class)->isAlive('opcua', $conn->id));
+    }
 
-        $this->app['auth']->forgetGuards();
-        $this->withToken($operator->createToken('full')->plainTextToken)
-            ->getJson("/api/v1/machine-connections/{$conn->id}/gateway-config")
-            ->assertOk()
-            ->assertJsonPath('opcua.password', null);
+    public function test_explicit_gateway_ability_is_tenant_bound_even_for_non_admins(): void
+    {
+        $connection = $this->opcuaConnection();
+        $tenant = Tenant::factory()->create();
+        $other = MachineConnection::create([
+            'tenant_id' => $tenant->id, 'name' => '其他设备', 'protocol' => 'opcua', 'is_active' => true,
+        ]);
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('gateway', [ApiTokenScope::GATEWAY_ABILITY])->plainTextToken);
+        $this->postJson("/api/v1/machine-connections/{$connection->id}/heartbeat")->assertOk();
+        $this->getJson("/api/v1/machine-connections/{$other->id}/gateway-config")->assertNotFound();
+        $this->postJson("/api/v1/machine-connections/{$other->id}/heartbeat")->assertNotFound();
+        $this->postJson("/api/v1/machine-connections/{$other->id}/signals", ['readings' => [['value' => 1]]])->assertNotFound();
     }
 
     public function test_gateway_ingest_drives_pipeline_and_heartbeat(): void
@@ -159,7 +181,7 @@ class MachineGatewayTest extends TestCase
             'name' => 'Good', 'address' => 'ns=2;s=Good', 'signal_type' => 'good_count', 'data_type' => 'int32',
         ]);
 
-        $service = app(\App\Services\Machine\MachineCounterService::class);
+        $service = app(MachineCounterService::class);
         $service->configure($service->forSource($tag), ['workstation_id' => $ws->id, 'batch_step_id' => null, 'mode' => 'cumulative', 'kind' => 'good', 'note' => 'Gateway test'], $this->admin->id);
 
         $this->actingAs($this->admin)->postJson("/api/v1/machine-connections/{$conn->id}/signals", [
@@ -296,7 +318,7 @@ class MachineGatewayTest extends TestCase
     {
         // A module registers its own `api` + `auth:sanctum` group outside
         // routes/api.php (e.g. modules/Enterprise) — the block must still apply.
-        \Illuminate\Support\Facades\Route::middleware(['api', 'auth:sanctum'])
+        Route::middleware(['api', 'auth:sanctum'])
             ->get('/api/v1/test-module-route', fn () => response()->json(['ok' => true]));
 
         $this->withToken($this->gatewayToken())
@@ -306,7 +328,7 @@ class MachineGatewayTest extends TestCase
 
     public function test_full_token_and_session_still_reach_module_routes(): void
     {
-        \Illuminate\Support\Facades\Route::middleware(['api', 'auth:sanctum'])
+        Route::middleware(['api', 'auth:sanctum'])
             ->get('/api/v1/test-module-route', fn () => response()->json(['ok' => true]));
 
         $this->withToken($this->admin->createToken('full')->plainTextToken)

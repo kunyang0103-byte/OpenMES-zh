@@ -219,7 +219,7 @@ class LotSerialRegistry
             return collect();
         }
 
-        return DB::table(SemiFinishedStockService::RECEIPTS.' as r')
+        $released = DB::table(SemiFinishedStockService::RECEIPTS.' as r')
             ->join('execution_cards as c', 'c.id', '=', 'r.card_id')
             ->join('serial_units as u', 'u.id', '=', 'r.serial_unit_id')
             ->where('r.tenant_key', $tenantId ?? 0)->where('u.tenant_id', $tenantId)
@@ -229,6 +229,27 @@ class LotSerialRegistry
             ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'c.batch_id')
                 ->whereNull('h.cleared_at')->where(fn ($hold) => $hold->whereNull('h.card_id')->orWhereColumn('h.card_id', 'c.id')))
             ->pluck('r.material_lot_id', 'r.serial_unit_id');
+
+        // Preserve the original receipt and hold checks. A released recovery
+        // changes the physical lot for this SN, never the production receipt.
+        if ($released->isNotEmpty()) {
+            $recoveries = DB::table('execution_component_recoveries as r')
+                ->join('serial_unit_components as b', 'b.id', '=', 'r.binding_id')
+                ->join('material_lots as l', 'l.id', '=', 'r.recovered_lot_id')
+                ->join('serial_units as u', 'u.id', '=', 'b.component_serial_unit_id')
+                ->whereIn('u.id', $released->keys())->where('b.tenant_id', $tenantId)
+                ->where('l.tenant_id', $tenantId)->whereNull('l.deleted_at')
+                ->whereColumn('l.material_id', 'u.material_id')->where('r.decision', 'released')
+                ->orderBy('r.id')->get(['u.id', 'u.extra_data', 'r.recovered_lot_id']);
+            foreach ($recoveries as $recovery) {
+                $current = json_decode($recovery->extra_data ?? '{}', true)['received_lot_id'] ?? null;
+                if ((int) $current === $recovery->recovered_lot_id) {
+                    $released->put($recovery->id, $recovery->recovered_lot_id);
+                }
+            }
+        }
+
+        return $released;
     }
 
     private function availableRegistered(Collection $registered): Collection

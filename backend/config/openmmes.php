@@ -1,6 +1,8 @@
 <?php
 
 return [
+    'self_update_enabled' => env('OPENMES_SELF_UPDATE_ENABLED'),
+
     /*
     |--------------------------------------------------------------------------
     | Allow Overproduction

@@ -5,8 +5,12 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\EmployeeActivity;
 use App\Models\EmployeeActivityCustomType;
+use App\Models\User;
 use App\Models\Worker;
+use App\Models\WorkOrder;
+use App\Rules\VisibleToCaller;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -27,9 +31,39 @@ class EmployeeActivityController extends Controller
     // CRUD
     // ─────────────────────────────────────────────────────────────────────
 
+    private function canManage(User $user): bool
+    {
+        return ! $user->isWorkstationAccount()
+            && ($user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('manage workers'));
+    }
+
+    private function canReadTeam(User $user): bool
+    {
+        return $this->canManage($user) || (! $user->isWorkstationAccount() && $user->can('view workers'));
+    }
+
+    private function workers(User $user): Builder
+    {
+        $workers = Worker::where('tenant_id', $user->tenant_id);
+        if (! $this->canReadTeam($user)) {
+            abort_unless($user->worker_id && ! $user->isWorkstationAccount(), 403);
+            $workers->whereKey($user->worker_id);
+        }
+
+        return $workers;
+    }
+
+    private function activities(User $user): Builder
+    {
+        return EmployeeActivity::where('tenant_id', $user->tenant_id)
+            ->whereIn('worker_id', $this->workers($user)->select('id'))
+            ->where(fn ($q) => $q->whereNull('work_order_id')->orWhereHas('workOrder'))
+            ->where(fn ($q) => $q->whereNull('line_id')->orWhereHas('line'));
+    }
+
     public function index(Request $request): JsonResponse
     {
-        $query = EmployeeActivity::with(['worker:id,code,name', 'workOrder:id,order_no', 'line:id,name'])
+        $query = $this->activities($request->user())->with(['worker:id,code,name', 'workOrder:id,order_no', 'line:id,name'])
             ->orderBy('starts_at');
 
         if ($request->filled('worker_id')) {
@@ -57,15 +91,17 @@ class EmployeeActivityController extends Controller
             'data' => $page->getCollection()->map(fn ($a) => $this->serialize($a)),
             'meta' => [
                 'current_page' => $page->currentPage(),
-                'per_page'     => $page->perPage(),
-                'total'        => $page->total(),
-                'last_page'    => $page->lastPage(),
+                'per_page' => $page->perPage(),
+                'total' => $page->total(),
+                'last_page' => $page->lastPage(),
             ],
         ]);
     }
 
-    public function show(EmployeeActivity $employeeActivity): JsonResponse
+    public function show(Request $request, EmployeeActivity $employeeActivity): JsonResponse
     {
+        abort_unless($this->activities($request->user())->whereKey($employeeActivity->id)->exists(), 404);
+
         $employeeActivity->load(['worker:id,code,name', 'workOrder:id,order_no', 'line:id,name']);
 
         return response()->json(['data' => $this->serialize($employeeActivity)]);
@@ -73,6 +109,8 @@ class EmployeeActivityController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        abort_unless($this->canManage($request->user()), 403);
+
         $data = $this->validatePayload($request);
 
         $activity = EmployeeActivity::create(array_merge($data, [
@@ -83,24 +121,30 @@ class EmployeeActivityController extends Controller
 
         return response()->json([
             'message' => __('Activity created'),
-            'data'    => $this->serialize($activity),
+            'data' => $this->serialize($activity),
         ], 201);
     }
 
     public function update(Request $request, EmployeeActivity $employeeActivity): JsonResponse
     {
+        abort_unless($this->canManage($request->user()), 403);
+        abort_unless($this->activities($request->user())->whereKey($employeeActivity->id)->exists(), 404);
+
         $data = $this->validatePayload($request, $employeeActivity);
         $employeeActivity->update($data);
         $employeeActivity->load(['worker:id,code,name', 'workOrder:id,order_no', 'line:id,name']);
 
         return response()->json([
             'message' => __('Activity updated'),
-            'data'    => $this->serialize($employeeActivity->fresh()),
+            'data' => $this->serialize($employeeActivity->fresh()),
         ]);
     }
 
-    public function destroy(EmployeeActivity $employeeActivity): JsonResponse
+    public function destroy(Request $request, EmployeeActivity $employeeActivity): JsonResponse
     {
+        abort_unless($this->canManage($request->user()), 403);
+        abort_unless($this->activities($request->user())->whereKey($employeeActivity->id)->exists(), 404);
+
         $employeeActivity->delete();
 
         return response()->json(['message' => __('Activity deleted')]);
@@ -116,25 +160,27 @@ class EmployeeActivityController extends Controller
      */
     public function dayPlan(Request $request, Worker $worker): JsonResponse
     {
+        abort_unless($this->workers($request->user())->whereKey($worker->id)->exists(), 404);
+
         $date = $request->filled('date')
             ? Carbon::parse($request->input('date'))
             : Carbon::today();
 
-        $segments = $this->buildDaySegments($worker->id, $date);
+        $segments = $this->buildDaySegments($request->user(), $worker->id, $date);
         $sums = $this->summarize($segments);
 
         return response()->json([
             'data' => [
-                'worker'     => [
-                    'id'              => $worker->id,
-                    'code'            => $worker->code,
-                    'name'            => $worker->name,
-                    'personnel_class' => $worker->personnelClass?->only(['id','code','name']),
+                'worker' => [
+                    'id' => $worker->id,
+                    'code' => $worker->code,
+                    'name' => $worker->name,
+                    'personnel_class' => $worker->personnelClass?->only(['id', 'code', 'name']),
                 ],
-                'date'       => $date->toDateString(),
-                'segments'   => $segments,
-                'summary'    => $sums,
-                'type_meta'  => EmployeeActivity::TYPE_META,
+                'date' => $date->toDateString(),
+                'segments' => $segments,
+                'summary' => $sums,
+                'type_meta' => EmployeeActivity::TYPE_META,
             ],
         ]);
     }
@@ -146,6 +192,8 @@ class EmployeeActivityController extends Controller
      */
     public function monthPlan(Request $request, Worker $worker): JsonResponse
     {
+        abort_unless($this->workers($request->user())->whereKey($worker->id)->exists(), 404);
+
         $anchor = $request->filled('month')
             ? Carbon::createFromFormat('Y-m-d', $request->input('month').'-01')
             : Carbon::today()->startOfMonth();
@@ -153,7 +201,7 @@ class EmployeeActivityController extends Controller
         $monthStart = $anchor->copy()->startOfMonth()->startOfWeek();
         $monthEnd = $anchor->copy()->endOfMonth()->endOfWeek();
 
-        $rows = EmployeeActivity::where('worker_id', $worker->id)
+        $rows = $this->activities($request->user())->where('worker_id', $worker->id)
             ->whereBetween('starts_at', [$monthStart, $monthEnd])
             ->orderBy('starts_at')
             ->get()
@@ -167,11 +215,11 @@ class EmployeeActivityController extends Controller
             $segments = $this->segmentsFromRows($dayRows, $cursor);
             $sums = $this->summarize($segments);
             $days[] = [
-                'date'       => $key,
-                'in_month'   => $cursor->month === $anchor->month,
-                'is_today'   => $cursor->isToday(),
-                'segments'   => $segments,
-                'on_duty'    => ($sums['work'] ?? 0) + ($sums['setup'] ?? 0) + ($sums['qc'] ?? 0)
+                'date' => $key,
+                'in_month' => $cursor->month === $anchor->month,
+                'is_today' => $cursor->isToday(),
+                'segments' => $segments,
+                'on_duty' => ($sums['work'] ?? 0) + ($sums['setup'] ?? 0) + ($sums['qc'] ?? 0)
                                 + ($sums['maint'] ?? 0) + ($sums['meeting'] ?? 0) + ($sums['training'] ?? 0),
                 'productive' => ($sums['work'] ?? 0) + ($sums['setup'] ?? 0) + ($sums['qc'] ?? 0),
             ];
@@ -180,12 +228,12 @@ class EmployeeActivityController extends Controller
 
         return response()->json([
             'data' => [
-                'worker'      => ['id' => $worker->id, 'code' => $worker->code, 'name' => $worker->name],
-                'month'       => $anchor->format('Y-m'),
+                'worker' => ['id' => $worker->id, 'code' => $worker->code, 'name' => $worker->name],
+                'month' => $anchor->format('Y-m'),
                 'month_start' => $monthStart->toDateString(),
-                'month_end'   => $monthEnd->toDateString(),
-                'days'        => $days,
-                'type_meta'   => EmployeeActivity::TYPE_META,
+                'month_end' => $monthEnd->toDateString(),
+                'days' => $days,
+                'type_meta' => EmployeeActivity::TYPE_META,
             ],
         ]);
     }
@@ -196,13 +244,15 @@ class EmployeeActivityController extends Controller
      */
     public function teamDay(Request $request): JsonResponse
     {
+        abort_unless($this->canReadTeam($request->user()), 403);
+
         $date = $request->filled('date') ? Carbon::parse($request->input('date')) : Carbon::today();
 
         // personnelClass is attached by an optional module. Eager-loading it
         // unconditionally is a 500 on an installation without it; the rows then
         // simply carry personnel_class: null, which keeps the response shape
         // stable for clients rather than dropping the key.
-        $workers = Worker::query()
+        $workers = $this->workers($request->user())
             ->when(
                 Worker::hasModuleRelation('personnelClass'),
                 fn ($q) => $q->with('personnelClass:id,code,name'),
@@ -213,30 +263,31 @@ class EmployeeActivityController extends Controller
 
         $onDutyTypes = ['work', 'setup', 'qc', 'maint', 'training', 'meeting'];
 
-        $rows = $workers->map(function ($w) use ($date, $onDutyTypes) {
-            $segments = $this->buildDaySegments($w->id, $date);
+        $rows = $workers->map(function ($w) use ($request, $date, $onDutyTypes) {
+            $segments = $this->buildDaySegments($request->user(), $w->id, $date);
             $sums = $this->summarize($segments);
             $onDuty = 0;
             foreach ($onDutyTypes as $t) {
                 $onDuty += $sums[$t] ?? 0;
             }
+
             return [
-                'worker'   => [
-                    'id'              => $w->id,
-                    'code'            => $w->code,
-                    'name'            => $w->name,
-                    'personnel_class' => $w->personnelClass?->only(['id','code','name']),
+                'worker' => [
+                    'id' => $w->id,
+                    'code' => $w->code,
+                    'name' => $w->name,
+                    'personnel_class' => $w->personnelClass?->only(['id', 'code', 'name']),
                 ],
                 'segments' => $segments,
-                'summary'  => $sums,
-                'on_duty'  => $onDuty,
+                'summary' => $sums,
+                'on_duty' => $onDuty,
             ];
         });
 
         return response()->json([
             'data' => [
-                'date'      => $date->toDateString(),
-                'rows'      => $rows,
+                'date' => $date->toDateString(),
+                'rows' => $rows,
                 'type_meta' => EmployeeActivity::TYPE_META,
             ],
         ]);
@@ -246,46 +297,50 @@ class EmployeeActivityController extends Controller
     // Catalog
     // ─────────────────────────────────────────────────────────────────────
 
-    public function types(): JsonResponse
+    public function types(Request $request): JsonResponse
     {
+        abort_unless($this->canReadTeam($request->user()) || $this->workers($request->user())->exists(), 403);
+
         $built = collect(EmployeeActivity::TYPE_META)
             ->map(fn ($meta, $key) => [
-                'key'      => $key,
-                'label'    => $meta['label'],
-                'short'    => $meta['short'],
-                'color'    => $meta['color'],
-                'custom'   => false,
+                'key' => $key,
+                'label' => $meta['label'],
+                'short' => $meta['short'],
+                'color' => $meta['color'],
+                'custom' => false,
             ])
             ->values();
 
-        $custom = EmployeeActivityCustomType::where('is_active', true)
+        $custom = EmployeeActivityCustomType::where('tenant_id', $request->user()->tenant_id)->where('is_active', true)
             ->orderBy('label')
             ->get()
             ->map(fn ($c) => [
-                'key'    => 'custom',
-                'code'   => $c->code,
-                'label'  => $c->label,
-                'short'  => mb_strtoupper(mb_substr($c->code, 0, 3)),
-                'color'  => $c->color,
-                'icon'   => $c->icon,
+                'key' => 'custom',
+                'code' => $c->code,
+                'label' => $c->label,
+                'short' => mb_strtoupper(mb_substr($c->code, 0, 3)),
+                'color' => $c->color,
+                'icon' => $c->icon,
                 'custom' => true,
             ]);
 
         return response()->json([
             'data' => [
                 'built_in' => $built,
-                'custom'   => $custom,
+                'custom' => $custom,
             ],
         ]);
     }
 
     public function storeCustomType(Request $request): JsonResponse
     {
+        abort_unless($this->canManage($request->user()), 403);
+
         $data = $request->validate([
-            'code'  => ['required', 'string', 'max:64', Rule::unique('employee_activity_custom_types', 'code')],
+            'code' => ['required', 'string', 'max:64', Rule::unique('employee_activity_custom_types', 'code')->where('tenant_id', $request->user()->tenant_id)],
             'label' => ['required', 'string', 'max:255'],
-            'color' => ['nullable', 'string', 'max:16'],
-            'icon'  => ['nullable', 'string', 'max:32'],
+            'color' => ['sometimes', 'string', 'max:16'],
+            'icon' => ['nullable', 'string', 'max:32'],
         ]);
 
         $type = EmployeeActivityCustomType::create($data + ['is_active' => true]);
@@ -295,11 +350,14 @@ class EmployeeActivityController extends Controller
 
     public function updateCustomType(Request $request, EmployeeActivityCustomType $employeeActivityCustomType): JsonResponse
     {
+        abort_unless($this->canManage($request->user()), 403);
+        abort_unless($employeeActivityCustomType->tenant_id === $request->user()->tenant_id, 404);
+
         $data = $request->validate([
-            'code'      => ['sometimes', 'string', 'max:64', Rule::unique('employee_activity_custom_types', 'code')->ignore($employeeActivityCustomType->id)],
-            'label'     => ['sometimes', 'string', 'max:255'],
-            'color'     => ['sometimes', 'nullable', 'string', 'max:16'],
-            'icon'      => ['sometimes', 'nullable', 'string', 'max:32'],
+            'code' => ['sometimes', 'string', 'max:64', Rule::unique('employee_activity_custom_types', 'code')->where('tenant_id', $request->user()->tenant_id)->ignore($employeeActivityCustomType->id)],
+            'label' => ['sometimes', 'string', 'max:255'],
+            'color' => ['sometimes', 'string', 'max:16'],
+            'icon' => ['sometimes', 'nullable', 'string', 'max:32'],
             'is_active' => ['sometimes', 'boolean'],
         ]);
 
@@ -308,8 +366,11 @@ class EmployeeActivityController extends Controller
         return response()->json(['message' => __('Custom type updated'), 'data' => $employeeActivityCustomType->fresh()]);
     }
 
-    public function destroyCustomType(EmployeeActivityCustomType $employeeActivityCustomType): JsonResponse
+    public function destroyCustomType(Request $request, EmployeeActivityCustomType $employeeActivityCustomType): JsonResponse
     {
+        abort_unless($this->canManage($request->user()), 403);
+        abort_unless($employeeActivityCustomType->tenant_id === $request->user()->tenant_id, 404);
+
         $employeeActivityCustomType->delete();
 
         return response()->json(['message' => __('Custom type deleted')]);
@@ -322,41 +383,42 @@ class EmployeeActivityController extends Controller
     private function serialize(EmployeeActivity $a): array
     {
         return [
-            'id'             => $a->id,
-            'worker_id'      => $a->worker_id,
-            'worker'         => $a->relationLoaded('worker') ? $a->worker?->only(['id','code','name']) : null,
-            'type'           => $a->type,
-            'custom_code'    => $a->custom_code,
-            'label'          => $a->label,
-            'starts_at'      => $a->starts_at?->toIso8601String(),
-            'ends_at'        => $a->ends_at?->toIso8601String(),
-            'from'           => $a->starts_at?->format('H:i'),
-            'to'             => $a->ends_at?->format('H:i'),
-            'duration_min'   => $a->durationMinutes(),
-            'work_order_id'  => $a->work_order_id,
-            'work_order'     => $a->relationLoaded('workOrder') ? $a->workOrder?->only(['id','order_no']) : null,
-            'line_id'        => $a->line_id,
-            'line'           => $a->relationLoaded('line') ? $a->line?->only(['id','name']) : null,
-            'step_name'      => $a->step_name,
-            'notes'          => $a->notes,
-            'created_at'     => $a->created_at?->toIso8601String(),
-            'updated_at'     => $a->updated_at?->toIso8601String(),
+            'id' => $a->id,
+            'worker_id' => $a->worker_id,
+            'worker' => $a->relationLoaded('worker') ? $a->worker?->only(['id', 'code', 'name']) : null,
+            'type' => $a->type,
+            'custom_code' => $a->custom_code,
+            'label' => $a->label,
+            'starts_at' => $a->starts_at?->toIso8601String(),
+            'ends_at' => $a->ends_at?->toIso8601String(),
+            'from' => $a->starts_at?->format('H:i'),
+            'to' => $a->ends_at?->format('H:i'),
+            'duration_min' => $a->durationMinutes(),
+            'work_order_id' => $a->work_order_id,
+            'work_order' => $a->relationLoaded('workOrder') ? $a->workOrder?->only(['id', 'order_no']) : null,
+            'line_id' => $a->line_id,
+            'line' => $a->relationLoaded('line') ? $a->line?->only(['id', 'name']) : null,
+            'step_name' => $a->step_name,
+            'notes' => $a->notes,
+            'created_at' => $a->created_at?->toIso8601String(),
+            'updated_at' => $a->updated_at?->toIso8601String(),
         ];
     }
 
     private function validatePayload(Request $request, ?EmployeeActivity $existing = null): array
     {
         $rules = [
-            'worker_id'     => ['required', 'exists:workers,id'],
-            'type'          => ['required', Rule::in(EmployeeActivity::TYPES)],
-            'custom_code'   => ['nullable', 'string', 'max:64'],
-            'label'         => ['nullable', 'string', 'max:255'],
-            'starts_at'     => ['required', 'date'],
-            'ends_at'       => ['required', 'date', 'after:starts_at'],
-            'work_order_id' => ['nullable', 'exists:work_orders,id'],
-            'line_id'       => ['nullable', 'exists:lines,id'],
-            'step_name'     => ['nullable', 'string', 'max:255'],
-            'notes'         => ['nullable', 'string'],
+            'worker_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => $this->workers($request->user()))],
+            'type' => ['required', Rule::in(EmployeeActivity::TYPES)],
+            'custom_code' => ['bail', 'nullable', 'string', 'max:64', Rule::exists('employee_activity_custom_types', 'code')
+                ->where('tenant_id', $request->user()->tenant_id)->where('is_active', true)],
+            'label' => ['nullable', 'string', 'max:255'],
+            'starts_at' => ['required', 'date'],
+            'ends_at' => ['required', 'date', 'after:starts_at'],
+            'work_order_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => WorkOrder::where('tenant_id', $request->user()->tenant_id))],
+            'line_id' => ['bail', 'nullable', 'integer', VisibleToCaller::line()],
+            'step_name' => ['nullable', 'string', 'max:255'],
+            'notes' => ['nullable', 'string'],
         ];
 
         if ($existing) {
@@ -371,9 +433,9 @@ class EmployeeActivityController extends Controller
     /**
      * Build a gap-filled (24h) segment list for a worker on a given day.
      */
-    private function buildDaySegments(int $workerId, Carbon $date): array
+    private function buildDaySegments(User $user, int $workerId, Carbon $date): array
     {
-        $rows = EmployeeActivity::with(['workOrder:id,order_no', 'line:id,name'])
+        $rows = $this->activities($user)->with(['workOrder:id,order_no', 'line:id,name'])
             ->where('worker_id', $workerId)
             ->whereBetween('starts_at', [$date->copy()->startOfDay(), $date->copy()->endOfDay()])
             ->orderBy('starts_at')
@@ -399,17 +461,17 @@ class EmployeeActivityController extends Controller
                 $segments[] = $this->offSegment($cursor, $row->starts_at);
             }
             $segments[] = [
-                'id'            => $row->id,
-                'type'          => $row->type,
-                'custom_code'   => $row->custom_code,
-                'label'         => $row->label,
-                'from'          => $row->starts_at->format('H:i'),
-                'to'            => $row->ends_at->format('H:i'),
-                'duration_min'  => $row->durationMinutes(),
-                'work_order'    => $row->workOrder?->only(['id','order_no']),
-                'line'          => $row->line?->only(['id','name']),
-                'step_name'     => $row->step_name,
-                'notes'         => $row->notes,
+                'id' => $row->id,
+                'type' => $row->type,
+                'custom_code' => $row->custom_code,
+                'label' => $row->label,
+                'from' => $row->starts_at->format('H:i'),
+                'to' => $row->ends_at->format('H:i'),
+                'duration_min' => $row->durationMinutes(),
+                'work_order' => $row->workOrder?->only(['id', 'order_no']),
+                'line' => $row->line?->only(['id', 'name']),
+                'step_name' => $row->step_name,
+                'notes' => $row->notes,
             ];
             $cursor = $row->ends_at->copy();
         }
@@ -424,17 +486,17 @@ class EmployeeActivityController extends Controller
     private function offSegment(Carbon $from, Carbon $to): array
     {
         return [
-            'id'           => null,
-            'type'         => 'off',
-            'custom_code'  => null,
-            'label'        => null,
-            'from'         => $from->format('H:i'),
-            'to'           => $to->format('H:i') === '23:59' ? '24:00' : $to->format('H:i'),
+            'id' => null,
+            'type' => 'off',
+            'custom_code' => null,
+            'label' => null,
+            'from' => $from->format('H:i'),
+            'to' => $to->format('H:i') === '23:59' ? '24:00' : $to->format('H:i'),
             'duration_min' => max(0, (int) round($from->diffInMinutes($to))),
-            'work_order'   => null,
-            'line'         => null,
-            'step_name'    => null,
-            'notes'        => null,
+            'work_order' => null,
+            'line' => null,
+            'step_name' => null,
+            'notes' => null,
         ];
     }
 
@@ -445,6 +507,7 @@ class EmployeeActivityController extends Controller
         foreach ($segments as $s) {
             $sums[$s['type']] = ($sums[$s['type']] ?? 0) + ($s['duration_min'] ?? 0);
         }
+
         return $sums;
     }
 }

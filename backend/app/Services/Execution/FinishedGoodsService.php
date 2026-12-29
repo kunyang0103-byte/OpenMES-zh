@@ -4,6 +4,7 @@ namespace App\Services\Execution;
 
 use App\Enums\PalletStatus;
 use App\Models\Pallet;
+use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
@@ -268,14 +269,29 @@ class FinishedGoodsService
             ->where('u.card_id', $card->id)->where('d.status', StockDocument::STATUS_POSTED)->exists(), '整机须已签放行并完成成品入库。');
     }
 
+    public function deletePallet(Pallet $pallet): void
+    {
+        DB::transaction(function () use ($pallet) {
+            $locked = Pallet::whereKey($pallet->id)->lockForUpdate()->firstOrFail();
+            Execution::require($locked->status !== PalletStatus::Shipped && ! $locked->shipped_at, '已发运托盘不能删除。');
+            Execution::require(! app(UnitPackingService::class)->isLoaded(null, $locked), '托盘已装车，请先卸车。');
+            Execution::require(! $locked->cartons()->exists() && ! $locked->units()->exists(), '托盘仍有包装箱或整机，请先移出。');
+            $locked->delete();
+        });
+    }
+
     public function reverse(StockDocument $document, ?User $actor = null): void
     {
         if ($document->type === StockDocument::TYPE_MATERIAL_RECEIPT) {
+            Execution::require(! DB::table('opening_stock_counts')->where('stock_document_id', $document->id)->exists()
+                && ! DB::table('execution_erp_inbound_links')->where('stock_document_id', $document->id)->exists()
+                && ! DB::table('execution_component_recoveries')->where('stock_document_id', $document->id)->exists(),
+                '期初、ERP 或回收件入库单须从原业务办理，不能单独冲销。');
             app(SemiFinishedStockService::class)->reverse($document, $actor);
         }
         $this->assertReversibleUnits($document);
         DB::table('execution_stock_units')->where('stock_document_id', $document->id)->delete();
-        Execution::require(! \App\Models\PurchaseReceipt::where('stock_document_id', $document->id)->exists(), '采购收货上架单不能脱离原收货记录单独冲销。');
+        Execution::require(! PurchaseReceipt::where('stock_document_id', $document->id)->exists(), '采购收货上架单不能脱离原收货记录单独冲销。');
         Execution::require(! DB::table('execution_dispatch_units')->where('issue_document_id', $document->id)->exists()
             && ! DB::table('execution_transfers')->where('stock_document_id', $document->id)->exists()
             && ! DB::table('execution_returns')->where('stock_document_id', $document->id)->exists(), '关联逐台业务的出库或退料单须从原业务办理。');
@@ -301,6 +317,8 @@ class FinishedGoodsService
         $pallets = Pallet::where('tenant_id', $document->tenant_id)->whereIn('id', $palletIds)
             ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $locked = Execution::lockForNoKeyUpdate($units)->get()->keyBy('id');
+        Execution::require(! DB::table('execution_dispatch_units')->whereIn('card_id', $cardIds)->exists(),
+            '成品已关联发运单，请先取消发运单再撤销入库。');
         $packing = app(UnitPackingService::class);
         foreach ($cards as $card) {
             $unit = $locked->get($card->serial_unit_id);

@@ -12,10 +12,10 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
-use App\Services\Execution\ReleaseService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Execution\WorkOrderReadinessPreviewService;
+use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Carbon;
@@ -26,35 +26,15 @@ class PlanningController extends Controller
 {
     public function __construct(private WorkOrderPlanService $planning) {}
 
-    public function options(PlanningRequest $request, ReleaseService $release): JsonResponse
+    public function options(PlanningRequest $request): JsonResponse
     {
         $actor = $request->user();
         $lines = $this->planning->availableLines($actor)->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']);
         if (! WorkOrderPlanService::canPlan($actor)) {
             return Json::success(['lines' => $lines, 'revisions' => []]);
         }
-        $compatible = collect($this->planning->options($actor, $lines))->keyBy('id');
-        $revisions = $this->planning->revisions($actor)->with('productType:id,code,name', 'processTemplate.steps.workstation')
-            ->orderBy('product_type_id')->orderBy('revision_code')->orderBy('id')->get();
 
-        return Json::success(['lines' => $lines, 'revisions' => $revisions->map(function ($revision) use ($release, $compatible) {
-            $bomStatus = 'missing';
-            $sourceType = null;
-            try {
-                $source = $release->preparationSource($revision);
-                $sourceType = $source['frozen']['source'] ?? 'erp';
-                $bomStatus = 'published';
-            } catch (ValidationException) {
-                // This revision still needs a usable BOM and approved route setup.
-            }
-
-            return [
-                'id' => $revision->id, 'revision_code' => $revision->revision_code, 'product' => $revision->productType,
-                'line_ids' => $compatible->get($revision->id)['line_ids'] ?? [],
-                'label' => $revision->productType->code.' / '.$revision->revision_code,
-                'bom_status' => $bomStatus, 'bom_source' => $sourceType,
-            ];
-        })]);
+        return Json::success(['lines' => $lines, 'revisions' => $this->planning->planningOptions($actor, $lines)]);
     }
 
     public function orderNoPreview(PlanningRequest $request): JsonResponse
@@ -90,7 +70,9 @@ class PlanningController extends Controller
             ->where('s.order_no', $request->validated('order_no'))->orderBy('s.line_no')->orderBy('s.id')
             ->get(['s.id', 's.order_no', 's.line_no', 's.customer_code', 's.quantity', 's.product_type_id', 'r.id as revision_id']);
 
-        return Json::success($sales->map(fn ($line) => [...(array) $line, 'remaining' => $this->planning->salesRemaining($line)]));
+        $remaining = $this->planning->remainingBySalesLine($sales);
+
+        return Json::success($sales->map(fn ($line) => [...(array) $line, 'remaining' => $remaining[$line->id]]));
     }
 
     public function orders(PlanningRequest $request): JsonResponse
@@ -116,6 +98,7 @@ class PlanningController extends Controller
         $page = $query->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
         $vouchers = $this->releaseVouchers($request->user(), $page->getCollection()->modelKeys());
         $salesLines = $this->salesLineNumbers($page->getCollection());
+        $counts = $this->orderCounts($page->getCollection()->modelKeys());
 
         $issued = $activeOnly ? app(MaterialVoucherService::class)->issuedForOrders($actor, $page->getCollection()) : null;
 
@@ -124,6 +107,7 @@ class PlanningController extends Controller
             $actor,
             $vouchers->get($order->id, collect()),
             $salesLines->get($order->execution_sales_line_id),
+            $counts->get($order->id, (object) []),
         ) + ($activeOnly ? ['issued_materials' => $issued->get($order->id, [])] : []));
     }
 
@@ -165,6 +149,7 @@ class PlanningController extends Controller
 
             $vouchers = $this->releaseVouchers($actor, $orders->modelKeys());
             $salesLines = $this->salesLineNumbers($orders);
+            $counts = $this->orderCounts($orders->modelKeys());
 
             return Json::success([
                 'group_id' => $first->execution_order_group_id,
@@ -173,6 +158,7 @@ class PlanningController extends Controller
                     $actor,
                     $vouchers->get($order->id, collect()),
                     $salesLines->get($order->execution_sales_line_id),
+                    $counts->get($order->id, (object) []),
                 )),
                 'warning' => $result['warning'],
                 'voucher_ids' => $vouchers->flatten(1)->pluck('id')->values(),
@@ -272,20 +258,35 @@ class PlanningController extends Controller
         return DB::table('execution_sales_lines')->whereIn('id', $ids)->pluck('line_no', 'id');
     }
 
-    private function present(WorkOrder $order, User $actor, $vouchers, ?string $salesLineNo = null): array
+    private function orderCounts(array $orderIds)
+    {
+        $held = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->whereIn('c.work_order_id', $orderIds)->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
+            ->where(fn ($q) => $q->where('u.status', SerialUnit::STATUS_BLOCKED)
+                ->orWhereIn('u.id', MaterialLotStopService::heldUnits())
+                ->orWhereExists(fn ($h) => $h->from('execution_holds as h')->whereNull('h.cleared_at')->whereColumn('h.batch_id', 'c.batch_id')
+                    ->where(fn ($m) => $m->whereNull('h.card_id')->orWhereColumn('h.card_id', 'c.id'))))
+            ->select('c.id');
+
+        return DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->leftJoin('execution_scrap_decisions as d', 'd.original_card_id', '=', 'c.id')
+            ->leftJoinSub($held, 'held', 'held.id', '=', 'c.id')
+            ->whereIn('c.work_order_id', $orderIds)->groupBy('c.work_order_id')
+            ->selectRaw('c.work_order_id, count(*) - count(d.replacement_card_id) as launched, count(held.id) as held,
+                sum(case when d.replacement_requested_at is not null and d.replacement_card_id is null then 1 else 0 end) as pending,
+                sum(case when c.completed_at is not null and u.status <> ? then 1 else 0 end) as completed', [SerialUnit::STATUS_SCRAPPED])
+            ->get()->keyBy('work_order_id');
+    }
+
+    private function present(WorkOrder $order, User $actor, $vouchers, ?string $salesLineNo = null, ?object $counts = null): array
     {
         $order->loadMissing('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code', 'erpJobs');
-        $salesLineNo ??= $order->execution_sales_line_id
-            ? DB::table('execution_sales_lines')->where('id', $order->execution_sales_line_id)->value('line_no')
-            : null;
-        $launched = $this->planning->launchedSlots($order);
+        if ($counts === null) {
+            $salesLineNo = $this->salesLineNumbers(collect([$order]))->get($order->execution_sales_line_id);
+            $counts = $this->orderCounts([$order->id])->get($order->id);
+        }
+        $launched = (int) ($counts->launched ?? 0);
         $canManageLabels = UnitLabelService::canBatchManageLabels($actor);
-        $held = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('c.work_order_id', $order->id)->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
-            ->where(fn ($q) => $q->where('u.status', SerialUnit::STATUS_BLOCKED)
-                ->orWhereIn('u.id', \App\Services\Quality\MaterialLotStopService::heldUnits()->select('u.serial_unit_id'))
-                ->orWhereExists(fn ($h) => $h->from('execution_holds as h')->whereNull('h.cleared_at')->whereColumn('h.batch_id', 'c.batch_id')
-                    ->where(fn ($m) => $m->whereNull('h.card_id')->orWhereColumn('h.card_id', 'c.id'))))->count();
 
         return [
             ...$order->only('id', 'order_no', 'status', 'line_id', 'due_date'),
@@ -297,10 +298,10 @@ class PlanningController extends Controller
             'release_id' => $order->execution_release_id, 'group_id' => $order->execution_order_group_id,
             'sales_line_id' => $order->execution_sales_line_id, 'sales_line_no' => $salesLineNo, 'sales_order' => $order->customer_order_no,
             'launched_qty' => $launched, 'unlaunched_qty' => max(0, $order->planned_qty - $launched),
-            'launch_capacity' => $this->planning->launchCapacity($order),
+            'launch_capacity' => max(0, (int) $order->planned_qty - $launched) + (int) ($counts->pending ?? 0),
             'can_batch_launch' => $canManageLabels && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
             'can_print_labels' => $canManageLabels,
-            'completed_qty' => WorkOrderPlanService::completedCards($order)->count(), 'held_qty' => $held,
+            'completed_qty' => (int) ($counts->completed ?? 0), 'held_qty' => (int) ($counts->held ?? 0),
             'vouchers' => $vouchers, 'planned_start_at' => $order->planned_start_at?->toIso8601String(),
         ];
     }

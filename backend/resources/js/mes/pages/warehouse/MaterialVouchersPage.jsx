@@ -1043,6 +1043,8 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
     const canCancel = receive || ((operate || materialSign) && voucher.voucher_type !== 'auto_on_release');
     const engineer = can('execution.engineer');
     const quality = can('execution.quality');
+    const canRequestExtra = operate || materialSign;
+    const canReview = engineer || quality;
     const [tab, setTab] = useState('differences');
     const [scan, setScan] = useState(null);
     const [task, setTask] = useState(null);
@@ -1222,10 +1224,10 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
         { key: 'label', label: '批准范围和折算' },
         { key: 'valid_until', label: '有效期', render: (row) => `${row.valid_from} 至 ${row.valid_until ?? '长期'}` },
         { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'active' ? 'ok' : 'warning'}>{substituteStatuses[row.status] ?? '状态未知'}</Badge> },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
+        ...(canReview ? [{ key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             {quality && row.status === 'pending_quality' && <Button variant="secondary" onClick={() => action('quality', { approval: row })}>质量确认</Button>}
-            {(engineer || quality) && !row.revoked_at && <Button variant="secondary" onClick={() => action('revoke', { approval: row })}>撤销</Button>}
-        </div> },
+            {!row.revoked_at && <Button variant="secondary" onClick={() => action('revoke', { approval: row })}>撤销</Button>}
+        </div> }] : []),
     ];
     const workflow = tab === 'extra' ? extras : substitutes;
     const page = tab === 'extra' ? extraPage : subPage;
@@ -1321,8 +1323,9 @@ function VoucherDetail({ voucher, refresh, onUpdated, onPrint }) {
                         searchable={false} label={tab === 'differences' ? '待核差异' : '可登记退料批次'} />}
                     {(tab === 'extra' || tab === 'substitutes') && <>
                         <div className="mes-button-row">
-                            {tab === 'extra' && (operate || materialSign) && !cancelled && (!closed || voucher.work_order?.status === 'IN_PROGRESS') && <Button onClick={() => action('extra')}>申请超领</Button>}
+                            {tab === 'extra' && canRequestExtra && !cancelled && (!closed || voucher.work_order?.status === 'IN_PROGRESS') && <Button onClick={() => action('extra')}>申请超领</Button>}
                             {tab === 'substitutes' && engineer && <Button disabled={!hasStep} title={!hasStep ? '没有指定工序的物料行，无法登记替代料' : undefined} onClick={() => action('substitute')}>登记替代料</Button>}
+                            {!canReview && (tab === 'substitutes' || !canRequestExtra) && <Badge>只读</Badge>}
                         </div>
                         {workflow.error && <InlineAlert tone="danger" title="无法读取记录">{errorText(workflow.error)}</InlineAlert>}
                         <DataTable columns={tab === 'extra' ? extraColumns : substituteColumns} rows={workflow.data?.data ?? []}

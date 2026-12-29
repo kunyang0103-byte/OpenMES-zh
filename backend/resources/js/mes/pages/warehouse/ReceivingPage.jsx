@@ -97,7 +97,8 @@ function buildAutoDeliveryNo(orderNo) {
     const pad = (value) => String(value).padStart(2, '0');
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const cleanOrder = String(orderNo || 'RCV').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'RCV';
-    return `PO-${cleanOrder.slice(0, 48)}-${stamp}`.slice(0, 80);
+    // Distinct drafts (including two desks on the same PO) can share a second.
+    return `PO-${cleanOrder.slice(0, 48)}-${stamp}-${newOperationId().slice(-12)}`;
 }
 
 function receiptStatusTone(row) {
@@ -401,7 +402,8 @@ function availableReceiptActions(row, can) {
     return actions.filter(([visible]) => visible).map(([, action]) => action);
 }
 
-function receiptLabelUrl(row) {
+function receiptLabelUrl(row, can) {
+    if (!can('receiving.receive')) return null;
     const path = localPath(row.label_url ?? '');
     return /^\/operator\/receiving\/[1-9]\d*\/label$/.test(path) ? appPath(path) : null;
 }
@@ -411,7 +413,7 @@ const receiptActionIcons = {
 };
 
 function receiptRowActions(row, can, onOpen) {
-    const label = receiptLabelUrl(row);
+    const label = receiptLabelUrl(row, can);
     return <div className="mes-button-row">
         {availableReceiptActions(row, can).map((action) => <Button key={action} variant={action === 'put-away' ? 'primary' : 'secondary'}
             style={{ whiteSpace: 'nowrap' }} onClick={() => onOpen({ action, receipt: row })}>{receiptActions[action]}</Button>)}
@@ -426,7 +428,7 @@ function receiptRowMenu(row, can, onOpen) {
     for (const action of actions) {
         items.push({ t: receiptActions[action], Icon: receiptActionIcons[action], onClick: () => onOpen({ action, receipt: row }) });
     }
-    const label = receiptLabelUrl(row);
+    const label = receiptLabelUrl(row, can);
     if (label) {
         if (actions.length) items.push('-');
         items.push({ t: '打印标签', Icon: Printer, onClick: () => window.open(label, '_blank', 'noopener,noreferrer') });
@@ -513,6 +515,9 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
     const [feedback, setFeedback] = useState(null);
     const [rowErrors, setRowErrors] = useState({});
     const pendingLookup = useRef(null);
+    const submitting = useRef(false);
+    const autoDelivery = useRef(null);
+    const manualHeader = useRef(initialHeader);
     const materialScannerWrapRef = useRef(null);
     const todayResource = usePolledResource(({ signal }) => api(`${receiving}/receipts?${new URLSearchParams({
         range: 'today', status: 'all', per_page: 15,
@@ -543,6 +548,11 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         pendingLookup.current = null;
         setLookingUp(false);
         setDocQuery(value);
+        // Keep explicit filters, but never carry a scanned supplier or delivery into the next lookup.
+        if (!manualRows.length) {
+            setHeader(manualHeader.current);
+            setUndo(null);
+        }
         setChecklistRows([]);
         setElectronicDeliveries([]);
         setSourceKind('none');
@@ -558,6 +568,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         pendingLookup.current?.abort();
         pendingLookup.current = null;
         setLookingUp(false);
+        manualHeader.current = { ...manualHeader.current, [field]: value };
         setHeader((previous) => ({ ...previous, [field]: value }));
         setFeedback(null);
         setRowErrors({});
@@ -869,6 +880,8 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
     }
 
     function clearAll(preserveFeedback = false) {
+        autoDelivery.current = null;
+        manualHeader.current = initialHeader;
         pendingLookup.current?.abort();
         pendingLookup.current = null;
         setLookingUp(false);
@@ -890,10 +903,20 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
     }
 
     async function submit() {
-        if (submitHint) return;
+        if (submitHint || submitting.current) return;
         const supplierCode = header.supplier_code.trim();
-        const effectiveDeliveryNo = header.delivery_no.trim() || buildAutoDeliveryNo(selectedRows[0]?.order_no);
+        const rows = selectedRows.map(stageData);
+        let effectiveDeliveryNo = header.delivery_no.trim();
+        if (!effectiveDeliveryNo) {
+            // UI-only changes such as expanding a line must not change a retry.
+            const draft = JSON.stringify([supplierCode, rows]);
+            if (autoDelivery.current?.draft !== draft) {
+                autoDelivery.current = { draft, number: buildAutoDeliveryNo(rows[0].order_no) };
+            }
+            effectiveDeliveryNo = autoDelivery.current.number;
+        }
         const locationCode = defaultLocation.trim();
+        submitting.current = true;
         setBusy(true);
         setFeedback(null);
         setRowErrors({});
@@ -907,7 +930,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                         delivery_date: header.delivery_date || null,
                         ...(locationCode ? { location_code: locationCode } : {}),
                     },
-                    rows: selectedRows.map((row) => stageData(row)),
+                    rows,
                 },
             });
             if (locationCode) writeStoredBin(locationCode);
@@ -933,8 +956,9 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
             const indices = selectedRows.flatMap((row, index) => errors[row.key] ? [index + 1] : []);
             notify('error', indices.length
                 ? `整单提交失败，已回滚。请修正第 ${indices.join('、')} 行。`
-                : `整单提交未确认，请核对后重试。${errorText(failure)}`);
+                : `整单提交未确认，请核对后重试。送货单号：${effectiveDeliveryNo}。${errorText(failure)}`);
         } finally {
+            submitting.current = false;
             setBusy(false);
         }
     }

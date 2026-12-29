@@ -24,12 +24,14 @@ use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialReadiness;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Services\Warehouse\PurchaseReceivingService;
+use App\Services\Warehouse\StockDocumentService;
 use App\Support\InspectionPermissions;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
@@ -437,7 +439,7 @@ class MesWarehouseBffTest extends TestCase
         $warehouse->postJson(self::WAREHOUSE."/vouchers/$id/cancel", ['reason' => 'Cancel issued material'])->assertUnprocessable();
         $receive = ['lot' => $lot->lot_number, 'quantity' => '3.000', 'transfer_id' => $transfer, 'discrepancy_reason' => 'One unit missing'];
         $warehouse->postJson($path.'/receive', $receive)->assertForbidden();
-        $plainOperator = \App\Models\User::factory()->create([
+        $plainOperator = User::factory()->create([
             'tenant_id' => $this->fixture['users']['operator']->tenant_id,
             'force_password_change' => false,
         ])->assignRole('Operator')->givePermissionTo(Execution::OPERATE);
@@ -445,7 +447,7 @@ class MesWarehouseBffTest extends TestCase
         $this->fixture['users']['plain_operator'] = $plainOperator;
         $this->useFixtureRole('plain_operator')->postJson($path.'/receive', $receive)->assertForbidden();
 
-        $pureSigner = \App\Models\User::factory()->create([
+        $pureSigner = User::factory()->create([
             'tenant_id' => $this->fixture['users']['operator']->tenant_id,
             'force_password_change' => false,
         ])->assignRole('Operator')->givePermissionTo(Execution::MATERIAL_SIGN);
@@ -839,6 +841,8 @@ class MesWarehouseBffTest extends TestCase
         $count = $this->postJson($opening.'/confirm', ['token' => $token])->assertCreated()->json('data');
         $document = StockDocument::findOrFail($count['stock_document_id']);
         $this->assertSame($document->document_no, $count['document_no']);
+        $this->assertThrows(fn () => app(StockDocumentService::class)->cancel($document), ValidationException::class);
+        $this->assertTrue($document->refresh()->isPosted());
         $this->getJson($opening.'?q=BFF-OPEN&state=cleared')->assertOk()->assertJsonCount(1, 'data.counts')
             ->assertJsonPath('data.counts.0.document_no', $document->document_no);
         $this->getJson($opening.'?state=pending')->assertOk()->assertJsonCount(0, 'data.counts');
@@ -1091,7 +1095,7 @@ class MesWarehouseBffTest extends TestCase
         $altWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'ALT-RAW', 'name' => '二号原料仓']);
         $inactiveWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'OFF-RAW', 'is_active' => false]);
         $fgWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'FG-ONLY']);
-        $foreignTenant = \App\Models\Tenant::create(['name' => 'Cross tenant warehouse']);
+        $foreignTenant = Tenant::create(['name' => 'Cross tenant warehouse']);
         $foreignWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $foreignTenant->id, 'code' => 'EXT-RAW']);
 
         $material = $this->fixture['material'];
@@ -1106,7 +1110,7 @@ class MesWarehouseBffTest extends TestCase
                 'extra_data' => ['revision' => 'A'],
             ]);
             if ($wh->tenant_id === $this->fixture['line']->tenant_id) {
-                $stock = app(\App\Services\Warehouse\StockDocumentService::class);
+                $stock = app(StockDocumentService::class);
                 $actor = $this->fixture['users']['receiving'];
                 $stock->post($stock->createDraft([
                     'tenant_id' => $actor->tenant_id,
@@ -1202,5 +1206,44 @@ class MesWarehouseBffTest extends TestCase
             'plan_ref' => 'BFF-WO', 'revision_id' => $this->fixture['revisions']['A']->id,
             'line_id' => $this->fixture['line']->id, 'quantity' => $quantity,
         ];
+    }
+
+    public function test_readiness_tracks_quarantined_inactive_and_non_issuable_locations(): void
+    {
+        $order = $this->releaseOrder(1);
+        $lot = $this->stockLot('READINESS-FILTER');
+        $bin = ReceivingLocation::where('code', 'QUAR-01')->sole();
+        $lot->update(['extra_data' => ['revision' => 'A', 'receiving_location_id' => $bin->id]]);
+        $ready = fn () => app(MaterialReadiness::class)
+            ->forOrder($order, $this->fixture['users']['pmc'])['items'][0];
+        $this->assertEquals(0, $ready()['available']);
+        $bin->update(['is_quarantine' => false, 'is_active' => false]);
+        $this->assertEquals(0, $ready()['available']);
+        $bin->update(['is_active' => true]);
+        $this->assertEquals(10, $ready()['available']);
+        $this->assertSame($bin->code, $ready()['lots'][0]['bin']);
+        $lot->warehouse->update(['kind' => Warehouse::KIND_FINISHED_GOODS]);
+        $this->assertEquals(0, $ready()['available']);
+    }
+
+    public function test_planning_options_do_not_query_per_line_and_revision_pair(): void
+    {
+        $this->useFixtureRole('pmc');
+        $measure = function (): int {
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            $this->getJson(self::PLANNING.'/options')->assertOk();
+            $count = collect(DB::getQueryLog())
+                ->reject(fn (array $entry) => str_contains($entry['query'], 'request_logs'))
+                ->count();
+            DB::disableQueryLog();
+
+            return $count;
+        };
+        $measure();
+        $baseline = $measure();
+        $lines = Line::factory()->count(5)->create(['tenant_id' => $this->fixture['line']->tenant_id, 'is_active' => true]);
+        $this->fixture['users']['pmc']->lines()->attach($lines->modelKeys());
+        $this->assertSame($baseline, $measure());
     }
 }

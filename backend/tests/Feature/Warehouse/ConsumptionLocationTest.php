@@ -2,11 +2,13 @@
 
 namespace Tests\Feature\Warehouse;
 
+use App\Models\Batch;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
 use App\Models\StockMovement;
+use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WarehouseStock;
 use App\Models\WorkOrder;
@@ -82,7 +84,7 @@ class ConsumptionLocationTest extends TestCase
         return MaterialAllocation::factory()->create([
             'material_id' => $material->id,
             'work_order_id' => $workOrder->id,
-            'batch_id' => \App\Models\Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
+            'batch_id' => Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
             'allocated_qty' => $allocated,
         ]);
     }
@@ -243,7 +245,7 @@ class ConsumptionLocationTest extends TestCase
         $allocation = MaterialAllocation::factory()->create([
             'material_id' => $material->id,
             'work_order_id' => $workOrder->id,
-            'batch_id' => \App\Models\Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
+            'batch_id' => Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
         ]);
 
         $this->service->deduct($allocation, 25);
@@ -259,7 +261,7 @@ class ConsumptionLocationTest extends TestCase
         $allocation = MaterialAllocation::factory()->create([
             'material_id' => $material->id,
             'work_order_id' => $workOrder->id,
-            'batch_id' => \App\Models\Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
+            'batch_id' => Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
         ]);
 
         $this->assertSame([], $this->service->deduct($allocation, 25));
@@ -301,7 +303,7 @@ class ConsumptionLocationTest extends TestCase
         $allocation = MaterialAllocation::factory()->create([
             'material_id' => $material->id,
             'work_order_id' => $workOrder->id,
-            'batch_id' => \App\Models\Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
+            'batch_id' => Batch::factory()->create(['work_order_id' => $workOrder->id])->id,
         ]);
 
         $this->service->deduct($allocation, 100);
@@ -585,5 +587,43 @@ class ConsumptionLocationTest extends TestCase
 
         $this->assertEquals(500.0, $this->balance($warehouse, $material));
         $this->assertEquals(0.0, (float) $allocation->fresh()->location_deducted_qty);
+    }
+
+    public function test_overuse_including_scrap_corrections_and_cancel_are_conservative_and_replay_safe(): void
+    {
+        $service = app(MaterialAllocationService::class);
+        $warehouse = $this->warehouse('EXCESS');
+        $material = Material::factory()->create(['stock_quantity' => 400, 'reserved_quantity' => 100]);
+        $this->stockAt($warehouse, $material, 500);
+        $allocation = $this->allocationOnLine($warehouse, $material);
+        foreach ([[110, 5, 385], [110, 5, 385], [101, 2, 397]] as [$actual, $scrap, $balance]) {
+            $service->recordConsumption($allocation, $actual, $scrap);
+            $this->assertEquals($balance, $this->balance($warehouse, $material));
+            $this->assertEquals($balance, $material->refresh()->stock_quantity);
+        }
+        $service->returnForBatch($allocation->batch);
+        $service->returnForBatch($allocation->batch);
+        $this->assertEquals(500, $this->balance($warehouse, $material));
+        $this->assertEquals(500, $material->refresh()->stock_quantity);
+        $this->assertEquals(0, $material->reserved_quantity);
+        $this->assertThrows(fn () => $service->recordConsumption($allocation, 2), \DomainException::class);
+        $this->assertThrows(fn () => $service->adjustAllocation($allocation, 1, User::factory()->create()), \DomainException::class);
+        $this->assertEquals(500, $this->balance($warehouse, $material));
+        $this->assertEquals(500, $material->refresh()->stock_quantity);
+    }
+
+    public function test_finalizing_overuse_does_not_debit_the_excess_twice(): void
+    {
+        $warehouse = $this->warehouse('EXCESS-FINAL');
+        $material = Material::factory()->create(['stock_quantity' => 400, 'reserved_quantity' => 100]);
+        $this->stockAt($warehouse, $material, 500);
+        $allocation = $this->allocationOnLine($warehouse, $material);
+        $service = app(MaterialAllocationService::class);
+        $service->recordConsumption($allocation, 99, 4);
+        $service->consumeForBatch($allocation->batch);
+        $service->consumeForBatch($allocation->batch);
+        $this->assertEquals(397, $this->balance($warehouse, $material));
+        $this->assertEquals(397, $material->refresh()->stock_quantity);
+        $this->assertEquals(0, $material->reserved_quantity);
     }
 }

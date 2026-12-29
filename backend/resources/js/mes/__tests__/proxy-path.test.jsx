@@ -55,9 +55,10 @@ it('keeps real routes, the login screen and both guest requests on the test moun
 
 it('retries a guest login after a 419 without dropping or doubling the proxy path', async () => {
     setApiSession(null);
+    const refreshed = crypto.randomUUID();
     const fetcher = vi.fn()
         .mockResolvedValueOnce(Response.json({}, { status: 419 }))
-        .mockResolvedValueOnce(Response.json({ data: { csrf_token: crypto.randomUUID() } }))
+        .mockResolvedValueOnce(Response.json({ data: { csrf_token: refreshed } }, { headers: { 'X-CSRF-TOKEN': crypto.randomUUID() } }))
         .mockResolvedValueOnce(Response.json({}, { status: 401 }))
         .mockResolvedValueOnce(Response.json({ ok: true }));
     vi.stubGlobal('fetch', fetcher);
@@ -66,7 +67,18 @@ it('retries a guest login after a 419 without dropping or doubling the proxy pat
         '/app-test/mes/api/mes/v1/auth/login', '/app-test/mes/api/mes/v1/csrf-token',
         '/app-test/mes/api/mes/v1/me', '/app-test/mes/api/mes/v1/auth/login',
     ]);
-    expect(fetcher.mock.calls[3][1].headers.has('X-CSRF-TOKEN')).toBe(true);
+    expect(fetcher.mock.calls[3][1].headers.get('X-CSRF-TOKEN')).toBe(refreshed);
+});
+
+it('网关覆盖注销响应头时，下一次工牌请求使用 Laravel 元数据中的令牌', async () => {
+    const guest = crypto.randomUUID();
+    vi.stubGlobal('fetch', vi.fn()
+        .mockResolvedValueOnce(Response.json({ data: null, meta: { csrf_token: guest } }, { headers: { 'X-CSRF-TOKEN': crypto.randomUUID() } }))
+        .mockResolvedValueOnce(Response.json({ ok: true })));
+    await api(MES_API + '/auth/logout', { method: 'POST', body: {} });
+    await api('/station-terminal/badge', { method: 'POST', body: {} });
+    expect(fetch.mock.calls[1][0]).toBe('/app-test/mes/station-terminal/badge');
+    expect(fetch.mock.calls[1][1].headers.get('X-CSRF-TOKEN')).toBe(guest);
 });
 
 it('keeps station routes under the mount without turning them into a personal write retry', async () => {
@@ -116,4 +128,21 @@ it.each([
     expect(mod.appPath('/mes')).toBe(prefix + '/mes');
     expect(mod.appPath('/api/mes/v1/me')).toBe(prefix + '/api/mes/v1/me');
     if (!prefix) expect(mod.storageKey('queue')).toBe('queue');
+});
+
+it('只在实际浏览器路径匹配时接受服务器给出的标准代理前缀', async () => {
+    const meta = document.createElement('meta');
+    meta.name = 'mes-prefix';
+    meta.content = '/factory/desk';
+    document.head.append(meta);
+    try {
+        for (const [path, mount] of [['/factory/desk/mes/orders', '/factory/desk'], ['/mes/orders', '']]) {
+            window.history.replaceState(null, '', path);
+            vi.resetModules();
+            const mod = await import('../lib/appPath.js');
+            expect(mod.appPath('/api/collections/items')).toBe(mount + '/api/collections/items');
+        }
+    } finally {
+        meta.remove();
+    }
 });

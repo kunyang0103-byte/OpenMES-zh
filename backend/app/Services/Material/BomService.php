@@ -47,11 +47,12 @@ class BomService
     {
         $data['process_template_id'] = $template->id;
 
+        $this->guardProductCycle($template, $data['product_type_id'] ?? null);
         $this->guardAgainstCycle($template, $data['material_id'] ?? null);
         $this->guardUnitMatch($data['material_id'] ?? null, $data['unit_of_measure'] ?? null);
 
         if (! isset($data['scrap_percentage']) && isset($data['material_id'])) {
-            $material = \App\Models\Material::find($data['material_id']);
+            $material = Material::find($data['material_id']);
             if ($material && $material->default_scrap_percentage > 0) {
                 $data['scrap_percentage'] = $material->default_scrap_percentage;
             }
@@ -82,6 +83,9 @@ class BomService
 
     private function applyItemChanges(BomItem $item, array $data): BomItem
     {
+        if (isset($data['product_type_id']) && (int) $data['product_type_id'] !== (int) $item->product_type_id) {
+            $this->guardProductCycle($item->processTemplate, $data['product_type_id']);
+        }
         // Swapping the material can introduce a loop just as adding one can.
         if (array_key_exists('material_id', $data) && (int) $data['material_id'] !== (int) $item->material_id) {
             $this->guardAgainstCycle($item->processTemplate, $data['material_id']);
@@ -101,6 +105,63 @@ class BomService
         $item->update($data);
 
         return $item->fresh(['material.materialType', 'templateStep']);
+    }
+
+    private function guardProductCycle(ProcessTemplate $template, int|string|null $child): void
+    {
+        if ($child === null) {
+            return;
+        }
+
+        if ($this->wouldCreateProductCycle($template, (int) $child, true)) {
+            throw ValidationException::withMessages(['product_type_id' => '此子产品会导致 BOM 循环引用。']);
+        }
+    }
+
+    /** Follow live product links one level at a time, including manufactured materials. */
+    public function wouldCreateProductCycle(ProcessTemplate $template, int $child, bool $lock = false): bool
+    {
+        // Serialize inverse edges on different templates, including import commits.
+        if ($lock && DB::getDriverName() === 'pgsql') {
+            DB::select('select pg_advisory_xact_lock(?, ?)', [190714, $template->tenant_id ?? 0]);
+        }
+        $seen = [];
+        $frontier = [$child];
+        while ($frontier !== []) {
+            if (in_array((int) $template->product_type_id, $frontier, true)) {
+                return true;
+            }
+            $seen += array_fill_keys($frontier, true);
+            $rows = BomItem::whereIn('process_template_id', ProcessTemplate::where('tenant_id', $template->tenant_id)
+                ->whereIntegerInRaw('product_type_id', $frontier)->select('id'))
+                ->with('material.producingTemplate')->get(['material_id', 'product_type_id']);
+            $frontier = $rows->flatMap(fn ($row) => array_filter([
+                $row->product_type_id ? (int) $row->product_type_id : null,
+                $row->material?->producingTemplate?->product_type_id
+                    ? (int) $row->material->producingTemplate->product_type_id
+                    : null,
+            ]))
+                ->filter(fn ($id) => $id > 0 && ! isset($seen[$id]))->unique()->values()->all();
+        }
+
+        return false;
+    }
+
+    public function wouldCreateMaterialCycle(ProcessTemplate $template, Material $material, bool $lock = false): bool
+    {
+        if (! $material->isExplodable()) {
+            return false;
+        }
+        if ($lock && DB::getDriverName() === 'pgsql') {
+            DB::select('select pg_advisory_xact_lock(?, ?)', [190714, $template->tenant_id ?? 0]);
+        }
+        if ($this->explosion->wouldCreateCycle($template, $material)) {
+            return true;
+        }
+        $material->loadMissing('producingTemplate');
+        $childProductId = $material->producingTemplate?->product_type_id;
+
+        return $childProductId !== null && $this->wouldCreateProductCycle($template, (int) $childProductId, false);
     }
 
     public function removeItem(BomItem $item): void
@@ -129,7 +190,7 @@ class BomService
 
         $material = Material::with('producingTemplate')->find($materialId);
 
-        if (! $material || ! $this->explosion->wouldCreateCycle($template, $material)) {
+        if (! $material || ! $this->wouldCreateMaterialCycle($template, $material, true)) {
             return;
         }
 

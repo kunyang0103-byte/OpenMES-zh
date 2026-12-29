@@ -294,7 +294,8 @@ class BadPartController
                 abort_unless(isset($data['step']), 422, '请选择受影响工序。');
                 $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
                 app(StationAssignments::class)->at($unit, $card, $step, $actor, $terminal->id, shiftSupport: true);
-                if (! isset($data['component_id']) && filled($data['defective_identifier'] ?? null)) {
+                // Explicit lot selection reports an unmounted part, even when an installed part shares its lot number.
+                if (! isset($data['component_id']) && ! isset($data['material_lot_id']) && filled($data['defective_identifier'] ?? null)) {
                     $identifier = app(UnitSerialisation::class)->normalize($data['defective_identifier']);
                     $bindings = $unit->components()->where('tenant_id', $actor->tenant_id)->installed()
                         ->whereRelation('batchStep', 'step_number', $step['number'])->where('identifier', $identifier)

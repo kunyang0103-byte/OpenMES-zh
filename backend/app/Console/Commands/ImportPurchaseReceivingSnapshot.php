@@ -8,6 +8,7 @@ use App\Models\PurchaseOrderLine;
 use App\Models\ReceivingLocation;
 use App\Models\Tenant;
 use App\Models\Warehouse;
+use App\Services\Erp\ErpTimestamp;
 use App\Services\Warehouse\PurchaseDeliveryIntakeService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Arr;
@@ -88,7 +89,7 @@ class ImportPurchaseReceivingSnapshot extends Command
         ])->validate();
 
         DB::transaction(function () use ($data, $tenantId) {
-            $at = Carbon::parse($data['snapshot_at'])->utc()->startOfSecond();
+            $at = ErpTimestamp::local($data['snapshot_at'])->startOfSecond();
             $seen = [];
             foreach ($data['lines'] ?? [] as $line) {
                 $key = json_encode([$line['organization_code'], $line['order_no'], $line['line_no']], JSON_THROW_ON_ERROR);

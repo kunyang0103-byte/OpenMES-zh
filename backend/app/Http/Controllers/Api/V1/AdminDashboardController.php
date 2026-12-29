@@ -37,7 +37,7 @@ class AdminDashboardController extends Controller
     public function index(Request $request): JsonResponse
     {
         // Keep today's OEE fresh (cached 15 min) — same side-effect as the web page.
-        Cache::remember('oee_calculated_'.today()->toDateString(), 900, function () {
+        Cache::remember(OeeCalculationService::dailyCacheKey(), 900, function () {
             $svc = app(OeeCalculationService::class);
             $svc->calculateAll(today());
             $svc->calculateAll(Carbon::yesterday());

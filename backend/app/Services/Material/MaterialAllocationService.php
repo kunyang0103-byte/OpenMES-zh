@@ -12,7 +12,9 @@ use App\Models\StockDocument;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
 use App\Support\StockMovementReason;
+use App\Sync\CollectionBroadcaster;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -395,18 +397,20 @@ class MaterialAllocationService
                     ? (float) $allocation->consumed_qty
                     : (float) $allocation->allocated_qty;
 
-                $leftoverToReturn = max(0, (float) $allocation->allocated_qty - $actualConsumed - (float) $allocation->scrap_qty);
+                $leftoverToReturn = round($this->chargedQuantity($allocation) - $actualConsumed - (float) $allocation->scrap_qty, 4);
 
                 $this->releaseReservation($allocation->material, (float) $allocation->allocated_qty);
 
-                if ($leftoverToReturn > 0 && $allocation->material) {
+                if ($leftoverToReturn != 0 && $allocation->material) {
                     $this->stockMovements->record(
                         $allocation->material,
-                        StockMovement::TYPE_RETURN,
+                        $leftoverToReturn > 0 ? StockMovement::TYPE_RETURN : StockMovement::TYPE_CONSUME,
                         $leftoverToReturn,
                         sourceType: StockMovement::SOURCE_BATCH,
                         sourceId: $batch->id,
-                        reason: StockMovementReason::make('Batch #:batch completed — leftover returned to stock', ['batch' => $batch->id]),
+                        reason: $leftoverToReturn > 0
+                            ? StockMovementReason::make('Batch #:batch completed — leftover returned to stock', ['batch' => $batch->id])
+                            : '批次完工补扣超耗',
                     );
                 }
 
@@ -457,7 +461,7 @@ class MaterialAllocationService
                     $this->stockMovements->record(
                         $allocation->material,
                         StockMovement::TYPE_RETURN,
-                        (float) $allocation->allocated_qty,
+                        $this->chargedQuantity($allocation),
                         sourceType: StockMovement::SOURCE_BATCH,
                         sourceId: $allocation->batch_id,
                         reason: StockMovementReason::make('Batch #:batch cancelled — return to stock', ['batch' => $allocation->batch_id]),
@@ -475,10 +479,17 @@ class MaterialAllocationService
 
                 $allocation->update([
                     'status' => MaterialAllocation::STATUS_RETURNED,
-                    'returned_qty' => $allocation->allocated_qty,
+                    'returned_qty' => round((float) $allocation->returned_qty + $this->chargedQuantity($allocation), 4),
                 ]);
             }
         });
+    }
+
+    /** The reservation is charged once. Only actual usage above it costs additional stock. */
+    private function chargedQuantity(MaterialAllocation $allocation): float
+    {
+        return max((float) $allocation->allocated_qty, $allocation->consumption_recorded
+            ? round((float) $allocation->consumed_qty + (float) $allocation->scrap_qty, 4) : 0.0);
     }
 
     /**
@@ -491,14 +502,31 @@ class MaterialAllocationService
         float $scrap = 0,
         ?string $notes = null,
     ): MaterialAllocation {
-        if ($allocation->status !== MaterialAllocation::STATUS_ALLOCATED) {
-            throw new \DomainException('Allocation must be in `allocated` status to record consumption.');
-        }
         if ($actualConsumed < 0 || $scrap < 0) {
             throw new \InvalidArgumentException('Consumed and scrap quantities must be non-negative.');
         }
 
+        $actualConsumed = round($actualConsumed, 4);
+        $scrap = round($scrap, 4);
+
         return DB::transaction(function () use ($allocation, $actualConsumed, $scrap) {
+            $allocation = MaterialAllocation::whereKey($allocation->id)->lockForUpdate()->firstOrFail();
+            if ($allocation->status !== MaterialAllocation::STATUS_ALLOCATED) {
+                throw new \DomainException('只能登记仍在分配中的物料消耗。');
+            }
+            $charge = max((float) $allocation->allocated_qty, round($actualConsumed + $scrap, 4));
+            $delta = round($charge - $this->chargedQuantity($allocation), 4);
+            if ($delta != 0) {
+                $material = Material::whereKey($allocation->material_id)->lockForUpdate()->firstOrFail();
+                if ($delta > 0 && $this->blockNegativeStockEnabled() && round((float) $material->getRawOriginal('stock_quantity') - $delta, 4) < 0) {
+                    throw new \DomainException('物料库存不足，不能登记超耗。');
+                }
+                $this->stockMovements->record(
+                    $material, $delta > 0 ? StockMovement::TYPE_CONSUME : StockMovement::TYPE_RETURN, -$delta,
+                    sourceType: StockMovement::SOURCE_BATCH, sourceId: $allocation->batch_id,
+                    reason: $delta > 0 ? '批次超耗补扣' : '批次超耗更正退回',
+                );
+            }
             $allocation->update([
                 'consumed_qty' => $actualConsumed,
                 'consumption_recorded' => true,
@@ -528,19 +556,22 @@ class MaterialAllocationService
         User $user,
         ?string $reason = null,
     ): MaterialAllocation {
-        if ($allocation->status !== MaterialAllocation::STATUS_ALLOCATED) {
-            throw new \DomainException('Can only adjust allocations in `allocated` status.');
-        }
-        if ($deltaQty === 0.0) {
-            return $allocation;
-        }
-
-        $newAllocated = (float) $allocation->allocated_qty + $deltaQty;
-        if ($newAllocated < 0) {
-            throw new \InvalidArgumentException('Adjustment would make allocated_qty negative.');
-        }
+        $deltaQty = round($deltaQty, 4);
 
         return DB::transaction(function () use ($allocation, $deltaQty, $user, $reason) {
+            $allocation = MaterialAllocation::whereKey($allocation->id)->lockForUpdate()->firstOrFail();
+            if ($allocation->status !== MaterialAllocation::STATUS_ALLOCATED) {
+                throw new \DomainException('只能调整仍在分配中的物料。');
+            }
+            if ($deltaQty === 0.0) {
+                return $allocation;
+            }
+            $newAllocated = round((float) $allocation->allocated_qty + $deltaQty, 4);
+            $used = round((float) $allocation->consumed_qty + (float) $allocation->scrap_qty, 4);
+            if ($newAllocated < 0 || ($deltaQty < 0 && $newAllocated < $used)) {
+                throw new \InvalidArgumentException('调整后分配量不能低于已消耗及报废数量。');
+            }
+            $chargeDelta = round(max($newAllocated, $used) - $this->chargedQuantity($allocation), 4);
             $material = $allocation->material;
 
             if (! $material) {
@@ -550,7 +581,7 @@ class MaterialAllocationService
             $this->stockMovements->record(
                 $material,
                 StockMovement::TYPE_ADJUSTMENT,
-                -$deltaQty,
+                -$chargeDelta,
                 user: $user,
                 sourceType: StockMovement::SOURCE_BATCH,
                 sourceId: $allocation->batch_id,
@@ -562,10 +593,10 @@ class MaterialAllocationService
             } else {
                 $material->decrement('reserved_quantity', abs($deltaQty));
             }
-            \App\Sync\CollectionBroadcaster::flush($material); // increment/decrement bypass model events
+            CollectionBroadcaster::flush($material); // increment/decrement bypass model events
 
             $allocation->update([
-                'allocated_qty' => (float) $allocation->allocated_qty + $deltaQty,
+                'allocated_qty' => $newAllocated,
                 'adjustment_qty' => (float) $allocation->adjustment_qty + $deltaQty,
             ]);
 
@@ -658,7 +689,7 @@ class MaterialAllocationService
         array $picksByMaterial = [],
         ?int $attributeStepId = null,
     ): Collection {
-        \App\Services\Execution\Execution::require(! $batch->workOrder->execution_release_id, '受控工单须扫码发料和签收。');
+        Execution::require(! $batch->workOrder->execution_release_id, '受控工单须扫码发料和签收。');
         $bom = $batch->workOrder->process_snapshot['bom'] ?? [];
 
         if (empty($bom)) {
@@ -742,7 +773,7 @@ class MaterialAllocationService
                         : StockMovementReason::make('Allocated to batch #:batch', ['batch' => $batch->id]),
                 );
                 $material->increment('reserved_quantity', $requiredQty);
-                \App\Sync\CollectionBroadcaster::flush($material); // increment bypasses model events
+                CollectionBroadcaster::flush($material); // increment bypasses model events
 
                 $newAllocation = MaterialAllocation::create([
                     'batch_id' => $batch->id,
@@ -805,7 +836,7 @@ class MaterialAllocationService
             return;
         }
         $material->decrement('reserved_quantity', $qty);
-        \App\Sync\CollectionBroadcaster::flush($material); // decrement bypasses model events
+        CollectionBroadcaster::flush($material); // decrement bypasses model events
     }
 
     private function isStartItem(array $bomItem): bool

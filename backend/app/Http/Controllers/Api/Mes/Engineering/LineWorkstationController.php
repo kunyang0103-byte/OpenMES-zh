@@ -9,12 +9,16 @@ use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\LineRequest;
 use App\Http\Requests\Api\Mes\Engineering\ListRequest;
 use App\Http\Requests\Api\Mes\Engineering\WorkstationRequest;
+use App\Models\ExecutionMaterialVoucher;
 use App\Models\Line;
+use App\Models\LinesideBalance;
+use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
@@ -74,6 +78,22 @@ class LineWorkstationController extends Controller
     {
         return DB::transaction(function () use ($request, $line) {
             $line = $this->lockLine($request, $line);
+            $tenant = $request->user()->tenant_id;
+            $stationIds = $line->workstations()->pluck('id')->all();
+            $this->assertUnbound($tenant, $stationIds, $line->id);
+            $warehouses = DB::table('lineside_warehouses as w')->where('w.tenant_id', $tenant)
+                ->where(fn ($q) => $q->where('w.line_id', $line->id)->orWhereIn('w.id',
+                    DB::table('lineside_warehouse_lines')->where('line_id', $line->id)->select('lineside_warehouse_id')))
+                ->select('w.id');
+            if (LinesideBalance::where('tenant_id', $tenant)->whereIn('lineside_warehouse_id', $warehouses)
+                ->where('on_hand_qty', '!=', 0)->exists()) {
+                throw ValidationException::withMessages(['line' => '该产线仍有线边库存，请先结清库存。']);
+            }
+            if (ExecutionMaterialVoucher::where('tenant_id', $tenant)
+                ->where(fn ($q) => $q->where('line_id', $line->id)->orWhereHas('workOrder', fn ($order) => $order->where('line_id', $line->id)))
+                ->whereNotIn('status', [ExecutionMaterialVoucher::CLOSED, ExecutionMaterialVoucher::CANCELLED])->exists()) {
+                throw ValidationException::withMessages(['line' => '该产线存在未结发料单，无法删除。']);
+            }
             if ($line->workOrders()->exists() || $line->workstations()->whereHas('templateSteps')->exists()) {
                 return Api::error(409, 'STATE_CONFLICT', 'This line has work orders or template steps. Deactivate it to preserve its history.');
             }
@@ -163,6 +183,7 @@ class LineWorkstationController extends Controller
     {
         return DB::transaction(function () use ($request, $workstation) {
             $station = $this->stations($request->user())->lockForUpdate()->findOrFail($workstation->id);
+            $this->assertUnbound($request->user()->tenant_id, [$station->id]);
             if ($station->templateSteps()->exists() || app(StationAssignments::class)->occupied($station->id, true) > 0) {
                 return Api::error(409, 'STATE_CONFLICT', 'This workstation has template steps or active work. Deactivate it to preserve its history.');
             }
@@ -170,6 +191,21 @@ class LineWorkstationController extends Controller
 
             return Api::ok(['id' => $station->id, 'deleted' => true]);
         });
+    }
+
+    private function assertUnbound(?int $tenant, array $stations, ?int $line = null): void
+    {
+        $field = $line === null ? 'workstation' : 'line';
+        if (StationTerminal::where('tenant_id', $tenant)
+            ->whereIntegerInRaw('workstation_id', $stations)
+            ->whereNotNull('token_hash')
+            ->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))
+            ->exists()) {
+            throw ValidationException::withMessages([$field => '工位仍绑定终端，请先解绑终端。']);
+        }
+        if (RouteDesignService::referencesStations($tenant, $stations, $line)) {
+            throw ValidationException::withMessages([$field => '已发布工艺或工艺草稿仍在使用该设备位置，请改为停用。']);
+        }
     }
 
     public function stationToggle(EmptyRequest $request, Workstation $workstation): JsonResponse

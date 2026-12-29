@@ -37,7 +37,7 @@ class TraceabilityService
      * it was packed onto and the customer order(s) it fulfils. Genealogy no longer
      * dead-ends at the finished lot: it continues to pallet and customer order.
      *
-     * @return array{lot: array, consumptions: \Illuminate\Support\Collection, work_orders: \Illuminate\Support\Collection}
+     * @return array{lot: array, consumptions: Collection, work_orders: Collection}
      */
     public function forwardTrace(MaterialLot $lot): array
     {
@@ -81,7 +81,7 @@ class TraceabilityService
      *
      * A raw/inbound lot (no source_batch_id) returns empty collections.
      *
-     * @return array{pallets: \Illuminate\Support\Collection, customer_orders: \Illuminate\Support\Collection}
+     * @return array{pallets: Collection, customer_orders: Collection}
      */
     private function finishedGoodsPacking(MaterialLot $lot): array
     {
@@ -362,7 +362,7 @@ class TraceabilityService
      * batch-produced lot (source_batch_id set), it returns the lots consumed by
      * that batch, recursing into each so the full ingredient tree is built.
      */
-    public function backwardTraceLot(MaterialLot $lot, int $depth = 0): array
+    public function backwardTraceLot(MaterialLot $lot, int $depth = 0, array $visited = []): array
     {
         $node = [
             'lot' => $lot->only(['id', 'lot_number', 'material_id', 'status']),
@@ -376,18 +376,20 @@ class TraceabilityService
             'truncated' => false,
         ];
 
-        if ($depth >= self::MAX_DEPTH) {
+        if (isset($visited[$lot->id]) || $depth >= self::MAX_DEPTH) {
             $node['truncated'] = true;
 
             return $node;
         }
 
+        // Path-local: an ingredient shared by distinct branches is still valid.
+        $visited[$lot->id] = true;
         if ($lot->source_batch_id) {
             $batch = Batch::find($lot->source_batch_id);
             if ($batch) {
                 $node['source_batch'] = $batch->only(['id', 'batch_number', 'lot_number', 'work_order_id']);
                 $node['ingredients'] = $this->batchInputLots($batch)
-                    ->map(fn (MaterialLot $ingredient) => $this->backwardTraceLot($ingredient, $depth + 1))
+                    ->map(fn (MaterialLot $ingredient) => $this->backwardTraceLot($ingredient, $depth + 1, $visited))
                     ->values()
                     ->all();
             }
@@ -434,9 +436,9 @@ class TraceabilityService
     /**
      * Distinct material lots consumed by any step of the given batch.
      *
-     * @return \Illuminate\Support\Collection<int, MaterialLot>
+     * @return Collection<int, MaterialLot>
      */
-    public function batchInputLots(Batch $batch): \Illuminate\Support\Collection
+    public function batchInputLots(Batch $batch): Collection
     {
         $lotIds = BatchStepLotConsumption::query()
             ->whereHas('batchStep', fn ($q) => $q->where('batch_id', $batch->id))

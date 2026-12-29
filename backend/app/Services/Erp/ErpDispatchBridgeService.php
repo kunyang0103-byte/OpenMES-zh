@@ -7,6 +7,7 @@ use App\Services\Execution\Execution;
 use Brick\Math\BigDecimal;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use JsonException;
@@ -67,13 +68,16 @@ class ErpDispatchBridgeService
     }
 
     /** Dedicated feeds and offline exports accept the ERP snapshot, import envelope or a bare row list. */
-    public function dispatchPayload(string $raw): array
+    public function dispatchPayload(string $raw, bool $unified = false): array
     {
         $raw = ltrim(str_starts_with($raw, "\xEF\xBB\xBF") ? substr($raw, 3) : $raw);
         Execution::require($raw !== '', '发料快照为空。');
         try {
             if ($raw[0] === '{' || $raw[0] === '[') {
                 $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+                if ($unified && $raw[0] === '{' && ! array_key_exists('material_dispatches', $data) && ! array_key_exists('dispatches', $data)) {
+                    return ['material_dispatches' => [], 'snapshot_at' => $data['snapshot_at'] ?? null, 'missing_dispatches' => true];
+                }
                 $rows = $raw[0] === '[' ? $data : ($data['material_dispatches'] ?? $data['dispatches'] ?? null);
             } else {
                 $rows = $this->csvRows($raw);
@@ -117,8 +121,9 @@ class ErpDispatchBridgeService
     }
 
     /** A null result distinguishes an unconfigured source from an empty export. */
-    public function voucherRows(): ?array
+    public function voucherRows(?array &$warnings = null): ?array
     {
+        $warnings = [];
         $url = trim((string) config('execution.erp_read_feeds.material_dispatch'));
         $file = trim((string) config('execution.erp_dispatch_read_file'));
         $snapshot = trim((string) config('execution.erp_snapshot_url'));
@@ -126,7 +131,13 @@ class ErpDispatchBridgeService
             return null;
         }
         $raw = $url !== '' || $file === '' ? $this->readUrl($url ?: $snapshot) : $this->readFile($file);
-        $rows = $this->dispatchPayload($raw)['material_dispatches'];
+        $payload = $this->dispatchPayload($raw, unified: $url === '' && $file === '');
+        if (! empty($payload['missing_dispatches'])) {
+            $warnings[] = '统一快照未提供发料记录，请核对 ERP 只读数据源。';
+
+            return [];
+        }
+        $rows = $payload['material_dispatches'];
         $request = new ImportMaterialDispatchesRequest;
         $rules = $request->rules();
         foreach (['erp_job_no', 'work_order_no'] as $field) {
@@ -139,13 +150,18 @@ class ErpDispatchBridgeService
             }
         }
         $result = [];
-        foreach ($rows as $row) {
+        $invalid = [];
+        foreach ($rows as $index => $row) {
             if (! is_array($row)) {
+                $invalid[] = $index + 1;
+
                 continue;
             }
             $row = array_map(fn ($value) => is_string($value) ? trim($value) : $value, Arr::only($row, $fields));
             $row = array_filter($row, fn ($value) => $value !== '' && $value !== null);
             if (Validator::make(['dispatches' => [$row]], $rules, $request->messages())->fails()) {
+                $invalid[] = $index + 1;
+
                 continue;
             }
             $key = $row['external_reference'];
@@ -153,6 +169,12 @@ class ErpDispatchBridgeService
             ksort($row);
             Execution::require(! isset($result[$key]) || $result[$key] === $row, "ERP 发料凭据 {$key} 存在多条不一致的记录，请核对只读源。");
             $result[$key] = $row;
+        }
+
+        if ($invalid !== []) {
+            $sample = array_slice($invalid, 0, 20);
+            $warnings[] = '已过滤 '.count($invalid).' 条无效发料记录，请核对源文件行号 '.implode('、', $sample).'。';
+            Log::warning('ERP 发料只读源存在无效行', ['count' => count($invalid), 'rows' => $sample]);
         }
 
         return array_values($result);
@@ -165,7 +187,7 @@ class ErpDispatchBridgeService
             $file = config('execution.erp_dispatch_read_file');
         }
         $raw = $file !== null ? $this->readFile($file) : $this->readUrl($url ?: trim((string) config('execution.erp_snapshot_url')));
-        $rows = $this->dispatchPayload($raw)['material_dispatches'];
+        $rows = $this->dispatchPayload($raw, unified: $url === '' && $file === null)['material_dispatches'];
         $request = new ImportMaterialDispatchesRequest;
         $rules = $request->rules();
         // Keep unrelated export columns out of the OpenMES request.

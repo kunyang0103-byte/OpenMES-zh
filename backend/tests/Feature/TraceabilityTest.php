@@ -14,7 +14,10 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TraceabilityService;
+use App\Support\UnitSerialisation;
+use App\Sync\ShapeRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -430,7 +433,7 @@ class TraceabilityTest extends TestCase
 
     public function test_serial_units_are_a_synced_collection_for_the_browse_tab(): void
     {
-        $registry = app(\App\Sync\ShapeRegistry::class);
+        $registry = app(ShapeRegistry::class);
         $columns = $registry->find('serial_units')->columns();
 
         foreach (['serial_no', 'psn', 'work_order_id', 'status'] as $column) {
@@ -457,7 +460,7 @@ class TraceabilityTest extends TestCase
     public function test_register_unit_and_record_step_history(): void
     {
         $s = $this->scenario();
-        $ws = Workstation::factory()->create(['name' => 'CNC-1', 'line_id' => \App\Models\Line::factory()]);
+        $ws = Workstation::factory()->create(['name' => 'CNC-1', 'line_id' => Line::factory()]);
         $svc = app(SerialTraceService::class);
 
         $unit = $svc->registerUnit('SN-100', ['work_order_id' => $s['wo']->id, 'batch_id' => $s['batch']->id]);
@@ -476,9 +479,9 @@ class TraceabilityTest extends TestCase
 
     private function failPolicy(string $policy, int $attempts = 1): void
     {
-        \Illuminate\Support\Facades\DB::table('system_settings')->updateOrInsert(['key' => 'unit_test_fail_policy'], ['value' => json_encode($policy)]);
-        \Illuminate\Support\Facades\DB::table('system_settings')->updateOrInsert(['key' => 'unit_test_max_attempts'], ['value' => (string) $attempts]);
-        app(\App\Support\UnitSerialisation::class)->forget();
+        DB::table('system_settings')->updateOrInsert(['key' => 'unit_test_fail_policy'], ['value' => json_encode($policy)]);
+        DB::table('system_settings')->updateOrInsert(['key' => 'unit_test_max_attempts'], ['value' => (string) $attempts]);
+        app(UnitSerialisation::class)->forget();
     }
 
     public function test_the_first_failed_verdict_blocks_the_unit_by_default(): void
@@ -584,5 +587,15 @@ class TraceabilityTest extends TestCase
             ->postJson('/api/v1/serial-units', ['serial_no' => 'SN-API-1'])
             ->assertCreated()
             ->assertJsonPath('data.serial_no', 'SN-API-1');
+    }
+
+    public function test_backward_lot_cycle_stops_on_first_repeated_ancestor(): void
+    {
+        $s = $this->scenario();
+        $s['rawLot']->update(['source_batch_id' => $s['batch']->id]);
+        $tree = app(TraceabilityService::class)->backwardTraceLot($s['rawLot']);
+        $this->assertFalse($tree['truncated']);
+        $this->assertTrue($tree['ingredients'][0]['truncated']);
+        $this->assertSame([], $tree['ingredients'][0]['ingredients']);
     }
 }

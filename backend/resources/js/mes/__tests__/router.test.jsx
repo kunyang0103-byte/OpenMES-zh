@@ -49,6 +49,44 @@ async function keyHandled(target, key, options = {}) {
 }
 
 describe('MES navigation', () => {
+    it('登录后接口返回 401 时保留路径、参数和片段并回到登录页', async () => {
+        await mount('/mes/orders?page=2#queue', [], { fetcher: async (path) => {
+            if (path.endsWith('/me')) return Response.json({ data: {
+                user: { id: 2 }, roles: ['operator'], permissions: ['view work orders'],
+            } });
+            if (path.includes('/orders?')) return Response.json({}, { status: 401 });
+            return Response.json({ data: { lines: [] } });
+        } });
+        await find('.mes-login');
+        expect(location.pathname).toBe('/mes/login');
+        expect(window.history.state.usr.from).toBe('/orders?page=2#queue');
+        expect(container.textContent).toContain('登录已过期');
+        expect(fetch.mock.calls.filter(([path]) => path.endsWith('/me'))).toHaveLength(1);
+    });
+
+    it('已绑定工位允许非操作员退出个人账号，退出前不读取作业数据', async () => {
+        let personal = true;
+        const station = { id: 4, name: '总装', code: 'S4' };
+        await mount('/mes/terminal', [], { fetcher: async (path) => {
+            if (path.endsWith('/me')) return Response.json({ data: {
+                user: { id: 2 }, roles: ['engineer'], permissions: ['execution.engineer'], tenant_id: 8,
+            } });
+            if (path.endsWith('/auth/logout')) {
+                personal = false;
+                return Response.json({ data: null, meta: { csrf_token: crypto.randomUUID() } });
+            }
+            return Response.json({ station, revision: 3, personal_login: personal, worker: null });
+        } });
+        const exit = await find('.st-gate button');
+        expect(exit.textContent).toBe('退出个人登录');
+        expect(container.querySelector('.st-station')).toBeNull();
+        await act(async () => exit.click());
+        await find('.st-station');
+        expect(personal).toBe(false);
+        expect(location.pathname).toBe('/mes/terminal');
+        expect(fetch.mock.calls.some(([path]) => path.includes('/station-terminal/work'))).toBe(false);
+    });
+
     it('keeps IME, editing and modal keystrokes out of desktop shortcuts', async () => {
         await mount('/mes/engineering/materials', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
             ? { user: { id: 1 }, permissions: ['execution.engineer', 'execution.supervise'] }
@@ -97,6 +135,24 @@ describe('MES navigation', () => {
         expect((await find('main .mes-alert')).textContent).toContain('无权访问');
         expect(container.querySelector('nav a[href="/mes/engineering/materials"]')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('仅有组织架构权限时直接进入能力字典，隐藏产线并只请求字典', async () => {
+        await mount('/mes', [], { fetcher: async (path) => Response.json({ data: path.endsWith('/me') ? {
+            user: { id: 1 }, roles: ['Custom'], permissions: ['tab:structure'], default_home: '/mes/engineering/lines',
+        } : [{ id: 7, name: '装配工位', code: 'ASSY', scope: 'tenant', is_active: true }] }) });
+        const row = await find('main table[aria-label="工位能力字典"] tbody tr[tabindex]');
+        expect(row.textContent).toContain('装配工位');
+        expect(location.pathname).toBe('/mes/engineering/lines');
+        expect([...container.querySelectorAll('main [role="tab"]')].map((tab) => tab.textContent)).toEqual(['工位能力字典']);
+        expect(container.querySelector('main [role="tab"][aria-selected="true"]')).toBeTruthy();
+        expect(container.querySelector('main [aria-label="产线目录"]')).toBeNull();
+        expect(container.querySelector('main button[title="新建能力（N）"]').disabled).toBe(false);
+        expect(fetch.mock.calls.map(([path]) => path.split('?')[0])).toEqual(['/api/mes/v1/me', '/api/mes/v1/engineering/capabilities']);
+        await keyHandled(container.querySelector('main'), 'k', { ctrlKey: true });
+        const palette = await find('.ws-palette-list');
+        expect(palette.textContent).toContain('新建能力');
+        expect(palette.textContent).not.toContain('新建产线');
     });
 
     it.each(['execution.operate', 'execution.material_sign', 'execution.supervise', 'view work orders',
@@ -246,7 +302,7 @@ describe('MES navigation', () => {
         };
         const home = vi.fn().mockReturnValueOnce(resource).mockImplementation(async () => Response.json({ data }));
         await mount('/mes', [], { fetcher: async (path) => path.endsWith('/me') ? Response.json({ data: {
-            user: { id: 2, name: '主管', tenant_name: '装配厂' }, tenant_id: 1, organization: '旧名称', roles: [role], permissions: [],
+            user: { id: 2, name: '主管', tenant_name: '装配厂' }, tenant_id: 1, organization: '旧名称', roles: [role], permissions: ['view work orders'],
         } }) : home(path) });
         await find('.ws-stat-grid .mes-skeleton');
         expect(container.querySelector('.mes-org').textContent).toBe('装配厂');
@@ -257,16 +313,55 @@ describe('MES navigation', () => {
         expect(container.querySelector('main li .mes-badge--danger').textContent).toBe('已冻结');
         expect(container.querySelectorAll('.ws-stat-grid .ws-stat')).toHaveLength(8);
         expect(container.querySelector('nav[aria-label="端到端业务流程"] a[href="/mes/orders"]')).toBeTruthy();
-        for (const tab of ['holds', 'bad-parts', 'iqc']) {
-            const target = `a[href="/mes/quality?tab=${tab}"]`;
-            expect(container.querySelector(`.ws-stat-grid ${target}`)).toBeTruthy();
-            expect(container.querySelector(`main ul ${target}`).textContent).toContain('查看');
-        }
+        expect(container.querySelector('main a[href^="/mes/quality?tab="]')).toBeNull();
+        expect(container.querySelectorAll('main li div.ws-issue')).toHaveLength(4);
         expect(container.querySelector('main a[href="/mes/warehouse/issues"]')).toBeNull();
         const refresh = container.querySelector('main .ws-tb-right button');
         await act(async () => refresh.click());
         expect(home).toHaveBeenCalledTimes(2);
         expect(home).toHaveBeenCalledWith('/api/mes/v1/home');
+    });
+
+    it.each([
+        [['execution.quality'], ['holds', 'bad-parts', 'iqc']],
+        [['execution.supervise'], ['bad-parts']],
+        [['inspections.perform'], ['iqc']],
+        [['receiving.receive', 'inspections.disposition'], ['bad-parts', 'iqc']],
+    ])('总览的质量指标、待办和命令按实际页签权限过滤 %j', async (permissions, allowed) => {
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        await mount('/mes', [], { fetcher: async (path) => Response.json({ data: path.endsWith('/me') ? {
+            user: { id: 2 }, roles: ['Supervisor'], permissions,
+        } : { open_quality_holds_count: 1, urgent_bad_part_cases_count: 2, open_reworks_count: 3, pending_iqc_inspections_count: 4 } }) });
+        await find('main .ws-issue');
+        await keyHandled(container.querySelector('main'), 'k', { ctrlKey: true });
+        const palette = await find('.ws-palette-list');
+        for (const [tab, labels] of [
+            ['holds', ['需要处置的冻结异常', '进行中过程返工单']],
+            ['bad-parts', ['待紧急处理的坏件']],
+            ['iqc', ['待来料检验']],
+        ]) {
+            const target = `a[href="/mes/quality?tab=${tab}"]`;
+            const count = allowed.includes(tab) ? labels.length : 0;
+            expect(container.querySelectorAll(`.ws-stat-grid ${target}`)).toHaveLength(count);
+            expect(container.querySelectorAll(`main ul ${target}`)).toHaveLength(count);
+            for (const label of labels) {
+                expect(container.querySelector('main').textContent).toContain(label);
+                expect(palette.textContent.includes(`查看${label}`)).toBe(allowed.includes(tab));
+            }
+        }
+    });
+
+    it.each([['Supervisor', []], ['Custom', ['execution.supervise']]])('无质量处置权限的 %s 可从紧急通知进入严重冻结摘要', async (role, permissions) => {
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        await mount('/mes', [], { fetcher: async (path) => Response.json({ data: path.endsWith('/me') ? {
+            user: { id: 2 }, roles: [role], permissions,
+        } : { open_quality_holds_count: 2, severe_quality_holds_count: 1, major_quality_holds_count: 1 } }) });
+        const severe = await find('main a[href="/mes/quality?tab=holds&severity=severe"]');
+        expect(container.querySelector('main a[href="/mes/quality?tab=holds"]')).toBeNull();
+        await act(async () => severe.click());
+        expect((await find('main [role="tab"][aria-selected="true"]')).textContent).toBe('严重及致命异常');
+        expect(container.querySelector('main').textContent).not.toContain('访问受限');
+        expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/api/mes/v1/me', '/api/mes/v1/home', '/api/mes/v1/home']);
     });
 
     it('uses the dark lockup and mark on the login side and the light lockup on mobile', async () => {
@@ -283,6 +378,7 @@ describe('MES navigation', () => {
         const path = '/mes/trace?view=internal&serial=SN-123';
         await mount(path, ['trace.after-sales'], { role: 'after-sales' });
         expect((await find('main .mes-alert')).textContent).toContain('内部追溯');
+        expect(container.querySelector('main .mes-alert a')).toBeNull();
         expect(window.location.pathname + window.location.search).toBe(path);
         expect(container.querySelector('main h2')).toBeNull();
     });
@@ -337,11 +433,51 @@ describe('MES navigation', () => {
         expect(container.querySelector('[aria-label="质量总览"]')).toBeNull();
     });
 
-    it('exposes the approval queue without loading order details for an approval-only account', async () => {
-        await mount('/mes/orders', ['approve work order changes'], { role: 'Operator' });
-        expect((await find('main .ws-tb-right button')).textContent).toBe('变更审批队列');
-        expect(container.querySelector('main form[role="search"]')).toBeNull();
+    it.each(['approve work order changes', 'create work orders', 'edit work orders', 'execution.supervise'])(
+        '仅授予 %s 时工单页只开放变更队列，不请求工单和预装', async (permission) => {
+            await mount('/mes/orders', [permission], { role: 'Operator' });
+            expect((await find('main .ws-tb-right button')).textContent).toBe('变更审批队列');
+            expect(container.querySelector('main form[role="search"]')).toBeNull();
+            expect(container.querySelector('a[href="/mes/preassembly"]')).toBeNull();
+            expect(fetch).toHaveBeenCalledTimes(1);
+        },
+    );
+
+    it.each(['/mes/orders/18', '/mes/preassembly'])('只有建单权限时拒绝直接进入 %s，不请求业务数据', async (path) => {
+        await mount(path, ['create work orders'], { role: 'Custom' });
+        expect((await find('main .mes-alert')).textContent).toContain('无权访问');
         expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['Tester', 'Warehouse Manager', 'Custom'])('%s 持工单查看权限时可加载列表和工单详情链接', async (role) => {
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        await mount(role === 'Tester' ? '/mes' : '/mes/orders', [], { fetcher: async (path) => {
+            if (path.endsWith('/me')) return Response.json({ data: {
+                user: { id: 2 }, roles: [role], permissions: ['view work orders'], default_home: '/mes/orders',
+            } });
+            return Response.json({ data: path.endsWith('/planning/options') ? { lines: [] }
+                : [{ id: 18, order_no: 'WO-18', status: 'IN_PROGRESS', execution_release_id: 3, planned_qty: 1, produced_qty: 0 }] });
+        } });
+        expect((await find('main a[href="/mes/orders/18"]')).textContent).toBe('打开电子流转卡');
+        expect(fetch.mock.calls.filter(([path]) => path.startsWith('/api/mes/v1/orders?'))).toHaveLength(1);
+    });
+
+    it.each(['/mes', '/mes/shipping', '/mes/settings'])('无业务权限时从服务端默认页 %s 安全进入个人设置', async (default_home) => {
+        await mount('/mes', [], { fetcher: async (path) => Response.json({ data: path.endsWith('/me')
+            ? { user: { id: 3 }, roles: ['Custom'], permissions: [], default_home } : {} }) });
+        expect((await find('main [role="tab"][aria-selected="true"]')).textContent).toBe('账号安全');
+        expect(location.pathname).toBe('/mes/settings');
+        expect(container.querySelector('main').textContent).not.toContain('访问受限');
+        expect(fetch.mock.calls.some(([path]) => path.endsWith('/home'))).toBe(false);
+    });
+
+    it('无权访问工作台时返回按钮可进入个人设置', async () => {
+        await mount('/mes/shipping', [], { role: 'Custom' });
+        const link = await find('main .mes-alert a');
+        expect(link.pathname).toBe('/mes/settings');
+        await act(async () => link.click());
+        expect((await find('main [role="tab"][aria-selected="true"]')).textContent).toBe('账号安全');
+        expect(location.pathname).toBe('/mes/settings');
     });
 
     it('redirects After Sales from the entry to the real trace page and only shows trace in navigation', async () => {
@@ -545,7 +681,7 @@ describe('MES mobile upload grant', () => {
         } });
         const fileInput = await find('input[type="file"]');
         expect(fileInput.getAttribute('capture')).toBe('environment');
-        expect(fileInput.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
+        expect(fileInput.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp,image/heic,image/heif');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });

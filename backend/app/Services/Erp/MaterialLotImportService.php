@@ -49,6 +49,18 @@ class MaterialLotImportService
      */
     public function import(array $rows, string $strategy = 'update_or_create', ?string $defaultWarehouseCode = null): array
     {
+        return DB::transaction(function () use ($rows, $strategy, $defaultWarehouseCode) {
+            // Keep the snapshot, both warehouse totals and global reconciliation atomic.
+            // Acquire material locks in the same order as stock documents, before lots.
+            $codes = collect($rows)->pluck('material_code')->map(fn ($code) => trim((string) $code))->unique();
+            Material::whereIn('code', $codes)->orderBy('id')->lockForUpdate()->get(['id']);
+
+            return $this->importLocked($rows, $strategy, $defaultWarehouseCode);
+        }, 3);
+    }
+
+    private function importLocked(array $rows, string $strategy, ?string $defaultWarehouseCode): array
+    {
         /** @var array<string, array{0: int, 1: int}> touched (warehouse, material) pairs to reconcile */
         $touched = [];
         $units = UnitNormalizer::forCurrentTenant();
@@ -146,18 +158,28 @@ class MaterialLotImportService
             $attributes = [
                 'quantity_available' => $quantity,
                 'unit_of_measure' => $unit['unit'] ?? (string) $material->unit_of_measure,
-                'supplier_lot_no' => $row['supplier_lot_no'] ?? null,
-                'supplier_reference' => $row['supplier_reference'] ?? null,
-                'manufacturing_date' => $row['manufacturing_date'] ?? null,
-                'expiry_date' => $row['expiry_date'] ?? null,
-                'warehouse_id' => $warehouse?->id,
+                ...array_intersect_key($row, array_flip(['supplier_lot_no', 'supplier_reference', 'manufacturing_date', 'expiry_date'])),
             ];
+            if ($warehouse) {
+                $attributes['warehouse_id'] = $warehouse->id;
+            } elseif ($existing?->warehouse_id !== null) {
+                $warehouse = $existing->warehouse;
+                if (! $warehouse?->acceptsMaterials()) {
+                    return $this->error('warehouse_code', '原批次仓库不可用，请指定原料仓。');
+                }
+            }
 
             if (array_key_exists('revision', $row)) {
                 $rev = trim((string) $row['revision']);
                 $attributes['extra_data'] = [...($existing?->extra_data ?? []), 'revision' => $rev === '' ? null : $rev];
             }
 
+            $oldWarehouse = $existing?->warehouse_id;
+            $moving = $oldWarehouse !== null && $oldWarehouse !== $warehouse?->id;
+            if ($moving) {
+                $attributes['extra_data'] = $attributes['extra_data'] ?? $existing->extra_data ?? [];
+                unset($attributes['extra_data']['receiving_location_id']);
+            }
             if ($location) {
                 $attributes['extra_data'] = [
                     ...($attributes['extra_data'] ?? $existing?->extra_data ?? []),
@@ -186,41 +208,39 @@ class MaterialLotImportService
                 }
             }
 
+            // ReportsImportRows runs each row in a savepoint. Only successful writes
+            // enter the reconciliation set, even when a later row fails validation.
+            if ($existing) {
+                $attributes['quantity_received'] = max((float) $existing->quantity_received, $quantity);
+                $existing->fill($attributes);
+                if (! $isProtected && $quantity > 0 && $existing->status === MaterialLot::STATUS_CONSUMED) {
+                    $existing->status = $existing->isExpired() ? MaterialLot::STATUS_EXPIRED : MaterialLot::STATUS_RELEASED;
+                }
+                if ($moving) {
+                    $existing->warehouseStocks()->where('warehouse_id', $oldWarehouse)
+                        ->update(['quantity' => 0, 'erp_synced_at' => now()]);
+                }
+                $existing->save();
+                $lot = $existing;
+            } else {
+                $lot = MaterialLot::create([
+                    'lot_number' => $lotNumber,
+                    'material_id' => $material->id,
+                    'quantity_received' => max((float) ($row['quantity_received'] ?? 0), $quantity),
+                    'received_at' => ErpTimestamp::local($row['received_at'] ?? null),
+                    'status' => $status ?? MaterialLot::STATUS_RELEASED,
+                    ...$attributes,
+                ]);
+            }
+            $this->syncLotBalance($lot, $warehouse, $quantity);
+            if ($moving) {
+                $touched[$oldWarehouse.':'.$material->id] = [$oldWarehouse, $material->id];
+            }
             if ($warehouse) {
                 $touched[$warehouse->id.':'.$material->id] = [$warehouse->id, $material->id];
             }
 
-            // The lot row and its warehouse balance are one fact — writing them in
-            // separate statements is how the balance drift this class exists to
-            // prevent would creep back in.
-            if ($existing) {
-                DB::transaction(function () use ($existing, $attributes, $quantity, $warehouse) {
-                    // Never shrink quantity_received below what is available — the ERP
-                    // may only report the free remainder of a larger receipt.
-                    $attributes['quantity_received'] = max((float) $existing->quantity_received, $quantity);
-                    $existing->update($attributes);
-                    $this->syncLotBalance($existing, $warehouse, $quantity);
-                });
-
-                return $this->updated();
-            }
-
-            DB::transaction(function () use ($row, $material, $lotNumber, $status, $attributes, $quantity, $warehouse) {
-                $lot = MaterialLot::create([
-                    'lot_number' => $lotNumber,
-                    'material_id' => $material->id,
-                    'quantity_received' => (float) ($row['quantity_received'] ?? $quantity),
-                    'received_at' => $row['received_at'] ?? now(),
-                    // An ERP-reported free quantity is stock the ERP already cleared
-                    // for use, so it lands released rather than awaiting inspection.
-                    'status' => $status ?? MaterialLot::STATUS_RELEASED,
-                    ...$attributes,
-                ]);
-
-                $this->syncLotBalance($lot, $warehouse, $quantity);
-            });
-
-            return $this->created();
+            return $existing ? $this->updated() : $this->created();
         });
 
         $this->reconcileWarehouseTotals($touched);
@@ -238,7 +258,7 @@ class MaterialLotImportService
             return;
         }
 
-        WarehouseStock::updateOrCreate(
+        WarehouseStock::query()->withCasts(['quantity' => 'decimal:4'])->updateOrCreate(
             [
                 'warehouse_id' => $warehouse->id,
                 'material_id' => $lot->material_id,
@@ -283,7 +303,7 @@ class MaterialLotImportService
 
         DB::transaction(function () use ($pairs, $totals) {
             foreach ($pairs as $key => [$warehouseId, $materialId]) {
-                WarehouseStock::updateOrCreate(
+                WarehouseStock::query()->withCasts(['quantity' => 'decimal:4'])->updateOrCreate(
                     [
                         'warehouse_id' => $warehouseId,
                         'material_id' => $materialId,
@@ -291,7 +311,7 @@ class MaterialLotImportService
                         'product_type_id' => null,
                     ],
                     [
-                        'quantity' => round((float) ($totals[$key]->total ?? 0), 3),
+                        'quantity' => round((float) ($totals[$key]->total ?? 0), 4),
                         'erp_synced_at' => now(),
                     ],
                 );

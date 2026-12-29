@@ -2,10 +2,13 @@
 
 namespace App\Services\Execution;
 
+use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportService;
+use App\Services\Quality\MaterialLotStopService;
+use App\Support\InspectionPermissions;
 use Illuminate\Support\Facades\DB;
 
 class UnitWorklist
@@ -23,7 +26,7 @@ class UnitWorklist
             ->leftJoin('pallets as stacked', 'stacked.id', '=', 'box.pallet_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
             ->get(['c.id', 'c.work_order_id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.operation_cycles', 'c.fqc_at', 'c.completed_at',
-                'u.serial_no', 'u.psn', 'u.packed_at', 'u.status', 'box.status as box_state', 'direct.status as direct_state', 'stacked.status as stacked_state']);
+                'u.serial_no', 'u.psn', 'u.packed_at', 'u.status', 'u.extra_data', 'box.status as box_state', 'direct.status as direct_state', 'stacked.status as stacked_state']);
         $ids = $cards->pluck('id');
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
             ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
@@ -34,11 +37,12 @@ class UnitWorklist
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))
             ->get()->groupBy('card_id')->map(fn ($rows) => $rows->keyBy(fn ($row) => $row->step_no.':'.$row->cycle));
         $signed = DB::table('execution_route_tasks')->whereIn('card_id', $ids)->get(['card_id', 'cycle', 'step_no', 'kind', 'task_key', 'performed_by'])->groupBy('card_id');
-        $holds = DB::table('execution_holds')->whereIn('batch_id', $cards->pluck('batch_id')->unique())->whereNull('cleared_at')->get(['card_id', 'batch_id', 'kind'])->groupBy('batch_id');
+        $holds = DB::table('execution_holds')->whereIn('batch_id', $cards->pluck('batch_id')->unique())->whereNull('cleared_at')
+            ->get(['id', 'card_id', 'batch_id', 'kind', 'step_no'])->groupBy('batch_id');
         $repairs = DB::table('execution_reworks')->whereIn('card_id', $ids)->whereNull('closed_at')->get()->keyBy('card_id');
         $tests = DB::table('execution_tests')->whereIn('card_id', $ids)->orderByDesc('tested_at')->orderByDesc('id')->get(['card_id', 'cycle', 'step_no', 'verdict'])->groupBy('card_id');
         $ipqc = IpqcRequirement::load($cards, $plans->flatMap(fn ($plan) => $plan['steps']));
-        $recallHolds = \App\Services\Quality\MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
+        $recallHolds = MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
             ->pluck('u.serial_unit_id')->flip();
         $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')
             ->concat(DB::table(SemiFinishedStockService::RECEIPTS)->whereIn('card_id', $ids)->pluck('card_id'))->flip();
@@ -56,7 +60,7 @@ class UnitWorklist
         $operator = ! $qualityOnly && Execution::can($actor, Execution::OPERATE);
         $quality = Execution::can($actor, Execution::QUALITY);
         $final = Execution::can($actor, Execution::FINAL);
-        $warehouse = ! $qualityOnly && Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE);
+        $warehouse = ! $qualityOnly && Execution::can($actor, InspectionPermissions::RECEIVE);
         $device = ! $qualityOnly && Execution::can($actor, Execution::DEVICE);
         $url = '/operator/work-order/'.$order->id.'/traveler';
         $tasks = [];
@@ -92,7 +96,13 @@ class UnitWorklist
             $current = $ready ? implode('、', array_column($ready, 'name')) : ($pending ? '等待前置工序' : '工序已完成');
             $units[] = ['id' => $card->serial_unit_id, 'label' => $identifier, 'psn' => $card->psn, 'href' => $href, 'current' => $needsLabel ? '待实物回扫' : $current,
                 'status' => $recallHolds->has($card->serial_unit_id) && $card->status !== 'scrapped' ? 'blocked' : $card->status, 'stored' => $stored->has($card->id)];
-            $add = function (string $action, string $place, string $node, string $tab = '工艺流程', array $stations = [], ?int $at = null) use (&$tasks, $card, $identifier, $href, $station) {
+            $rw = $repairs->get($card->id);
+            $blocked = $holds->get($card->batch_id, collect())->filter(fn ($h) => ! $h->card_id || $h->card_id === $card->id);
+            $extraHold = json_decode($card->extra_data ?? '{}', true, flags: JSON_THROW_ON_ERROR)['hold'] ?? null;
+            $unavailable = $rw ? Execution::hasUnrelatedReworkHold($blocked, $rw, $extraHold)
+                : ($blocked->isNotEmpty() || $card->status === SerialUnit::STATUS_BLOCKED || ! empty($extraHold));
+            $reinspection = ! $unavailable && $rw?->status === 'awaiting_retest';
+            $add = function (string $action, string $place, string $node, string $tab = '工艺流程', array $stations = [], ?int $at = null) use (&$tasks, $card, $identifier, $href, $station, $reinspection) {
                 if ($station !== null && ($at !== null && $station !== $at || $stations !== [] && ! in_array($station, $stations, true))) {
                     return;
                 }
@@ -100,7 +110,7 @@ class UnitWorklist
                     $stations = [$station];
                 }
                 $tasks[] = ['unit' => $card->serial_unit_id, 'identifier' => $identifier, 'action' => $action, 'place' => $place, 'node' => $node, 'tab' => $tab,
-                    'stations' => $stations,
+                    'stations' => $stations, 'reinspection' => $reinspection,
                     'href' => $href.'&'.http_build_query(['node' => $node, 'tab' => $tab])];
             };
             if ($orderBlocker || in_array($card->status, ['shipped', 'scrapped'], true)) {
@@ -115,8 +125,6 @@ class UnitWorklist
 
                 continue;
             }
-            $rw = $repairs->get($card->id);
-            $blocked = $holds->get($card->batch_id, collect())->filter(fn ($h) => ! $h->card_id || $h->card_id === $card->id);
             if ($rw && $rw->status !== 'awaiting_retest') {
                 $target = collect($steps)->firstWhere('number', $rw->target_step);
                 if ($target && $operator && ($rw->status === 'open' ? $operatorCandidates($target) : $operatorAt($target) && $rw->claimed_by === $actor->id)) {
@@ -126,7 +134,7 @@ class UnitWorklist
 
                 continue;
             }
-            if (($blocked->isNotEmpty() || $card->status === 'blocked') && (! $rw || $blocked->where('kind', '!=', 'test')->isNotEmpty())) {
+            if ($unavailable) {
                 if ($quality) {
                     $add('处置异常', $step['name'] ?? '质量', 'm-'.($step['number'] ?? $steps[0]['number']), '质量与返工');
                 }
@@ -147,13 +155,15 @@ class UnitWorklist
             $sealed = $card->packed_at && ($card->box_state || $palletState)
                 && $card->box_state !== 'open' && $palletState !== 'open';
             $completed = $signed->get($card->id, collect())->filter(fn ($task) => (int) $task->cycle === Execution::stepCycle($card, $task->step_no));
+            $feederSteps = $pending;
+            if ($rw) {
+                $targetDone = in_array($rw->target_step, $finished, true);
+                $canRetest = fn ($stage) => ($targetDone || $stage['number'] === $rw->target_step)
+                    && Execution::allowsRetestStep($frozenPlan, $rw, $stage['number']);
+                $ready = array_filter($ready, $canRetest);
+                $feederSteps = array_filter($pending, $canRetest);
+            }
             if ($isGraph) {
-                $feederSteps = $pending;
-                if ($rw) {
-                    $canRetest = fn ($stage) => Execution::allowsRetestStep($frozenPlan, $rw, $stage['number']);
-                    $ready = array_filter($ready, $canRetest);
-                    $feederSteps = array_filter($feederSteps, $canRetest);
-                }
                 $this->addFeeders($feederSteps, $completed, $operator, $qualified, $add);
             }
             foreach ($pending ? $ready : [null] as $step) {
@@ -250,7 +260,7 @@ class UnitWorklist
                         }
                     }
                 }
-                foreach ($steps as $stage) {
+                foreach ($feederSteps as $stage) {
                     if ($stage['number'] < $number) {
                         continue;
                     }
@@ -289,7 +299,7 @@ class UnitWorklist
                 } elseif ($shortages === [] && $prerequisites && ($operator && $operatorAt($step) || $device && $step['test'] && $qualifiedAt($step, true))) {
                     $tested = $tests->get($card->id, collect())->first(fn ($r) => $r->step_no === $number && $r->cycle === $cycle)?->verdict === 'pass';
                     if ($step['test'] && ! empty($step['test_report'])) {
-                        $tested = \App\Services\Execution\Testing\TestReportService::requirementsMet($card, $step);
+                        $tested = TestReportService::requirementsMet($card, $step);
                     }
                     if ((! $operator || ! $operatorAt($step)) && ($tested || ($step['timed'] && ! $records->get($number)?->started_at))) {
                         continue;

@@ -11,6 +11,7 @@ function BadPartForm({ job, materials, request, busy, registered }) {
     const [unboxing, setUnboxing] = useState(!job.unit);
     const [binding, setBinding] = useState(null);
     const [materialId, setMaterialId] = useState('');
+    const [bomKey, setBomKey] = useState('');
     const [selectedLot, setSelectedLot] = useState('');
     const defects = useDefectCodes();
     const options = useBadPartOptions(job.order_id, unboxing ? null : job);
@@ -22,28 +23,48 @@ function BadPartForm({ job, materials, request, busy, registered }) {
         if (unboxing || binding !== null || (!job.installed_components && options.loading)) return;
         setBinding(installed.length === 1 ? String(installed[0].id) : '');
     }, [unboxing, binding, job.installed_components, options.loading, installed]);
-    const lots = options.data?.signed_lots ?? [];
+    const needsLot = unboxing || !selected;
+    const lots = (options.data?.signed_lots ?? []).filter((row) => lotId(row) > 0 && row.material_id > 0
+        && (row.available_quantity == null || row.available_quantity > 0));
     const signedMaterials = [...new Map(lots.map((row) => [String(row.material_id), row])).values()];
-    const selectedMaterial = materialId || (signedMaterials.length === 1 ? String(signedMaterials[0].material_id) : '');
-    const matching = lots.filter((row) => String(row.material_id) === selectedMaterial);
+    const material = bomKey ? materials.find((row) => materialKey(row) === bomKey) : materials[0];
+    const selectedMaterial = unboxing ? materialId || (signedMaterials.length === 1 ? String(signedMaterials[0].material_id) : '')
+        : String(material?.id ?? '');
+    const matching = lots.filter((row) => String(row.material_id) === selectedMaterial
+        && (unboxing || material?.revision == null || row.material_revision === undefined || row.material_revision === material.revision));
     const lot = selectedLot ? matching.find((row) => String(lotId(row)) === selectedLot) : matching.length === 1 ? matching[0] : null;
     const staleBinding = selected && !installed.some((row) => String(row.id) === selected);
-    const disabled = busy || !defects.ready || (unboxing ? !lot || options.loading || Boolean(options.error)
-        : (!job.installed_components && options.loading) || Boolean(staleBinding));
+    let lotHint;
+    if (needsLot && !options.loading && !options.error) {
+        if (!lots.length) lotHint = '此工单暂无可用的已签收物料批次，请先核对签收情况。';
+        else if (!unboxing && !material) lotHint = '请核对当前工序的 BOM 物料，或选择原装件。';
+        else if (selectedMaterial && !matching.length) lotHint = '该物料暂无可用的已签收批次，请核对物料版本并完成签收。';
+    }
+    let disabledReason;
+    if (busy) disabledReason = '正在提交，请稍候。';
+    else if (!unboxing && staleBinding) disabledReason = '原装件已变化，请重新选择。';
+    else if (options.loading && (needsLot || !job.installed_components)) disabledReason = '正在读取装件和签收批次。';
+    else if (needsLot && options.error) disabledReason = '请重新读取工单的装件和签收批次。';
+    else if (needsLot && !lot) disabledReason = lotHint || (selectedMaterial ? '请选择已签收物料批次。' : '请先选择开箱物料。');
+    else if (!defects.ready) disabledReason = '请先完成缺陷代码的读取。';
+
+    function changeMode(next) {
+        if (unboxing !== next) setSelectedLot('');
+        setUnboxing(next);
+    }
 
     function submit(event) {
         event.preventDefault();
         const data = new FormData(event.currentTarget);
         const code = data.get('defect_code_id');
-        if (disabled || (defects.codes.length && !code)) return;
-        const material = materials.find((row) => materialKey(row) === data.get('material'));
+        if (disabledReason || (defects.codes.length && !code)) return;
         const detail = unboxing ? {
             work_order_id: job.order_id, material_id: lot.material_id, material_lot_id: lotId(lot),
             material_revision: lot.material_revision ?? null, quantity: data.get('quantity'),
         } : selected ? { component_binding_id: Number(selected) } : {
             defective_identifier: data.get('identifier').trim() || null,
             quantity: data.get('quantity'),
-            ...(material && { material_id: material.id, material_revision: material.revision ?? null }),
+            material_id: material.id, material_revision: material.revision ?? null, material_lot_id: lotId(lot),
         };
         request('/bad-part', {
             ...detail, ...(code && { defect_code_id: Number(code) }),
@@ -54,19 +75,33 @@ function BadPartForm({ job, materials, request, busy, registered }) {
     return <form className="mes-form" onSubmit={submit}>
         <div className="mes-button-row">
             <Button variant={!unboxing ? 'primary' : 'secondary'} aria-pressed={!unboxing} disabled={busy || !job.unit}
-                onClick={() => setUnboxing(false)}>在制整机坏件</Button>
+                onClick={() => changeMode(false)}>在制整机坏件</Button>
             <Button variant={unboxing ? 'primary' : 'secondary'} aria-pressed={unboxing} disabled={busy || !job.order_id}
-                onClick={() => setUnboxing(true)}>开箱坏件（无整机）</Button>
+                onClick={() => changeMode(true)}>开箱坏件（无整机）</Button>
         </div>
         <p className="mes-muted">{unboxing ? '工单 ' + (job.order_no || job.order_id) : job.serial + ' · ' + job.step_name}</p>
         {options.error && <InlineAlert tone="warning" actions={<Button variant="secondary" onClick={options.refresh}>重新读取</Button>}>
             无法读取工单的装件和签收批次。{options.error.message}
         </InlineAlert>}
-        {unboxing ? <>
-            {options.loading ? <p role="status">正在读取已签收批次…</p> : !lots.length && !options.error &&
-                <InlineAlert tone="warning">此工单暂无可用的已签收物料，请先核对签收情况。</InlineAlert>}
+        {!unboxing && <>
+            <p className="mes-muted">误扫未坏请使用物料清单中的“撤销误绑”，仅实物损坏无法继续使用时登记坏件。</p>
+            {staleBinding && !options.loading && <InlineAlert tone="warning">在装件已变化，请重新选择原装件或按物料登记。</InlineAlert>}
+            {(installed.length > 0 || staleBinding) && <label className="st-field">原装件
+                <select name="component_binding_id" value={selected} onChange={(event) => {
+                    setBinding(event.target.value);
+                    setSelectedLot('');
+                }}>
+                    {staleBinding && <option disabled value={selected}>原装件已变化，请重新选择</option>}
+                    <option value="">按条码或 BOM 物料登记</option>
+                    {installed.map((row) => <option key={row.id} value={row.id}>{row.identifier} · 数量 {row.quantity}</option>)}
+                </select>
+            </label>}
+        </>}
+        {needsLot && <>
+            {options.loading && <p role="status">正在读取已签收批次…</p>}
+            {lotHint && <InlineAlert tone="warning">{lotHint}</InlineAlert>}
             <div className="st-fields">
-                <label className="st-field">开箱物料
+                {unboxing ? <label className="st-field">开箱物料
                     <select required name="material_id" value={selectedMaterial} onChange={(event) => {
                         setMaterialId(event.target.value);
                         setSelectedLot('');
@@ -76,8 +111,18 @@ function BadPartForm({ job, materials, request, busy, registered }) {
                             {row.material_code} · {row.material_name}
                         </option>)}
                     </select>
-                </label>
-                <label className="st-field">已签收批次
+                </label> : <label className="st-field">BOM 物料
+                    <select name="material" required value={material ? materialKey(material) : ''} onChange={(event) => {
+                        setBomKey(event.target.value);
+                        setSelectedLot('');
+                    }}>
+                        {!material && <option value="">请选择物料</option>}
+                        {materials.map((row) => <option key={materialKey(row)} value={materialKey(row)}>
+                            {row.code} {row.name} {row.revision}
+                        </option>)}
+                    </select>
+                </label>}
+                <label className="st-field">已签收物料批次
                     <select required name="material_lot_id" value={lot ? lotId(lot) : ''} onChange={(event) => setSelectedLot(event.target.value)}>
                         <option value="">请选择批次</option>
                         {matching.map((row) => <option key={lotId(row)} value={lotId(row)}>
@@ -87,34 +132,17 @@ function BadPartForm({ job, materials, request, busy, registered }) {
                     </select>
                 </label>
             </div>
-        </> : <>
-            <p className="mes-muted">误扫未坏请使用物料清单中的“撤销误绑”，仅实物损坏无法继续使用时登记坏件。</p>
-            {staleBinding && !options.loading && <InlineAlert tone="warning">在装件已变化，请重新选择原装件或按物料登记。</InlineAlert>}
-            {(installed.length > 0 || staleBinding) && <label className="st-field">原装件
-                <select name="component_binding_id" value={selected} onChange={(event) => setBinding(event.target.value)}>
-                    {staleBinding && <option disabled value={selected}>原装件已变化，请重新选择</option>}
-                    <option value="">按条码或 BOM 物料登记</option>
-                    {installed.map((row) => <option key={row.id} value={row.id}>{row.identifier} · 数量 {row.quantity}</option>)}
-                </select>
-            </label>}
-            {!selected && materials.length > 0 && <label className="st-field">BOM 物料
-                <select name="material" required>
-                    {materials.map((row) => <option key={materialKey(row)} value={materialKey(row)}>
-                        {row.code} {row.name} {row.revision}
-                    </option>)}
-                </select>
-            </label>}
-            {!selected && <label className="st-field">坏件批次 / 序列号<input name="identifier" maxLength={128} autoComplete="off" /></label>}
+            {!unboxing && <label className="st-field">坏件批次 / 序列号<input name="identifier" maxLength={128} autoComplete="off" /></label>}
+            <label className="st-field">数量
+                <input name="quantity" key={lot ? lotId(lot) : 'unit'} inputMode="decimal" type="number"
+                    min="0.0001" step="0.0001" max={lot?.available_quantity} required
+                    defaultValue={Math.min(1, lot?.available_quantity ?? 1)} />
+            </label>
         </>}
-        {(unboxing || !selected) && <label className="st-field">数量
-            <input name="quantity" key={unboxing && lot ? lotId(lot) : 'unit'} inputMode="decimal" type="number"
-                min="0.0001" step="0.0001" max={unboxing ? lot?.available_quantity : undefined} required
-                defaultValue={unboxing ? Math.min(1, lot?.available_quantity ?? 1) : 1} />
-        </label>}
         <DefectCodeField resource={defects} />
         {defects.codes?.length === 0 && <label className="st-field">缺陷类别（选填）<input name="category" maxLength={64} /></label>}
         <label className="st-field">缺陷描述<textarea name="reason" required maxLength={1500} /></label>
-        <Button type="submit" variant="danger" disabled={disabled}>登记坏件</Button>
+        <Button type="submit" variant="danger" disabled={Boolean(disabledReason)} title={disabledReason}>登记坏件</Button>
     </form>;
 }
 

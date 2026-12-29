@@ -7,7 +7,7 @@
     html, body {
         margin: 0;
         padding: 0;
-        font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif;
+        font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif;
         font-size: 9pt;
         color: #000;
     }
@@ -36,7 +36,7 @@
     .line { line-height: 1.25; margin-bottom: 0.4mm; }
     .wo-number { font-weight: bold; font-size: 12pt; }
     .product { font-size: 10pt; font-weight: 600; }
-    .lot { font-size: 9pt; font-family: DejaVu Sans Mono, monospace; }
+    .lot { font-size: 9pt; font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace; }
     .muted { color: #555; font-size: 8pt; }
     .barcode-row {
         position: absolute;
@@ -50,7 +50,7 @@
         height: {{ max(8, $heightMm * 0.22) }}mm;
     }
     .barcode-value {
-        font-family: DejaVu Sans Mono, monospace;
+        font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace;
         font-size: 8pt;
         letter-spacing: 0.5px;
     }

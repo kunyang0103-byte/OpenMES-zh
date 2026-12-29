@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Extension\Contracts\ScopeProvider;
 use App\Http\Controllers\Controller;
 use App\Support\SoftDeleteRegistry;
 use App\Sync\CollectionBroadcaster;
@@ -53,7 +54,7 @@ class CollectionController extends Controller
         // snapshot to the user's current scope. DB::table() never sees the
         // Eloquent global scopes such a module puts on its models, so this is
         // where the snapshot learns about them.
-        $scopes = app(\App\Extension\Contracts\ScopeProvider::class);
+        $scopes = app(ScopeProvider::class);
         $scopes->constrainSnapshot($name, $shape->table(), $query, $user);
 
         // Tell the client which channel to subscribe to. Global (non-tenant)
@@ -71,6 +72,9 @@ class CollectionController extends Controller
         // (while every write with seq <= watermarkSeq already committed before this
         // query runs and is visible in $rows).
         $watermarkSeq = CollectionBroadcaster::currentSequence();
+        if ($limit = ShapeRegistry::SNAPSHOT_LIMITS[$name] ?? null) {
+            $query->orderByDesc($shape->table().'.id')->limit($limit);
+        }
         $rows = $query->get();
 
         return response()->json([

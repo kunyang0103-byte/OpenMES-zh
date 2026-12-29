@@ -26,6 +26,7 @@ class LabelFileNameTest extends TestCase
         $operator->assignRole('Operator');
         $this->seed(LabelTemplatesSeeder::class);
         $order = WorkOrder::factory()->create(['order_no' => 'WO/2026/0001']);
+        $operator->lines()->attach($order->line_id);
         $batch = Batch::factory()->create(['work_order_id' => $order->id, 'lot_number' => 'LOT 26/001']);
 
         $this->actingAs($operator)->get(route('packaging.labels.work-order.pdf', $order))

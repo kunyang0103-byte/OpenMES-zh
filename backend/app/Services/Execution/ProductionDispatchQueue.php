@@ -16,7 +16,7 @@ class ProductionDispatchQueue
         $result = ['ready' => [], 'waiting' => []];
         foreach ($rows as $order) {
             $desk = $this->worklist->forOrder($order, $actor, $station, $qualityOnly);
-            $task = $desk['tasks'][0] ?? null;
+            $task = collect($desk['tasks'])->firstWhere('reinspection', true) ?? $desk['tasks'][0] ?? null;
             $shortages = $qualityOnly ? [] : array_column($desk['shortages'], 'code');
             $materialWait = $qualityOnly ? null : ($desk['material_waits'][0] ?? null);
             $launch = $desk['can_launch'] && $shortages === [];
@@ -32,7 +32,7 @@ class ProductionDispatchQueue
                 }];
             if ($task || $launch || $desk['preparation_stations'] !== []) {
                 $result['ready'][] = $row + ['reason' => match (true) {
-                    $task !== null => $task['identifier'].' · '.$task['action'],
+                    $task !== null => $task['identifier'].' · '.(($task['reinspection'] ?? false) ? '返工复检 · ' : '').$task['action'],
                     $preparation !== null => '待工单准备 · '.$preparation['name'],
                     default => $desk['requires_unit_label'] ? '待贴标' : '待上线',
                 }];

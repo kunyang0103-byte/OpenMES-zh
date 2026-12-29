@@ -123,4 +123,26 @@ class SpreadsheetReaderTest extends TestCase
         $this->assertSame([], $out['headers']);
         $this->assertSame(0, $out['total']);
     }
+
+    public function test_chinese_excel_csv_and_sparse_workbook_keep_source_rows_and_column_gaps(): void
+    {
+        $content = "物料编码,数量\n泵体,5\n";
+        foreach (['GBK', 'GB18030'] as $encoding) {
+            $file = $this->write(iconv('UTF-8', $encoding, $content));
+            $this->assertSame('泵体', $this->reader->read($file)['rows'][0]['物料编码']);
+        }
+
+        $book = new Spreadsheet;
+        $sheet = $book->getActiveSheet();
+        $sheet->setCellValue('A1', '编码')->setCellValue('C1', '数量');
+        $sheet->setCellValue('A251', '泵体')->setCellValue('C251', 1235);
+        $sheet->getStyle('XFD500')->getFont()->setBold(true);
+        $sheet->getStyle('C251')->getNumberFormat()->setFormatCode('#,##0');
+        $path = $this->write('', 'xlsx');
+        (new Xlsx($book))->save($path);
+        $book->disconnectWorksheets();
+        $out = $this->reader->read($path);
+        $this->assertSame([['编码' => '泵体', '数量' => '1235', '_row' => 251]], $out['rows']);
+        $this->assertSame(1, $out['total']);
+    }
 }

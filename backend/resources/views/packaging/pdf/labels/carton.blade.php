@@ -39,19 +39,19 @@
     <style>
         @page { size: {{ $widthMm }}mm {{ $heightMm }}mm; margin: 0; }
         * { box-sizing: border-box; }
-        html, body { margin: 0; padding: 0; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; color: #000; }
+        html, body { margin: 0; padding: 0; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif; color: #000; }
         .label { position: relative; width: {{ $widthMm }}mm; height: {{ $heightMm - 0.5 }}mm; overflow: hidden; }
         .page-break { page-break-before: always; }
         .abs { position: absolute; white-space: nowrap; overflow: hidden; }
-        .no { left: {{ $m }}mm; top: {{ $m }}mm; width: {{ $textW }}mm; font-family: DejaVu Sans Mono, monospace; font-weight: bold; font-size: {{ $noPt }}pt; line-height: 1.15; }
+        .no { left: {{ $m }}mm; top: {{ $m }}mm; width: {{ $textW }}mm; font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace; font-weight: bold; font-size: {{ $noPt }}pt; line-height: 1.15; }
         .meta { left: {{ $m }}mm; top: {{ $metaTop }}mm; width: {{ $textW }}mm; font-size: {{ $metaPt }}pt; color: #333; line-height: 1.35; }
         .qr { right: {{ $m }}mm; top: {{ $m }}mm; width: {{ $qr }}mm; height: {{ $qr }}mm; }
         .qr img { width: {{ $qr }}mm; height: {{ $qr }}mm; }
         .bar { left: {{ $m }}mm; top: {{ $barTop }}mm; width: {{ $widthMm - 2 * $m }}mm; height: {{ $barH }}mm; text-align: center; }
         .bar img { max-width: 100%; height: {{ $barH }}mm; }
         .units { position: absolute; left: {{ $m }}mm; top: {{ $unitsTop }}mm; width: {{ $widthMm - 2 * $m }}mm; border-collapse: collapse; border-top: 0.3mm solid #000; }
-        .units td { font-family: DejaVu Sans Mono, monospace; font-size: 7pt; line-height: 1.35; padding: 0 1mm 0 0; white-space: nowrap; }
-        .units td.more { color: #555; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; }
+        .units td { font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace; font-size: 7pt; line-height: 1.35; padding: 0 1mm 0 0; white-space: nowrap; }
+        .units td.more { color: #555; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif; }
     </style>
 </head>
 <body>

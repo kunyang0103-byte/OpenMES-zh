@@ -26,6 +26,12 @@ class AuthService
                 ]);
             }
 
+            if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
+                throw ValidationException::withMessages([
+                    'username' => ['此账号已启用双重验证，请在网页登录并完成验证。'],
+                ]);
+            }
+
             $user->update(['last_login_at' => now()]);
             $token = $user->createToken(
                 'api-token',

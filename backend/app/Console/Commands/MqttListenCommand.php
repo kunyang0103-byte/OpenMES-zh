@@ -7,8 +7,12 @@ use App\Models\MachineConnection;
 use App\Services\Connectivity\MqttSubscriptionRejections;
 use App\Services\Connectivity\ReconnectBackoff;
 use App\Services\Machine\RuntimeMonitor;
+use App\Support\TimezoneRegistry;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use PDOException;
 use PhpMqtt\Client\ConnectionSettings;
 use PhpMqtt\Client\Exceptions\MqttClientException;
 use PhpMqtt\Client\MqttClient;
@@ -82,37 +86,53 @@ class MqttListenCommand extends Command
             }
 
             $now = microtime(true);
-            if ($now - $lastReconcile >= self::RECONCILE_SECONDS) {
-                $this->reconcile($only, $dryRun);
-                $lastReconcile = $now;
-            }
-
-            if (empty($this->managed)) {
-                // Nothing to service yet — wait, then reconcile again.
+            if (! $this->backoff->ready('database', $now)) {
                 usleep(200_000);
 
                 continue;
+            }
+
+            $lastReconcile = $this->tick($only, $dryRun, $lastReconcile, $now);
+            usleep($this->managed ? 50_000 : 200_000);
+        }
+
+        $this->shutdown();
+
+        return self::SUCCESS;
+    }
+
+    private function tick(?string $only, bool $dryRun, float $lastReconcile, float $now): float
+    {
+        try {
+            if ($now - $lastReconcile >= self::RECONCILE_SECONDS) {
+                $this->reconcile($only, $dryRun);
+                $lastReconcile = $now;
             }
 
             foreach ($this->managed as $id => $entry) {
                 try {
                     $entry['client']->loopOnce(microtime(true), false);
                     $this->handleRejections($id);
+                } catch (PDOException $e) {
+                    throw $e;
                 } catch (\Throwable $e) {
                     $this->error("[{$id}] loop error: {$e->getMessage()}");
                     Log::warning('MQTT client loop error', ['connection_id' => $id, 'error' => $e->getMessage()]);
-                    $entry['conn']->markError($e->getMessage());
                     $this->teardown($id);
-                    $this->backoff->failed($id, microtime(true)); // dropped → retried after a pause
+                    $this->backoff->failed($id, microtime(true));
+                    $entry['conn']->markError($e->getMessage());
                 }
             }
+            $this->backoff->succeeded('database');
 
-            usleep(50_000); // 50ms breather so the round-robin doesn't busy-spin
+            return $lastReconcile;
+        } catch (PDOException $e) {
+            $wait = $this->backoff->failed('database', microtime(true));
+            Log::warning('MQTT 数据库访问失败，将重试。', ['delay_seconds' => $wait, 'code' => $e->getCode()]);
+            DB::disconnect();
+
+            return 0.0;
         }
-
-        $this->shutdown();
-
-        return self::SUCCESS;
     }
 
     /**
@@ -131,6 +151,7 @@ class MqttListenCommand extends Command
         }
 
         $active = $query->get()->keyBy('id');
+        TimezoneRegistry::refresh();
 
         // Tell the connection pages this listener is running for each of
         // them — including ones whose broker is down, so the page shows the
@@ -179,9 +200,12 @@ class MqttListenCommand extends Command
             try {
                 $conn->update(['status' => 'connecting', 'status_message' => null]);
                 $this->managed[$id] = $this->connectAndSubscribe($conn, $cfg, $dryRun) + ['sig' => $sig, 'conn' => $conn];
-                $this->backoff->succeeded($id);
                 $conn->markConnected();
+                $this->backoff->succeeded($id);
                 $this->info("[{$id}] {$conn->name} connected → {$cfg->broker_host}:{$cfg->broker_port}");
+            } catch (PDOException $e) {
+                $this->teardown($id);
+                throw $e;
             } catch (MqttClientException $e) {
                 $wait = $this->backoff->failed($id, microtime(true));
                 $this->error("[{$id}] connect failed: {$e->getMessage()} — next try in {$wait}s");
@@ -203,7 +227,7 @@ class MqttListenCommand extends Command
     {
         $rejections = new MqttSubscriptionRejections;
         $client = $this->buildClient($cfg, $rejections);
-        $client->connect($this->buildSettings($cfg), $cfg->clean_session);
+        $this->connect($client, $cfg);
 
         // One handler per received message, not one callback per subscription:
         // the client calls every subscription whose pattern matches, so with
@@ -343,9 +367,11 @@ class MqttListenCommand extends Command
         $topics = $conn->activeTopics->pluck('topic_pattern')->sort()->values()->implode('|');
 
         return md5(implode('~', [
-            $cfg->broker_host, $cfg->broker_port, $cfg->username, $cfg->getPassword(),
+            $cfg->broker_host, $cfg->broker_port, $cfg->client_id, $cfg->username, $cfg->getPassword(),
             $cfg->use_tls ? '1' : '0', $cfg->qos_default, $cfg->keep_alive_seconds,
-            $cfg->clean_session ? '1' : '0', $topics,
+            $cfg->clean_session ? '1' : '0', $cfg->connect_timeout, $topics,
+            $cfg->ca_cert, $cfg->client_cert ?? '', $cfg->client_key_encrypted ?? '', $cfg->client_key ?? '',
+            ...array_map(static fn ($path) => is_file($path) ? @hash_file('sha256', $path) : '', $cfg->use_tls ? $this->clientFiles($cfg) : []),
         ]));
     }
 
@@ -364,8 +390,12 @@ class MqttListenCommand extends Command
     private function shutdown(): void
     {
         foreach ($this->managed as $id => $entry) {
-            $entry['conn']->markDisconnected('Listener stopped');
             $this->teardown($id);
+            try {
+                $entry['conn']->markDisconnected('Listener stopped');
+            } catch (PDOException) {
+                Log::warning('MQTT 停机时无法更新连接状态。', ['connection_id' => $id]);
+            }
         }
         $this->info('MQTT supervisor stopped.');
     }
@@ -382,7 +412,45 @@ class MqttListenCommand extends Command
         );
     }
 
-    private function buildSettings(mixed $cfg): ConnectionSettings
+    private function connect(MqttClient $client, mixed $cfg): void
+    {
+        $files = [];
+        try {
+            $client->connect($this->buildSettings($cfg, $files), $cfg->clean_session);
+        } finally {
+            // Auto-reconnect is disabled. Only the TLS handshake needs these
+            // private copies, even when settings construction or connect fails.
+            foreach ($files as $file) {
+                if (! @unlink($file) && file_exists($file)) {
+                    Log::warning('MQTT 临时证书清理失败。', ['connection_id' => $cfg->machine_connection_id]);
+                }
+            }
+        }
+    }
+
+    private function certificateFile(string $prefix, string $pem, array &$files): string
+    {
+        $file = tempnam(sys_get_temp_dir(), $prefix);
+        if ($file === false) {
+            throw new \RuntimeException('无法创建 MQTT 临时证书文件。');
+        }
+        $files[] = $file;
+        if (! chmod($file, 0600) || file_put_contents($file, $pem) !== strlen($pem)) {
+            throw new \RuntimeException('无法写入 MQTT 临时证书文件。');
+        }
+
+        return $file;
+    }
+
+    /** The base MQTT schema has only a CA. Allow per-connection secret mounts. */
+    private function clientFiles(mixed $cfg): array
+    {
+        $dir = storage_path('app/private/mqtt/'.(int) $cfg->machine_connection_id);
+
+        return [$dir.'/client.crt', $dir.'/client.key'];
+    }
+
+    private function buildSettings(mixed $cfg, array &$files = []): ConnectionSettings
     {
         $settings = (new ConnectionSettings)
             ->setKeepAliveInterval($cfg->keep_alive_seconds)
@@ -401,9 +469,26 @@ class MqttListenCommand extends Command
         if ($cfg->use_tls) {
             $settings = $settings->setUseTls(true);
             if ($cfg->ca_cert) {
-                $caFile = tempnam(sys_get_temp_dir(), 'mqtt_ca_');
-                file_put_contents($caFile, $cfg->ca_cert);
+                $caFile = $this->certificateFile('mqtt_ca_', $cfg->ca_cert, $files);
                 $settings = $settings->setTlsCertificateAuthorityFile($caFile);
+            }
+
+            [$cert, $key] = $this->clientFiles($cfg);
+            if (filled($cfg->client_cert ?? null) || filled($cfg->client_key_encrypted ?? null) || filled($cfg->client_key ?? null)) {
+                $privateKey = filled($cfg->client_key_encrypted ?? null)
+                    ? Crypt::decryptString($cfg->client_key_encrypted)
+                    : ($cfg->client_key ?? null);
+                if (blank($cfg->client_cert ?? null) || blank($privateKey)) {
+                    throw new \RuntimeException('MQTT 双向认证需要同时配置客户端证书和私钥。');
+                }
+                $cert = $this->certificateFile('mqtt_cert_', $cfg->client_cert, $files);
+                $key = $this->certificateFile('mqtt_key_', $privateKey, $files);
+            }
+            if (file_exists($cert) || file_exists($key)) {
+                if (! is_file($cert) || ! is_readable($cert) || ! is_file($key) || ! is_readable($key)) {
+                    throw new \RuntimeException('MQTT 客户端证书或私钥不可读。');
+                }
+                $settings = $settings->setTlsClientCertificateFile($cert)->setTlsClientCertificateKeyFile($key);
             }
         }
 

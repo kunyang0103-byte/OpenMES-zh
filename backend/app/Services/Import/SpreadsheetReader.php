@@ -74,10 +74,14 @@ class SpreadsheetReader
             $content = $converted === false ? $content : $converted;
         }
 
-        // Invalid UTF-8 (a mis-declared encoding) would break json_encode of the
-        // preview and every string function downstream; scrub rather than fail.
+        // GB18030 includes GBK. Convert only complete, valid streams so malformed
+        // bytes cannot silently disappear from an identifier.
         if (! mb_check_encoding($content, 'UTF-8')) {
-            $content = mb_convert_encoding($content, 'UTF-8', 'UTF-8');
+            $converted = @iconv('GB18030', 'UTF-8', $content);
+            if ($converted === false) {
+                throw new RuntimeException('无法识别文件编码，请另存为 UTF-8 格式后重试。');
+            }
+            $content = $converted;
         }
 
         $char = self::DELIMITER_CHARS[$delimiter] ?? $this->detectDelimiter($content);
@@ -123,28 +127,46 @@ class SpreadsheetReader
         return $best;
     }
 
-    /** @return list<array{0: int, 1: list<string>}> */
+    /** @return list<array{0: int, 1: array<string, string>}> */
     private function readSpreadsheet(string $path): array
     {
-        $sheet = IOFactory::load($path)->getActiveSheet();
-        $out = [];
-
-        // Cell by cell rather than toArray(): a number must arrive as the
-        // number, not as its display format ("1,235" for a #,##0 cell), while a
-        // date cell must arrive as a date, not as Excel's serial number.
-        foreach ($sheet->getRowIterator() as $row) {
-            $cells = [];
-            $iterator = $row->getCellIterator();
-            $iterator->setIterateOnlyExistingCells(false);
-
-            foreach ($iterator as $cell) {
-                $cells[] = $this->cellText($cell);
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadEmptyCells(false);
+        $book = $reader->load($path);
+        try {
+            $sheet = $book->getActiveSheet();
+            $headers = [];
+            $rows = [];
+            // WPS may style the entire sheet up to XFD. Never materialise blank
+            // cells or rows. Scan row 1 headers independently of cell ordering so
+            // non-row-major XLS sheets never drop data cells or scramble rows.
+            foreach ($sheet->getCoordinates() as $coordinate) {
+                $cell = $sheet->getCell($coordinate);
+                $row = $cell->getRow();
+                $column = $cell->getColumn();
+                $value = $this->cellText($cell);
+                if ($value === '') {
+                    continue;
+                }
+                if ($row === 1) {
+                    $headers[$column] = $value;
+                } else {
+                    $rows[$row][$column] = $value;
+                }
+            }
+            $out = [1 => [1, $headers]];
+            ksort($rows);
+            foreach ($rows as $row => $cells) {
+                $filtered = array_intersect_key($cells, $headers);
+                if ($filtered !== []) {
+                    $out[$row] = [$row, $filtered];
+                }
             }
 
-            $out[] = [$row->getRowIndex(), $cells];
+            return array_values($out);
+        } finally {
+            $book->disconnectWorksheets();
         }
-
-        return $out;
     }
 
     private function cellText(Cell $cell): string
@@ -177,7 +199,7 @@ class SpreadsheetReader
     }
 
     /**
-     * @param  list<array{0: int, 1: list<string>}>  $raw
+     * @param  list<array{0: int, 1: array<int|string, string>}>  $raw
      * @return array{headers: list<string>, rows: list<array<string, mixed>>, total: int}
      */
     private function normalise(array $raw, ?int $limit): array

@@ -3,17 +3,20 @@
 namespace App\Http\Controllers\Web\Admin;
 
 use App\Enums\PalletStatus;
+use App\Http\Controllers\Concerns\StaysOnList;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\PalletRequest;
 use App\Models\LabelTemplate;
 use App\Models\Pallet;
 use App\Models\WorkOrder;
+use App\Services\Execution\FinishedGoodsService;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class PalletController extends Controller
 {
-    use \App\Http\Controllers\Concerns\StaysOnList;
+    use StaysOnList;
 
     public function index(Request $request)
     {
@@ -66,7 +69,7 @@ class PalletController extends Controller
             // Answer as a validation error on the field that caused it: a flash
             // 'error' rides a 2xx visit with an empty errors bag, which the edit
             // drawer reads as success — it would close and discard the input.
-            throw \Illuminate\Validation\ValidationException::withMessages([
+            throw ValidationException::withMessages([
                 'status' => $e->getMessage(),
             ]);
         }
@@ -76,7 +79,7 @@ class PalletController extends Controller
 
     public function destroy(Pallet $pallet)
     {
-        $pallet->delete();
+        app(FinishedGoodsService::class)->deletePallet($pallet);
 
         return redirect()->route('admin.pallets.index')
             ->with('success', __('Pallet deleted.'));

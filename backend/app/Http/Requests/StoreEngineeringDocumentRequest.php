@@ -3,6 +3,8 @@
 namespace App\Http\Requests;
 
 use App\Models\EngineeringDocument;
+use App\Services\Engineering\EngineeringDocumentAccess;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -34,11 +36,15 @@ class StoreEngineeringDocumentRequest extends FormRequest
         // The referenced owner entity must actually exist. Deferred so entity_type
         // is validated (against the allowlist) before we resolve its model class.
         $validator->after(function ($validator) {
-            $type = $this->input('entity_type');
-            $id = $this->input('entity_id');
-            $class = EngineeringDocument::ENTITY_TYPES[$type] ?? null;
+            if ($validator->errors()->hasAny(['entity_type', 'entity_id'])) {
+                return;
+            }
 
-            if ($class && $id && ! $class::whereKey($id)->exists()) {
+            try {
+                app(EngineeringDocumentAccess::class)->assertOwnedEntity(
+                    $this->input('entity_type'), $this->integer('entity_id'), $this->user()->tenant_id
+                );
+            } catch (ModelNotFoundException) {
                 $validator->errors()->add('entity_id', __('The selected owner does not exist.'));
             }
         });

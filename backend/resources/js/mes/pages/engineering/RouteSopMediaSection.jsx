@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ImagePlus, Trash2 } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -15,7 +15,8 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
     const [error, setError] = useState('');
 
     const request = useRef(null);
-    const removedIdsRef = useRef(new Set());
+    const upload = useRef(null);
+    const currentStepId = useRef(stepId);
     const lastFetchKeyRef = useRef('');
     const mediaById = new Map(media.map((row) => [row.id, row]));
     const missing = selectedIds.some((id) => !mediaById.has(id));
@@ -37,7 +38,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                 signal: controller.signal,
             });
             if (controller.signal.aborted) return;
-            setMedia((data ?? []).filter((entry) => !removedIdsRef.current.has(entry.id)));
+            setMedia(data ?? []);
             setLoaded(true);
         } catch (failure) {
             if (!controller.signal.aborted) setError(failure.message);
@@ -46,19 +47,25 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
         }
     }, [revisionId, stepId]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
+        currentStepId.current = stepId;
         setMedia([]);
         setLoaded(false);
         setLoading(false);
+        setBusy(false);
+        setCaption('');
         setError('');
-        removedIdsRef.current = new Set();
         lastFetchKeyRef.current = '';
-        return () => request.current?.abort();
+        return () => {
+            currentStepId.current = null;
+            request.current?.abort();
+            upload.current?.abort();
+            upload.current = null;
+        };
     }, [revisionId, stepId]);
 
     useEffect(() => {
         // Undo can restore a detached ID. Only retry missing metadata once per selection.
-        for (const id of selectedIds) removedIdsRef.current.delete(id);
         if (!selectedIds.length || loading || busy || (loaded && !missing)) return;
         const key = `${revisionId}:${stepId}:${selectedIds.join(',')}`;
         if (lastFetchKeyRef.current === key) return;
@@ -69,7 +76,10 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
     async function handleUpload(event) {
         const file = event.target.files?.[0];
         event.target.value = '';
-        if (!file || busy || loading || readOnly || !revisionId) return;
+        if (!file || busy || upload.current || loading || readOnly || !revisionId || !stepId || selectedIds.length >= 20) return;
+        const controller = new AbortController();
+        upload.current = controller;
+        const stale = () => controller.signal.aborted || currentStepId.current !== stepId;
         const body = new FormData();
         body.append('photo', file);
         body.append('step_id', stepId);
@@ -81,31 +91,29 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
             const { data } = await api(`${MES_API}/engineering/routes/${encodeURIComponent(revisionId)}/sop-media`, {
                 method: 'POST',
                 body,
+                signal: controller.signal,
             });
-            removedIdsRef.current.delete(data.id);
+            if (stale()) return;
             setMedia((current) => [...current, data]);
             setLoaded(true);
             setCaption('');
-            onChangeIds((current) => current.includes(data.id) ? current : [...current, data.id]);
+            onChangeIds((current) => current.includes(data.id) || current.length >= 20 ? current : [...current, data.id]);
         } catch (failure) {
-            setError(failure.message);
+            if (!stale()) setError(failure.message);
         } finally {
-            setBusy(false);
+            if (!stale()) {
+                upload.current = null;
+                setBusy(false);
+            }
         }
     }
 
     function removeMedia(id) {
         if (readOnly) return;
-        removedIdsRef.current.add(id);
         setError('');
         lastFetchKeyRef.current = '';
-        setMedia((current) => current.filter((entry) => entry.id !== id));
+        // Keep the upload and its metadata available for undo and re-linking.
         onChangeIds((current) => current.filter((entry) => entry !== id));
-        if (revisionId) {
-            api(`${MES_API}/engineering/routes/${encodeURIComponent(revisionId)}/sop-media/${id}`, {
-                method: 'DELETE',
-            }).catch(() => {});
-        }
     }
 
     function mediaCard(id, linked) {
@@ -123,7 +131,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                             onClick={() => onChangeIds((current) => current.includes(id) || current.length >= 20 ? current : [...current, id])}>
                             关联本工序
                         </Button>}
-                        <Button variant="danger" onClick={() => removeMedia(id)}><Trash2 size={14} />删除</Button>
+                        {linked && <Button variant="danger" title="从当前工序移除图片，可撤销" onClick={() => removeMedia(id)}><Trash2 size={14} />移除</Button>}
                     </div>
                 )}
             </div>

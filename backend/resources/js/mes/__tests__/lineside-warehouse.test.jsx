@@ -45,6 +45,7 @@ afterEach(async () => {
         else delete HTMLDialogElement.prototype[method];
     }
     vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
 });
 
@@ -89,6 +90,27 @@ async function change(selector, value) {
 }
 
 describe('线边仓', () => {
+    it('隐藏时不轮询，暂时断网保留上次数据，失去权限后清除', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        let status = null;
+        await mount(({ path }) => path === 'summary' && status && failure(status, '读取失败'));
+        expect(get('.lineside-print').textContent).toContain('密封胶');
+        const count = requests.length;
+        hidden.mockReturnValue(true);
+        document.dispatchEvent(new Event('visibilitychange'));
+        await act(async () => vi.advanceTimersByTimeAsync(60_000));
+        expect(requests).toHaveLength(count);
+        status = 503;
+        hidden.mockReturnValue(false);
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        expect(get('.lineside-print').textContent).toContain('密封胶');
+        expect(container.textContent).toContain('上次读取的库存');
+        status = 403;
+        await click('重试');
+        expect(get('.lineside-print')).toBeNull();
+    });
+
     it('keeps inaccessible data out of the screen and print sheet until a successful retry', async () => {
         let denied = true;
         await mount(({ path }) => path === 'summary' && denied && failure(404, '产线不可用'));

@@ -143,12 +143,12 @@ class RouteRequirements
         $pending = collect(Execution::pendingSteps($card, $plan))->contains('number', $number);
         Execution::require($pending, '该台已越过这道工序。');
         if ($repair = Execution::openRework($card)) {
-            $inRepair = Execution::hasGraph($plan)
-                ? ($repair->status === 'claimed' ? $number === $repair->target_step : Execution::allowsRetestStep($plan, $repair, $number))
-                : $number >= $repair->target_step;
-            Execution::require(in_array($repair->status, ['claimed', 'awaiting_retest'], true) && $inRepair
-                && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && empty($unit->extra_data['hold'])
-                && ! Execution::holds($card)->where('kind', '!=', 'test')->exists(), '返工尚未签收或仍有其他冻结。');
+            // A cosigner or feeder operator need not be the repair claimant.
+            Execution::require(($repair->status === 'claimed' && $number === $repair->target_step)
+                || ($repair->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $repair, $number)),
+                '返工尚未签收或不在本轮重检范围内。');
+            Execution::assertReworkTargetFinished($card, $repair, $number);
+            Execution::assertReworkHolds($unit, $card, $repair);
             $blocker = Execution::orderBlocker($unit->workOrder);
             Execution::require($blocker === null, $blocker ?? '');
         } else {
@@ -169,13 +169,13 @@ class RouteRequirements
             ['step' => $number, 'task' => $task['label'], 'role' => $task['responsible'], 'reference' => $reference, 'notes' => $notes, 'cycle' => $identity['cycle']], $station);
     }
 
-    public function assertFeedersReady(object $card, array $step): void
+    public function assertFeedersReady(object $card, array $step, ?int $cycle = null): void
     {
         $feeders = $step['traveler']['feeders'] ?? [];
         if (! $feeders) {
             return;
         }
-        $done = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'feeder'])->pluck('task_key')->all();
+        $done = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle ?? Execution::stepCycle($card, $step['number']), 'kind' => 'feeder'])->pluck('task_key')->all();
         Execution::require(! array_diff(array_column($feeders, 'key'), $done), '请先完成本工序需要的预装支线。');
     }
 

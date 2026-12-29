@@ -113,7 +113,7 @@ class ImageSanitizerTest extends TestCase
     public function test_rejects_oversized_dimensions(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('dimensions exceed');
+        $this->expectExceptionMessage('图片宽度和高度均不能超过 6000 像素。');
 
         $this->sanitizer->sanitize($this->makeImage('png', ImageSanitizer::MAX_DIMENSION + 1, 10));
     }
@@ -140,7 +140,7 @@ class ImageSanitizerTest extends TestCase
         fclose($file);
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Encoded image exceeds the 10 MB limit.');
+        $this->expectExceptionMessage('重新编码后的图片超过 10 MB，请压缩后重试。');
         $this->sanitizer->sanitize($path);
     }
 

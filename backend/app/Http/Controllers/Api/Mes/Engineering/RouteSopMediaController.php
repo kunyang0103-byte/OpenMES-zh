@@ -51,13 +51,17 @@ class RouteSopMediaController
         abort_unless($disk->put($path, $image['bytes']), 500);
         try {
             $query = RouteSopMedia::forRevision($revision->id, $actor->tenant_id);
-            $id = $query->insertGetId([
-                'tenant_id' => $actor->tenant_id, 'product_revision_id' => $revision->id, 'step_id' => $data['step_id'],
-                'caption' => $data['caption'] ?? null, 'sort_order' => $data['sort_order'] ?? 0, 'disk' => 'local', 'path' => $path,
-                'mime_type' => $image['mime'], 'size_bytes' => strlen($image['bytes']), 'sha256' => hash('sha256', $image['bytes']),
-                'original_name' => Str::limit($photo->getClientOriginalName(), 255, ''), 'uploaded_by' => $actor->id,
-                'created_at' => now(), 'updated_at' => now(),
-            ]);
+            $id = DB::transaction(function () use ($revision, $query, $actor, $data, $photo, $path, $image) {
+                ProductRevision::lockForUpdate()->findOrFail($revision->id);
+
+                return $query->insertGetId([
+                    'tenant_id' => $actor->tenant_id, 'product_revision_id' => $revision->id, 'step_id' => $data['step_id'],
+                    'caption' => $data['caption'] ?? null, 'sort_order' => $data['sort_order'] ?? 0, 'disk' => 'local', 'path' => $path,
+                    'mime_type' => $image['mime'], 'size_bytes' => strlen($image['bytes']), 'sha256' => hash('sha256', $image['bytes']),
+                    'original_name' => Str::limit($photo->getClientOriginalName(), 255, ''), 'uploaded_by' => $actor->id,
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
+            });
         } catch (Throwable $exception) {
             $disk->delete($path);
             throw $exception;

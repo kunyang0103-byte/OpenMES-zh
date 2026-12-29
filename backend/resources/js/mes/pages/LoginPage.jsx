@@ -150,6 +150,7 @@ export default function LoginPage() {
                 <PageTransition className="mes-login__form-wrap">
                     <div className="mes-login__mobile-brand"><Brand variant="light" /></div>
                     <h1>{credential.title}</h1>
+                    {auth.expiredFrom && <p role="status" className="mes-muted">登录已过期，请重新登录后继续操作。</p>}
                     {mode === 'twoFactor' && <p className="mes-muted">输入验证器中的六位验证码，或使用恢复码。</p>}
                     {mode === 'changePassword' && <p className="mes-muted">请设置至少 8 位的新密码，区分大小写。</p>}
                     {showMethods && <AnimatedTabs tabs={methods} label="登录方式" id="mes-login-method" value={method} onChange={(value) => {

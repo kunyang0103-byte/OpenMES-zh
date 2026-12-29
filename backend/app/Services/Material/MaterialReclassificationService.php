@@ -7,6 +7,7 @@ use App\Models\MaterialLot;
 use App\Models\MaterialReclassification;
 use App\Models\StockMovement;
 use App\Models\User;
+use App\Models\WarehouseStock;
 use App\Services\Quality\MaterialHoldService;
 use App\Services\Warehouse\WarehouseStockService;
 use App\Support\ModuleRegistry;
@@ -68,8 +69,11 @@ class MaterialReclassificationService
                 ->lockForUpdate()
                 ->get()
                 ->keyBy('id');
-            $lockedSource = $materials->get($source->id) ?? $source;
-            $lockedTarget = $materials->get($target->id) ?? $target;
+            if ($materials->count() !== 2 || $materials->first()->tenant_id !== $materials->last()->tenant_id) {
+                throw new \DomainException('转级物料不存在或不属于同一组织。');
+            }
+            $lockedSource = $materials->get($source->id);
+            $lockedTarget = $materials->get($target->id);
 
             $lockedLot = null;
             if ($sourceLot) {
@@ -83,16 +87,20 @@ class MaterialReclassificationService
             }
 
             $warehouseStockService = app(WarehouseStockService::class);
-            $syncWarehouse = $lockedLot !== null
-                && $lockedLot->warehouse_id !== null
-                && ModuleRegistry::isModuleEnabled('warehouse');
+            $warehouseId = null;
+            if (ModuleRegistry::isModuleEnabled('warehouse')) {
+                $warehouseId = $lockedLot?->warehouse_id ?? $this->bulkWarehouse($lockedSource, $qty);
+                if ($lockedLot && ! $lockedLot->warehouse_id && $warehouseId) {
+                    throw new \DomainException('来源批次尚未指定仓库，请先核对仓存。');
+                }
+            }
 
             if ($warehouseStockService->blocksNegativeStock()) {
                 $sourceStock = (float) ($lockedSource->getRawOriginal('stock_quantity') ?? $lockedSource->stock_quantity ?? 0);
                 if (round($sourceStock - $qty, 4) < 0) {
                     throw new \DomainException('源物料可用库存不足，不能执行转级。');
                 }
-                if ($syncWarehouse) {
+                if ($warehouseId && $lockedLot) {
                     $lotBalance = $warehouseStockService->lockOrCreate([
                         'warehouse_id' => $lockedLot->warehouse_id,
                         'material_id' => $lockedSource->id,
@@ -124,13 +132,14 @@ class MaterialReclassificationService
 
             $note = $reason ?? 'Reclassified '.$lockedSource->code.' → '.$lockedTarget->code;
 
-            if ($syncWarehouse) {
-                $warehouseId = $lockedLot->warehouse_id;
-                $warehouseStockService->adjust([
-                    'warehouse_id' => $warehouseId,
-                    'material_id' => $lockedSource->id,
-                    'material_lot_id' => $lockedLot->id,
-                ], -$qty, $lockedSource->unit_of_measure);
+            if ($warehouseId) {
+                if ($lockedLot) {
+                    $warehouseStockService->adjust([
+                        'warehouse_id' => $warehouseId,
+                        'material_id' => $lockedSource->id,
+                        'material_lot_id' => $lockedLot->id,
+                    ], -$qty, $lockedSource->unit_of_measure);
+                }
                 $warehouseStockService->adjust([
                     'warehouse_id' => $warehouseId,
                     'material_id' => $lockedSource->id,
@@ -151,7 +160,7 @@ class MaterialReclassificationService
                 sourceType: StockMovement::SOURCE_RECLASSIFICATION,
                 sourceId: $record->id,
                 reason: $note,
-                warehouseId: $syncWarehouse ? $lockedLot->warehouse_id : null,
+                warehouseId: $warehouseId,
             );
             $this->stockMovements->record(
                 $lockedTarget,
@@ -161,7 +170,7 @@ class MaterialReclassificationService
                 sourceType: StockMovement::SOURCE_RECLASSIFICATION,
                 sourceId: $record->id,
                 reason: $note,
-                warehouseId: $syncWarehouse ? $lockedLot->warehouse_id : null,
+                warehouseId: $warehouseId,
             );
 
             if ($lockedLot) {
@@ -170,6 +179,30 @@ class MaterialReclassificationService
 
             return $record->fresh();
         });
+    }
+
+    /** Without a lot, only unassigned stock in one unambiguous store can move. */
+    private function bulkWarehouse(Material $source, float $qty): ?int
+    {
+        $balances = WarehouseStock::query()->withCasts(['quantity' => 'decimal:4'])
+            ->where('material_id', $source->id)->where('tenant_id', $source->tenant_id)
+            ->orderBy('warehouse_id')->orderBy('id')->lockForUpdate()->get();
+        if ($balances->isEmpty()) {
+            return null;
+        }
+        $bulk = $balances->whereNull('material_lot_id')->filter(fn ($row) => (float) $row->quantity > 0);
+        if ($bulk->count() !== 1) {
+            throw new \DomainException('无法唯一确定转级来源仓库，请指定来源批次。');
+        }
+        $row = $bulk->first();
+        $assigned = $balances->where('warehouse_id', $row->warehouse_id)->whereNotNull('material_lot_id')
+            ->sum(fn ($lot) => max(0, (float) $lot->quantity));
+        if (round((float) $row->quantity - $assigned - $qty, 4) < 0
+            || ! $row->warehouse()->active()->forIssuableMaterials()->exists()) {
+            throw new \DomainException('可转级的非批次仓存不足或仓库不可用，请指定来源批次。');
+        }
+
+        return $row->warehouse_id;
     }
 
     /**

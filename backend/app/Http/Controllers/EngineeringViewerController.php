@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Enums\EngineeringPackageType;
+use App\Http\Middleware\RedirectMesBrowserEntry;
 use App\Models\EngineeringDocument;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -137,7 +138,7 @@ class EngineeringViewerController extends Controller
                     $url .= $hash;
                 }
 
-                return $m[1].'='.$m[2].$url.$m[2];
+                return $m[1].'='.$m[2].RedirectMesBrowserEntry::browserUrl(request(), $url).$m[2];
             },
             $html,
         );

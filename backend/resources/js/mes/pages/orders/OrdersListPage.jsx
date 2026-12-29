@@ -21,7 +21,7 @@ import Select from '../../components/ui/Select.jsx';
 import { useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
 import { mesRealtime } from '../../lib/realtimeChannels.js';
-import { usePolledResource, useRealtimeNudge } from '../../lib/realtime.js';
+import { usePolledResource } from '../../lib/realtime.js';
 import { ChangeRequestsPanel } from './WorkOrderControlDrawer.jsx';
 
 const statuses = {
@@ -233,13 +233,8 @@ function OrdersList({ auth }) {
     const [status, setStatus] = useState('');
     const [view, setView] = useState('table');
     const [page, setPage] = useState(1);
-    const [result, setResult] = useState(null);
     const [lines, setLines] = useState({});
     const [diagnosis, setDiagnosis] = useState(null);
-    const [error, setError] = useState('');
-    const [retry, setRetry] = useState(0);
-
-    useRealtimeNudge(mesRealtime(auth.user, 'orders'), () => setRetry((v) => v + 1), { enabled: Boolean(auth.user?.id) });
 
     useEffect(() => {
         if (!auth.user?.id) return;
@@ -252,46 +247,37 @@ function OrdersList({ auth }) {
         return () => controller.abort();
     }, [auth.user?.id, auth.user?.tenant_id]);
 
-    useEffect(() => {
-        if (!auth.user?.id) return;
-        const controller = new AbortController();
-        const { signal } = controller;
+    const { data: result, error, refresh } = usePolledResource(async ({ signal }) => {
         const query = new URLSearchParams({ page, per_page: 12 });
         if (line) query.set('line_id', line);
         if (status) query.set('status', statusValues[status]);
         if (search) query.set('search', search);
-        const queryKey = query.toString();
-        setResult((previous) => previous?.queryKey === queryKey ? previous : null);
-        setError('');
-
-        const fetchOrders = async () => {
-            const serial = search && page === 1
-                ? api(`${MES_API}/trace/search?${new URLSearchParams({ type: 'serial', q: search })}`, { signal })
-                    .catch(() => null)
-                : null;
-            const [response, match] = await Promise.all([api(`${MES_API}/orders?${query}`, { signal }), serial]);
-            const rows = [...response.data];
-            const orderId = match?.data?.unit?.order_id;
-            if (orderId && !rows.some((row) => String(row.id) === String(orderId))) {
-                const traveler = await fetchTraveler(orderId, signal).catch(() => null);
-                const order = traveler?.data?.order;
-                if (order && (!line || String(order.line?.id) === line) && (!status || orderStatus(order.status) === status)) {
-                    const detail = traveler.data;
-                    rows.unshift({ ...order, held_qty: detail.units?.filter((unit) => unit.status === 'blocked').length,
-                        route_version: detail.route?.route_version ?? detail.route?.version,
-                        open_shortages_count: detail.open_shortages_count, open_shortages_units: detail.open_shortages_units });
-                }
+        const serial = search && page === 1
+            ? api(`${MES_API}/trace/search?${new URLSearchParams({ type: 'serial', q: search })}`, { signal })
+                .catch(() => null)
+            : null;
+        const [response, match] = await Promise.all([api(`${MES_API}/orders?${query}`, { signal }), serial]);
+        const rows = [...response.data];
+        const orderId = match?.data?.unit?.order_id;
+        if (orderId && !rows.some((row) => String(row.id) === String(orderId))) {
+            const traveler = await fetchTraveler(orderId, signal).catch(() => null);
+            const order = traveler?.data?.order;
+            if (order && (!line || String(order.line?.id) === line) && (!status || orderStatus(order.status) === status)) {
+                const detail = traveler.data;
+                rows.unshift({ ...order, held_qty: detail.units?.filter((unit) => unit.status === 'blocked').length,
+                    route_version: detail.route?.route_version ?? detail.route?.version,
+                    open_shortages_count: detail.open_shortages_count, open_shortages_units: detail.open_shortages_units });
             }
-            if (signal.aborted) return;
-            setLines((old) => ({
-                ...old, ...Object.fromEntries(rows.filter((row) => row.line).map((row) => [row.line.id, row.line.name ?? row.line.code])),
-            }));
-            setResult({ queryKey, rows, lastPage: response.meta?.last_page ?? 1 });
-        };
-        fetchOrders().catch((failure) => { if (!signal.aborted) setError(failure.message); });
-        return () => controller.abort();
-    }, [auth.user?.id, auth.user?.tenant_id, line, status, search, page, retry]);
-
+        }
+        if (signal.aborted) return;
+        setLines((old) => ({
+            ...old, ...Object.fromEntries(rows.filter((row) => row.line).map((row) => [row.line.id, row.line.name ?? row.line.code])),
+        }));
+        return { rows, lastPage: response.meta?.last_page ?? 1 };
+    }, {
+        enabled: Boolean(auth.user?.id), intervalMs: 0, realtime: mesRealtime(auth.user, 'orders'),
+        deps: [auth.user?.id, auth.user?.tenant_id, line, status, search, page],
+    });
     const product = (row) => row.product_type ?? row.productType;
     const menuFor = (row) => orderMenu(row, { navigate, onReadiness: setDiagnosis });
     const rowProps = (row) => {
@@ -309,7 +295,7 @@ function OrdersList({ auth }) {
     const filtered = Boolean(search || line || status);
 
     useWorkbenchCommands([
-        { id: 'orders:refresh', group: '生产工单', title: '刷新工单列表', icon: RefreshCw, shortcut: 'r', run: () => setRetry((v) => v + 1) },
+        { id: 'orders:refresh', group: '生产工单', title: '刷新工单列表', icon: RefreshCw, shortcut: 'r', run: refresh },
         { id: 'orders:view-table', group: '生产工单', title: '以表格显示', icon: List, hint: view === 'table' ? '当前' : undefined, run: () => setView('table') },
         { id: 'orders:view-cards', group: '生产工单', title: '以卡片显示', icon: LayoutGrid, hint: view === 'cards' ? '当前' : undefined, run: () => setView('cards') },
     ]);
@@ -344,13 +330,13 @@ function OrdersList({ auth }) {
                         {Object.entries(statuses).map(([key, [label]]) => <option key={key} value={key}>{label}</option>)}
                     </Select>
                     <div className="mes-button-row sm:ml-auto" role="group" aria-label="显示方式">
-                        <Button variant="ghost" title="刷新工单列表（R）" aria-label="刷新工单列表" onClick={() => setRetry((v) => v + 1)}><RefreshCw size={14} aria-hidden="true" /></Button>
+                        <Button variant="ghost" title="刷新工单列表（R）" aria-label="刷新工单列表" onClick={refresh}><RefreshCw size={14} aria-hidden="true" /></Button>
                         <Button variant={view === 'table' ? 'primary' : 'secondary'} aria-pressed={view === 'table'} onClick={() => setView('table')}><List size={14} aria-hidden="true" />表格</Button>
                         <Button variant={view === 'cards' ? 'primary' : 'secondary'} aria-pressed={view === 'cards'} onClick={() => setView('cards')}><LayoutGrid size={14} aria-hidden="true" />卡片</Button>
                     </div>
                 </form>
             </section>
-            {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRetry(retry + 1)}>重试</Button>}>{error}</InlineAlert>}
+            {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={refresh}>重试</Button>}>{error.message}</InlineAlert>}
             {!result && !error && <p className="mes-loading" role="status">正在读取工单…</p>}
             {result?.rows.length === 0 && <section className="mes-card"><EmptyState title="未找到工单" description="可以清除筛选，或检查工单号和序列号。"
                 actions={filtered ? <Button variant="secondary" onClick={clearFilters}>清除筛选</Button> : undefined} /></section>}

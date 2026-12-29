@@ -13,6 +13,7 @@ use App\Models\WorkOrderStop;
 use App\Models\Workstation;
 use App\Support\ProductionRules;
 use Illuminate\Console\Events\CommandFinished;
+use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Foundation\Http\Events\RequestHandled;
@@ -28,6 +29,9 @@ class OperatorLineBroadcaster
 
     /** Changed orders awaiting the commit: order id => step workstations seen on the way. */
     private static array $routed = [];
+
+    /** Copy-on-write snapshots include additions to orders already routed by a parent. */
+    private static array $savepoints = [];
 
     public static function boot(): void
     {
@@ -51,10 +55,29 @@ class OperatorLineBroadcaster
                 });
             }
         }
-        Event::listen(TransactionRolledBack::class, fn () => self::reset());
-        Event::listen(TransactionCommitted::class, function (TransactionCommitted $e): void {
+        Event::listen(TransactionBeginning::class, function (TransactionBeginning $e): void {
+            if ($e->connectionName === DB::getDefaultConnection() && $e->connection->transactionLevel() > 1) {
+                self::$savepoints[$e->connection->transactionLevel()] = [self::$queued, self::$routed];
+            }
+        });
+        Event::listen([TransactionRolledBack::class, TransactionCommitted::class], function ($e): void {
+            if ($e->connectionName !== DB::getDefaultConnection()) {
+                return;
+            }
             if (self::atCommitBoundary($e->connection)) {
                 self::reset();
+
+                return;
+            }
+
+            $child = $e->connection->transactionLevel() + 1;
+            if ($e instanceof TransactionRolledBack && isset(self::$savepoints[$child])) {
+                [self::$queued, self::$routed] = self::$savepoints[$child];
+            }
+            foreach (array_keys(self::$savepoints) as $depth) {
+                if ($depth >= $child) {
+                    unset(self::$savepoints[$depth]);
+                }
             }
         });
         Event::listen([JobProcessed::class, JobFailed::class, CommandFinished::class, RequestHandled::class], function (): void {
@@ -68,6 +91,7 @@ class OperatorLineBroadcaster
     {
         self::$queued = [];
         self::$routed = [];
+        self::$savepoints = [];
     }
 
     private static function atCommitBoundary($connection): bool

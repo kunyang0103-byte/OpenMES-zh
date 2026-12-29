@@ -9,6 +9,7 @@ use App\Models\ProcessSegment;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
+use App\Models\StationTerminal;
 use App\Models\TemplateStep;
 use App\Models\Tenant;
 use App\Models\User;
@@ -31,6 +32,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
@@ -1495,5 +1497,100 @@ class MesEngineeringBffTest extends TestCase
         return $this->postJson(self::API.'/standard-actions', [
             'code' => $code, 'name' => $code, 'kind' => $kind, 'parameters' => $parameters,
         ])->assertCreated()->json('data.id');
+    }
+
+    public function test_discarding_a_draft_also_removes_still_attached_draft_only_photos(): void
+    {
+        Storage::fake('local');
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('SOP-ATTACHED')['route_revision_id'];
+        $photo = $this->uploadDraftSopPhoto($revision);
+        $route = self::API."/routes/{$revision}";
+        $draft = $this->getJson($route)->assertOk()->json('data.draft');
+        $draft['design']['steps'] = [['id' => 'inspect', 'name' => '检查', 'number' => 1, 'actions' => [], 'sop_media_ids' => [$photo->id]]];
+        $token = $this->putJson($route.'/draft', $draft)->assertOk()->json('data.save.token');
+        $this->deleteJson($route.'/draft', ['token' => $token])->assertOk();
+        $this->assertDatabaseMissing('execution_route_sop_media', ['id' => $photo->id]);
+        Storage::disk('local')->assertMissing($photo->path);
+    }
+
+    public function test_draft_references_block_deletion_of_line_station_and_material(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('REF-GUARD')['route_revision_id'];
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $part = Material::factory()->create(['tenant_id' => $this->tenant->id]);
+        DB::table('execution_route_versions')->where('product_revision_id', $revision)->where('version', 0)
+            ->update(['definition' => Execution::json(['steps' => [['station_id' => $station->id]],
+                'bom' => [['id' => $part->id]]])]);
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        foreach (['lines' => $line, 'workstations' => $station, 'materials' => $part] as $path => $row) {
+            $this->deleteJson(self::API."/{$path}/{$row->id}")->assertUnprocessable();
+            $this->assertNotSoftDeleted($row);
+        }
+    }
+
+    public function test_three_product_cycle_is_rejected_and_removing_the_middle_edge_allows_it(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        [$a, $b, $c] = [$this->supplyTemplate(), $this->supplyTemplate(), $this->supplyTemplate()];
+        $bom = app(BomService::class);
+        $item = fn ($template) => ['product_type_id' => $template->product_type_id, 'quantity_per_unit' => 1];
+        $bom->addItem($a, $item($b));
+        $edge = $bom->addItem($b, $item($c));
+        try {
+            $bom->addItem($c, $item($a));
+            $this->fail('应当拒绝三跳循环。');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('product_type_id', $e->errors());
+        }
+        $this->assertSame(0, $c->bomItems()->count());
+        $bom->removeItem($edge);
+        $this->assertSame($a->product_type_id, $bom->addItem($c, $item($a))->product_type_id);
+    }
+
+    public function test_cross_link_product_and_manufactured_material_cycle_is_rejected(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        [$a, $b] = [$this->supplyTemplate(), $this->supplyTemplate()];
+        $bom = app(BomService::class);
+        $bom->addItem($a, ['product_type_id' => $b->product_type_id, 'quantity_per_unit' => 1]);
+        $manufacturedA = Material::factory()->create([
+            'tenant_id' => $this->tenant->id,
+            'is_manufactured' => true,
+            'producing_process_template_id' => $a->id,
+            'is_active' => true,
+        ]);
+        try {
+            $bom->addItem($b, ['material_id' => $manufacturedA->id, 'quantity_per_unit' => 1]);
+            $this->fail('应当拒绝跨 product_type_id 与自制物料的 BOM 循环。');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('material_id', $e->errors());
+        }
+        $this->assertSame(0, $b->bomItems()->count());
+    }
+
+    public function test_active_terminal_blocks_workstation_delete_but_unbound_terminal_allows_it(): void
+    {
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        $station = Workstation::factory()->create(['tenant_id' => $this->tenant->id, 'line_id' => $line->id]);
+        $terminal = StationTerminal::create([
+            'tenant_id' => $this->tenant->id,
+            'line_id' => $line->id,
+            'workstation_id' => $station->id,
+            'code' => 'TERM-UNBIND-1',
+            'name' => '测试终端',
+            'token_hash' => hash('sha256', 'secret-token'),
+            'bound_at' => now(),
+        ]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->deleteJson(self::API."/workstations/{$station->id}")->assertUnprocessable();
+        $this->assertNotSoftDeleted($station);
+
+        $terminal->update(['token_hash' => null, 'bound_at' => null]);
+        $this->deleteJson(self::API."/workstations/{$station->id}")->assertOk();
+        $this->assertSoftDeleted($station);
     }
 }

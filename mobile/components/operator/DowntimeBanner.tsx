@@ -108,7 +108,7 @@ export function DowntimeBanner({ lineId, workstationId, dark = true }: Props) {
             </Mono>
             {active.notes ? (
               <Text style={styles.notesText} numberOfLines={2}>
-                "{active.notes}"
+                &quot;{active.notes}&quot;
               </Text>
             ) : null}
           </View>

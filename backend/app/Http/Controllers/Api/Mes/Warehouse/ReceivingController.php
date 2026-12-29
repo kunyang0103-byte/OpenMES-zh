@@ -333,9 +333,8 @@ class ReceivingController extends Controller
             $query->where('supplier_code', $supplierCode);
         }
 
-        $matching = $query->orderBy('delivery_no')->orderBy('delivery_line_no')->orderBy('id')->get()
-            ->filter(fn (PurchaseDeliveryLine $line) => ($line->source_line['order_no'] ?? null) === $orderNo)
-            ->values();
+        $matching = $query->where('source_line->order_no', $orderNo)
+            ->orderBy('delivery_no')->orderBy('delivery_line_no')->orderBy('id')->get();
 
         if ($matching->isEmpty()) {
             return [];

@@ -177,7 +177,8 @@ class UnitShortageService
             $this->requireQuantity($quantity, $substituteApprovalId === null ? $remainingUnits / 10000.0 : null);
             Execution::require(trim($scannedIdentifier) !== '', '请扫描补料批次或零件 SN。');
             $step = Execution::unitStep(Execution::plan($card->release_id), (int) $shortage->step_no);
-            Execution::require((int) $shortage->cycle === Execution::stepCycle($card, $step['number']), '工序轮次已变更，请撤销原欠料放行并重新核对。');
+            Execution::require((int) $shortage->cycle === Execution::stepCycle($card, $step['number']) || self::hasRetainedPass($shortage),
+                '工序轮次已变更，请撤销原欠料放行并重新核对。');
             $stationId ??= app(StationAssignments::class)->actual($card, $step);
 
             // bindComponent posts the lineside ledger and trace in this transaction. A normal
@@ -218,6 +219,14 @@ class UnitShortageService
         }, 3);
     }
 
+    /** Older linear reworks advanced the whole card even for passes that were never invalidated. */
+    public static function hasRetainedPass(ExecutionUnitShortage $shortage): bool
+    {
+        return DB::table('execution_passes')->where('card_id', $shortage->card_id)
+            ->where('step_no', $shortage->step_no)->where('cycle', $shortage->cycle)
+            ->whereNotNull('finished_at')->whereNull('invalidated_at')->exists();
+    }
+
     public function cancel(ExecutionUnitShortage $shortage, string $reason, User $actor): ExecutionUnitShortage
     {
         abort_unless(self::canAuthorize($actor), 403);
@@ -226,9 +235,7 @@ class UnitShortageService
         return DB::transaction(function () use ($shortage, $reason, $actor) {
             [$unit, $shortage, $card] = $this->lockOpen($shortage, $actor);
             $this->assertUnpacked($unit);
-            Execution::require(! DB::table('execution_passes')->where('card_id', $card->id)
-                ->where('step_no', $shortage->step_no)->where('cycle', $shortage->cycle)
-                ->whereNotNull('finished_at')->whereNull('invalidated_at')->exists(),
+            Execution::require(! self::hasRetainedPass($shortage),
                 '该轮工序已完工，不能撤销欠料放行，请扫码补齐欠料。');
             $shortage->update([
                 'status' => ExecutionUnitShortage::STATUS_CANCELLED, 'cancel_reason' => trim($reason),
@@ -245,6 +252,7 @@ class UnitShortageService
     private function lockUnit(int $orderId, int $unitId, User $actor, bool $shiftSupport = true): SerialUnit
     {
         $order = Execution::order($orderId, $actor, lock: true, shiftSupport: $shiftSupport);
+        Execution::lockForNoKeyUpdate($order->batches()->whereIn('id', SerialUnit::whereKey($unitId)->select('batch_id')))->first();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
             ->lockForUpdate()->findOrFail($unitId);
         Execution::require((bool) $order->execution_release_id, '请先下达逐台工单。');

@@ -1,6 +1,7 @@
 <?php
 
 use App\Services\Erp\ErpReadSyncService;
+use App\Services\Execution\StationBadgeAccess;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
@@ -31,21 +32,24 @@ Schedule::command('tenants:prune')->everyMinute()->when(fn () => (bool) config('
 // on a long-running demo. No-op unless DEMO_MODE=true (the command self-guards).
 // Runs before oee:calculate so today's production exists first.
 Schedule::command('demo:refresh-oee')->dailyAt('00:30')->withoutOverlapping(30);
-Schedule::command('oee:calculate')->dailyAt('01:00');
-Schedule::command('maintenance:generate-events')->hourly();
+Schedule::command('oee:calculate')->dailyAt('01:00')->withoutOverlapping();
+Schedule::command('maintenance:generate-events')->hourly()->withoutOverlapping();
 Schedule::command('quality:fire-due-triggers')->everyMinute()->withoutOverlapping();
-Schedule::command('quality:notify-overdue-actions')->dailyAt('07:00');
+Schedule::command('quality:notify-overdue-actions')->dailyAt('07:00')->withoutOverlapping();
 // Keep time-based priority rules (hours-until-due) fresh as due dates approach.
 Schedule::command('priority:recalculate')->hourly()->withoutOverlapping();
 // Uploads the importer abandoned (previewed but never run, validated and left).
-Schedule::command('imports:prune-uploads')->dailyAt('03:20');
+Schedule::command('imports:prune-uploads')->dailyAt('03:20')->withoutOverlapping();
+Schedule::command('mes:prune-operational-logs')->dailyAt('03:10')->withoutOverlapping();
 // Polled counters write an "unchanged" reading every poll; keep a week of them.
 Schedule::command('machine-counters:prune-readings')->dailyAt('03:40')->withoutOverlapping();
 // Operator-panel rows on Admin -> Workstation devices left inactive for weeks
 // (cleared browser data, retired tablets) go to the trash.
 Schedule::command('workstation-devices:prune-panels')->dailyAt('03:50')->withoutOverlapping();
-Schedule::call(fn () => app(\App\Services\Execution\StationBadgeAccess::class)->expire())
-    ->name('station-badge-expiry')->everyMinute()->withoutOverlapping();
+Artisan::command('mes:expire-station-badges', function () {
+    app(StationBadgeAccess::class)->expire();
+})->purpose('Expire stale station badge sessions');
+Schedule::command('mes:expire-station-badges')->everyMinute()->withoutOverlapping();
 Schedule::command('mes:prune-photo-tokens')->dailyAt('03:30')->withoutOverlapping();
 Schedule::command('mes:reconcile-inventory')
     ->dailyAt('02:30')

@@ -3,6 +3,7 @@
 namespace Tests\Feature\Api;
 
 use App\Http\Middleware\EnsurePasswordChanged;
+use App\Models\Batch;
 use App\Models\ExecutionBadPartCase;
 use App\Models\Issue;
 use App\Models\Line;
@@ -22,6 +23,7 @@ use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -299,5 +301,32 @@ class MesWorkOrderControlAndHandoverBffTest extends TestCase
     private function actor(string $role, ?int $tenant = null, string $type = 'user'): User
     {
         return User::factory()->create(['tenant_id' => $tenant, 'account_type' => $type])->assignRole(Role::findOrCreate($role, 'web'));
+    }
+
+    public function test_serial_output_is_counted_once_at_the_card_time_or_production_fallback_for_line_and_plant(): void
+    {
+        $this->travelTo(Carbon::create(2026, 6, 10, 10));
+        $actor = $this->actor('Supervisor');
+        $order = $this->order(null);
+        $revision = ProductRevision::factory()->create(['product_type_id' => $order->product_type_id]);
+        $release = DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id,
+            'product_revision_id' => $revision->id, 'version' => 1, 'plan' => '{}', 'created_at' => now()]);
+        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        foreach (['06:00:00', null, '18:00:00', '05:59:59'] as $i => $time) {
+            $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'produced_at' => now()]);
+            DB::table('execution_cards')->insert(['work_order_id' => $order->id, 'batch_id' => $batch->id,
+                'release_id' => $release, 'serial_unit_id' => $unit->id, 'ordinal' => $i + 1,
+                'completed_at' => $time ? "2026-06-10 {$time}" : null]);
+        }
+        SerialUnit::factory()->create(['work_order_id' => $order->id, 'produced_at' => now(), 'status' => SerialUnit::STATUS_SCRAPPED]);
+        PackagingScanLog::create(['work_order_id' => $order->id, 'ean' => 'PACK', 'product_name' => '整机', 'scanned_at' => now()]);
+        foreach (['', '?line_id='.$order->line_id] as $filter) {
+            $data = $this->actingAs($actor)->getJson(self::HANDOVERS.'/preview'.$filter)->assertOk()->json('data');
+            $this->assertSame(2, $data['produced_qty']);
+            $this->assertSame(1, $data['packed_qty']);
+            $this->assertArrayNotHasKey('over_packed', $data['discrepancies']);
+            $this->assertEquals(12, Carbon::parse($data['window']['start'])->diffInHours($data['window']['end']));
+        }
     }
 }

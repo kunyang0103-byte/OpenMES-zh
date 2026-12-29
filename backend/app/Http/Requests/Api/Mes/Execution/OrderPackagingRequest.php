@@ -16,7 +16,8 @@ class OrderPackagingRequest extends FormRequest
             && $actor->isUserAccount()
             && ! $actor->force_password_change
             && (Execution::can($actor, Execution::OPERATE)
-                || ($this->route()?->getActionMethod() === 'unpack' && Execution::can($actor, Execution::QUALITY)));
+                || (in_array($this->route()?->getActionMethod(), ['show', 'unpack'], true)
+                    && Execution::can($actor, Execution::QUALITY)));
     }
 
     public function withValidator(Validator $validator): void

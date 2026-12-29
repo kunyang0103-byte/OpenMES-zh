@@ -71,6 +71,7 @@ class EngineeringEndpoint
                     'quality' => $quality,
                     'production' => $production,
                     'configure' => $engineer || $production,
+                    'capability-read' => $engineer || $quality || $production || $actor->can('administerDirectory', WorkstationType::class),
                     'capability' => $engineer || $actor->can('administerDirectory', WorkstationType::class),
                     default => $engineer,
                 };
@@ -88,6 +89,7 @@ class EngineeringEndpoint
                         'quality' => [Execution::QUALITY],
                         'production' => ['tab:production'],
                         'configure' => [Execution::ENGINEER, 'tab:production'],
+                        'capability-read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production', 'tab:structure'],
                         'capability' => [Execution::ENGINEER, 'tab:structure'],
                         default => [Execution::ENGINEER],
                     };

@@ -1,7 +1,7 @@
 const entries = ['missing_items', 'missing_photos', 'invalid_evidence', 'ng_items', 'missing_signatures', 'stale_signatures', 'missing_ipqc_items', 'ng_ipqc_items'];
 
 export function scaledDecimal(value, precision = 6) {
-    const parts = /^(-?)(\d{1,12})(?:\.(\d{1,6}))?$/.exec(String(value));
+    const parts = /^(-?)(\d{1,12})(?:\.(\d{1,6}))?$/.exec(String(value).trim());
     if (!parts || (parts[3]?.length ?? 0) > precision) return null;
     return BigInt(parts[1] + parts[2] + (parts[3] ?? '').padEnd(6, '0'));
 }
@@ -72,6 +72,9 @@ export function inspectionModel(state, drafts = {}, ipqcDrafts = {}) {
                 if (verdict === 'invalid') model.invalid_values.push(ref);
                 model.ng_items = model.ng_items.filter((row) => row.action_id !== sheet.id || row.item_id !== item.id);
                 if (verdict === 'ng') model.ng_items.push(ref);
+                if (item.photo_policy === 'required_on_ng' && verdict === 'ok') {
+                    model.missing_photos = model.missing_photos.filter((row) => row.action_id !== sheet.id || row.item_id !== item.id);
+                }
                 if (item.photo_policy === 'required_on_ng' && verdict === 'ng' && photos.length === 0
                     && !model.missing_photos.some((row) => row.action_id === sheet.id && row.item_id === item.id)) {
                     model.missing_photos.push(ref);

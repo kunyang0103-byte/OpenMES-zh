@@ -7,6 +7,8 @@ use App\Enums\EngineeringPackageType;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreEngineeringDocumentRequest;
 use App\Models\EngineeringDocument;
+use App\Models\WorkOrder;
+use App\Services\Engineering\EngineeringDocumentAccess;
 use App\Services\Engineering\EngineeringDocumentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -25,13 +27,13 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  */
 class EngineeringDocumentController extends Controller
 {
-    public function __construct(private EngineeringDocumentService $service) {}
+    public function __construct(private EngineeringDocumentService $service, private EngineeringDocumentAccess $access) {}
 
     public function index(Request $request): JsonResponse
     {
         $this->authorizeView($request);
 
-        $q = EngineeringDocument::query()->latest('id');
+        $q = $this->access->ownedDocumentsQuery($request->user()->tenant_id)->latest('id');
 
         if ($request->filled('entity_type')) {
             $q->where('entity_type', $request->string('entity_type'));
@@ -59,6 +61,7 @@ class EngineeringDocumentController extends Controller
     public function show(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeView($request);
+        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
 
         return response()->json(['data' => $engineeringDocument]);
     }
@@ -76,16 +79,19 @@ class EngineeringDocumentController extends Controller
      * + lifecycle) — not the live documents — so a newer upload never changes what a
      * released order shows.
      */
-    public function forWorkOrder(Request $request, \App\Models\WorkOrder $workOrder): JsonResponse
+    public function forWorkOrder(Request $request, WorkOrder $workOrder): JsonResponse
     {
         $this->authorizeView($request);
 
-        return response()->json(['data' => $workOrder->frozenEngineeringDocuments()]);
+        abort_unless($workOrder->tenant_id === $request->user()->tenant_id, 404);
+
+        return response()->json(['data' => $this->access->frozenOrderDocuments($workOrder)]);
     }
 
     public function download(Request $request, EngineeringDocument $engineeringDocument): StreamedResponse
     {
         $this->authorizeView($request);
+        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
 
         $disk = Storage::disk($engineeringDocument->disk());
         abort_unless($disk->exists($engineeringDocument->storage_path), 404, 'File no longer exists on storage.');
@@ -146,6 +152,7 @@ class EngineeringDocumentController extends Controller
     public function viewerUrl(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeView($request);
+        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
 
         abort_unless(
             $engineeringDocument->package_type === EngineeringPackageType::InteractiveHtml && $engineeringDocument->entry_point,
@@ -165,6 +172,7 @@ class EngineeringDocumentController extends Controller
     public function release(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeManage($request);
+        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
 
         // A retired (obsolete) document is terminal — it cannot be resurrected to
         // Released. Only Draft -> Released (or a no-op re-release) is allowed.
@@ -182,6 +190,7 @@ class EngineeringDocumentController extends Controller
     public function obsolete(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeManage($request);
+        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
         $doc = $this->service->obsolete($engineeringDocument);
 
         return response()->json(['data' => $doc]);
@@ -190,6 +199,7 @@ class EngineeringDocumentController extends Controller
     public function destroy(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeManage($request);
+        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
 
         // A document that was EVER released is kept for traceability (a released
         // doc is snapshotted onto work orders). Guarding on `released_at` — not just

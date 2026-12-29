@@ -3,8 +3,8 @@
 namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Models\Issue;
 use App\Models\WorkOrder;
+use App\Scopes\TenantScope;
 use Inertia\Inertia;
 
 class AlertController extends Controller
@@ -25,7 +25,7 @@ class AlertController extends Controller
     {
         return response()->json([
             'total' => static::totalCount(),
-            'latest_issue_at' => Issue::whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])
+            'latest_issue_at' => TenantScope::openIssuesFor(auth()->user())
                 ->max('created_at'),
         ]);
     }
@@ -39,15 +39,16 @@ class AlertController extends Controller
      */
     public static function totalCount(): int
     {
-        $allOpenIssues = Issue::whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])
-            ->count();
+        $actor = auth()->user();
+        $allOpenIssues = TenantScope::openIssuesFor($actor)->count();
+        $orders = TenantScope::ordersFor($actor?->tenant_id, $actor);
 
-        $overdue = WorkOrder::whereNotNull('due_date')
+        $overdue = (clone $orders)->whereNotNull('due_date')
             ->whereDate('due_date', '<', today())
             ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
             ->count();
 
-        $blocked = WorkOrder::where('status', WorkOrder::STATUS_BLOCKED)->count();
+        $blocked = $orders->where('status', WorkOrder::STATUS_BLOCKED)->count();
 
         return $allOpenIssues + $overdue + $blocked;
     }

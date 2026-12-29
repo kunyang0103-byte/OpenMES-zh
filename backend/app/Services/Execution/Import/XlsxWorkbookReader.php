@@ -30,12 +30,12 @@ class XlsxWorkbookReader
     {
         $size = is_file($path) ? filesize($path) : false;
         if ($size === false || $size > self::MAX_UPLOAD_BYTES) {
-            throw new InvalidArgumentException('The workbook must be a readable file no larger than 15 MB.');
+            throw new InvalidArgumentException('请上传可读取且大小不超过 15 MB 的工作簿。');
         }
 
         $zip = new ZipArchive;
         if ($zip->open($path, ZipArchive::RDONLY) !== true) {
-            throw new InvalidArgumentException('The file is not a valid XLSX archive.');
+            throw new InvalidArgumentException('文件不是有效的 XLSX 工作簿，请检查文件格式或重新导出。');
         }
 
         try {
@@ -70,7 +70,7 @@ class XlsxWorkbookReader
                 $sheets[] = ['index' => $position, 'name' => $name, 'hidden' => $hidden, 'rows' => $rows];
             }
             if ($sheet !== null && $sheets === []) {
-                throw new InvalidArgumentException('The selected worksheet could not be found.');
+                throw new InvalidArgumentException('未找到指定的工作表，请检查名称或确认工作表是否隐藏。');
             }
 
             return $sheets;
@@ -82,21 +82,21 @@ class XlsxWorkbookReader
     private function validateArchive(ZipArchive $zip): void
     {
         if ($zip->numFiles > 500) {
-            throw new InvalidArgumentException('The workbook contains too many archive entries.');
+            throw new InvalidArgumentException('工作簿内的文件数量超过 500 个，请精简后重试。');
         }
         $total = 0;
         $seen = [];
         for ($index = 0; $index < $zip->numFiles; $index++) {
             $entry = $zip->statIndex($index);
             if ($entry === false || isset($seen[$entry['name']])) {
-                throw new InvalidArgumentException('The workbook contains invalid archive entries.');
+                throw new InvalidArgumentException('工作簿中存在无效或重复的文件条目，请重新导出。');
             }
             $seen[$entry['name']] = true;
             $total += $entry['size'];
             if (($entry['size'] > self::MAX_ENTRY_BYTES && preg_match('/\.(?:xml|rels)$/iD', $entry['name']))
                 || $total > self::MAX_TOTAL_BYTES
                 || ($entry['comp_size'] > 0 && $entry['size'] > 200 * $entry['comp_size'])) {
-                throw new InvalidArgumentException('The workbook exceeds the archive expansion limits.');
+                throw new InvalidArgumentException('工作簿解压后的大小或压缩比超出限制，请拆分后重试。');
             }
         }
     }
@@ -105,14 +105,14 @@ class XlsxWorkbookReader
     {
         $content = $zip->getFromName($name, self::MAX_ENTRY_BYTES + 1);
         if ($content === false || strlen($content) > self::MAX_ENTRY_BYTES) {
-            throw new InvalidArgumentException('The workbook is missing a required XML part or it exceeds the size limit.');
+            throw new InvalidArgumentException('工作簿缺少必要的 XML 文件，或该文件超过大小限制。');
         }
         if (str_contains($content, "\0") || stripos($content, '<!DOCTYPE') !== false || stripos($content, '<!ENTITY') !== false) {
-            throw new InvalidArgumentException('Workbook XML contains a forbidden declaration or encoding.');
+            throw new InvalidArgumentException('工作簿的 XML 中含有不允许的声明或编码，请重新导出。');
         }
         $xml = simplexml_load_string($content, SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
         if ($xml === false) {
-            throw new InvalidArgumentException('The workbook contains malformed XML.');
+            throw new InvalidArgumentException('工作簿中的 XML 格式错误，请重新导出。');
         }
 
         $namespaces = array_intersect($xml->getDocNamespaces(), [
@@ -135,7 +135,7 @@ class XlsxWorkbookReader
             $target = rawurldecode((string) $rel['Target']);
             $path = str_starts_with($target, '/') ? substr($target, 1) : 'xl/'.$target;
             if (! preg_match('~^xl/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.xml$~iD', $path)) {
-                throw new InvalidArgumentException('The workbook contains an invalid worksheet reference.');
+                throw new InvalidArgumentException('工作簿中的工作表引用无效，请重新导出。');
             }
             $paths[(string) $rel['Id']] = $path;
         }
@@ -162,11 +162,11 @@ class XlsxWorkbookReader
                     $last = max($last, $number);
                 }
                 if (--$budget < 0) {
-                    throw new InvalidArgumentException('The worksheet contains too many cells.');
+                    throw new InvalidArgumentException('工作表中的单元格数量超出限制，请拆分后重试。');
                 }
             }
             if (--$budget < 0 || $number < 1 || $number > 1_048_576) {
-                throw new InvalidArgumentException('The worksheet contains too many rows or cells.');
+                throw new InvalidArgumentException('工作表的行号、行数或单元格数量超出允许范围。');
             }
         }
         foreach ($xml->mergeCells->mergeCell ?? [] as $merge) {
@@ -179,7 +179,7 @@ class XlsxWorkbookReader
             }
             $budget -= ($endColumn - $startColumn + 1) * ($endRow - $startRow + 1);
             if ($budget < 0 || $endColumn < $startColumn || $endRow < $startRow) {
-                throw new InvalidArgumentException('The worksheet contains an invalid or oversized merged range.');
+                throw new InvalidArgumentException('工作表中的合并单元格范围无效或过大，请检查后重试。');
             }
             $last = max($last, $endRow);
             for ($row = $startRow; $row <= $endRow; $row++) {
@@ -202,7 +202,7 @@ class XlsxWorkbookReader
     private function coordinate(string $reference): array
     {
         if (! preg_match('/^([A-Z]{1,3})([1-9][0-9]{0,6})$/D', $reference, $parts)) {
-            throw new InvalidArgumentException('The worksheet contains an invalid cell reference.');
+            throw new InvalidArgumentException('工作表中的单元格引用格式无效。');
         }
         $column = 0;
         foreach (str_split($parts[1]) as $letter) {
@@ -210,7 +210,7 @@ class XlsxWorkbookReader
         }
         $row = (int) $parts[2];
         if ($column > 16_384 || $row > 1_048_576) {
-            throw new InvalidArgumentException('The worksheet contains an out-of-bounds cell reference.');
+            throw new InvalidArgumentException('工作表中的单元格引用超出行列范围。');
         }
 
         return [$column - 1, $row];
@@ -222,7 +222,7 @@ class XlsxWorkbookReader
 
         return match ((string) $cell->attributes()['t']) {
             's' => $value !== null && ctype_digit($value) && isset($strings[(int) $value]) ? $strings[(int) $value]
-                : throw new InvalidArgumentException('The workbook contains an invalid shared string reference.'),
+                : throw new InvalidArgumentException('工作簿中的共享字符串引用无效，请重新导出。'),
             'inlineStr' => $this->richText($cell->is),
             'b' => $value === null ? null : $value === '1',
             'e' => null,

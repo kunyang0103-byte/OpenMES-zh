@@ -5,6 +5,7 @@ namespace Tests\Feature\Production;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\ExecutionUnitShortage;
 use App\Models\LabelTemplate;
 use App\Models\Material;
 use App\Models\MaterialLot;
@@ -16,6 +17,7 @@ use App\Models\StationTerminal;
 use App\Models\StockDocument;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\Worker;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -23,16 +25,19 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationBadgeAccess;
+use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Warehouse\PurchaseReceivingService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
@@ -1054,12 +1059,46 @@ class StationTerminalWorkTest extends TestCase
         return $this->actingAs($user, 'web');
     }
 
-    public function test_single_operator_packs_two_units_into_one_carton_and_stores_package_at_once(): void
+    #[TestWith(['test_open'])]
+    #[TestWith(['test_start'])]
+    #[TestWith(['test_match'])]
+    #[TestWith(['test_review'])]
+    public function test_nonfinal_test_actions_lock_the_order_then_batch_before_the_unit(string $kind): void
+    {
+        $worker = $this->worker('70000094');
+        $unit = $this->unit('ACTION-LOCK', parallel: true);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $plan['steps'][1]['depends_on'] = ['first'];
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
+        $this->assertFalse(app(UnitProductionService::class)->shouldLockOrderForFinish($unit, 1));
+        $pg = DB::getDriverName() === 'pgsql';
+        $reads = [];
+        DB::listen(function ($query) use (&$reads, $pg) {
+            if ((! $pg || str_contains($query->sql, 'for no key update'))
+                && preg_match('/^select \* from "(work_orders|batches|serial_units)"/', $query->sql, $match)) {
+                $reads[] = $match[1];
+            }
+        });
+        try {
+            app(StationTerminalExecution::class)->action($this->station, $worker, Request::create('/', 'POST'),
+                ['kind' => $kind, 'unit' => $unit->id, 'step' => 1, 'cycle' => 999, 'release' => $card->release_id], (string) Str::uuid());
+            $this->fail('旧轮次不应继续执行');
+        } catch (ValidationException $error) {
+            $this->assertStringContainsString('重新扫描', $error->getMessage());
+        }
+        // SQLite omits FOR UPDATE and includes the initial unlocked serial lookup.
+        $this->assertSame(['work_orders', 'batches', 'serial_units'], array_slice($reads, $pg ? 0 : 1, 3));
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_single_operator_packs_two_units_into_one_carton_and_stores_package_at_once(bool $stack): void
     {
         $this->pair();
         $worker = $this->worker('70000093');
-        $warehouse = \App\Models\Warehouse::factory()->finishedGoods()->create(['tenant_id' => $this->fixture['line']->tenant_id, 'is_active' => true]);
-        $bin = \App\Models\ReceivingLocation::create(['tenant_id' => $warehouse->tenant_id, 'warehouse_id' => $warehouse->id, 'code' => 'FG-PAIR-01', 'name' => '成品库位', 'is_active' => true]);
+        $warehouse = Warehouse::factory()->finishedGoods()->create(['tenant_id' => $this->fixture['line']->tenant_id, 'is_active' => true]);
+        $bin = ReceivingLocation::create(['tenant_id' => $warehouse->tenant_id, 'warehouse_id' => $warehouse->id, 'code' => 'FG-PAIR-01', 'name' => '成品库位', 'is_active' => true]);
 
         $revision = $this->fixture['revisions']['A'];
         $order = WorkOrder::factory()->inProgress()->create([
@@ -1103,12 +1142,36 @@ class StationTerminalWorkTest extends TestCase
         $focus2 = ['unit' => $u2->id, 'step' => 1, 'cycle' => 1, 'release' => $release];
         $this->postJson('/station-terminal/inline/packaging/scan-unit', ['focus' => $focus2, 'serial' => $u2->serial_no, 'carton_id' => $carton], $headers)
             ->assertOk()->assertJsonPath('data.package.carton_id', $carton);
+        $path = '/station-terminal/inline/packaging';
+        if ($stack) {
+            $open = ['focus' => $focus2, 'code' => 'PAL-SAME-WO'];
+            $pallet = $this->postJson("$path/pallets", $open, $headers)->assertCreated()->json('data.container.id');
+            $this->postJson("$path/pallets", $open, $headers)->assertConflict()->assertJsonPath('message', '托盘码已被占用，请更换后重试。');
+            $hold = DB::table('execution_holds')->insertGetId(['batch_id' => $batch->id, 'card_id' => Execution::card($u1)->id,
+                'step_no' => 1, 'kind' => 'ipqc', 'reason' => '同箱复检', 'raised_by' => $this->admin->id, 'created_at' => now()]);
+            $this->postJson("$path/cartons/$carton/close", ['focus' => $focus2], $headers)->assertUnprocessable()->assertJsonValidationErrors('execution');
+            $this->postJson("$path/cartons/$carton/pallet", ['focus' => $focus2, 'pallet_id' => $pallet], $headers)
+                ->assertUnprocessable()->assertJsonValidationErrors('execution');
+            DB::table('execution_holds')->where('id', $hold)->update(['cleared_at' => now()]);
+        }
         $this->postJson("/station-terminal/inline/packaging/cartons/$carton/close", ['focus' => $focus2], $headers)->assertOk();
+        if ($stack) {
+            $this->postJson("$path/cartons/$carton/pallet", ['focus' => $focus2, 'pallet_id' => $pallet], $headers)->assertOk();
+            $material = $this->fixture['material'];
+            $shortage = ExecutionUnitShortage::create(['tenant_id' => $u1->tenant_id, 'card_id' => Execution::card($u1)->id,
+                'work_order_id' => $order->id, 'serial_unit_id' => $u1->id, 'step_no' => 1, 'material_id' => $material->id,
+                'material_code' => $material->code, 'qty_short' => 1, 'kind' => 'missing_material', 'status' => 'open',
+                'authorized_by' => $this->admin->id, 'authorized_at' => now(), 'reason' => '同托待补料']);
+            $this->postJson("$path/pallets/$pallet/close", ['focus' => $focus2], $headers)->assertUnprocessable();
+            $shortage->update(['status' => 'cancelled', 'cancelled_by' => $this->admin->id, 'cancelled_at' => now()]);
+            $this->postJson("$path/pallets/$pallet/close", ['focus' => $focus2], $headers)->assertOk();
+        }
 
         // Rescan u2 to set finish_requested and put away entire carton in one FG bin scan
         $this->scan($u2->serial_no, $session)->assertOk()->assertJsonPath('status', 'pending')
             ->assertJsonPath('job.finish_requested', true)->assertJsonPath('job.next.kind', 'store');
-        $this->postJson('/station-terminal/inline/packaging/put-away', ['focus' => $focus2, 'bin' => $bin->code, 'carton_id' => $carton], $headers)
+        $package = $stack ? ['pallet_id' => $pallet] : ['carton_id' => $carton];
+        $this->postJson('/station-terminal/inline/packaging/put-away', ['focus' => $focus2, 'bin' => $bin->code] + $package, $headers)
             ->assertOk()->assertJsonPath('data.stock_document.status', 'posted');
 
         $this->assertSame(SerialUnit::STATUS_COMPLETED, $u1->refresh()->status);

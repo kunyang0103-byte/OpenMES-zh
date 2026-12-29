@@ -3,10 +3,14 @@
 namespace Tests\Feature\Api;
 
 use App\Models\Line;
+use App\Models\MachineEvent;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationState;
+use App\Services\Machine\MachineMonitorService;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 class MachineMonitorTest extends TestCase
@@ -20,7 +24,7 @@ class MachineMonitorTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
         $this->line = Line::factory()->create();
@@ -67,5 +71,32 @@ class MachineMonitorTest extends TestCase
             'workstation_id' => $ws->id,
             'state' => WorkstationState::MAINTENANCE,
         ]);
+    }
+
+    public function test_fleet_clips_the_overnight_state_and_aggregates_legacy_and_reject_counts_in_three_queries(): void
+    {
+        $this->travelTo(now()->setTime(2, 0));
+        $stations = Workstation::factory()->count(5)->create(['line_id' => $this->line->id]);
+        $id = $stations->first()->id;
+        WorkstationState::create(['workstation_id' => $id, 'state' => WorkstationState::RUNNING,
+            'started_at' => today()->subHour(), 'ended_at' => today()->addHour()]);
+        WorkstationState::create(['workstation_id' => $id, 'state' => WorkstationState::FAULT,
+            'started_at' => today()->addHour()]);
+        foreach ([['delta' => '6'], ['kind' => 'reject', 'delta' => 2], ['kind' => 'total', 'delta' => 8]] as $payload) {
+            MachineEvent::create(['workstation_id' => $id, 'event_type' => MachineEvent::TYPE_COUNTER,
+                'event_timestamp' => now()->subMinute(), 'payload' => $payload]);
+        }
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        $rows = app(MachineMonitorService::class)->statuses($stations);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+        $this->assertCount(3, $queries);
+        $this->assertCount(5, $rows);
+        $this->assertSame(50.0, $rows[0]['availability']);
+        $this->assertSame(75.0, $rows[0]['quality']);
+        $this->assertSame(3600, $rows[0]['loss_seconds']);
+        $this->assertSame(6.0, $rows[0]['good']);
+        $this->assertNull($rows[1]['quality']);
     }
 }

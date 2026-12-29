@@ -73,10 +73,11 @@ class WorkOrderSnapshotService
 
             $this->ensureBaseline($workOrder, $user);
 
-            $version = (int) $workOrder->snapshots()->max('version') + 1;
-            if ($executionRelease !== null) {
-                $version = $executionRelease->version;
-            }
+            // A normal CR also appends history, without creating an execution release.
+            $version = max(
+                (int) $workOrder->snapshots()->max('version') + 1,
+                (int) ($executionRelease->version ?? 0),
+            );
 
             $created = WorkOrderSnapshot::create([
                 'work_order_id' => $workOrder->id,

@@ -288,7 +288,7 @@ function BadPartCard({ row, bins, busy, error, clearError, write, saved, revisio
         {canDispose && disposing && <Disposition row={row} busy={busy} error={error}
             close={() => { if (!busy) { clearError(); setDisposing(false); } }}
             submit={(body) => advance('dispose', body, `已处置 · ${dispositions[body.disposition]}`)} />}
-        {['registered', 'quarantined', 'reissue_requested'].includes(row.status) && (cancelling
+        {['registered', 'quarantined', 'reissue_requested'].includes(row.status) && !row.quarantine_disposition && (cancelling
             ? <form className="ipqc-stack" onSubmit={(event) => {
                 event.preventDefault();
                 const reason = new FormData(event.currentTarget).get('reason').trim();

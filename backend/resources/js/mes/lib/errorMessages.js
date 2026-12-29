@@ -33,6 +33,14 @@ const ERROR_MESSAGE_MAP = {
     'Enter a valid command UUID.': '请求幂等标识格式无效，请刷新页面后重试。',
     'This command UUID was used for different input.': '该操作请求编号已被用于其他提交内容，请刷新后重试。',
 
+    // Older terminal and inspection endpoints
+    'Enter a valid measurement identifier and value.': '请输入有效的测试项标识与实测值。',
+    'Enter a valid measurement value.': '请输入有效的测试实测值。',
+    'Enter exactly one inspection result.': '每次请仅提交一项检验结果。',
+    'The test task does not match the current station focus.': '当前测试任务与工位焦点整机不一致，请刷新后重试。',
+    'This carton code is already assigned.': '该箱号已被占用，请更换箱号或扫描已有纸箱。',
+    'Submit every configured measurement once.': '请逐项提交全部已配置的测试项，且每项仅提交一次。',
+
     // Shipment loading, packing lists and staffing
     'Shipment :no is already :status and can no longer be replaced.': '发运单 :no 当前为「:status」，无法替换。',
     ':identifier is already loaded. Undo the scan before removing it from the list.': ':identifier 已装车。请先撤销扫码，再从清单移除。',

@@ -13,6 +13,7 @@ use Maatwebsite\Excel\Concerns\WithStyles;
 use Maatwebsite\Excel\Concerns\WithTitle;
 use Maatwebsite\Excel\DefaultValueBinder;
 use PhpOffice\PhpSpreadsheet\Cell\Cell;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 
@@ -45,7 +46,9 @@ class LinesideSheet extends DefaultValueBinder implements FromArray, ShouldAutoS
     public function bindValue(Cell $cell, $value): bool
     {
         // Excel rounds beyond 15 significant digits. Preserve long quantities and identifiers verbatim.
-        if (is_string($value) && is_numeric($value) && strlen(preg_replace('/\D/', '', $value)) > 15) {
+        $header = $this->columns[Coordinate::columnIndexFromString($cell->getColumn()) - 1] ?? null;
+        $numeric = in_array($header, ['账面数量', '单价', '累计入账', '累计耗用', '累计退料', '累计调整', '实盘数量', '差异'], true);
+        if (is_string($value) && (! $numeric || strlen(preg_replace('/\D/', '', $value)) > 15)) {
             $cell->setValueExplicit($value, DataType::TYPE_STRING);
 
             return true;

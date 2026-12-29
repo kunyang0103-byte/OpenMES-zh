@@ -114,6 +114,8 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('preassembly/batches/{batch}/inspect', 'updateBatch')->name('batch-inspect');
             Route::post('preassembly/allocations', 'allocate')->name('allocation');
             Route::post('preassembly/bindings/{binding}/detach', 'detach')->name('detach');
+            Route::post('preassembly/bindings/{binding}/disposition/signature', 'disposition')->name('preassembly-disposition-prepare');
+            Route::post('preassembly/bindings/{binding}/disposition', 'disposition')->name('preassembly-disposition');
             Route::get('preassembly/labels/{code}', 'label')->name('preassembly-label');
         });
 

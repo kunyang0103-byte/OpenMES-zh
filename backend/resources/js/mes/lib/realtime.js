@@ -5,6 +5,7 @@ const sharedChannels = new WeakMap();
 
 async function listenForUpdates({ channel, event, echo }, refresh) {
     const connection = echo ?? window.Echo ?? (await import('../../lib/echo.js')).echo;
+    if (!connection || connection.options?.broadcaster === 'null') return () => {};
     if (!sharedChannels.has(connection)) sharedChannels.set(connection, createSharedChannels(connection));
     // The initial snapshot is already loading. Only resubscriptions need a catch-up read.
     let subscribed = false;
@@ -55,22 +56,50 @@ export function usePolledResource(fetcher, {
     const refreshRef = useRef(null);
     const scheduleRef = useRef(null);
     const refresh = useCallback(() => refreshRef.current?.(), []);
+    const nudge = useCallback(() => refreshRef.current?.(true), []);
 
     useEffect(() => {
         if (!enabled) return;
         let active = true;
         let pollingTimer;
         let pending;
+        let completed = false;
+        let queued = false;
+        let nudgeTimer;
+        let nextNudge = 0;
 
         const pause = () => {
             clearTimeout(pollingTimer);
+            clearTimeout(nudgeTimer);
+            nudgeTimer = null;
+            queued = false;
+            if (active && pending && completed) {
+                setState((previous) => previous?.resource === resource ? { ...previous, loading: false } : previous);
+            }
             pending?.abort();
             pending = null;
         };
 
-        const load = async () => {
+        const load = async (realtimeUpdate = false) => {
             if (!active || document.hidden) return;
-            pause();
+            if (pending) {
+                queued = true;
+                return;
+            }
+            // Leading + trailing throttle. Never extend the deadline on a
+            // busy channel, or a continuous stream could starve refreshes.
+            const delay = nextNudge - Date.now();
+            if (realtimeUpdate && delay > 0) {
+                nudgeTimer ??= setTimeout(() => {
+                    nudgeTimer = null;
+                    load(true);
+                }, delay);
+                return;
+            }
+            if (realtimeUpdate) nextNudge = Date.now() + 400;
+            clearTimeout(nudgeTimer);
+            nudgeTimer = null;
+            clearTimeout(pollingTimer);
             const controller = new AbortController();
             pending = controller;
             setState((previous) => ({
@@ -80,15 +109,24 @@ export function usePolledResource(fetcher, {
 
             try {
                 const data = await fetchResource({ signal: controller.signal });
-                if (!controller.signal.aborted) setState({ resource, data, error: null, loading: false });
+                if (!controller.signal.aborted) {
+                    completed = true;
+                    setState({ resource, data, error: null, loading: false });
+                }
             } catch (error) {
                 if (!controller.signal.aborted) {
-                    setState((previous) => ({ ...previous, resource, error, loading: false }));
+                    setState((previous) => ({
+                        resource, error, loading: false,
+                        data: [401, 403, 404].includes(error.status) ? undefined : previous?.data,
+                    }));
                 }
             } finally {
                 if (pending === controller) {
                     pending = null;
-                    schedule();
+                    if (queued) {
+                        queued = false;
+                        load(true);
+                    } else schedule();
                 }
             }
         };
@@ -101,7 +139,7 @@ export function usePolledResource(fetcher, {
 
         const onVisibilityChange = () => {
             if (document.hidden) pause();
-            else if (shouldRefreshOnVisible()) load();
+            else if (!completed || shouldRefreshOnVisible()) load();
             else schedule();
         };
 
@@ -119,7 +157,7 @@ export function usePolledResource(fetcher, {
         };
     }, [resource, enabled, realtime?.channel, realtime?.event, realtime?.echo]);
 
-    useRealtimeNudge(realtime, refresh, { enabled });
+    useRealtimeNudge(realtime, nudge, { enabled });
 
     useEffect(() => {
         scheduleRef.current?.();
@@ -127,6 +165,6 @@ export function usePolledResource(fetcher, {
 
     return {
         ...(enabled && state?.resource === resource ? state : { data: undefined, error: null, loading: enabled }),
-        refresh,
+        refresh, nudge,
     };
 }

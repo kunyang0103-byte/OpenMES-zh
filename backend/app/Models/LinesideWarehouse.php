@@ -6,7 +6,6 @@ use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use Illuminate\Support\Facades\DB;
 
 class LinesideWarehouse extends Model
 {
@@ -22,20 +21,7 @@ class LinesideWarehouse extends Model
         'scope' => self::SCOPE_LINES,
     ];
 
-    protected static function booted(): void
-    {
-        static::deleted(function (self $warehouse): void {
-            DB::table('lineside_warehouse_lines')
-                ->where('lineside_warehouse_id', $warehouse->id)
-                ->delete();
-            if ($warehouse->line_id !== null) {
-                DB::table('lineside_warehouses')
-                    ->whereKey($warehouse->id)
-                    ->update(['line_id' => null]);
-            }
-        });
-    }
-
+    // The pivot FK cascades on forceDelete. Soft deletion keeps the mapping for restore.
     public function lines(): BelongsToMany
     {
         return $this->belongsToMany(Line::class, 'lineside_warehouse_lines')

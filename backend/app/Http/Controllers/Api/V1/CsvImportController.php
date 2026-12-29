@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\ProcessCsvImport;
 use App\Models\CsvImport;
 use App\Models\CsvImportMapping;
 use App\Rules\VisibleToCaller;
@@ -66,8 +67,7 @@ class CsvImportController extends Controller
             ]);
 
             return response()->json([
-                'message' => 'Failed to process CSV file',
-                'error' => $e->getMessage(),
+                'message' => '无法处理上传的文件，请检查格式。',
             ], 422);
         }
     }
@@ -115,6 +115,13 @@ class CsvImportController extends Controller
                 ], 422);
             }
 
+            // Concurrent execution requests for the same upload must share one job.
+            $claimKey = 'csv_import_started_'.$validated['upload_id'];
+            $claimed = cache()->add($claimKey, true, now()->addHours(2));
+            if (! $claimed) {
+                return response()->json(['message' => '该文件已提交导入，请查看导入记录。'], 409);
+            }
+
             // Save mapping template if requested
             if ($request->boolean('save_mapping_template') && $request->filled('mapping_template_name')) {
                 CsvImportMapping::updateOrCreate(
@@ -130,6 +137,7 @@ class CsvImportController extends Controller
 
             // Create import record
             $csvImport = CsvImport::create([
+                'tenant_id' => $request->user()->tenant_id,
                 'user_id' => $request->user()->id,
                 'filename' => $uploadData['filename'],
                 'import_strategy' => $validated['mapping']['import_strategy'],
@@ -138,7 +146,7 @@ class CsvImportController extends Controller
             ]);
 
             // Dispatch import job (async)
-            \App\Jobs\ProcessCsvImport::dispatch(
+            ProcessCsvImport::dispatch(
                 $csvImport->id,
                 $uploadData['file_path'],
                 $validated['mapping']
@@ -152,15 +160,24 @@ class CsvImportController extends Controller
                 ],
                 'message' => 'CSV import started. You will be notified when it completes.',
             ], 202);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             Log::error('CSV import execution failed', [
                 'upload_id' => $validated['upload_id'],
-                'error' => $e->getMessage(),
+                'exception' => $e,
             ]);
+            // Only release the upload if we never created the job or atomically cancelled it
+            // before a worker started. A sync worker may already have processed the file.
+            if (($claimed ?? false) && (! isset($csvImport) || CsvImport::whereKey($csvImport->id)
+                ->where('status', CsvImport::STATUS_PENDING)->update([
+                    'status' => CsvImport::STATUS_FAILED,
+                    'completed_at' => now(),
+                    'error_log' => json_encode([['error' => '导入启动失败，请联系管理员查看日志。']]),
+                ]) === 1)) {
+                cache()->forget($claimKey);
+            }
 
             return response()->json([
-                'message' => 'Failed to start CSV import',
-                'error' => $e->getMessage(),
+                'message' => '导入启动失败，请联系管理员查看日志。',
             ], 422);
         }
     }
@@ -185,7 +202,7 @@ class CsvImportController extends Controller
                 'total_rows' => $csvImport->total_rows,
                 'successful_rows' => $csvImport->successful_rows,
                 'failed_rows' => $csvImport->failed_rows,
-                'error_log' => $csvImport->error_log,
+                'error_log' => $this->publicErrors($csvImport),
                 'started_at' => $csvImport->started_at,
                 'completed_at' => $csvImport->completed_at,
             ],
@@ -197,9 +214,10 @@ class CsvImportController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $imports = CsvImport::where('user_id', $request->user()->id)
+        $imports = CsvImport::where('tenant_id', $request->user()->tenant_id)->where('user_id', $request->user()->id)
             ->orderBy('created_at', 'desc')
-            ->paginate(20);
+            ->paginate(20)
+            ->through(fn (CsvImport $import) => $import->makeHidden('file_path')->setAttribute('error_log', $this->publicErrors($import)));
 
         return response()->json([
             'data' => $imports->items(),
@@ -209,6 +227,17 @@ class CsvImportController extends Controller
                 'total' => $imports->total(),
             ],
         ]);
+    }
+
+    private function publicErrors(CsvImport $import): ?array
+    {
+        if ($import->error_log === null) {
+            return null;
+        }
+
+        return collect($import->error_log)->map(fn ($error) => is_array($error) && ! isset($error['trace'])
+            ? array_intersect_key($error, array_flip(['row', 'field', 'error', 'message']))
+            : ['error' => '导入失败，请联系管理员查看日志。'])->values()->all();
     }
 
     /**

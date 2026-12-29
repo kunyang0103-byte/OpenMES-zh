@@ -93,6 +93,6 @@ class StockMovement extends Model
 
     public function scopeForMaterial($query, int $materialId)
     {
-        return $query->where('material_id', $materialId)->orderByDesc('performed_at');
+        return $query->where('material_id', $materialId)->orderByDesc('performed_at')->orderByDesc('id');
     }
 }

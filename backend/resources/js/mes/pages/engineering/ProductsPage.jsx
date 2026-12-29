@@ -628,6 +628,7 @@ export function ProductsPage() {
             <EngineeringError error={mutation.error} title="操作失败" />
         </ConfirmDialog>
         {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={templateRows.find(({ id }) => id === bomTemplate.id) ?? bomTemplate} products={products.data ?? []}
+            onTemplatesChanged={templates.reload}
             onClose={() => { setBomOpen(false); }} />}
         <QuickStartModal open={quickStartOpen} products={products.data ?? []} knownUnits={knownUnits.units} onClose={() => setQuickStartOpen(false)}
             onCreated={({ product, revision }) => {

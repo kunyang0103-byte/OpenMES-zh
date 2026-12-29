@@ -855,4 +855,15 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->assertSame(Voucher::CANCELLED, $voucher->fresh()->status);
         $this->assertSame(SerialUnit::STATUS_SCRAPPED, $unit->fresh()->status);
     }
+
+    public function test_full_cancellation_rejects_signed_stock_before_changing_plan_or_voucher(): void
+    {
+        [$order, $voucher] = $this->release(2);
+        $this->supply($voucher, $this->stockLot('CANCEL-SIGNED'), 1);
+        $this->invalid(fn () => app(WorkOrderPlanService::class)->adjust($order, [
+            'cancel_remaining' => true, 'request_key' => 'CANCEL-SIGNED', 'reason' => '取消未上线计划',
+        ], $this->fixture['users']['pmc']), '线边');
+        $this->assertSame(2, (int) $order->fresh()->planned_qty);
+        $this->assertSame('2.0000', $voucher->lines()->sole()->qty_requested);
+    }
 }

@@ -10,6 +10,7 @@ use App\Models\Material;
 use App\Models\ScheduledOperation;
 use App\Models\WorkOrder;
 use App\Models\WorkstationType;
+use App\Services\Material\MaterialAllocationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -94,9 +95,12 @@ class FiniteSchedulerTest extends TestCase
         $line = $this->line(['planning_efficiency_pct' => 50]);
         $order = $this->order($line, [['estimated_duration_minutes' => 60]]);
 
-        $op = $this->opsFor($this->schedule(), $order)[0];
+        $schedule = $this->schedule(['end' => $this->monday->copy()->addDay()]);
+        $op = $this->opsFor($schedule, $order)[0];
 
         $this->assertSame(120, $op['duration_minutes']);
+        $this->assertSame(480, $schedule['resources'][0]['available_minutes']);
+        $this->assertSame(25, $schedule['resources'][0]['load_pct']);
         $this->assertEquals($this->at('2026-10-12 08:00'), $op['planned_end_at']);
     }
 
@@ -244,8 +248,8 @@ class FiniteSchedulerTest extends TestCase
         $this->assertEquals(5, $second['reasons'][0]['shortages'][0]['missing_qty']);
 
         // Each order on its own is still covered — the planner board's question.
-        $this->assertSame([], app(\App\Services\Material\MaterialAllocationService::class)
-            ->shortagesForWorkOrders(\App\Models\WorkOrder::whereKey([$first->id])->get()));
+        $this->assertSame([], app(MaterialAllocationService::class)
+            ->shortagesForWorkOrders(WorkOrder::whereKey([$first->id])->get()));
     }
 
     public function test_operators_constrain_parallel_work(): void

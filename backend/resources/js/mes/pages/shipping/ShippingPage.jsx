@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
     Ban, Check, ClipboardList, FolderOpen, PackagePlus, PencilLine, RefreshCw, ScanLine, Send, Trash2, Truck,
@@ -63,6 +63,21 @@ function LogisticsFields({ logistics, setLogistics, busy }) {
     </fieldset>;
 }
 
+// Advance only after React commits the preceding result. Each check sees
+// the latest manifest, duplicate set, container counts and shipment state.
+function useScanQueue(queue, setQueue, process) {
+    const running = useRef(false);
+    const consume = useEffectEvent(process);
+    useEffect(() => {
+        if (!queue.length || running.current) return;
+        running.current = true;
+        consume(queue[0]).finally(() => {
+            running.current = false;
+            setQueue((current) => current.slice(1));
+        });
+    }, [queue, setQueue]);
+}
+
 export default function ShippingPage() {
     const [selection, setSelection] = useState(null);
     const [active, setActive] = useState(null);
@@ -71,6 +86,7 @@ export default function ShippingPage() {
     const [listVersion, setListVersion] = useState(0);
     const [creating, setCreating] = useState(false);
     const [working, setWorking] = useState(false);
+    const [loadQueue, setLoadQueue] = useState([]);
     const [mobilePanel, setMobilePanel] = useState('manifest');
     const writeLock = useRef(false);
     const detailRequest = useRef(null);
@@ -154,7 +170,7 @@ export default function ShippingPage() {
         }
     }
 
-    const pending = working || creating;
+    const pending = working || creating || loadQueue.length > 0;
 
     function refreshAll() {
         refreshList();
@@ -204,6 +220,7 @@ export default function ShippingPage() {
                     <motion.div key={selection ?? 'empty'} initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.15 }}>
                         {active ? <LoadingPanel shipment={active} busy={pending} mutate={mutate} saveLogistics={saveLogistics}
+                            loadQueue={loadQueue} setLoadQueue={setLoadQueue}
                             focusToken={mobilePanel} activeError={activeError}
                             refresh={() => { setActiveError(''); setDetailVersion((value) => value + 1); }} />
                             : <Card title="扫码装车与发运确认">
@@ -221,11 +238,11 @@ export default function ShippingPage() {
 
 function DispatchManifest({ busy, onCreating, onCreated }) {
     const input = useRef(null);
-    const scanLock = useRef(false);
+    const [queue, setQueue] = useState([]);
     const createLock = useRef(false);
     const attempt = useRef(null);
     const [barcode, setBarcode] = useState('');
-    const [scanning, setScanning] = useState(false);
+    const scanning = queue.length > 0;
     const [loaded, setLoaded] = useState([]);
     const [chosenOrder, setChosenOrder] = useState('');
     const [lineChoices, setLineChoices] = useState({});
@@ -263,14 +280,16 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
             disabled: Boolean(createHint), run: create },
     ]);
 
-    async function scan(event) {
+    function scan(event) {
         event.preventDefault();
-        const code = barcode.trim();
-        if (busy || scanLock.current || !code) return;
-        scanLock.current = true;
-        setScanning(true);
+        const code = input.current.value.trim();
+        if (busy || createLock.current || !code) return;
         setCreateError('');
         setBarcode('');
+        setQueue((current) => [...current, code]);
+    }
+
+    useScanQueue(queue, setQueue, async (code) => {
         try {
             const { data } = await api(`${shipping}/dispatch-scan?barcode=${encodeURIComponent(code)}`);
             const combined = [...units, ...data.rows];
@@ -286,13 +305,11 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
                 note('success', `${data.identifier} 已加入发运清单 · ${data.rows.length} 台`);
             }
         } catch (error) {
-            note('error', errorText(error));
+            note('error', `${code} · ${errorText(error)}`);
         } finally {
-            scanLock.current = false;
-            setScanning(false);
             requestAnimationFrame(() => input.current?.focus());
         }
-    }
+    });
 
     async function create() {
         if (createHint || createLock.current) return;
@@ -326,11 +343,13 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
         <Card title="新建受控销售发运清单" className="grid gap-3" actions={<span className="mes-muted text-xs">按 N 聚焦扫描</span>}>
             <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] items-end" onSubmit={scan}>
                 <Input label="清单扫描" ref={input} scanner value={barcode} onChange={(event) => setBarcode(event.target.value)}
-                    placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || scanning} required />
-                <Button type="submit" className="min-h-[52px]" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
+                    placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy} required />
+                <Button type="submit" className="min-h-[52px]" variant="secondary" disabled={busy || !barcode.trim()}
+                    title={busy ? '正在提交，请稍候。' : !barcode.trim() ? '请先输入或扫描托盘码、箱码或成品 SN。' : undefined}>
                     <ScanLine size={15} aria-hidden="true" /> 加入清单
                 </Button>
             </form>
+            {scanning && <p role="status">正在核对条码，待处理 {queue.length} 条，可继续扫描。</p>}
             {feedback && <ScanFeedbackBanner {...feedback} />}
             {loaded.length > 0 && <>
                 <Select label="ERP 销售单" value={order} disabled={busy || scanning}
@@ -371,7 +390,8 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
             </>}
             {createError && <InlineAlert tone="danger">{createError}</InlineAlert>}
             {createHint && <p id="shipment-create-hint" role="status" className={overCapacity ? 'text-red-700' : 'mes-muted text-sm'}>{createHint}</p>}
-            <Button disabled={Boolean(createHint)} aria-describedby={createHint ? 'shipment-create-hint' : undefined} onClick={create}><Truck size={15} aria-hidden="true" />创建装车单</Button>
+            <Button disabled={Boolean(createHint)} title={createHint || undefined} aria-describedby={createHint ? 'shipment-create-hint' : undefined}
+                onClick={create}><Truck size={15} aria-hidden="true" />创建装车单</Button>
         </Card>
     );
 }
@@ -466,9 +486,10 @@ function ShipmentList({ revision, selected, busy, onSelect, onRefresh }) {
             </ul>
             <ContextMenu {...menu.props} />
             {data?.meta?.last_page > 1 && <div className="mes-button-row">
-                <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                <Button variant="secondary" disabled={page <= 1} title={page <= 1 ? '已是第一页' : undefined} onClick={() => setPage(page - 1)}>上一页</Button>
                 <span className="text-sm mes-muted mes-numeric">{page} / {data.meta.last_page} 页</span>
-                <Button variant="secondary" disabled={page >= data.meta.last_page} onClick={() => setPage(page + 1)}>下一页</Button>
+                <Button variant="secondary" disabled={page >= data.meta.last_page} title={page >= data.meta.last_page ? '已是最后一页' : undefined}
+                    onClick={() => setPage(page + 1)}>下一页</Button>
             </div>}
         </Card>
     );
@@ -527,13 +548,14 @@ function ShipmentLogistics({ shipment, busy, saveLogistics }) {
     </Card>;
 }
 
-function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeError, focusToken }) {
+function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeError, focusToken, loadQueue, setLoadQueue }) {
     const scanner = useRef(null);
     const [code, setCode] = useState('');
     const [feedback, setFeedback] = useState(null);
     const [cancel, setCancel] = useState(false);
     const [error, setError] = useState('');
     const editable = isOpen(shipment);
+    const scanBlocked = busy && !loadQueue.length;
     const items = shipment.items ?? [];
     const totals = shipment.totals ?? { loaded: 0, expected: items.length };
     const ready = items.length > 0 && totals.expected === items.length && totals.loaded === totals.expected
@@ -556,6 +578,14 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
             disabled: busy, run: () => { setError(''); setCancel(true); } },
     ]);
 
+    useScanQueue(loadQueue, setLoadQueue, async (entry) => {
+        if (entry.shipmentId !== shipment.id || !editable) {
+            note('error', `${entry.code} · 装车单已变化，请重新核对。`);
+            return;
+        }
+        await write('scan', { code: entry.code });
+    });
+
     async function write(action, body = {}) {
         setError('');
         try {
@@ -571,7 +601,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 setFeedback(null);
             }
         } catch (failure) {
-            if (action === 'scan') note('error', errorText(failure));
+            if (action === 'scan') note('error', `${body.code} · ${errorText(failure)}`);
             else setError(errorText(failure));
         } finally {
             if (action !== 'cancel') requestAnimationFrame(() => scanner.current?.focus());
@@ -593,15 +623,19 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 {activeError && <InlineAlert tone="danger">{activeError}</InlineAlert>}
                 {editable && <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] items-end" onSubmit={(event) => {
                     event.preventDefault();
-                    const value = code.trim();
-                    if (busy || !value) return;
+                    const value = scanner.current.value.trim();
+                    if (scanBlocked || !value) return;
                     setCode('');
-                    write('scan', { code: value });
+                    setLoadQueue((current) => [...current, { shipmentId: shipment.id, code: value }]);
                 }}>
                     <Input label="物理容器回扫" ref={scanner} scanner value={code} onChange={(event) => setCode(event.target.value)}
-                        placeholder="扫描托盘或箱标签，回车确认" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy} required />
-                    <Button type="submit" className="min-h-[52px]" disabled={busy || !code.trim()} title="回扫码（按 S 聚焦扫描框）"><ScanLine size={15} aria-hidden="true" /> 回扫码</Button>
+                        placeholder="扫描托盘或箱标签，回车确认" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={scanBlocked} required />
+                    <Button type="submit" className="min-h-[52px]" disabled={scanBlocked || !code.trim()}
+                        title={scanBlocked ? '正在处理装车单，请稍候再回扫。' : !code.trim() ? '请先输入或扫描装车容器条码。' : '回扫码（按 S 聚焦扫描框）'}>
+                        <ScanLine size={15} aria-hidden="true" /> 回扫码
+                    </Button>
                 </form>}
+                {loadQueue.length > 0 && <p role="status">正在回扫，待处理 {loadQueue.length} 条，可继续扫描。</p>}
                 {feedback && <ScanFeedbackBanner {...feedback} />}
                 {error && !cancel && <InlineAlert tone="danger">{error}</InlineAlert>}
                 {shipment.status === 'confirmed' && <InlineAlert tone="ok" title="装车已确认，发运已过账">
@@ -627,7 +661,8 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 </section>
                 {editable && <div className="mes-button-row">
                     {shipment.can_cancel && <Button variant="secondary" disabled={busy} onClick={() => { setError(''); setCancel(true); }}><Ban size={14} aria-hidden="true" />取消装车</Button>}
-                    <Button disabled={busy || !ready} onClick={() => write('confirm')}><Send size={15} aria-hidden="true" />确认装车并发运过账</Button>
+                    <Button disabled={busy || !ready} title={busy ? '正在处理装车单，请稍候。' : !ready ? '请先完成全部容器回扫装车。' : undefined}
+                        onClick={() => write('confirm')}><Send size={15} aria-hidden="true" />确认装车并发运过账</Button>
                 </div>}
                 <ConfirmDialog open={cancel} title="取消当前装车单" onCancel={() => setCancel(false)}
                     onConfirm={() => write('cancel')} confirmLabel="取消装车" busy={busy} destructive>

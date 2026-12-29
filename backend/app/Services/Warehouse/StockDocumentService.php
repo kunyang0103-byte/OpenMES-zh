@@ -9,9 +9,13 @@ use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\FinishedGoodsService;
 use App\Services\Material\StockMovementService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Support\TenantContext;
 use App\Support\Units\UnitNormalizer;
+use Illuminate\Database\Connection;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -118,13 +122,13 @@ class StockDocumentService
     {
         return DB::transaction(function () use ($document, $user) {
             if ($document->work_order_id !== null) {
-                \App\Services\Execution\Execution::lockForNoKeyUpdate(WorkOrder::where('id', $document->work_order_id))->first();
+                Execution::lockForNoKeyUpdate(WorkOrder::where('id', $document->work_order_id))->first();
             }
 
             // Re-read under a row lock and only then judge the status: checking it
             // outside the transaction lets two concurrent posts both pass the guard
             // and apply the same lines twice.
-            $locked = \App\Services\Execution\Execution::lockForNoKeyUpdate(StockDocument::where('id', $document->getKey()))->first();
+            $locked = Execution::lockForNoKeyUpdate(StockDocument::where('id', $document->getKey()))->first();
 
             if (! $locked) {
                 throw ValidationException::withMessages([
@@ -155,7 +159,7 @@ class StockDocumentService
             $this->assertSemiFinishedMaterials($warehouse, $document, $document->lines);
             $this->lockEntitiesForDocument($document);
 
-            app(\App\Services\Execution\FinishedGoodsService::class)->validateDocument($document);
+            app(FinishedGoodsService::class)->validateDocument($document);
             foreach ($document->lines as $line) {
                 $this->applyLine($document, $line, reverse: false, user: $user);
             }
@@ -178,12 +182,12 @@ class StockDocumentService
     {
         return DB::transaction(function () use ($document, $user, $reason) {
             if ($document->work_order_id !== null) {
-                \App\Services\Execution\Execution::lockForNoKeyUpdate(WorkOrder::where('id', $document->work_order_id))->first();
+                Execution::lockForNoKeyUpdate(WorkOrder::where('id', $document->work_order_id))->first();
             }
 
             // Same reason as post(): the status decides whether stock is reversed,
             // so it must be read under the lock that guards the reversal.
-            $locked = \App\Services\Execution\Execution::lockForNoKeyUpdate(StockDocument::where('id', $document->getKey()))->first();
+            $locked = Execution::lockForNoKeyUpdate(StockDocument::where('id', $document->getKey()))->first();
 
             if (! $locked) {
                 throw ValidationException::withMessages([
@@ -199,7 +203,7 @@ class StockDocumentService
 
             if ($document->isPosted()) {
                 $document->load('lines');
-                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document, $user);
+                app(FinishedGoodsService::class)->reverse($document, $user);
                 $this->lockEntitiesForDocument($document);
 
                 foreach ($document->lines as $line) {
@@ -291,7 +295,7 @@ class StockDocumentService
      * autocommit connection so the counter row lock is released in <1ms and can
      * never overlap or deadlock with outer business transactions (R-02/R-05).
      */
-    private function sequenceConnection(): \Illuminate\Database\Connection
+    private function sequenceConnection(): Connection
     {
         $default = DB::connection();
         if ($default->getDriverName() !== 'pgsql' || app()->runningUnitTests()) {
@@ -455,7 +459,7 @@ class StockDocumentService
     /** Keep the lot's remaining quantity in step with what was issued/returned. */
     private function adjustLot(int $lotId, float $signed, int $materialId, bool $issuing): void
     {
-        $lot = \App\Services\Execution\Execution::lockForNoKeyUpdate(MaterialLot::where('id', $lotId))->first();
+        $lot = Execution::lockForNoKeyUpdate(MaterialLot::where('id', $lotId))->first();
 
         // A lot belonging to another material is not this line's stock to move —
         // the form request rejects it, and a payload assembled elsewhere must not
@@ -464,7 +468,7 @@ class StockDocumentService
             return;
         }
 
-        if ($issuing && \App\Services\Quality\MaterialLotStopService::isStopped($lotId)) {
+        if ($issuing && MaterialLotStopService::isStopped($lotId)) {
             throw ValidationException::withMessages(['lines' => '该批次已质量停用，不能过账发料。']);
         }
 
@@ -476,7 +480,7 @@ class StockDocumentService
         if ($lot->quantity_available <= 0 && $lot->status === MaterialLot::STATUS_RELEASED) {
             $lot->status = MaterialLot::STATUS_CONSUMED;
         } elseif ($lot->quantity_available > 0 && $lot->status === MaterialLot::STATUS_CONSUMED) {
-            $lot->status = MaterialLot::STATUS_RELEASED;
+            $lot->status = $lot->isExpired() ? MaterialLot::STATUS_EXPIRED : MaterialLot::STATUS_RELEASED;
         }
 
         $lot->save();
@@ -516,11 +520,11 @@ class StockDocumentService
         }
 
         if ($line->material_lot_id !== null) {
-            $lot = \App\Services\Execution\Execution::lockForNoKeyUpdate(MaterialLot::where('id', $line->material_lot_id))->first();
+            $lot = Execution::lockForNoKeyUpdate(MaterialLot::where('id', $line->material_lot_id))->first();
 
             if ($lot && (int) $lot->material_id === (int) $material->id) {
                 if ($issuing) {
-                    if (\App\Services\Quality\MaterialLotStopService::isStopped($lot->id)) {
+                    if (MaterialLotStopService::isStopped($lot->id)) {
                         throw ValidationException::withMessages(['lines' => '该批次已质量停用，不能过账发料。']);
                     }
 
@@ -625,7 +629,7 @@ class StockDocumentService
                 ->values();
 
             if ($materialIds->isNotEmpty()) {
-                \App\Services\Execution\Execution::lockForNoKeyUpdate(Material::whereIn('id', $materialIds)->orderBy('id'))->get();
+                Execution::lockForNoKeyUpdate(Material::whereIn('id', $materialIds)->orderBy('id'))->get();
             }
 
             $lotIds = $activeLines->pluck('material_lot_id')
@@ -636,7 +640,7 @@ class StockDocumentService
                 ->values();
 
             if ($lotIds->isNotEmpty()) {
-                \App\Services\Execution\Execution::lockForNoKeyUpdate(MaterialLot::whereIn('id', $lotIds)->orderBy('id'))->get();
+                Execution::lockForNoKeyUpdate(MaterialLot::whereIn('id', $lotIds)->orderBy('id'))->get();
             }
         }
 

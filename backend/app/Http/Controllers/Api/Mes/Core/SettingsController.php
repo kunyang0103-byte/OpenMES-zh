@@ -365,7 +365,7 @@ class SettingsController extends Controller
             'terminal' => $terminal->only('id', 'label'),
         ])->header('X-CSRF-TOKEN', $request->session()->token())->withCookie(cookie(
             name: StationBadgeAccess::COOKIE, value: $token, minutes: 60 * 24 * StationBadgeAccess::BINDING_DAYS,
-            path: '/', secure: $request->isSecure() || (bool) config('session.secure'), httpOnly: true, sameSite: 'strict',
+            path: config('session.path', '/') ?: '/', secure: $request->isSecure() || (bool) config('session.secure'), httpOnly: true, sameSite: 'strict',
         ));
     }
 
@@ -378,7 +378,7 @@ class SettingsController extends Controller
         $this->badges->unbind($actor, $station, $terminalId);
         $result = $this->ok($this->binding($target, $this->activeBindings($actor)->where('workstation_id', $station)->get(), $browser?->id));
         if ($browser?->workstation_id === $station && ($terminalId === null || $browser->id === $terminalId)) {
-            $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, '/'));
+            $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, config('session.path', '/') ?: '/'));
         }
 
         return $result;
@@ -390,7 +390,9 @@ class SettingsController extends Controller
         $binding = $this->badges->unbindTerminal($request->user(), $terminal);
         $result = $this->ok($binding->only('id', 'workstation_id', 'label'));
 
-        return $browser?->id === $binding->id ? $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, '/')) : $result;
+        return $browser?->id === $binding->id
+            ? $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, config('session.path', '/') ?: '/'))
+            : $result;
     }
 
     public function badges(SettingsRequest $request): JsonResponse

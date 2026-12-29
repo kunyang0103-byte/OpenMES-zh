@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\WarehouseStock;
+use App\Services\Erp\ErpTimestamp;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -16,7 +17,7 @@ class ErpSnapshotStatus
         $key = ['tenant_key' => $tenant ?? 0];
         DB::table('execution_erp_sync_states')->insertOrIgnore($key);
         $previous = DB::table('execution_erp_sync_states')->where($key)->lockForUpdate()->firstOrFail();
-        $values = ['last_success_at' => now()->utc(), 'failed_at' => null, 'sha256' => $digest,
+        $values = ['last_success_at' => now(), 'failed_at' => null, 'sha256' => $digest,
             'last_run_id' => $runId, 'last_error' => $error];
         foreach (self::SOURCES as $kind) {
             if (! isset($sourceTimes[$kind])) {
@@ -24,10 +25,10 @@ class ErpSnapshotStatus
             }
             $column = $kind.'_at';
             if (in_array($kind, ['purchase', 'bom', 'sales'], true)) {
-                Execution::require(! $previous->$column || $sourceTimes[$kind]->gte(Carbon::parse($previous->$column, 'UTC')),
+                Execution::require(! $previous->$column || $sourceTimes[$kind]->gte(ErpTimestamp::local($previous->$column)),
                     '快照日期早于该来源最近一次成功同步。');
             }
-            $values[$column] = $sourceTimes[$kind];
+            $values[$column] = ErpTimestamp::local($sourceTimes[$kind]);
         }
         DB::table('execution_erp_sync_states')->where($key)->update($values);
     }
@@ -36,7 +37,7 @@ class ErpSnapshotStatus
     {
         DB::table('execution_erp_sync_states')->upsert([
             'tenant_key' => $tenant ?? 0,
-            'failed_at' => now()->utc(),
+            'failed_at' => now(),
             'last_run_id' => $runId,
             'last_error' => $error,
         ], ['tenant_key'], ['failed_at', 'last_run_id', 'last_error']);
@@ -68,7 +69,7 @@ class ErpSnapshotStatus
                 'finished_outbound' => DB::table('execution_erp_outbound_links')->where('tenant_key', $tenant ?? 0)->max('created_at'),
             };
         }
-        $at = $date ? Carbon::parse($date, 'UTC') : null;
+        $at = $date ? ErpTimestamp::local($date) : null;
         $condition = match (true) {
             $at === null => 'missing',
             (bool) $row?->failed_at => 'unavailable',

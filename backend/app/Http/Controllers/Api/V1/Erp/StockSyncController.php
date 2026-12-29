@@ -42,7 +42,7 @@ class StockSyncController extends Controller
         $this->applySince($query, $request);
 
         if ($warehouse = $request->input('warehouse')) {
-            $query->whereHas('warehouse', fn ($q) => $q->where('code', $warehouse)->orWhere('erp_code', $warehouse));
+            $query->whereHas('warehouse', fn ($query) => $query->where(fn ($q) => $q->where('code', $warehouse)->orWhere('erp_code', $warehouse)));
         }
 
         $page = $query->cursorPaginate($request->perPage())->withQueryString();

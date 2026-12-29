@@ -8,6 +8,7 @@ use App\Models\Workstation;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestLogParser;
 use App\Services\Traceability\TestLog\TestRun;
+use App\Support\TenantContext;
 use Illuminate\Console\Command;
 use Throwable;
 
@@ -36,10 +37,21 @@ class ImportTestStationJsonl extends Command
             return self::FAILURE;
         }
 
+        $tenant = app(TenantContext::class);
+        $order = $this->resolveWorkOrder();
+        $station = $this->resolveWorkstation();
+        if ($order && $station && $order->tenant_id !== $station->tenant_id) {
+            $this->error('指定的工单和工位不属于同一组织。');
+
+            return self::FAILURE;
+        }
+
+        // A CLI import without a tenant anchor is a standalone import, never an all-tenant lookup.
+        $tenantId = $tenant->isEstablished() ? $tenant->id() : ($order ? $order->tenant_id : $station?->tenant_id);
         $options = array_filter([
-            'work_order' => $this->resolveWorkOrder(),
-            'workstation' => $this->resolveWorkstation(),
-            'operator' => $this->resolveOperator(),
+            'work_order' => $order,
+            'workstation' => $station,
+            'operator' => $tenant->within($tenantId, fn () => $this->resolveOperator()),
             'record_only' => (bool) $this->option('record-only'),
         ]);
 
@@ -66,7 +78,7 @@ class ImportTestStationJsonl extends Command
         $skipped = 0;
         foreach ($runs as [$file, $run]) {
             try {
-                $result = $importer->import($run, [...$options, 'source' => basename($file)]);
+                $result = $tenant->within($tenantId, fn () => $importer->import($run, [...$options, 'source' => basename($file)]));
                 if ($result['status'] === TestLogImporter::DUPLICATE) {
                     $this->line("[SKIP] {$file}: run {$run->runId} already imported");
                     $skipped++;
@@ -143,7 +155,8 @@ class ImportTestStationJsonl extends Command
         if ($value === null || $value === '') {
             return null;
         }
-        $user = User::where('email', $value)->orWhere('name', $value)->orWhere('username', $value)->first();
+        $user = User::where(fn ($q) => $q->where('email', $value)
+            ->orWhere('name', $value)->orWhere('username', $value))->first();
         if ($user === null) {
             $this->warn("Operator not found: {$value} (using the operator named in each log)");
         }

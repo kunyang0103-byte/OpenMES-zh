@@ -13,6 +13,7 @@ use App\Services\Quality\ComponentRecoveryService;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -306,9 +307,61 @@ class PreassemblyInventory
             }
             $sequence->write($card, $step, $record);
         }
+        // The unique association points to the current removal. Previous signed decisions
+        // remain linked by recovery ID in the unit's disposition and reinstallation events.
+        DB::table('execution_component_recoveries')->where('preassembly_binding_id', $row->id)
+            ->where('decision', 'released')->whereNotNull('decided_at')->update(['preassembly_binding_id' => null]);
         app(ComponentRecoveryService::class)->recordStockRemoval($row->id, $actor);
         Execution::event($unit, $actor, 'stock_preassembly_removed', ['reference' => $row->code, 'step' => $row->step_no,
             'feeder' => $row->feeder_key, 'ticket' => $rework->id, 'reason' => $reason], $station);
+    }
+
+    public function decideRemoval(Request $request, int $bindingId, array $data, User $actor, bool $prepare): array
+    {
+        Execution::authorize($actor, Execution::QUALITY);
+
+        return DB::transaction(function () use ($request, $bindingId, $data, $actor, $prepare) {
+            $unit = app(ProcessInspectionService::class)->lockUnit($data['unit_id'], $actor, lockOrder: true);
+            $card = Execution::card($unit);
+            $binding = DB::table(self::BINDINGS.' as b')->join(self::PARTS.' as p', 'p.id', '=', 'b.preassembly_part_id')
+                ->join(self::BATCHES.' as source', 'source.id', '=', 'p.preassembly_batch_id')
+                ->where('source.tenant_key', $actor->tenant_id ?? 0)->where('b.card_id', $card->id)
+                ->where('b.id', $bindingId)->whereNotNull('b.detached_at')->lockForUpdate()->firstOrFail(['b.*', 'p.code']);
+            $row = DB::table('execution_component_recoveries')->where('preassembly_binding_id', $bindingId)->lockForUpdate()->firstOrFail();
+            Execution::require($row->removed_at && $row->removed_by !== $actor->id && $binding->detached_by !== $actor->id,
+                '须由拆件人以外的质量人员签核。');
+            Execution::require($binding->code === strtoupper(trim($data['code'])), '扫描的预装件与拆下记录不符。');
+            $work = Execution::openRework($card);
+            Execution::require($work && $work->id === $binding->rework_id && $work->target_step === $binding->step_no,
+                '拆件记录与当前返工单不符。');
+            $subject = ['action' => 'stock-preassembly-decide', 'subject_type' => 'preassembly_binding', 'subject_id' => $bindingId,
+                'serial_unit_id' => $unit->id, 'card_id' => $card->id, 'cycle' => $card->cycle];
+            $payload = ['recovery_id' => $row->id, 'ticket' => $work->id, 'code' => $binding->code,
+                'decision' => $data['decision'], 'reason' => $data['reason']];
+            $signatures = app(UnitQualitySignature::class);
+            $pending = $row->decision === null && $row->decided_at === null;
+            if ($prepare) {
+                Execution::require($pending, '该预装件已完成签核。');
+
+                return $signatures->prepare($request, $actor, $subject, $payload);
+            }
+            $signature = $signatures->record($request, $actor, $subject, $payload, allowNew: $pending);
+            if ($signature !== null) {
+                if ($data['decision'] === 'quarantine') {
+                    app(ComponentRecoveryService::class)->rejectStockRemoval($bindingId, $data['reason'], $actor);
+                } else {
+                    DB::table('execution_component_recoveries')->where('id', $row->id)->update([
+                        'decision' => 'released', 'decided_by' => $actor->id, 'decided_at' => now(), 'decision_reason' => $data['reason'],
+                    ]);
+                }
+                Execution::event($unit, $actor, 'stock_preassembly_decided', [...$payload, 'binding_id' => $bindingId,
+                    'signature_id' => $signature, 'detached_at' => $binding->detached_at, 'detached_by' => $binding->detached_by,
+                    'detach_reason' => $binding->detach_reason]);
+            }
+
+            return ['binding_id' => $bindingId, 'recovery_id' => $row->id, 'decision' => $data['decision'],
+                'decided_at' => DB::table('execution_component_recoveries')->where('id', $row->id)->value('decided_at')];
+        }, 3);
     }
 
     public function unitBindings(int $card): Collection
@@ -317,14 +370,15 @@ class PreassemblyInventory
             ->where('b.card_id', $card)->orderBy('b.id')->get(['b.*', 'p.code']);
         $detached = $bindings->filter(fn ($row) => $row->detached_at)->pluck('id');
         $decisions = $detached->isEmpty() ? collect() : DB::table('execution_component_recoveries')->whereIn('preassembly_binding_id', $detached)
-            ->get(['preassembly_binding_id', 'decision', 'decision_reason', 'decided_at'])->keyBy('preassembly_binding_id');
+            ->get(['id', 'preassembly_binding_id', 'decision', 'decision_reason', 'decided_at'])->keyBy('preassembly_binding_id');
 
         return $bindings->map(fn ($row) => (object) [...(array) $row, 'recovery' => $decisions->get($row->id)]);
     }
 
     public function assertNoPendingReplacement(Collection $bindings): void
     {
-        Execution::require(! $bindings->contains(fn ($row) => $row->detached_at && ($row->recovery?->decision ?? null) !== 'rejected'),
+        Execution::require(! $bindings->contains(fn ($row) => $row->detached_at
+            && (empty($row->recovery->decided_at) || ! in_array($row->recovery->decision, ['released', 'rejected'], true))),
             '拆下的预装件须经质量本人签署判定后，才可扫码更换。');
     }
 
@@ -364,6 +418,21 @@ class PreassemblyInventory
                 app(UnitProductionService::class)->verifyFinalAssembly($sourceUnit, Execution::plan($source->release_id));
                 Execution::require($this->sourceIsGood($source, $sourceUnit) && ! MaterialLotStopService::holds($sourceUnit), '预装件来源当前未完工或已冻结。');
                 if (in_array($code, $prior, true)) {
+                    continue;
+                }
+                $removed = $bindings->firstWhere('preassembly_part_id', $piece->id);
+                if ($removed && $removed->detached_at && $removed->recovery->decision === 'released') {
+                    $work = Execution::openRework($card);
+                    Execution::require($work && $work->id === $removed->rework_id && $removed->feeder_key === $key,
+                        '已判定回收的预装件仅可在原返工单、原整机和原安装位置复用。');
+                    // Restore the unique original binding without consuming or replenishing a reservation.
+                    DB::table(self::BINDINGS)->where('id', $removed->id)->update([
+                        'detached_at' => null, 'detached_by' => null, 'detach_reason' => null, 'rework_id' => null,
+                    ]);
+                    Execution::event($unit, $actor, 'stock_preassembly_reinstalled', ['binding_id' => $removed->id,
+                        'recovery_id' => $removed->recovery->id, 'ticket' => $work->id, 'reference' => $code,
+                        'step' => $step['number'], 'feeder' => $key], $station);
+
                     continue;
                 }
                 Execution::require(! DB::table(self::BINDINGS)->where('preassembly_part_id', $piece->id)->exists(), '预装件已绑定到设备。');

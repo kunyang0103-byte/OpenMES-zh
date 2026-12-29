@@ -2,8 +2,8 @@
 
 namespace App\Http\Controllers\Api\V1;
 
-use App\Enums\ApiTokenScope;
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\EnsureMachineGatewayAccess;
 use App\Http\Requests\Api\V1\IngestMachineSignalsRequest;
 use App\Http\Requests\Api\V1\MachineGatewayHeartbeatRequest;
 use App\Models\MachineConnection;
@@ -14,6 +14,7 @@ use App\Services\Machine\WorkstationStateMachine;
 use App\Support\MachineTime;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Controllers\HasMiddleware;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -25,7 +26,7 @@ use Illuminate\Support\Facades\Log;
  * MachineSignalIngestor as Modbus/MQTT. Posting also refreshes the runtime
  * heartbeat so the UI knows the gateway is alive.
  */
-class MachineGatewayController extends Controller
+class MachineGatewayController extends Controller implements HasMiddleware
 {
     public function __construct(
         private readonly MachineSignalIngestor $ingestor,
@@ -55,7 +56,7 @@ class MachineGatewayController extends Controller
                 'username' => $opc->username,
                 // The password saved in Admin → Connectivity, so it does not
                 // also have to be copied into the gateway's environment.
-                'password' => $opc->auth_mode === 'username' && $opc->password_encrypted && $this->mayReadSecrets($request)
+                'password' => $opc->auth_mode === 'username' && $opc->password_encrypted
                     ? Crypt::decryptString($opc->password_encrypted)
                     : null,
                 'publishing_interval_ms' => $opc->publishing_interval_ms,
@@ -70,19 +71,10 @@ class MachineGatewayController extends Controller
         ]);
     }
 
-    /**
-     * Sessions and full-access tokens of any user also pass this route group;
-     * the machine's password goes only to a token issued for a gateway, or to
-     * an admin, who could set it anyway.
-     */
-    private function mayReadSecrets(Request $request): bool
+    /** Authorize before validating a signal payload. Sanctum treats sessions and "*" as all abilities. */
+    public static function middleware(): array
     {
-        $user = $request->user();
-        $token = $user?->currentAccessToken();
-        $abilities = $token instanceof \Laravel\Sanctum\PersonalAccessToken ? (array) $token->abilities : [];
-
-        return in_array(ApiTokenScope::GATEWAY_ABILITY, $abilities, true)
-            || ($user !== null && $user->hasRole('Admin'));
+        return [EnsureMachineGatewayAccess::class];
     }
 
     /**

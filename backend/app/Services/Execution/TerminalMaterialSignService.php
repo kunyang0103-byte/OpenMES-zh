@@ -737,6 +737,6 @@ class TerminalMaterialSignService
 
     private function iso(mixed $value): ?string
     {
-        return $value ? Carbon::parse($value, 'UTC')->toIso8601String() : null;
+        return $value ? Carbon::parse($value, config('app.timezone'))->toIso8601String() : null;
     }
 }

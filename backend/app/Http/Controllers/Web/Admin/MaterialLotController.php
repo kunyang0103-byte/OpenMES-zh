@@ -9,6 +9,10 @@ use App\Models\Issue;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\MaterialSource;
+use App\Models\SerialUnit;
+use App\Models\SerialUnitComponent;
+use App\Models\StockDocument;
+use App\Models\StockDocumentLine;
 use App\Services\Quality\MaterialHoldService;
 use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Http\Request;
@@ -127,6 +131,10 @@ class MaterialLotController extends Controller
     public function store(Request $request)
     {
         $data = $this->validateLot($request);
+        if (in_array($data['status'], [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
+            && (new MaterialLot($data))->isExpired()) {
+            throw ValidationException::withMessages(['expiry_date' => '已过期的批次不能按已放行或已领用状态创建。']);
+        }
         // On creation, available defaults to received unless explicitly given.
         $data['quantity_available'] = $data['quantity_available'] ?? $data['quantity_received'];
         $data['created_by_id'] = $request->user()?->id;
@@ -221,23 +229,27 @@ class MaterialLotController extends Controller
      */
     public function destroy(MaterialLot $materialLot)
     {
-        $received = (float) $materialLot->quantity_received;
-        $available = (float) $materialLot->quantity_available;
+        return DB::transaction(function () use ($materialLot) {
+            $lot = MaterialLot::whereKey($materialLot->id)->lockForUpdate()->firstOrFail();
+            $redirect = redirect()->route('admin.material-lots.index');
+            if ($lot->quantity_received !== $lot->quantity_available) {
+                return $redirect->with('error', __('Cannot delete a lot with recorded consumption. Mark it rejected instead.'));
+            }
+            if ($lot->consumptions()->exists()) {
+                return $redirect->with('error', __('Cannot delete a lot referenced by batch genealogy.'));
+            }
+            if ($lot->warehouseStocks()->where('quantity', '!=', 0)->exists() || $lot->picks()->exists()
+                || StockDocumentLine::where('material_lot_id', $lot->id)->whereHas('stockDocument',
+                    fn ($query) => $query->whereIn('status', [StockDocument::STATUS_DRAFT, StockDocument::STATUS_POSTED]))->exists()
+                || DB::table('execution_transfers')->where('material_lot_id', $lot->id)->exists()
+                || SerialUnitComponent::where('material_lot_id', $lot->id)->whereNull('unbound_at')->exists()
+                || SerialUnit::where('tenant_id', $lot->tenant_id)->whereIn('extra_data->received_lot_id', [$lot->id, (string) $lot->id])->exists()) {
+                return $redirect->with('error', '该批次仍有仓存、单据、领料或序列号关联，不能删除。');
+            }
+            $lot->delete();
 
-        if (abs($received - $available) > 1e-9) {
-            return redirect()->route('admin.material-lots.index')
-                ->with('error', __('Cannot delete a lot with recorded consumption. Mark it rejected instead.'));
-        }
-
-        if ($materialLot->consumptions()->exists()) {
-            return redirect()->route('admin.material-lots.index')
-                ->with('error', __('Cannot delete a lot referenced by batch genealogy.'));
-        }
-
-        $materialLot->delete();
-
-        return redirect()->route('admin.material-lots.index')
-            ->with('success', __('Material lot deleted.'));
+            return $redirect->with('success', __('Material lot deleted.'));
+        });
     }
 
     /** Put a lot on quality hold (QUARANTINE), optionally against an issue. */

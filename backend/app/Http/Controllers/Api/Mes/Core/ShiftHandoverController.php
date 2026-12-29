@@ -2,23 +2,16 @@
 
 namespace App\Http\Controllers\Api\Mes\Core;
 
-use App\Enums\PalletStatus;
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Requests\Api\Mes\Core\ShiftHandoverRequest;
 use App\Models\ExecutionBadPartCase;
 use App\Models\Issue;
 use App\Models\Line;
-use App\Models\PackagingScanLog;
-use App\Models\Pallet;
-use App\Models\ScrapEntry;
 use App\Models\SerialUnit;
-use App\Models\Shift;
 use App\Models\ShiftHandover;
 use App\Models\WorkOrder;
-use App\Models\WorkOrderShiftEntry;
 use App\Services\Packaging\ShiftHandoverCalculator;
 use App\Support\ShiftHandoverPresenter;
-use App\Support\ShiftWindow;
 use App\Sync\MesRealtimeBroadcaster;
 use Carbon\Carbon;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -110,7 +103,7 @@ class ShiftHandoverController
     private function balance(?int $tenant, ?int $line): array
     {
         $orders = WorkOrder::where('tenant_id', $tenant)->when($line, fn ($q) => $q->where('line_id', $line))->select('id');
-        $balance = $line ? $this->calculator->compute($line) : $this->plantBalance($tenant);
+        $balance = $this->calculator->compute($line, $tenant);
 
         // These are live stocks at handover, including outstanding work from earlier shifts.
         $balance['mes_snapshot'] = [
@@ -123,54 +116,5 @@ class ShiftHandoverController
         ];
 
         return $balance;
-    }
-
-    private function plantBalance(?int $tenant): array
-    {
-        // compute(null) omits the work-order predicate on shift entries, scrap and scan logs.
-        // Scope those tables via their parent, and resolve the window from this plant's schedule.
-        $window = ShiftWindow::current(null, Shift::forActiveTenantLines($tenant));
-        $shift = $window->shift?->id;
-        $period = [$window->start, $window->end];
-        $orders = WorkOrder::where('tenant_id', $tenant)->select('id');
-        $produced = (int) round((float) WorkOrderShiftEntry::whereIn('work_order_id', $orders)
-            ->whereDate('production_date', $window->businessDate)->when($shift, fn ($q) => $q->where('shift_id', $shift))->sum('quantity'));
-        $scrap = (int) round((float) ScrapEntry::whereIn('work_order_id', $orders)
-            ->whereBetween('reported_at', $period)->when($shift, fn ($q) => $q->where('shift_id', $shift))->sum('quantity'));
-        $good = max(0, $produced - $scrap);
-        $packed = PackagingScanLog::whereIn('work_order_id', $orders)->whereBetween('scanned_at', $period)->count();
-        $unpacked = max(0, $good - $packed);
-        $pallets = Pallet::where('tenant_id', $tenant)->whereIn('work_order_id', $orders);
-        $shipped = (int) (clone $pallets)->where('status', PalletStatus::Shipped->value)->whereBetween('shipped_at', $period)->sum('qty');
-        $open = $pallets->where('status', PalletStatus::Open->value);
-        $openQty = (int) $open->sum('qty');
-
-        return [
-            'line_id' => null,
-            'shift_id' => $shift,
-            'shift' => $window->shiftPayload(),
-            'window' => [
-                'start' => $window->start->toIso8601String(),
-                'end' => $window->end->toIso8601String(),
-                'business_date' => $window->businessDate,
-            ],
-            'produced_qty' => $produced,
-            'scrap_qty' => $scrap,
-            'good_qty' => $good,
-            'packed_qty' => $packed,
-            'wip_open_pallets_qty' => $openQty,
-            'wip_open_pallets_count' => $open->count(),
-            'wip_unpacked_qty' => $unpacked,
-            'wip_total_qty' => $openQty + $unpacked,
-            'shipped_qty' => $shipped,
-            'discrepancies' => array_filter([
-                'unpacked' => ['label' => '良品尚未包装', 'value' => $unpacked, 'severity' => 'warning'],
-                'awaiting_shipment' => ['label' => '已包装尚未发运', 'value' => $packed - $shipped, 'severity' => 'info'],
-                'over_packed' => ['label' => '包装数量超过良品数量，请核对', 'value' => $packed - $good, 'severity' => 'danger'],
-            ], fn ($item) => $item['value'] > 0),
-            'open_pallets' => $open->with('workOrder:id,order_no')->latest('updated_at')->limit(100)->get()
-                ->map(fn ($pallet) => ['id' => $pallet->id, 'pallet_no' => $pallet->pallet_no,
-                    'order_no' => $pallet->workOrder?->order_no, 'qty' => (int) $pallet->qty])->all(),
-        ];
     }
 }

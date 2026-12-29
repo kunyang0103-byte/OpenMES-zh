@@ -3,6 +3,7 @@
 namespace Tests\Feature\Warehouse;
 
 use App\Enums\PalletStatus;
+use App\Exceptions\InsufficientStockException;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\Line;
@@ -21,6 +22,7 @@ use App\Models\WarehouseStock;
 use App\Models\WorkOrder;
 use App\Services\Erp\BomImportService;
 use App\Services\Erp\MaterialImportService;
+use App\Services\Erp\MaterialLotImportService;
 use App\Services\Erp\StockImportService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
@@ -115,7 +117,8 @@ class InventoryConservationInvariantTest extends TestCase
     public function test_lot_consume_endpoint_rejects_expired_lot_and_synchronizes_3_layers(): void
     {
         $tenant = Tenant::factory()->create();
-        $user = User::factory()->create(['tenant_id' => $tenant->id]);
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $user = User::factory()->admin()->create(['tenant_id' => $tenant->id]);
         $warehouse = Warehouse::factory()->rawMaterial()->isDefault()->create(['tenant_id' => $tenant->id]);
         $material = Material::factory()->create(['tenant_id' => $tenant->id, 'stock_quantity' => 50, 'unit_of_measure' => 'kg']);
         $woForStep = WorkOrder::factory()->create(['tenant_id' => $tenant->id]);
@@ -524,7 +527,7 @@ class InventoryConservationInvariantTest extends TestCase
         try {
             app(PalletBackflushService::class)->backflush($palletOver, 100, $user);
             $this->fail('Expected backflush over stock to fail when block_negative_stock=true.');
-        } catch (\App\Exceptions\InsufficientStockException) {
+        } catch (InsufficientStockException) {
             // expected
         }
 
@@ -582,5 +585,79 @@ class InventoryConservationInvariantTest extends TestCase
         $this->assertEqualsWithDelta(0.0, (float) DB::table('materials')->where('id', $matA->id)->value('reserved_quantity'), 0.0001);
         $this->assertEqualsWithDelta(30.0, (float) StockMovement::where('material_id', $matA->id)->where('affects_global', true)->sum('quantity'), 0.0001);
         $this->assertEqualsWithDelta(0.0, (float) DB::table('materials')->where('id', $matCleanB->id)->value('stock_quantity'), 0.0001);
+    }
+
+    public function test_erp_lot_relocation_reconciles_both_stores_preserves_metadata_and_revives_consumed_stock(): void
+    {
+        $material = Material::factory()->create(['stock_quantity' => 0, 'unit_of_measure' => 'kg']);
+        $old = Warehouse::factory()->rawMaterial()->create();
+        $new = Warehouse::factory()->rawMaterial()->create();
+        $service = app(MaterialLotImportService::class);
+        $base = ['material_code' => $material->code, 'lot_number' => 'RELOCATE', 'quantity_available' => '1.2345'];
+        $initial = $service->import([
+            [...$base, 'warehouse_code' => $old->code, 'supplier_lot_no' => 'ORIGINAL', 'supplier_reference' => 'PO-001',
+                'expiry_date' => today()->toDateString(), 'manufacturing_date' => today()->subDays(3)->toDateString()],
+            [...$base, 'warehouse_code' => $old->code, 'lot_number' => 'STAYS', 'quantity_available' => '2.5678'],
+        ]);
+        $this->assertSame([], $initial['errors']);
+        $lot = MaterialLot::where('lot_number', 'RELOCATE')->sole();
+        $lot->update(['status' => MaterialLot::STATUS_CONSUMED, 'quantity_available' => 0]);
+        $this->assertSame(1, $service->import([['warehouse_code' => $new->code] + $base])['updated']);
+        $this->assertSame(MaterialLot::STATUS_RELEASED, $lot->refresh()->status);
+        $this->assertSame($new->id, $lot->warehouse_id);
+        $this->assertSame('ORIGINAL', $lot->supplier_lot_no);
+        $this->assertSame('PO-001', $lot->supplier_reference);
+        $this->assertTrue($lot->expiry_date->isToday());
+        $this->assertSame(today()->subDays(3)->toDateString(), $lot->manufacturing_date->toDateString());
+        $balance = fn ($warehouse, $id = null) => (float) DB::table('warehouse_stocks')->where('warehouse_id', $warehouse->id)
+            ->where('material_id', $material->id)->where('material_lot_id', $id)->value('quantity');
+        $this->assertSame(0.0, $balance($old, $lot->id));
+        $this->assertSame(2.5678, $balance($old));
+        $this->assertSame(1.2345, $balance($new));
+        $this->assertSame(1.2345, $balance($new, $lot->id));
+        $this->assertSame(1, $service->import([[...$base, 'quantity_available' => 3.4567, 'supplier_reference' => null]])['updated']);
+        $this->assertNull($lot->refresh()->supplier_reference);
+        $this->assertSame($new->id, $lot->warehouse_id);
+        $this->assertSame(3.4567, $balance($new));
+        $this->assertSame(6.0245, (float) $material->refresh()->getRawOriginal('stock_quantity'));
+        $this->assertSame(6.0245, round((float) StockMovement::where('material_id', $material->id)->where('affects_global', true)->sum('quantity'), 4));
+        $this->assertSame(1, $service->import([$base], 'skip_existing')['skipped']);
+        $this->assertSame(3.4567, $balance($new));
+    }
+
+    public function test_erp_stock_cannot_resolve_foreign_or_deleted_warehouse_by_either_code(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $foreign = Warehouse::factory()->rawMaterial()->create(['tenant_id' => Tenant::factory()->create()->id, 'erp_code' => 'FOREIGN-ERP']);
+        $deleted = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenant->id, 'erp_code' => 'DELETED-ERP']);
+        $deleted->delete();
+        $material = Material::factory()->create(['tenant_id' => $tenant->id, 'stock_quantity' => 0]);
+        $codes = [$foreign->code, $foreign->erp_code, $deleted->code, $deleted->erp_code];
+        $report = app(TenantContext::class)->within($tenant->id, fn () => app(StockImportService::class)->import(
+            array_map(fn ($code) => ['material_code' => $material->code, 'quantity' => 2, 'warehouse_code' => $code], $codes)
+        ));
+        $this->assertCount(4, $report['errors']);
+        $this->assertSame(['warehouse_code'], array_unique(array_column($report['errors'], 'field')));
+        $this->assertDatabaseMissing('warehouse_stocks', ['material_id' => $material->id]);
+    }
+
+    public function test_consumed_lot_returns_to_expired_on_the_day_after_issue(): void
+    {
+        $warehouse = Warehouse::factory()->rawMaterial()->create();
+        $material = Material::factory()->create(['stock_quantity' => 0, 'unit_of_measure' => 'kg']);
+        $service = app(MaterialLotImportService::class);
+        $this->assertSame(1, $service->import([['material_code' => $material->code, 'warehouse_code' => $warehouse->code,
+            'lot_number' => 'LAST-DAY', 'quantity_available' => 1, 'expiry_date' => today()->toDateString()]])['imported']);
+        $lot = MaterialLot::where('lot_number', 'LAST-DAY')->sole();
+        $docs = app(StockDocumentService::class);
+        $issue = $docs->post($docs->createDraft(['type' => StockDocument::TYPE_MATERIAL_ISSUE, 'warehouse_id' => $warehouse->id,
+            'lines' => [['material_id' => $material->id, 'material_lot_id' => $lot->id, 'quantity' => 1, 'unit_of_measure' => 'kg']]]));
+        $this->assertSame(MaterialLot::STATUS_CONSUMED, $lot->refresh()->status);
+        $this->travelTo(today()->addDay());
+        $docs->cancel($issue);
+        $this->assertSame(MaterialLot::STATUS_EXPIRED, $lot->refresh()->status);
+        $this->assertEquals(1, $lot->quantity_available);
+        $this->assertEquals(1, $material->refresh()->stock_quantity);
+        $this->assertFalse($lot->isAvailable());
     }
 }

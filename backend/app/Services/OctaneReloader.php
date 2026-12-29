@@ -35,6 +35,12 @@ class OctaneReloader
      */
     public function reload(): void
     {
+        // Octane's server launchers set this only on their worker processes.
+        $octane = $_SERVER['LARAVEL_OCTANE'] ?? $_ENV['LARAVEL_OCTANE'] ?? getenv('LARAVEL_OCTANE');
+        if (! filter_var($octane, FILTER_VALIDATE_BOOLEAN)) {
+            return;
+        }
+
         $failure = $this->attempt();
 
         if ($failure === null) {
@@ -72,7 +78,7 @@ class OctaneReloader
     protected function attempt(): ?string
     {
         try {
-            $process = new Process([PHP_BINARY, 'artisan', 'octane:reload'], base_path());
+            $process = new Process($this->reloadCommand(), base_path());
             $process->setTimeout(self::TIMEOUT_SECONDS);
             $process->run();
 
@@ -85,5 +91,12 @@ class OctaneReloader
         } catch (\Throwable $e) {
             return $e->getMessage();
         }
+    }
+
+    private function reloadCommand(): array
+    {
+        $ini = php_ini_loaded_file();
+
+        return [PHP_BINARY, ...($ini ? ['-c', $ini] : []), 'artisan', 'octane:reload'];
     }
 }

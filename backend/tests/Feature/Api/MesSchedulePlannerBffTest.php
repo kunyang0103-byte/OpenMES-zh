@@ -299,4 +299,17 @@ class MesSchedulePlannerBffTest extends TestCase
             $this->patchJson(self::ORDERS.'1/resize', self::WINDOW)->assertForbidden();
         }
     }
+
+    public function test_resize_validation_refuses_equal_and_inverted_windows_before_writing(): void
+    {
+        $order = $this->order(Line::factory()->create(), self::WINDOW);
+        $this->actingAs($this->actor('Admin'));
+        foreach (['2026-12-14T08:00', '2026-12-14T07:59'] as $end) {
+            $this->patchJson(self::ORDERS.$order->id.'/resize', [
+                ...self::WINDOW, 'planned_end_at' => $end, 'force_conflict' => true,
+            ])->assertUnprocessable();
+            $this->assertSame('10:00', $order->fresh()->planned_end_at->format('H:i'));
+        }
+        $this->assertDatabaseCount('schedule_change_logs', 0);
+    }
 }

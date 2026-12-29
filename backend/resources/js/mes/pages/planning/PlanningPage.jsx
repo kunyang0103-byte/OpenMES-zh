@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
     Ban, CalendarClock, CalendarRange, ClipboardList, Factory, FileText, Gauge, Link2, Minus, Plus, RefreshCw, Rocket, Search, Tag,
 } from 'lucide-react';
@@ -515,8 +515,10 @@ function OrdersTab({ releaseKey, openRelease, closeRelease }) {
     const { can } = useAuth();
     const navigate = useNavigate();
     const canPlan = can('create work orders');
-    const [query, setQuery] = useState('');
-    const [search, setSearch] = useState('');
+    const [params] = useSearchParams();
+    const salesQuery = (params.get('q') ?? '').trim();
+    const [query, setQuery] = useState(salesQuery);
+    const [search, setSearch] = useState(salesQuery);
     const [status, setStatus] = useState('');
     const [lineId, setLineId] = useState('');
     const [page, setPage] = useState(1);
@@ -525,6 +527,11 @@ function OrdersTab({ releaseKey, openRelease, closeRelease }) {
     const [labelModal, setLabelModal] = useState(null);
     const [result, setResult] = useState(null);
     const [notice, setNotice] = useState('');
+    useEffect(() => {
+        setQuery(salesQuery);
+        setSearch(salesQuery);
+        setPage(1);
+    }, [salesQuery]);
     const options = usePolledResource(({ signal }) => api(`${planning}/options`, { signal }), { enabled: canPlan || can('edit work orders') || can('view work orders'), intervalMs: 0 });
     const orders = usePolledResource(({ signal }) => {
         const params = new URLSearchParams({ page });
@@ -624,7 +631,7 @@ function OrdersTab({ releaseKey, openRelease, closeRelease }) {
                 setSearch(term);
                 setPage(1);
             }}>
-                <Input label="搜索工单" type="search" placeholder="搜索工单号、产品、ERP 项目号或任务号" maxLength={120} value={query} onChange={(event) => setQuery(event.target.value)} />
+                <Input label="搜索工单" type="search" placeholder="搜索工单号、销售单号、产品、ERP 项目号或任务号" maxLength={120} value={query} onChange={(event) => setQuery(event.target.value)} />
                 <Select label="工单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
                     <option value="">全部状态</option>
                     {Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
