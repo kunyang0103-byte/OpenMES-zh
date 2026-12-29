@@ -135,7 +135,7 @@ class MaintenanceSchedule extends Model
             default => $base->copy()->addDays($this->interval_value),
         };
 
-        if ($this->preferred_time) {
+        if ($this->frequency !== self::FREQ_BY_HOURS && $this->preferred_time) {
             $t = Carbon::parse($this->preferred_time);
             $next = $next->setTime($t->hour, $t->minute);
         }

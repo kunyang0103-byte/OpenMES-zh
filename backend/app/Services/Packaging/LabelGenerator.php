@@ -189,6 +189,12 @@ class LabelGenerator
         ];
     }
 
+    public function zplForCartons(Collection $cartons, LabelTemplate $template): string
+    {
+        return $cartons->map(fn (UnitCarton $carton) => $this->zplLabel($this->labelDataForCarton($carton, $template), $template))
+            ->implode('');
+    }
+
     public function zplForPallets(Collection $pallets, LabelTemplate $template): string
     {
         return $pallets
@@ -370,14 +376,7 @@ class LabelGenerator
             'heightMm' => $heightMm,
         ])->setPaper([0, 0, $this->mmToPt($widthMm), $this->mmToPt($heightMm)]);
 
-        if ($template->type === LabelTemplate::TYPE_SERIAL_UNIT) {
-            $dompdf = $pdf->getDomPDF();
-            $fontMetrics = new SerialUnitPdfFontMetrics($dompdf->getCanvas(), $dompdf->getOptions());
-            $dompdf->setFontMetrics($fontMetrics);
-            $dompdf->getCss()->setFontMetrics($fontMetrics);
-        }
-
-        return $pdf;
+        return SerialUnitPdfFontMetrics::register($pdf);
     }
 
     private function mmToPt(float $mm): float
@@ -393,11 +392,7 @@ class LabelGenerator
      */
     public function barcodePng(string $value, string $format): ?string
     {
-        $type = match (true) {
-            $format === 'ean13' && preg_match('/^\d{12,13}$/', $value) === 1 => BarcodeGeneratorPNG::TYPE_EAN_13,
-            $format === 'code39' && preg_match('/^[0-9A-Z\-. $\/+%]+$/', $value) === 1 => BarcodeGeneratorPNG::TYPE_CODE_39,
-            default => BarcodeGeneratorPNG::TYPE_CODE_128,
-        };
+        $type = $this->barcodeType($value, $format);
 
         try {
             $png = (new BarcodeGeneratorPNG)->getBarcode($value, $type, 2, 60);
@@ -406,6 +401,15 @@ class LabelGenerator
         }
 
         return 'data:image/png;base64,'.base64_encode($png);
+    }
+
+    private function barcodeType(string $value, string $format): string
+    {
+        return match (true) {
+            $format === 'ean13' && preg_match('/^\d{12,13}$/D', $value) === 1 => BarcodeGeneratorPNG::TYPE_EAN_13,
+            $format === 'code39' && preg_match('/^[0-9A-Z\-. $\/+%]+$/D', $value) === 1 => BarcodeGeneratorPNG::TYPE_CODE_39,
+            default => BarcodeGeneratorPNG::TYPE_CODE_128,
+        };
     }
 
     public function qrPng(string $value, int $size = 240): string
@@ -440,6 +444,10 @@ class LabelGenerator
         $y = 10;
         $lineHeight = 30;
 
+        if ($template->hasField('carton_no') && ! empty($fields['carton_no'])) {
+            $zpl .= "^FO20,{$y}^A0N,32,32^FD".$this->zplEscape($fields['carton_no'])."^FS\n";
+            $y += $lineHeight + 4;
+        }
         if ($template->hasField('pallet_no') && ! empty($fields['pallet_no'])) {
             $zpl .= "^FO20,{$y}^A0N,32,32^FD".$this->zplEscape($fields['pallet_no'])."^FS\n";
             $y += $lineHeight + 4;
@@ -485,9 +493,9 @@ class LabelGenerator
 
         if ($template->hasField('barcode') && ! empty($data['barcode_value'])) {
             $barcodeY = max($y + 10, $heightDots - 110);
-            $cmd = match ($template->barcode_format) {
-                'code39' => '^B3N,N,60,Y,N',
-                'ean13' => '^BEN,60,Y,N',
+            $cmd = match ($this->barcodeType($data['barcode_value'], $template->barcode_format)) {
+                BarcodeGeneratorPNG::TYPE_CODE_39 => '^B3N,N,60,Y,N',
+                BarcodeGeneratorPNG::TYPE_EAN_13 => '^BEN,60,Y,N',
                 default => '^BCN,60,Y,N,N',
             };
             $zpl .= "^FO20,{$barcodeY}{$cmd}^FD".$this->zplEscape($data['barcode_value'])."^FS\n";

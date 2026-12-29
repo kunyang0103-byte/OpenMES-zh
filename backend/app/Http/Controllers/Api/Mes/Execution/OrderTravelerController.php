@@ -6,6 +6,7 @@ use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Http\Requests\Api\Mes\Execution\SopMediaRequest;
 use App\Http\Requests\Execution\InspectionActionRequest;
+use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionUnitShortage;
@@ -18,6 +19,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\InspectionPhotoUpload;
 use App\Services\Execution\MobilePhotoTokenService;
 use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
@@ -32,6 +34,7 @@ use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationExceptionService;
 use App\Services\Execution\StepCrew;
 use App\Services\Execution\SubstituteApprovals;
+use App\Services\Execution\Testing\DeviceTestReport;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
@@ -367,7 +370,7 @@ class OrderTravelerController
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($id);
         Execution::order((int) $unit->work_order_id, $actor, lock: $lock && $lockOrder, shiftSupport: $shiftSupport);
         if ($lock && $lockOrder && $unit->batch_id !== null) {
-            Execution::lockForNoKeyUpdate(\App\Models\Batch::whereKey($unit->batch_id))->first();
+            Execution::lockForNoKeyUpdate(Batch::whereKey($unit->batch_id))->first();
         }
 
         return $lock ? Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($id) : $unit;
@@ -723,7 +726,11 @@ class OrderTravelerController
         if (! $terminal) {
             self::workstation($actor, $station);
         }
-        $photo = $request->command() === 'evidence-upload' ? $this->sheets->preparePhoto($request->file('photo')) : null;
+        $photo = null;
+        if ($request->command() === 'evidence-upload') {
+            $photo = $request->attributes->get('inspectionPhotoUpload');
+            abort_unless($photo instanceof InspectionPhotoUpload, 409, '上传会话已变化，请重新选择照片。');
+        }
         $operation = function () use ($request, $serialUnit, $evidence, $data, $actor, $terminal, $station, $photo) {
             $unit = $this->sheets->lockUnit($serialUnit, $actor, shiftSupport: $terminal);
             $card = Execution::card($unit);
@@ -833,7 +840,7 @@ class OrderTravelerController
         $workstation = self::workstation($actor, $station);
         $file = $request->file('original');
         if ($task !== null) {
-            [, $hint] = app(\App\Services\Execution\Testing\DeviceTestReport::class)->decode($file->get());
+            [, $hint] = app(DeviceTestReport::class)->decode($file->get());
             abort_unless($hint === $task, 409, 'The report does not identify the selected task.');
         }
         [$report] = $this->reports->ingest($file->get(), $file->getClientOriginalName(), $workstation, $actor, 'upload');
@@ -855,7 +862,7 @@ class OrderTravelerController
             $byId = collect($measurements)->keyBy('id');
             $expected = collect($step['test_report']['measurements'] ?? [])->pluck('id');
             abort_unless($byId->count() === count($measurements) && $byId->count() === $expected->count()
-                && $expected->every(fn ($id) => $byId->has($id)), 422, 'Submit every configured measurement once.');
+                && $expected->every(fn ($id) => $byId->has($id)), 422, '请逐项提交全部已配置的测试项，且每项仅提交一次。');
             $measurements = $expected->map(fn ($id) => (string) $byId->get($id)['value'])->all();
         }
         $data['measurements'] = array_map(fn ($value) => (string) $value, $measurements);

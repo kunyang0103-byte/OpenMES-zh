@@ -12,11 +12,12 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Scopes\TenantScope;
+use App\Support\ShiftWindow;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -55,45 +56,69 @@ class WallboardService
         'shift_code' => 'nullable|string|max:50',
     ];
 
-    public function __construct(private ProductionShiftReport $report, private ProductionTimeService $time) {}
+    public function __construct(private ProductionTimeService $time) {}
 
-    public function snapshot(?int $tenantId, ?string $businessDate = null, ?string $shiftName = null, ?int $lineId = null): array
+    public function snapshot(?int $tenantId, ?string $businessDate = null, ?string $shiftName = null, ?int $lineId = null, array $lineShifts = []): array
     {
         $day = Carbon::parse($businessDate ?? today()->toDateString(), config('app.timezone'))->startOfDay();
         $lines = $this->lines($tenantId)->get();
         $staffing = $this->staffing($tenantId)->where('business_date', $day->toDateString())
-            ->whereIn('line_id', $lines->modelKeys())->get()->groupBy('line_id');
-        $stations = Workstation::active()->whereIn('line_id', $lines->modelKeys())->get(['id', 'line_id'])->groupBy('line_id');
-        $orders = WorkOrder::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId)
-            ->whereIn('line_id', $lines->modelKeys())->get(['id', 'line_id', 'order_no', 'status', 'planned_qty']);
-        $orderLines = $orders->pluck('line_id', 'id');
+            ->whereIntegerInRaw('line_id', $lines->modelKeys())->get()->groupBy('line_id');
+        $stations = Workstation::active()->whereIntegerInRaw('line_id', $lines->modelKeys())->get(['id', 'line_id'])->groupBy('line_id');
+        $lineIds = $lines->modelKeys();
+        $schedule = Shift::forActiveTenantLines($tenantId);
+        $schedules = $lines->mapWithKeys(fn ($line) => [$line->id => Shift::runningOn($line->id, $schedule)]);
+        $inPeriod = function (int $id, Carbon $at, ?string $saved = null) use ($day, $schedules, $shiftName, $lineShifts): bool {
+            $snapshot = $saved !== null ? json_decode($saved, true, flags: JSON_THROW_ON_ERROR)
+                : $this->time->shiftSnapshot(ShiftWindow::atFromSchedule($schedules[$id], $at) ?? ShiftWindow::fallbackAround($at));
+            $name = $lineShifts[$id] ?? $shiftName;
+
+            return $snapshot['business_date'] === $day->toDateString() && ($name === null || $snapshot['name'] === $name);
+        };
+
+        // Keep historical orders in SQL. Only live orders are part of the response.
+        $base = WorkOrder::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId)
+            ->whereIntegerInRaw('line_id', $lineIds);
+        $ordersByLine = (clone $base)->whereIn('status', [...WorkOrder::ACTIVE_STATUSES, ...WorkOrder::HELD_STATUSES])
+            ->get(['id', 'line_id', 'order_no', 'status', 'planned_qty'])->groupBy('line_id');
         $holds = ProductionShiftReport::holdsForTenant($tenantId)
-            ->whereIn('b.work_order_id', $orders->modelKeys())->whereNull('h.cleared_at')
-            ->latest('h.created_at')->get(['h.id', 'b.work_order_id', 'h.batch_id', 'h.card_id', 'h.step_no', 'h.kind', 'h.reason', 'h.created_at'])
-            ->map(fn ($hold) => [...(array) $hold, 'line_id' => $orderLines[$hold->work_order_id]]);
-        $alerts = Issue::open()->whereIn('work_order_id', $orders->modelKeys())->with('issueType:id,severity')
+            ->whereIntegerInRaw('w.line_id', $lineIds)->whereNull('h.cleared_at')
+            ->latest('h.created_at')->get(['h.id', 'w.line_id', 'b.work_order_id', 'h.batch_id', 'h.card_id', 'h.step_no', 'h.kind', 'h.reason', 'h.created_at'])
+            ->map(fn ($hold) => (array) $hold);
+        $alerts = Issue::open()->whereIn('work_order_id', (clone $base)->select('id'))
+            ->with(['issueType:id,severity', 'workOrder:id,line_id'])
             ->latest('reported_at')->get(['id', 'work_order_id', 'issue_type_id', 'title', 'status', 'blocks_line', 'reported_at'])
             ->map(fn (Issue $issue) => [
                 ...$issue->only(['id', 'work_order_id', 'title', 'status', 'blocks_line', 'reported_at']),
-                'line_id' => $orderLines[$issue->work_order_id],
+                'line_id' => $issue->workOrder?->line_id,
                 'severity' => $issue->issueType?->severity,
             ]);
         $holdsByLine = $holds->groupBy('line_id');
         $alertsByLine = $alerts->groupBy('line_id');
-        $ordersByLine = $orders->groupBy('line_id');
         $shortages = ExecutionUnitShortage::withoutGlobalScope(TenantScope::class)
             ->join('work_orders as o', 'o.id', '=', 'execution_unit_shortages.work_order_id')
             ->join('serial_units as u', 'u.id', '=', 'execution_unit_shortages.serial_unit_id')
             ->where('u.tenant_id', $tenantId)->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED)
-            ->where('execution_unit_shortages.tenant_id', $tenantId)->whereIn('o.id', $orders->modelKeys())
+            ->where('execution_unit_shortages.tenant_id', $tenantId)->where('o.tenant_id', $tenantId)
+            ->whereNull('o.deleted_at')->whereIntegerInRaw('o.line_id', $lineIds)
             ->where('execution_unit_shortages.status', ExecutionUnitShortage::STATUS_OPEN)
             ->groupBy('o.line_id')->selectRaw('o.line_id, count(distinct execution_unit_shortages.serial_unit_id) as units, count(*) as total')
             ->toBase()->get()->keyBy('line_id');
 
+        $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->joinSub((clone $base)->select('id', 'line_id', 'status', 'planned_qty'), 'o', 'o.id', '=', 'c.work_order_id')
+            ->where('u.tenant_id', $tenantId);
+        $output = $this->periodOutput(clone $cards, $day, $inPeriod);
+        $seconds = $this->workerSeconds(clone $cards, $day);
+        [$failures, $prior] = $this->qualityFailures(clone $cards, $tenantId, $day, $inPeriod);
+        $live = $this->liveCards($cards, $holds);
+
         $metrics = $lines->map(fn (Line $line) => $this->lineMetrics(
-            $line, $day, $shiftName, $staffing->get($line->id, collect()),
+            $line, $lineShifts[$line->id] ?? $shiftName, $staffing->get($line->id, collect()),
             $stations->get($line->id, collect()), $ordersByLine->get($line->id, collect()),
             $holdsByLine->get($line->id, collect()), $alertsByLine->get($line->id, collect()),
+            $live[$line->id] ?? [], $output[$line->id] ?? [], $seconds[$line->id] ?? [],
+            $failures[$line->id] ?? [], $prior[$line->id] ?? [],
         ) + [
             'open_shortages_units' => (int) ($shortages->get($line->id)?->units ?? 0),
             'open_shortages_count' => (int) ($shortages->get($line->id)?->total ?? 0),
@@ -126,41 +151,26 @@ class WallboardService
         ];
     }
 
-    private function lineMetrics(Line $line, Carbon $day, ?string $shiftName, Collection $staffing, Collection $stations, Collection $orders, Collection $holds, Collection $alerts): array
-    {
-        $activeOrders = $orders->whereIn('status', [...WorkOrder::ACTIVE_STATUSES, ...WorkOrder::HELD_STATUSES])->values();
-        $current = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->join('execution_releases as r', 'r.id', '=', 'c.release_id')
-            ->where('u.tenant_id', $line->tenant_id)->whereIn('c.work_order_id', $activeOrders->pluck('id'));
-        $wip = (clone $current)->whereNull('c.completed_at')
-            ->whereIn('u.status', [SerialUnit::STATUS_IN_PRODUCTION, SerialUnit::STATUS_BLOCKED])
-            ->get(['c.id', 'c.batch_id', 'c.work_order_id', 'c.created_at', 'c.cycle', 'c.operation_cycles', 'u.status', 'r.plan']);
-        $cardHolds = $holds->whereNotNull('card_id')->groupBy('card_id');
-        $batchHolds = $holds->whereNull('card_id')->groupBy('batch_id');
-        $heldCards = (clone $current)->where(function ($q) use ($cardHolds, $batchHolds) {
-            $q->where('u.status', SerialUnit::STATUS_BLOCKED)->orWhereIn('c.id', $cardHolds->keys())
-                ->orWhereIn('c.batch_id', $batchHolds->keys());
-        })->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->pluck('c.id');
-        $claimed = DB::table('execution_station_claims')->whereIn('card_id', $wip->pluck('id'))
-            ->whereNull('released_at')->pluck('workstation_id');
-        $timed = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
-            ->whereIn('p.card_id', $wip->pluck('id'))->whereNull('p.invalidated_at')->where('r.state', 'active')
-            ->where('r.shift_ends_at', '>', now())->pluck('r.workstation_id');
-        $activeStations = $stations->whereIn('id', $claimed->merge($timed))->count();
-
-        $shifts = collect($this->report->forWallboard($line, $day)['shifts'])
-            ->when($shiftName !== null, fn (Collection $rows) => $rows->where('name', $shiftName));
+    private function lineMetrics(
+        Line $line, ?string $shiftName, Collection $staffing, Collection $stations, Collection $activeOrders,
+        Collection $holds, Collection $alerts, array $live, array $output, array $workerSeconds, array $failures, array $prior,
+    ): array {
+        $heldCards = collect(array_keys($live['held'] ?? []));
+        $activeStations = $stations->filter(fn ($station) => isset($live['stations'][$station->id]))->count();
         $selectedStaff = $staffing->when($shiftName !== null, fn (Collection $rows) => $rows->where('shift_name', $shiftName));
-        $seconds = $shifts->sum('recorded_man_seconds');
-        $adjustedSeconds = $shifts->sum('crew_adjusted_man_seconds');
-        // A whole-day view weights each shift's multiplier by its recorded worker time.
+        $multipliers = $selectedStaff->pluck('crew_multiplier', 'shift_name');
+        $seconds = $adjustedSeconds = 0;
+        foreach ($workerSeconds as $name => $duration) {
+            if ($shiftName === null || $name === $shiftName) {
+                $seconds += $duration;
+                $adjustedSeconds += $duration * ($multipliers[$name] ?? 1);
+            }
+        }
         $multiplier = $seconds > 0 ? $adjustedSeconds / $seconds : (float) ($selectedStaff->first()?->crew_multiplier ?? 1);
-        $completed = $shifts->flatMap(fn ($shift) => $shift['completed_card_ids'] ?? [])->unique();
-        $completedOrderIds = $completed->isNotEmpty()
-            ? DB::table('execution_cards')->whereIn('id', $completed)->pluck('work_order_id')->unique()
-            : collect();
-        $plannedOrders = $orders->filter(fn ($order) => $activeOrders->contains('id', $order->id) || $completedOrderIds->contains($order->id));
-        [$periodFailures, $previousFailures] = $this->qualityFailures($line, $day, $shiftName, $orders->pluck('id'), $completed);
+        $completed = collect(array_keys($output['cards'] ?? []));
+        $planned = $activeOrders->pluck('planned_qty', 'id')->union($output['orders'] ?? [])->sum();
+        $periodFailures = collect(array_keys($failures));
+        $previousFailures = collect(array_keys($prior));
         $defects = $periodFailures->merge($previousFailures)->unique();
         $firstPass = $completed->diff($defects)->count();
         $evaluated = $completed->merge($periodFailures)->unique()->count();
@@ -179,10 +189,10 @@ class WallboardService
                 default => 'idle',
             },
             'active_work_orders' => $activeOrders->all(),
-            'planned_output' => $targets->isNotEmpty() ? $targets->sum('target_output') : $plannedOrders->sum('planned_qty'),
+            'planned_output' => $targets->isNotEmpty() ? $targets->sum('target_output') : $planned,
             'good_output_today' => $completed->count(),
             'ng_or_held_count' => $heldCards->merge($periodFailures)->unique()->count(),
-            'wip_units_count' => $wip->count(),
+            'wip_units_count' => $live['count'] ?? 0,
             'first_pass_units' => $firstPass,
             'evaluated_units' => $evaluated,
             'first_pass_yield_pct' => $this->yield($firstPass, $evaluated),
@@ -195,49 +205,85 @@ class WallboardService
             'crew_adjusted_man_hours' => round($adjustedSeconds / 3600, 2),
             'active_stations_count' => $activeStations,
             'total_stations_count' => $stations->count(),
-            'bottlenecks' => $this->bottlenecks($wip, $cardHolds, $batchHolds),
+            'bottlenecks' => $this->bottlenecks($live['steps'] ?? []),
         ];
     }
 
-    private function qualityFailures(Line $line, Carbon $day, ?string $shiftName, Collection $orderIds, Collection $completed): array
+    private function periodOutput(QueryBuilder $cards, Carbon $day, callable $inPeriod): array
     {
-        $failures = collect();
-        $prior = collect();
+        $output = [];
+        $completions = $cards->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED)
+            ->where('c.completed_at', '>=', $day)->where('c.completed_at', '<', $day->copy()->addDays(2))
+            ->select('c.id', 'c.completed_at', 'c.work_order_id', 'o.line_id', 'o.planned_qty')
+            ->addSelect(['completion_shift' => DB::table('execution_passes as p')->select('p.completion_shift')
+                ->whereColumn('p.card_id', 'c.id')->whereColumn('p.finished_at', 'c.completed_at')->whereNull('p.invalidated_at')
+                ->orderByDesc('p.step_no')->orderByDesc('p.id')->limit(1)]);
+        foreach ($completions->cursor() as $card) {
+            if ($inPeriod($card->line_id, Carbon::parse($card->completed_at), $card->completion_shift)) {
+                $output[$card->line_id]['cards'][$card->id] = true;
+                $output[$card->line_id]['orders'][$card->work_order_id] = $card->planned_qty;
+            }
+        }
+
+        return $output;
+    }
+
+    // Merge overlapping intervals per person and shift exactly as the detailed shift report does.
+    private function workerSeconds(QueryBuilder $cards, Carbon $day): array
+    {
+        $segments = $cards->join('execution_passes as p', 'p.card_id', '=', 'c.id')
+            ->join('execution_time_runs as r', 'r.pass_id', '=', 'p.id')
+            ->join('execution_time_segments as s', 's.run_id', '=', 'r.id')
+            ->join('workstations as w', 'w.id', '=', 'r.workstation_id')
+            ->whereColumn('w.line_id', 'o.line_id')->where('w.is_active', true)->whereNull('w.deleted_at')
+            ->where('s.business_date', $day->toDateString())->whereNull('s.superseded_at')
+            ->whereNotNull('s.ended_at')->whereNotNull('s.user_id')->orderBy('s.started_at')->orderBy('s.id')
+            ->select('o.line_id', 's.shift_name', 's.shift_started_at', 's.shift_ends_at', 's.user_id', 's.started_at', 's.ended_at');
+        $seconds = $ends = [];
+        foreach ($segments->cursor() as $row) {
+            $key = $row->line_id.':'.$row->shift_started_at.':'.$row->user_id;
+            $start = Carbon::parse($row->started_at)->timestamp;
+            $end = min(Carbon::parse($row->ended_at)->timestamp, Carbon::parse($row->shift_ends_at)->timestamp);
+            $overlap = max(0, $end - max($start, $ends[$key] ?? 0));
+            $ends[$key] = max($end, $ends[$key] ?? 0);
+            $seconds[$row->line_id][$row->shift_name] = ($seconds[$row->line_id][$row->shift_name] ?? 0) + $overlap;
+        }
+
+        return $seconds;
+    }
+
+    private function qualityFailures(QueryBuilder $cards, ?int $tenantId, Carbon $day, callable $inPeriod): array
+    {
+        $failures = $prior = [];
         $sources = [
             ['execution_tests', 'tested_at', 'verdict', '!=', 'pass'],
             ['execution_ipqc', 'created_at', 'passed', '=', false],
+            ['execution_inspection_results', 'recorded_at', 'verdict', '=', 'ng'],
         ];
-        if (Schema::hasTable('execution_inspection_results')) {
-            $sources[] = ['execution_inspection_results', 'recorded_at', 'verdict', '=', 'ng'];
-        }
         foreach ($sources as [$table, $timestamp, $result, $operator, $value]) {
-            $query = DB::table($table.' as q')->join('execution_cards as c', 'c.id', '=', 'q.card_id')
-                ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('u.tenant_id', $line->tenant_id)
-                ->whereIn('c.work_order_id', $orderIds)->where('q.'.$result, $operator, $value);
+            $query = (clone $cards)->join($table.' as q', 'q.card_id', '=', 'c.id')
+                ->where('q.'.$result, $operator, $value);
             if ($table === 'execution_inspection_results') {
-                $query->where('q.tenant_id', $line->tenant_id)->whereColumn('q.serial_unit_id', 'u.id');
+                $query->where('q.tenant_id', $tenantId)->whereColumn('q.serial_unit_id', 'u.id');
             }
-            // Tester timestamps are UTC. Inspection and completion timestamps are plant local.
             $timezone = $table === 'execution_tests' ? 'UTC' : config('app.timezone');
-            $from = $day->copy()->setTimezone($timezone);
-            $until = $day->copy()->addDays(2)->setTimezone($timezone);
-            $events = (clone $query)->where('q.'.$timestamp, '>=', $from)->where('q.'.$timestamp, '<', $until)
-                ->get(['q.card_id', 'q.'.$timestamp.' as occurred_at']);
-            foreach ($events as $event) {
+            $until = $day->copy()->addDays(2);
+            $events = (clone $query)->where('q.'.$timestamp, '>=', $day->copy()->setTimezone($timezone))
+                ->where('q.'.$timestamp, '<', $until->copy()->setTimezone($timezone))
+                ->select('o.line_id', 'q.card_id', 'q.'.$timestamp.' as occurred_at');
+            foreach ($events->cursor() as $event) {
                 $at = Carbon::parse($event->occurred_at, $timezone)->setTimezone(config('app.timezone'));
-                $window = $this->time->shiftSnapshot($this->time->window($line->id, $at));
-                if ($window['business_date'] === $day->toDateString() && ($shiftName === null || $shiftName === $window['name'])) {
-                    $failures->push($event->card_id);
+                if ($inPeriod($event->line_id, $at)) {
+                    $failures[$event->line_id][$event->card_id] = true;
                 }
             }
-            $query->whereIn('q.card_id', $completed);
-            if ($table === 'execution_tests') {
-                $firstFailures = $query->groupBy('q.card_id', 'c.completed_at')
-                    ->selectRaw('q.card_id, c.completed_at, MIN(q.tested_at) AS first_failure')->get();
-                $prior = $prior->merge($firstFailures->filter(fn ($row) => Carbon::parse($row->first_failure, 'UTC')
-                    ->lte(Carbon::parse($row->completed_at, config('app.timezone'))))->pluck('card_id'));
-            } else {
-                $prior = $prior->merge($query->whereColumn('q.'.$timestamp, '<=', 'c.completed_at')->distinct()->pluck('q.card_id'));
+            $earliest = $query->where('c.completed_at', '>=', $day)->where('c.completed_at', '<', $until)
+                ->groupBy('o.line_id', 'q.card_id', 'c.completed_at')
+                ->selectRaw("o.line_id, q.card_id, c.completed_at, min(q.$timestamp) as first_failure");
+            foreach ($earliest->cursor() as $event) {
+                if (Carbon::parse($event->first_failure, $timezone)->lte(Carbon::parse($event->completed_at))) {
+                    $prior[$event->line_id][$event->card_id] = true;
+                }
             }
         }
 
@@ -249,37 +295,77 @@ class WallboardService
         return $evaluated > 0 ? round(100 * $firstPass / $evaluated, 2) : null;
     }
 
-    private function bottlenecks(Collection $wip, Collection $cardHolds, Collection $batchHolds): array
+    private function liveCards(QueryBuilder $cards, Collection $holds): array
     {
-        $passes = DB::table('execution_passes')->whereIn('card_id', $wip->pluck('id'))->whereNull('invalidated_at')
-            ->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
+        $cardHolds = $holds->whereNotNull('card_id')->groupBy('card_id');
+        $batchHolds = $holds->whereNull('card_id')->groupBy('batch_id');
+        $live = [];
         $clock = now();
-        $steps = [];
-        foreach ($wip as $card) {
-            $plan = json_decode($card->plan, true, flags: JSON_THROW_ON_ERROR);
-            if (empty($plan['steps'])) {
-                continue;
-            }
-            $history = $passes->get($card->id, collect());
-            $completed = $history->whereNotNull('finished_at');
-            $ready = Execution::readyAfter($plan, $completed->pluck('step_no')->all());
-            $holds = $cardHolds->get($card->id, collect())->merge($batchHolds->get($card->batch_id, collect()));
-            foreach ($ready as $step) {
-                $number = $step['number'];
-                $key = $card->work_order_id.':'.$number;
-                $pass = $history->where('step_no', $number)->firstWhere('cycle', Execution::stepCycle($card, $number));
-                $since = $pass?->started_at ?? $completed->max('finished_at') ?? $card->created_at;
-                $age = $since ? (int) max(0, Carbon::parse($since)->diffInSeconds($clock, false)) : 0;
-                $steps[$key] ??= [
-                    'work_order_id' => $card->work_order_id, 'step_no' => $number, 'name' => $step['name'] ?? null,
-                    'open_units' => 0, 'waiting_units' => 0, 'held_units' => 0, 'longest_elapsed_seconds' => 0,
-                ];
-                $steps[$key][$pass?->started_at ? 'open_units' : 'waiting_units']++;
-                $steps[$key]['held_units'] += (int) ($holds->isNotEmpty() || $card->status === SerialUnit::STATUS_BLOCKED);
-                $steps[$key]['longest_elapsed_seconds'] = max($steps[$key]['longest_elapsed_seconds'], $age);
-            }
-        }
+        $cards->whereIn('o.status', [...WorkOrder::ACTIVE_STATUSES, ...WorkOrder::HELD_STATUSES])
+            ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
+            ->where(fn ($q) => $q->whereNull('c.completed_at')->orWhere('u.status', SerialUnit::STATUS_BLOCKED)
+                ->whereIntegerInRaw('c.id', $cardHolds->keys(), 'or')->whereIntegerInRaw('c.batch_id', $batchHolds->keys(), 'or'))
+            ->select('o.line_id', 'c.id', 'c.batch_id', 'c.work_order_id', 'c.release_id', 'c.completed_at',
+                'c.created_at', 'c.cycle', 'c.operation_cycles', 'u.status')
+            ->chunkById(500, function ($rows) use (&$live, $cardHolds, $batchHolds, $clock) {
+                $wip = $rows->filter(function ($card) use (&$live, $cardHolds, $batchHolds) {
+                    if ($card->status === SerialUnit::STATUS_BLOCKED || $cardHolds->has($card->id) || $batchHolds->has($card->batch_id)) {
+                        $live[$card->line_id]['held'][$card->id] = true;
+                    }
 
+                    return ! $card->completed_at && in_array($card->status, [SerialUnit::STATUS_IN_PRODUCTION, SerialUnit::STATUS_BLOCKED], true);
+                });
+                if ($wip->isEmpty()) {
+                    return;
+                }
+                $ids = $wip->pluck('id');
+                $claims = DB::table('execution_station_claims')->whereIn('card_id', $ids)->whereNull('released_at')
+                    ->select('card_id', 'workstation_id');
+                $active = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+                    ->whereIn('p.card_id', $ids)->whereNull('p.invalidated_at')->where('r.state', 'active')
+                    ->where('r.shift_ends_at', '>', $clock)->select('p.card_id', 'r.workstation_id')
+                    ->unionAll($claims)->get()->groupBy('card_id');
+                $plans = DB::table('execution_releases')->whereIn('id', $wip->pluck('release_id')->unique())
+                    ->pluck('plan', 'id')->map(fn ($plan) => json_decode($plan, true, flags: JSON_THROW_ON_ERROR));
+                $passes = DB::table('execution_passes')->whereIn('card_id', $ids)->whereNull('invalidated_at')
+                    ->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
+                foreach ($wip as $card) {
+                    $line = $card->line_id;
+                    $live[$line]['count'] = ($live[$line]['count'] ?? 0) + 1;
+                    foreach ($active->get($card->id, []) as $station) {
+                        $live[$line]['stations'][$station->workstation_id] = true;
+                    }
+                    $plan = $plans[$card->release_id];
+                    if (empty($plan['steps'])) {
+                        continue;
+                    }
+                    $history = $passes->get($card->id, collect());
+                    $completed = $history->whereNotNull('finished_at');
+                    $ready = Execution::readyAfter($plan, $completed->pluck('step_no')->all());
+                    foreach ($ready as $step) {
+                        $number = $step['number'];
+                        $key = $card->work_order_id.':'.$number;
+                        $pass = $history->where('step_no', $number)->firstWhere('cycle', Execution::stepCycle($card, $number));
+                        $since = $pass?->started_at ?? $completed->max('finished_at') ?? $card->created_at;
+                        $age = $since ? (int) max(0, Carbon::parse($since)->diffInSeconds($clock, false)) : 0;
+                        $live[$line]['steps'][$key] ??= [
+                            'work_order_id' => $card->work_order_id, 'step_no' => $number, 'name' => $step['name'] ?? null,
+                            'open_units' => 0, 'waiting_units' => 0, 'held_units' => 0, 'longest_elapsed_seconds' => 0,
+                        ];
+                        $live[$line]['steps'][$key][$pass?->started_at ? 'open_units' : 'waiting_units']++;
+                        if ($cardHolds->has($card->id) || $batchHolds->has($card->batch_id) || $card->status === SerialUnit::STATUS_BLOCKED) {
+                            $live[$line]['steps'][$key]['held_units']++;
+                        }
+                        $live[$line]['steps'][$key]['longest_elapsed_seconds'] = max($live[$line]['steps'][$key]['longest_elapsed_seconds'], $age);
+                    }
+                }
+            }, 'c.id', 'id');
+
+        return $live;
+    }
+
+    private function bottlenecks(array $steps): array
+    {
         return collect($steps)->sortByDesc(fn ($step) => [
             $step['open_units'] + $step['waiting_units'] + $step['held_units'], $step['longest_elapsed_seconds'],
         ])->take(5)->values()->all();
@@ -448,7 +534,7 @@ class WallboardService
         $day = $businessDate ?? today()->toDateString();
         Validator::make(['business_date' => $day], ['business_date' => 'required|date_format:Y-m-d'])->validate();
         $lines = $this->lines($tenantId)->get(['id', 'code']);
-        $records = $this->staffing($tenantId)->whereIn('line_id', $lines->modelKeys())->where('business_date', '<=', $day)
+        $records = $this->staffing($tenantId)->whereIntegerInRaw('line_id', $lines->modelKeys())->where('business_date', '<=', $day)
             ->latest('business_date')->latest('updated_at')->latest('id')->get();
         $shift = $records->first()?->shift_name ?? ExecutionShiftStaffing::DEFAULT_SHIFT;
         $latest = $records->where('shift_name', $shift)->groupBy('line_id')->map->first();

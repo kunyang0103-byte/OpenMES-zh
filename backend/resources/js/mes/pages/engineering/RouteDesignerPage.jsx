@@ -36,7 +36,7 @@ import {
     ContextMenu, OverlayRootContext, PopoverBox, rectFromElement,
 } from './route-designer/RoutePopovers.jsx';
 import RouteCanvasV2, { COL_GAP, layoutRouteV2 } from './route-designer/RouteCanvasV2.jsx';
-import StepStudioDrawer from './route-designer/StepStudioDrawer.jsx';
+import StepStudioDrawer, { cleanFailureRouting } from './route-designer/StepStudioDrawer.jsx';
 import BomWorkspaceV2 from './route-designer/BomWorkspaceV2.jsx';
 import BasicsWorkspaceV2 from './route-designer/BasicsWorkspaceV2.jsx';
 import {
@@ -257,8 +257,10 @@ function RoutesIndex() {
                     {lastPage > 1 && (
                         <nav aria-label="记录分页" className="mes-button-row justify-end">
                             <span className="mes-muted">第 {page} 页，共 {lastPage} 页</span>
-                            <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
-                            <Button variant="secondary" disabled={page >= lastPage} onClick={() => setPage(page + 1)}>下一页</Button>
+                            <Button variant="secondary" disabled={page <= 1} title={page <= 1 ? '已是第一页' : '上一页'}
+                                aria-label="上一页" onClick={() => setPage(page - 1)}>上一页</Button>
+                            <Button variant="secondary" disabled={page >= lastPage} title={page >= lastPage ? '已是最后一页' : '下一页'}
+                                aria-label="下一页" onClick={() => setPage(page + 1)}>下一页</Button>
                         </nav>
                     )}
                 </section>
@@ -291,11 +293,24 @@ function collaborationDesign(original, design, quality, ehs, tools) {
     };
 }
 
+function pruneCascadeRechecks(design) {
+    if (!design?.steps?.some((step) => step.failure_routing?.cascade_recheck_step_ids?.length)) return design;
+    const steps = design.steps.map((step) => {
+        const rule = cleanFailureRouting(design.graph.edges, step.id, step.failure_routing);
+        return rule === step.failure_routing ? step : { ...step, failure_routing: rule };
+    });
+    return { ...design, steps };
+}
+
 function RouteEditor({ revisionId }) {
     const endpoint = routeEndpoint + '/' + encodeURIComponent(revisionId);
     const navigate = useNavigate();
-    const { role, can } = useAuth();
+    const { role, can, status } = useAuth();
+    const authPending = status === 'loading';
     const engineer = can('execution.engineer');
+    const quality = can('execution.route.edit_quality');
+    const canCleanDraftRef = useRef(false);
+    canCleanDraftRef.current = engineer || quality;
     const canManageDocuments = role === 'admin' || role === 'supervisor' || engineer || can('manage engineering documents');
     const canViewDocuments = canManageDocuments || can('execution.quality') || can('view engineering documents') || can('view work orders');
 
@@ -360,7 +375,6 @@ function RouteEditor({ revisionId }) {
     const dirty = Boolean(design && (serialized !== baseline || pendingTemplateSync));
     const draft = data?.selected_version === 0 && Boolean(data.draft);
     const canEditStructure = engineer && draft;
-    const quality = can('execution.route.edit_quality');
     const ehs = can('execution.route.edit_ehs');
     const tools = can('execution.route.edit_tools');
     const canEditQuality = (engineer || quality) && draft;
@@ -372,9 +386,9 @@ function RouteEditor({ revisionId }) {
     const original = data?.draft?.design ?? data?.design;
     const requestDesign = useMemo(() => {
         if (!engineer && canSaveDraft && original?.steps && design) {
-            return collaborationDesign(original, design, quality, ehs, tools);
+            return collaborationDesign(original, quality ? pruneCascadeRechecks(design) : design, quality, ehs, tools);
         }
-        const snapshot = sanitizeDesignForSave(design);
+        const snapshot = sanitizeDesignForSave(pruneCascadeRechecks(design));
         // 旧草稿可能保留免签标记。ERP 指派顺序与 BOM 显示顺序可能不同，按原指派对象匹配。
         const exempt = new Set(bomRows.filter((row) => row.signRequired && row.entry.requires_line_sign === false).map((row) => row.entry));
         if (exempt.size && design?.bom) design.bom.forEach((entry, index) => {
@@ -447,7 +461,9 @@ function RouteEditor({ revisionId }) {
             const { data: view } = await api(endpoint + (version == null ? '' : '?version=' + version), { signal: controller.signal });
             if (stale()) return;
             const definition = view.design ?? (view.selected_version > 0 ? view.published ?? view.inspection?.frozen : null);
-            const next = definition ? normalizeDesign(definition) : null;
+            const normalized = definition ? normalizeDesign(definition) : null;
+            const cleanDraft = view.selected_version === 0 && canCleanDraftRef.current;
+            const next = cleanDraft ? pruneCascadeRechecks(normalized) : normalized;
             if (currentDraftToken && view.selected_version === 0 && (view.draft_token ?? view.draft?.token) === currentDraftToken) {
                 setData(view);
                 setInspectionErrors(next ? routeErrors(view.inspection?.errors, next) : []);
@@ -458,7 +474,11 @@ function RouteEditor({ revisionId }) {
             savingPromiseRef.current = null;
             setSaving(null);
             setHistory({ ...emptyHistory, present: { design: next, pendingTemplateSync: false } });
-            setBaseline(JSON.stringify(next));
+            // normalizeDesign also drops unknown IDs. Let editors save either repair without an unrelated edit.
+            const repaired = cleanDraft && definition?.steps?.some((step, index) =>
+                (step.failure_routing?.cascade_recheck_step_ids?.length ?? 0)
+                    > (next.steps[index].failure_routing?.cascade_recheck_step_ids?.length ?? 0));
+            setBaseline(repaired ? '' : JSON.stringify(next));
             setData(view);
             setSelectedStepId(null);
             setSelectedEdge(null);
@@ -480,12 +500,14 @@ function RouteEditor({ revisionId }) {
     }, [endpoint, setInspectionErrors, pushToast]);
 
     useEffect(() => {
+        // The first response needs the editor's permission to repair stale draft references.
+        if (authPending) return;
         load();
         return () => {
             viewRequest.current?.abort();
             lastSave.current = null;
         };
-    }, [load]);
+    }, [authPending, load]);
 
     const overlayOpen = Boolean(
         confirmation || blueprintOpen || Boolean(upgradeTarget) || showActions || showDocs || simulate || excelOpen
@@ -506,7 +528,9 @@ function RouteEditor({ revisionId }) {
         if (busy || !canSaveDraft || (readOnly && !meta?.stepEdit)) return;
         editRevisionRef.current++;
         setHistory(({ past, present, future }) => {
-            const nextDesign = transform(present.design);
+            // Change the graph and its dependent NG paths in one undoable edit.
+            const transformed = transform(present.design);
+            const nextDesign = canEditQuality ? pruneCascadeRechecks(transformed) : transformed;
             const next = {
                 design: nextDesign,
                 pendingTemplateSync: meta?.syncTemplateBom ?? (present.pendingTemplateSync && nextDesign.source === present.design.source),
@@ -515,7 +539,7 @@ function RouteEditor({ revisionId }) {
             return { past: [...past.slice(-59), present], present: next, future: [] };
         });
         setErrors([]);
-    }, [readOnly, busy, canSaveDraft]);
+    }, [readOnly, busy, canSaveDraft, canEditQuality]);
 
     const travel = useCallback((forward) => {
         if (!canSaveDraft || busy) return;
@@ -1431,6 +1455,12 @@ function RouteEditor({ revisionId }) {
     /* ---------- Global Keyboard Shortcuts ---------- */
     useEffect(() => {
         function onKeyDown(e) {
+            if (overlayOpen || e.defaultPrevented) return;
+            if (e.key === 'Escape') {
+                if (issuesAnchor) { setIssuesAnchor(null); return; }
+                if (moreAnchor) { setMoreAnchor(null); return; }
+            }
+            if (overlayRootRef.current?.querySelector('.rd2-pop, [role="dialog"]')) return;
             const typing = Boolean(e.target?.closest?.('input, textarea, select, [contenteditable]'));
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                 e.preventDefault();
@@ -1453,13 +1483,10 @@ function RouteEditor({ revisionId }) {
                 return;
             }
             if (e.key === 'Escape') {
-                if (issuesAnchor) { setIssuesAnchor(null); return; }
-                if (moreAnchor) { setMoreAnchor(null); return; }
-                if (overlayOpen) return;
                 if (selectedEdge) { setSelectedEdge(null); return; }
                 if (selectedStepId) { setSelectedStepId(null); return; }
             }
-            if (typing || overlayOpen) return;
+            if (typing) return;
             if ((e.key === 'Delete' || e.key === 'Backspace') && activeView === 'flow' && !readOnly) {
                 if (selectedEdge) {
                     e.preventDefault();
@@ -1491,16 +1518,16 @@ function RouteEditor({ revisionId }) {
     const moreMenuItems = [
         ...(draft ? [{ t: '刷新状态', Icon: RefreshCw, disabled: !canRefresh, title: refreshReason || undefined, onClick: refreshDraft }] : []),
         ...(engineer && draft ? [
-            { t: '套用工艺蓝图…', Icon: Layers, disabled: Boolean(lockReason) || !token, onClick: openBlueprintModal },
-            { t: '从 Excel 导入', Icon: FileSpreadsheet, disabled: Boolean(lockReason), onClick: () => setExcelOpen(true) },
+            { t: '套用工艺蓝图…', Icon: Layers, disabled: Boolean(lockReason) || !token, title: lockReason || (!token ? '缺少编辑凭证，请刷新' : undefined), onClick: openBlueprintModal },
+            { t: '从 Excel 导入', Icon: FileSpreadsheet, disabled: Boolean(lockReason), title: lockReason || undefined, onClick: () => setExcelOpen(true) },
         ] : []),
-        ...(engineer ? [{ t: '标准动作库', Icon: Library, disabled: busy, onClick: () => setShowActions(true) }] : []),
-        ...(canViewDocuments ? [{ t: '工程图纸 / 3D', Icon: FolderKanban, disabled: busy, onClick: () => setShowDocs(true) }] : []),
-        ...(design ? [{ t: '校验 / 试运行', Icon: Zap, disabled: busy, onClick: () => setSimulate(true) }] : []),
+        ...(engineer ? [{ t: '标准动作库', Icon: Library, disabled: busy, title: waitReason || undefined, onClick: () => setShowActions(true) }] : []),
+        ...(canViewDocuments ? [{ t: '工程图纸 / 3D', Icon: FolderKanban, disabled: busy, title: waitReason || undefined, onClick: () => setShowDocs(true) }] : []),
+        ...(design ? [{ t: '校验 / 试运行', Icon: Zap, disabled: busy, title: waitReason || undefined, onClick: () => setSimulate(true) }] : []),
         '-',
         { t: '键盘快捷键', Icon: Command, onClick: () => setShortcutsOpen(true) },
         ...(engineer && draft ? ['-', {
-            t: '删除草稿', Icon: Trash2, danger: true, disabled: Boolean(lockReason),
+            t: '删除草稿', Icon: Trash2, danger: true, disabled: Boolean(lockReason), title: lockReason || undefined,
             onClick: () => confirmMutation('discard', '删除草稿？', '此操作会删除服务器草稿及当前未保存的修改。', '删除草稿'),
         }] : []),
     ];
@@ -1619,6 +1646,7 @@ function RouteEditor({ revisionId }) {
                                 type="button"
                                 className="rd2-btn rd2-btn-primary"
                                 disabled={Boolean(newDraftReason)}
+                                aria-label={newDraftReason ? `新建草稿，${newDraftReason}` : undefined}
                                 title={newDraftReason || undefined}
                                 onClick={() => mutate('start')}
                             >
@@ -1632,6 +1660,7 @@ function RouteEditor({ revisionId }) {
                                     type="button"
                                     className="rd2-btn rd2-btn-outline"
                                     disabled={busy || conflict || !dirty || !token || saving === serialized}
+                                    aria-label={saving === serialized ? '正在保存草稿' : '保存草稿'}
                                     title={waitReason || (conflict ? '请重新加载最新草稿' : !token ? '缺少编辑凭证，请刷新' : !dirty ? '没有未保存的修改' : saving === serialized ? saveReason : 'Ctrl S')}
                                     onClick={save}
                                 >
@@ -1641,6 +1670,7 @@ function RouteEditor({ revisionId }) {
                                     type="button"
                                     className="rd2-btn rd2-btn-primary"
                                     disabled={busy || Boolean(saving) || conflict}
+                                    aria-label={busy || saving || conflict ? `发布 v${nextVersion}，${lockReason}` : undefined}
                                     title={lockReason || setupReason || `发布为 v${nextVersion} 正式版本`}
                                     onClick={() => setPublishOpen(true)}
                                 >
@@ -1683,7 +1713,8 @@ function RouteEditor({ revisionId }) {
                                 tone="danger"
                                 title="草稿版本已变化"
                                 actions={(
-                                    <Button variant="secondary" disabled={busy || Boolean(saving)} onClick={() => guard(() => load())}>
+                                    <Button variant="secondary" disabled={busy || Boolean(saving)} title={waitReason || saveReason || undefined}
+                                        aria-label="重新加载最新草稿" onClick={() => guard(() => load())}>
                                         重新加载最新草稿
                                     </Button>
                                 )}
@@ -1956,12 +1987,13 @@ function RouteEditor({ revisionId }) {
                             <div className="mes-button-row">
                                 <Button
                                     disabled={!blueprintId || busy || conflict || !token}
+                                    aria-label="确认套用并重载草稿"
                                     title={lockReason || (!token ? '缺少编辑凭证，请刷新' : !blueprintId ? '请选择工艺蓝图' : undefined)}
                                     onClick={() => guard(applyBlueprint)}
                                 >
                                     {command === 'blueprint' ? '套用中…' : '确认套用并重载草稿'}
                                 </Button>
-                                <Button variant="secondary" disabled={busy} onClick={() => setBlueprintOpen(false)}>取消</Button>
+                                <Button variant="secondary" disabled={busy} title={waitReason || undefined} aria-label="取消套用工艺蓝图" onClick={() => setBlueprintOpen(false)}>取消</Button>
                             </div>
                         </div>
                     )}

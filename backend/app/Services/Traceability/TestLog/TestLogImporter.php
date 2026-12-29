@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\UnitLabelService;
 use App\Services\Traceability\SerialTraceService;
 use App\Support\UnitSerialisation;
 use Illuminate\Support\Facades\DB;
@@ -53,21 +54,21 @@ class TestLogImporter
             if ($known?->workOrder?->execution_release_id) {
                 $actor = $options['operator'] ?? $options['actor'] ?? null;
                 $productionReport = $options['production_report'] ?? [];
-                abort_unless($actor,403);
+                abort_unless($actor, 403);
                 Execution::authorize($actor, ! empty($options['manual_evidence']) || ($productionReport['reviewed'] ?? false)
                     ? Execution::QUALITY : Execution::DEVICE);
                 Execution::require($actor->tenant_id === $known->tenant_id, '设备结果所属组织与工单不符。');
                 Execution::require((($run->verdictDeclared && ! ($run->verdict === 'pass' && $run->failedSteps)) || ($productionReport['reviewed'] ?? false))
                     && (! isset($options['workstation']) || ! $run->station || $options['workstation']->code === $run->station), '设备结果缺少明确判定，或工位和子测试判定冲突。');
-                \App\Models\WorkOrder::whereKey($known->work_order_id)->lockForUpdate()->firstOrFail();
-                \App\Services\Execution\Execution::require(! isset($options['work_order']) || $options['work_order']->id === $known->work_order_id, '测试结果关联的工单不符。');
-                \App\Services\Execution\Execution::require(! $psn || $psn === $known->psn, '测试过程码与整机不符。');
-                $card = \App\Services\Execution\Execution::card($known);
-                if (\App\Services\Execution\UnitLabelService::required(\App\Services\Execution\Execution::plan($card->release_id))) {
-                    \App\Services\Execution\Execution::require($serialNo === $known->serial_no, '设备上报的 SN 与本台锁定的最终 SN 不符。');
+                WorkOrder::whereKey($known->work_order_id)->lockForUpdate()->firstOrFail();
+                Execution::require(! isset($options['work_order']) || $options['work_order']->id === $known->work_order_id, '测试结果关联的工单不符。');
+                Execution::require(! $psn || $psn === $known->psn, '测试过程码与整机不符。');
+                $card = Execution::card($known);
+                if (UnitLabelService::required(Execution::plan($card->release_id))) {
+                    Execution::require($serialNo === $known->serial_no, '设备上报的 SN 与本台锁定的最终 SN 不符。');
                 }
             } elseif (($options['work_order'] ?? null)?->execution_release_id) {
-                \App\Services\Execution\Execution::require(false,'受控工单需要先登记整机过程码。');
+                Execution::require(false, '受控工单需要先登记整机过程码。');
             }
             $unit = $known?->workOrder?->execution_release_id
                 ? SerialUnit::lockForUpdate()->findOrFail($known->id)
@@ -97,14 +98,16 @@ class TestLogImporter
 
             if ($run->runId !== null && ($prior = $unit->history()->where('parameters->event', 'test')->where('parameters->run_id', $run->runId)->first())) {
                 if ($unit->workOrder?->execution_release_id) {
-                    \App\Services\Execution\Execution::require($prior->result === $run->verdict && ($prior->parameters['station'] ?? null) === $run->station
+                    Execution::require($prior->result === $run->verdict && ($prior->parameters['station'] ?? null) === $run->station
                         && ($prior->parameters['steps'] ?? []) == $run->steps, '同一设备运行号已收到不同的判定或测量结果。');
                 }
+
                 return ['status' => self::DUPLICATE, 'unit' => $unit, 'entry' => null];
             }
 
             $workstation = ($options['workstation'] ?? null) ?? ($run->station ? Workstation::where('code', $run->station)->first() : null);
-            $operator = ($options['operator'] ?? null) ?? $this->operatorNamed($run->operator, $options['actor'] ?? null);
+            $operator = ($options['operator'] ?? null) ?? $this->operatorNamed($unit->tenant_id, $run->operator, $options['actor'] ?? null);
+            Execution::require($operator->tenant_id === $unit->tenant_id, '操作员与整机不属于同一组织。');
             $line = $run->line ? Line::where('code', $run->line)->first() : null;
 
             $entry = $this->serials->recordStep($unit, $operator, null, [
@@ -125,7 +128,7 @@ class TestLogImporter
                     'failed_steps' => $run->failedSteps,
                     'report_id' => $options['production_report']['id'] ?? null,
                     'verdict_declared' => isset($options['production_report']) ? $run->verdictDeclared : null,
-                    ...array_diff_key($run->extra, array_flip(['event','run_id','source','station','line','operator','started_at','ended_at','steps','failed_steps','report_id','verdict_declared'])),
+                    ...array_diff_key($run->extra, array_flip(['event', 'run_id', 'source', 'station', 'line', 'operator', 'started_at', 'ended_at', 'steps', 'failed_steps', 'report_id', 'verdict_declared'])),
                 ], fn ($v) => $v !== null && $v !== []),
                 'result' => $run->verdict,
                 'skip_fail_policy' => ! empty($options['record_only']),
@@ -138,11 +141,13 @@ class TestLogImporter
     }
 
     /** The user the log names, by name, e-mail or username; else the fallback; a system account is not invented. */
-    private function operatorNamed(?string $name, ?User $fallback = null): User
+    private function operatorNamed(?int $tenantId, ?string $name, ?User $fallback = null): User
     {
-        $user = $name ? User::where('name', $name)->orWhere('email', $name)->orWhere('username', $name)->first() : null;
+        $candidates = User::where('tenant_id', $tenantId);
+        $user = $name ? (clone $candidates)->where(fn ($q) => $q->where('name', $name)
+            ->orWhere('email', $name)->orWhere('username', $name))->first() : null;
 
-        return $user ?? $fallback ?? User::orderBy('id')->firstOrFail();
+        return $user ?? $fallback ?? $candidates->orderBy('id')->firstOrFail();
     }
 
     private function notes(TestRun $run): string

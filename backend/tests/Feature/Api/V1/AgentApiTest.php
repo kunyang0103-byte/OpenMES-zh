@@ -39,6 +39,18 @@ class AgentApiTest extends TestCase
             'A', 0.5, ExecutionUnitShortage::KIND_MISSING_MATERIAL, '等待补料', $this->operator);
     }
 
+    public function test_throttle_buckets_separate_reads_from_mutations_and_exports(): void
+    {
+        $routes = collect(app('router')->getRoutes()->getRoutes())->filter(fn ($route) => $route->named('api.agent.*'));
+        $this->assertNotEmpty($routes);
+        foreach ($routes as $route) {
+            $slow = in_array('POST', $route->methods(), true) || str_ends_with($route->uri(), '/export')
+                || str_ends_with($route->uri(), '/outbound-pdf');
+            $this->assertContains($slow ? 'throttle:30,1,agent-write' : 'throttle:120,1,agent-read',
+                $route->gatherMiddleware(), $route->uri());
+        }
+    }
+
     public function test_guests_and_invalid_tokens_get_json_even_on_downloads(): void
     {
         $this->get(self::API.'/shortages/pending')->assertUnauthorized()->assertHeaderMissing('Location')

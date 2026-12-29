@@ -13,20 +13,12 @@ return [
     | message text. That boundary is enforced by tests, not by convention —
     | see tests/Feature/Telemetry/.
     |
-    | A new installation reports by default: the web installer's box is ticked,
-    | and a Docker install records "on" at first start unless
-    | OPENMES_TELEMETRY=false. install.sh says so when it finishes. Either way it
-    | is one switch in Settings -> System -> Usage reporting to turn it off.
-    | Installations that already exist keep the answer they have — an upgrade
-    | never switches reporting on.
-    |
-    | This env var still overrides the setting in both directions and is read
-    | before the database exists, so a packaged or air-gapped deployment can be
-    | born with it off — and a maintainer can force it on without a database.
+    | Reporting requires both OPENMES_TELEMETRY=true and a stored opt-in.
+    | Without the environment opt-in the check returns before touching the DB.
     |
     */
 
-    'enabled' => env('OPENMES_TELEMETRY'),
+    'enabled' => env('OPENMES_TELEMETRY', false) === true,
 
     'endpoint' => env('TELEMETRY_URL', 'https://getopenmes.com/telemetry.php'),
 

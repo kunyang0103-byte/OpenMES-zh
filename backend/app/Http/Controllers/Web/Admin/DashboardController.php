@@ -11,7 +11,10 @@ use App\Models\MaterialLot;
 use App\Models\OeeRecord;
 use App\Services\Dashboard\PlantOverviewService;
 use App\Services\Production\OeeCalculationService;
+use App\Services\Quality\NonConformanceReportService;
 use App\Services\Scrap\ScrapReportService;
+use App\Services\WidgetRegistry;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Inertia\Inertia;
@@ -41,10 +44,10 @@ class DashboardController extends Controller
         // calculation itself is expensive and rerunning it on every dashboard
         // load would be wasteful. Synced OeeRecord rows below pick up the
         // updates automatically via live sync.
-        Cache::remember('oee_calculated_'.today()->toDateString(), 900, function () {
+        Cache::remember(OeeCalculationService::dailyCacheKey(), 900, function () {
             $svc = app(OeeCalculationService::class);
             $svc->calculateAll(today());
-            $svc->calculateAll(\Carbon\Carbon::yesterday());
+            $svc->calculateAll(Carbon::yesterday());
 
             return true;
         });
@@ -70,7 +73,7 @@ class DashboardController extends Controller
             'topCustomers' => fn () => $this->topCustomers($enabledWidgets),
             // Cards registered by enabled modules via WidgetRegistry, keyed by
             // zone (kpi | main | sidebar). Empty when no module registers any.
-            'moduleWidgets' => fn () => app(\App\Services\WidgetRegistry::class)->all(),
+            'moduleWidgets' => fn () => app(WidgetRegistry::class)->all(),
             // "Plant overview": current shift, live line states and every overview
             // section (KPI tile links and "Needs action" buttons are resolved for the user). The page
             // partial-reloads just this prop every 60 s.
@@ -88,7 +91,7 @@ class DashboardController extends Controller
             return null;
         }
 
-        $service = app(\App\Services\Quality\NonConformanceReportService::class);
+        $service = app(NonConformanceReportService::class);
         $openByType = $service->openByType();
 
         return [

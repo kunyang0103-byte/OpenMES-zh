@@ -209,6 +209,7 @@ function Webhooks() {
     const edit = (row) => { list.clear(); setEditing(row); };
     const toggle = (row) => list.submit(() => api(`${MES_API}/settings/webhooks/${row.id}/toggle`, { method: 'POST' }));
     const test = (row) => list.submit(() => api(`${MES_API}/settings/webhooks/${row.id}/test`, { method: 'POST' }));
+    const testHint = (row) => busy ? '正在处理，请稍候。' : !row.is_active ? '请先启用此 Webhook 再测试推送。' : undefined;
     const createDisabled = !data || busy || Boolean(list.secret);
     useWorkbenchCommands([
         { id: 'settings:webhooks:create', group: 'Webhook 回调', title: '新建 Webhook', icon: Plus, shortcut: 'n', disabled: createDisabled, run: () => edit({}) },
@@ -219,7 +220,7 @@ function Webhooks() {
         { label: row.name },
         { t: '编辑', Icon: Pencil, r: '双击', disabled: busy, onClick: () => edit(row) },
         { t: row.is_active ? '停用' : '启用', Icon: Power, disabled: busy, onClick: () => toggle(row) },
-        { t: '测试推送', Icon: Send, disabled: busy || !row.is_active, onClick: () => test(row) },
+        { t: '测试推送', Icon: Send, disabled: busy || !row.is_active, title: testHint(row), onClick: () => test(row) },
         { t: '投递日志', Icon: History, disabled: busy, onClick: () => setSelected(row) },
         '-',
         { t: '删除', Icon: Trash2, danger: true, disabled: busy, onClick: () => { list.clear(); setDeleting(row); } },
@@ -235,7 +236,7 @@ function Webhooks() {
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             <Button variant="secondary" disabled={busy} onClick={() => edit(row)}>编辑</Button>
             <Button variant="secondary" disabled={busy} onClick={() => toggle(row)}>{row.is_active ? '停用' : '启用'}</Button>
-            <Button variant="secondary" disabled={busy || !row.is_active} onClick={() => test(row)}>测试推送</Button>
+            <Button variant="secondary" disabled={busy || !row.is_active} title={testHint(row)} onClick={() => test(row)}>测试推送</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setSelected(row)}>投递日志</Button>
             <Button variant="ghost" disabled={busy} onClick={() => { list.clear(); setDeleting(row); }}>删除</Button>
         </div> },

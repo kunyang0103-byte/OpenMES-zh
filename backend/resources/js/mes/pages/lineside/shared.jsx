@@ -41,17 +41,29 @@ export function useRead(resource, parameter = '', revision = 0, poll = false) {
         const controller = new AbortController();
         const { signal } = controller;
         let timer;
+        let pending = false;
         async function load() {
+            if (pending || (poll && document.hidden)) return;
+            clearTimeout(timer);
+            pending = true;
             try {
                 const response = await reads[resource](parameter, { signal, cache: 'no-store' });
                 if (!signal.aborted) setResult({ ...response, baseKey, key });
             } catch (error) {
-                if (!signal.aborted) setResult({ error: error.message, baseKey, key });
+                if (!signal.aborted) setResult((previous) => ({
+                    ...(previous?.baseKey === baseKey && ![401, 403, 404].includes(error.status) ? previous : {}),
+                    error: error.message, baseKey, key,
+                }));
+            } finally {
+                pending = false;
             }
-            if (poll && !signal.aborted) timer = setTimeout(load, 30000);
+            if (poll && !signal.aborted && !document.hidden) timer = setTimeout(load, 30_000);
         }
+        const onVisibility = () => document.hidden ? clearTimeout(timer) : load();
+        if (poll) document.addEventListener('visibilitychange', onVisibility);
         load();
         return () => {
+            if (poll) document.removeEventListener('visibilitychange', onVisibility);
             clearTimeout(timer);
             controller.abort();
         };
@@ -62,7 +74,9 @@ export function useRead(resource, parameter = '', revision = 0, poll = false) {
 }
 
 export function ReadStatus({ request }) {
-    if (request.error) return <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={request.reload}>重试</Button>}>{request.error}</InlineAlert>;
+    if (request.error) return <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={request.reload}>重试</Button>}>
+        {request.data && '刷新失败，当前显示上次读取的库存。'}{request.error}
+    </InlineAlert>;
     if (request.loading) return <p className="mes-loading" role="status">正在读取线边仓数据…</p>;
     return null;
 }

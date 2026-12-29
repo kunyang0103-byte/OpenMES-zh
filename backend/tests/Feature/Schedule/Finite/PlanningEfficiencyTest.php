@@ -2,14 +2,19 @@
 
 namespace Tests\Feature\Schedule\Finite;
 
+use App\Extension\Contracts\Null\NullWorkforceProvider;
+use App\Extension\Contracts\WorkforceProvider;
 use App\Models\Line;
 use App\Models\MaintenanceEvent;
 use App\Models\Shift;
 use App\Models\User;
+use App\Models\Worker;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Schedule\CapacityService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Collection;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -84,7 +89,7 @@ class PlanningEfficiencyTest extends TestCase
             'line_id' => $line->id,
             'status' => WorkOrder::STATUS_PENDING,
             'planned_start_at' => $this->monday->copy()->setTime(6, 0),
-            'planned_end_at' => $this->monday->copy()->setTime(6, 0)->addHours(20),
+            'planned_end_at' => $this->monday->copy()->addDays(2)->setTime(10, 0),
             'due_date' => $this->monday,
         ]);
 
@@ -93,6 +98,19 @@ class PlanningEfficiencyTest extends TestCase
         // 20 h planned against 40 h × 50 % = 20 h effective → 100 %, not 50 %.
         $this->assertSame(20.0, $cell['available_h']);
         $this->assertSame(100, $cell['load_pct']);
+    }
+
+    public function test_minute_plan_spanning_two_days_excludes_the_overnight_gap(): void
+    {
+        $line = Line::factory()->create(['planning_efficiency_pct' => 50]);
+        WorkOrder::factory()->create([
+            'line_id' => $line->id, 'status' => WorkOrder::STATUS_PENDING, 'due_date' => $this->monday,
+            'planned_start_at' => $this->monday->copy()->setTime(6, 0),
+            'planned_end_at' => $this->monday->copy()->setTime(6, 0)->addHours(20),
+        ]);
+        $cell = $this->cell($line);
+        $this->assertSame(8.0, $cell['planned_h']);
+        $this->assertSame(40, $cell['load_pct']);
     }
 
     public function test_admin_can_set_efficiency_on_a_line(): void
@@ -174,18 +192,18 @@ class PlanningEfficiencyTest extends TestCase
             }
         };
         $line = Line::factory()->create();
-        $worker = new \App\Models\Worker(['name' => 'W']);
+        $worker = new Worker(['name' => 'W']);
         $worker->id = 1;
-        $worker->setRelation('workstation', new \App\Models\Workstation(['line_id' => $line->id]));
+        $worker->setRelation('workstation', new Workstation(['line_id' => $line->id]));
         $crew->workers = collect([$worker]);
         $crew->breakWindows = collect();
         $crew->lines = collect([$line]);
 
-        $this->app->instance(\App\Extension\Contracts\WorkforceProvider::class, new class($crew) extends \App\Extension\Contracts\Null\NullWorkforceProvider
+        $this->app->instance(WorkforceProvider::class, new class($crew) extends NullWorkforceProvider
         {
             public function __construct(private object $crew) {}
 
-            public function crewsForCapacity(): \Illuminate\Support\Collection
+            public function crewsForCapacity(): Collection
             {
                 return collect([$this->crew]);
             }

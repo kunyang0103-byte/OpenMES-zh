@@ -46,20 +46,20 @@ class ImageSanitizer
         // Type detection from CONTENT (magic bytes), never from name/headers.
         $info = $sourcePath === '' ? false : @getimagesize($sourcePath);
         if ($info === false || ! isset(self::SUPPORTED[$info[2]])) {
-            throw new InvalidArgumentException('File is not a supported image (JPEG, PNG, WebP).');
+            throw new InvalidArgumentException('图片格式无效，请上传 JPEG、PNG 或 WebP 图片。');
         }
 
         [$width, $height] = $info;
         if ($width < 1 || $height < 1) {
-            throw new InvalidArgumentException('Image has invalid dimensions.');
+            throw new InvalidArgumentException('图片宽度和高度必须大于零。');
         }
         if ($width > self::MAX_DIMENSION || $height > self::MAX_DIMENSION) {
             throw new InvalidArgumentException(
-                'Image dimensions exceed the '.self::MAX_DIMENSION.'px limit.'
+                '图片宽度和高度均不能超过 '.self::MAX_DIMENSION.' 像素。'
             );
         }
         if ($width * $height > self::MAX_PIXELS) {
-            throw new InvalidArgumentException('Image exceeds the 20 megapixel limit.');
+            throw new InvalidArgumentException('图片总像素不能超过 2000 万，请降低分辨率后重试。');
         }
 
         $format = self::SUPPORTED[$info[2]];
@@ -85,14 +85,14 @@ class ImageSanitizer
         try {
             $original = @file_get_contents($sourcePath);
             if (! is_string($original)) {
-                throw new InvalidArgumentException('Image could not be decoded.');
+                throw new InvalidArgumentException('无法读取图片文件，请重新上传。');
             }
             $orientation = in_array($type, [IMAGETYPE_JPEG, IMAGETYPE_WEBP], true)
                 ? ExifOrientation::readFromBytes($original)
                 : ExifOrientation::NORMAL;
             $image = @imagecreatefromstring($original);
             if ($image === false) {
-                throw new InvalidArgumentException('Image could not be decoded.');
+                throw new InvalidArgumentException('无法解码图片，请检查文件是否损坏。');
             }
             unset($original);
             if ($orientation !== ExifOrientation::NORMAL) {
@@ -103,7 +103,7 @@ class ImageSanitizer
             imagesavealpha($image, true);
             $output = fopen('php://temp', 'w+b');
             if (! is_resource($output)) {
-                throw new InvalidArgumentException('Image could not be re-encoded.');
+                throw new InvalidArgumentException('无法重新编码图片，请更换图片后重试。');
             }
             $encoded = match ($type) {
                 IMAGETYPE_JPEG => @imagejpeg($image, $output, 90),
@@ -111,14 +111,14 @@ class ImageSanitizer
                 IMAGETYPE_WEBP => @imagewebp($image, $output, 90),
             };
             if (! $encoded || ! rewind($output)) {
-                throw new InvalidArgumentException('Image could not be re-encoded.');
+                throw new InvalidArgumentException('无法重新编码图片，请更换图片后重试。');
             }
             $bytes = stream_get_contents($output, self::MAX_ENCODED_BYTES + 1);
             if ($bytes === false || $bytes === '') {
-                throw new InvalidArgumentException('Image could not be re-encoded.');
+                throw new InvalidArgumentException('无法重新编码图片，请更换图片后重试。');
             }
             if (strlen($bytes) > self::MAX_ENCODED_BYTES) {
-                throw new InvalidArgumentException('Encoded image exceeds the 10 MB limit.');
+                throw new InvalidArgumentException('重新编码后的图片超过 10 MB，请压缩后重试。');
             }
 
             return [
@@ -129,7 +129,7 @@ class ImageSanitizer
         } catch (InvalidArgumentException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw new InvalidArgumentException('Image could not be decoded or re-encoded.', previous: $exception);
+            throw new InvalidArgumentException('图片解码或重新编码失败，请更换图片后重试。', previous: $exception);
         } finally {
             $image = null;
             if (is_resource($output)) {

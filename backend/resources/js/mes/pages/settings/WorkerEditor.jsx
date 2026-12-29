@@ -55,6 +55,8 @@ function BadgeManager({ worker, busy, setBusy, onChanged }) {
         <div className="mes-button-row">{Object.entries(badgeActions).map(([key, label]) =>
             <Button key={key} variant={key === 'revoke' ? 'danger' : 'secondary'}
                 disabled={busy || (key === 'revoke' ? !assigned : worker.badge_eligible === false)}
+                title={busy ? '正在更新工牌，请稍候。' : key === 'revoke' && !assigned ? '该工人暂无生效工牌可吊销。'
+                    : key !== 'revoke' && worker.badge_eligible === false ? '请先检查并保存工人的所属产线与工牌用途。' : undefined}
                 onClick={() => { setError(''); setNotice(''); setCustom(''); setAction(key); }}>{label}</Button>)}</div>
         {worker.badge_eligible === false && <p className="mes-muted">请先检查并保存工人的所属产线与工牌用途。</p>}
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}

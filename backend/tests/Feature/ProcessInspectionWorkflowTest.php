@@ -524,7 +524,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $card = Execution::card($this->unit);
         $plan = Execution::plan($card->release_id);
         $this->assertContains('质量人员须先解除过程检验冻结后方可继续作业。',
-            app(\App\Services\Execution\UnitProductionService::class)->completionBlockers($this->unit, $card, $plan, Execution::unitStep($plan, 2)));
+            app(UnitProductionService::class)->completionBlockers($this->unit, $card, $plan, Execution::unitStep($plan, 2)));
         $this->approveReinspection($release);
         // Releases made before this migration retain their proof in the quality signature.
         DB::table('execution_reworks')->where('inspection_hold_id', $hold)->update(['inspection_release' => null]);
@@ -602,7 +602,7 @@ class ProcessInspectionWorkflowTest extends TestCase
             });
         $this->photo('sensor_seated')->assertOk();
         $this->action('inspection_photo', ['action_id' => self::ACTION, 'item_id' => 'sensor_seated',
-            'photo' => $this->pngHeader(5000, 5000)])->assertUnprocessable()->assertJsonPath('errors.photo.0', 'Image exceeds the 20 megapixel limit.');
+            'photo' => $this->pngHeader(5000, 5000)])->assertUnprocessable()->assertJsonPath('errors.photo.0', '图片总像素不能超过 2000 万，请降低分辨率后重试。');
         $this->action('inspection_photo', ['action_id' => self::ACTION, 'item_id' => 'sensor_seated',
             'photo' => $this->pngHeader(20, 20)])->assertUnprocessable()->assertJsonValidationErrors('photo');
         $this->assertDatabaseCount(ProcessInspectionService::EVIDENCE, 1);

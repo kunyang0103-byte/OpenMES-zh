@@ -256,4 +256,11 @@ class ShipmentWebTest extends TestCase
         $this->actingAs($nobody)->getJson('/api/collections/shipments')->assertForbidden();
         $this->actingAs($nobody)->getJson('/api/collections/shipment_scans')->assertForbidden();
     }
+
+    public function test_confirmed_shipment_cannot_be_deleted(): void
+    {
+        $shipment = Shipment::factory()->create(['status' => 'confirmed', 'confirmed_at' => now(), 'confirmed_by_id' => $this->admin->id]);
+        $this->actingAs($this->admin)->delete("/admin/shipments/{$shipment->id}")->assertSessionHas('error');
+        $this->assertNotSoftDeleted($shipment);
+    }
 }

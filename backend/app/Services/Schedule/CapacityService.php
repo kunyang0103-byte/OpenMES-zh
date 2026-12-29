@@ -2,8 +2,10 @@
 
 namespace App\Services\Schedule;
 
+use App\Casts\DaysOfWeek;
 use App\Enums\ScheduledOperationStatus;
 use App\Extension\Contracts\WorkforceProvider;
+use App\Models\CrewBreakWindow;
 use App\Models\Line;
 use App\Models\MaintenanceEvent;
 use App\Models\ScheduledOperation;
@@ -426,7 +428,7 @@ class CapacityService
      *                                                                     minutes: bucket key => planned minutes;
      *                                                                     unestimatedKey: the bucket an unestimable order is flagged in
      */
-    private function orderContributions(WorkOrder $wo, array $buckets): array
+    private function orderContributions(WorkOrder $wo, array $buckets, ResourceCalendar $calendar, int $lineId): array
     {
         $minutes = [];
 
@@ -445,8 +447,13 @@ class CapacityService
                 return ['minutes' => $minutes, 'unestimatedKey' => null];
             }
 
+            $windows = $calendar->windows($lineId);
             foreach ($buckets as $bucket) {
-                $overlap = $this->overlapMinutes($wo->planned_start_at, $wo->planned_end_at, $bucket);
+                $overlap = ResourceCalendar::workingMinutesBetween(
+                    $windows,
+                    max(ResourceCalendar::toMinutes($bucket['start']), ResourceCalendar::toMinutes($wo->planned_start_at)),
+                    min(ResourceCalendar::toMinutes($bucket['end']) + 1, ResourceCalendar::toMinutes($wo->planned_end_at)),
+                );
                 if ($overlap > 0) {
                     $minutes[$bucket['key']] = $overlap;
                 }
@@ -550,7 +557,7 @@ class CapacityService
             if ($ops !== null && $projection === $wo) {
                 continue;
             }
-            $contribution = $this->orderContributions($projection, $buckets);
+            $contribution = $this->orderContributions($projection, $buckets, $calendar, $lineId);
             foreach ($contribution['minutes'] as $key => $m) {
                 $minutes[$key] = ($minutes[$key] ?? 0) + $m;
             }
@@ -843,7 +850,7 @@ class CapacityService
 
     /**
      * Whether a shift is active on the given ISO weekday (1=Mon .. 7=Sun).
-     * `days_of_week` is normalized to ISO integers by {@see \App\Casts\DaysOfWeek}.
+     * `days_of_week` is normalized to ISO integers by {@see DaysOfWeek}.
      * Matches {@see Shift::current()}: an unset (null) list runs every day, an
      * explicitly empty list runs on no day.
      */
@@ -871,7 +878,7 @@ class CapacityService
 
     /**
      * Total crew break-window minutes that apply on the given date. Defers the
-     * weekday-membership check to {@see \App\Models\CrewBreakWindow::appliesOn()}
+     * weekday-membership check to {@see CrewBreakWindow::appliesOn()}
      * so the empty-days semantics ("never applies") stay consistent with the
      * rest of the app rather than being re-implemented here.
      */

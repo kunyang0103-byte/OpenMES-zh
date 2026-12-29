@@ -48,6 +48,9 @@ Route::prefix('agent')->name('api.agent.')
 
         // Negotiate JSON before auth:sanctum, including downloads without an Accept header.
         foreach ($routes as $route) {
+            $read = in_array('GET', $route->methods(), true)
+                && ! $route->named('api.agent.prep-list-export', 'api.agent.outbound-pdf');
+            $route->middleware($read ? 'throttle:120,1,agent-read' : 'throttle:30,1,agent-write');
             $action = $route->getAction();
             array_unshift($action['middleware'], AgentJson::class);
             $route->setAction($action);

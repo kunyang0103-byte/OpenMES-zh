@@ -747,15 +747,24 @@ function StationCockpit({ model }) {
     </main>;
 }
 
-export function TerminalPage() {
+export function TerminalPage({ restricted }) {
     const { logout } = useAuth();
-    const model = useStationDesk();
+    const model = useStationDesk({ gateOnly: Boolean(restricted) });
     const { feedback } = model;
     const readFailed = Boolean(model.error);
     useEffect(() => {
         if (feedback?.message) playScanTone(feedback.status === 'error' ? 'error' : feedback.status === 'warning' ? 'warn' : 'ok');
     }, [feedback]);
     useEffect(() => { if (readFailed) playScanTone('error'); }, [readFailed]);
+    const boundPersonal = Boolean(model.session?.station && model.session.personal_login);
+    const showExit = Boolean(restricted && boundPersonal);
+    useEffect(() => {
+        if (!showExit) return;
+        const previous = document.title;
+        document.title = '退出个人登录 · 固定工位终端';
+        return () => { document.title = previous; };
+    }, [showExit]);
+    if (restricted && model.session && !boundPersonal) return restricted;
     if (!model.session?.station || model.session.personal_login) return <Gate {...model}
         logout={() => model.run(logout, { recoverable: false, message: '已退出个人登录。' })} />;
     return <StationFeedback.Provider value={model}>

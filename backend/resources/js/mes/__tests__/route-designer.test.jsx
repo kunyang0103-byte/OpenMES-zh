@@ -402,6 +402,31 @@ describe('路线草稿和工序模板保存校验', () => {
         expect(save.mock.calls[0][0].design.steps[1]).not.toHaveProperty(key);
     });
 
+    it('全屏检验表打开时不接管画布快捷键，完成后一次提交工序与检验项的修改', async () => {
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => view([numeric]));
+        await act(async () => container.querySelector('[aria-label="工序 过程检验"]').click());
+        await enter(container.querySelector('#rd2-step-name'), '终检');
+        await act(async () => button('全屏编辑').click());
+        const modal = container.querySelector('.rd2-overlay');
+        await enter(modal.querySelector('[placeholder="输入检验项名称"]'), '总长度');
+        for (const key of ['z', 'y', 's', 'k', '0']) {
+            const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ctrlKey: true });
+            await act(async () => modal.dispatchEvent(event));
+            expect(event.defaultPrevented).toBe(false);
+            expect(container.querySelectorAll('.rd2-overlay')).toHaveLength(1);
+            expect(container.querySelector('#rd2-step-name').value).toBe('终检');
+            expect(modal.querySelector('[placeholder="输入检验项名称"]').value).toBe('总长度');
+        }
+        expect(save).not.toHaveBeenCalled();
+        await act(async () => button('完成', modal).click());
+        await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true })));
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(save.mock.calls[0][0].design.steps[1]).toMatchObject({
+            name: '终检', actions: [{ parameters: { items: [{ label: '总长度' }] } }],
+        });
+    });
+
     it('清空劳保用品、安全说明与异常流转并切回在线工序后，草稿只保留未清除的配置', async () => {
         const save = vi.fn((body) => receipt(body, newerToken));
         const changes = {
@@ -938,6 +963,62 @@ describe('BOM 供料与绑定方式', () => {
 });
 
 describe('route graph', () => {
+    it('画布拖动 NG 到新目标、删除并行边后仅保留有效路径上的联动重检工序', async () => {
+        const save = vi.fn((body) => receipt(body, newerToken));
+        const steps = ['start', 'fit', 'left', 'right', 'test'].map((id, index) => ({
+            id, name: id, number: index + 1, actions: [],
+        }));
+        steps[4].actions = [{ id: 'test_action', action_version_id: 4 }];
+        steps[4].failure_routing = {
+            mode: 'route_back', target_step_id: 'start', allow_concession: true,
+            cascade_recheck_step_ids: ['start', 'fit', 'left', 'right', 'test'],
+        };
+        const edges = [
+            { from: 'start', to: 'fit' }, { from: 'fit', to: 'left' }, { from: 'fit', to: 'right' },
+            { from: 'left', to: 'test' }, { from: 'right', to: 'test' },
+        ];
+        const current = { ...design, steps, graph: { edges } };
+        await mountEditor(save, () => ({
+            ...draftView, design: current, draft: { ...draftView.draft, design: current }, actions: [{ id: 4, kind: 'check_item' }],
+        }));
+        const hit = document.elementFromPoint;
+        document.elementFromPoint = () => container.querySelector('[data-node="fit"]');
+        try {
+            const port = container.querySelector('[aria-label="设置 test 的 NG 返修流向"]');
+            await act(async () => {
+                port.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                document.dispatchEvent(new MouseEvent('mousemove', { clientX: 20, clientY: 20 }));
+                document.dispatchEvent(new MouseEvent('mouseup', { clientX: 20, clientY: 20 }));
+            });
+        } finally {
+            document.elementFromPoint = hit;
+        }
+        expect(container.querySelector('[aria-label="test NG回退 → fit"]')).not.toBeNull();
+        await act(async () => container.querySelector('[aria-label="right → test"]').dispatchEvent(new MouseEvent('mousedown', { bubbles: true })));
+        await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete' })));
+        await act(async () => button('保存草稿').click());
+        const saved = save.mock.calls[0][0].design;
+        expect(saved.graph.edges).toEqual(edges.slice(0, -1));
+        expect(saved.steps[4].failure_routing).toEqual({
+            mode: 'route_back', target_step_id: 'fit', allow_concession: true, cascade_recheck_step_ids: ['fit', 'left', 'test'],
+        });
+    });
+
+    it.each(['side', 'missing'])('旧草稿中失效的重检项 %s 可直接清理保存，保留返修目标和检验工序自身', async (invalid) => {
+        const current = { ...design, steps: [
+            { id: 'fit', name: '装配', number: 1 }, { id: 'side', name: '支线', number: 2 },
+            { id: 'test', name: '终检', number: 3, actions: [{ id: 'test_action', action_version_id: 4 }], failure_routing: {
+                mode: 'route_back', target_step_id: 'fit', cascade_recheck_step_ids: ['fit', invalid, 'test'],
+            } },
+        ], graph: { edges: [{ from: 'fit', to: 'test' }, { from: 'side', to: 'test' }] } };
+        const save = vi.fn((body) => receipt(body, newerToken));
+        await mountEditor(save, () => ({
+            ...draftView, design: current, draft: { ...draftView.draft, design: current }, actions: [{ id: 4, kind: 'check_item' }],
+        }));
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.steps[2].failure_routing.cascade_recheck_step_ids).toEqual(['fit', 'test']);
+    });
+
     it('完整保留编辑中的可选清单、空检验表与未勾选合格值，仅无损移除试制 BOM 多余尾零', () => {
         const incompleteItem = { id: 'surface', label: '表面', type: 'enum', options: [' '], ok_values: [] };
         const local = {
@@ -1194,7 +1275,7 @@ describe('inspection sheet builder', () => {
 
 describe('作业指导图片', () => {
     const photo = (id) => ({ id, caption: `示意图 ${id}`, download_url: `/sop/${id}`, thumb_url: `/sop/${id}?thumb=1` });
-    const deleteButtons = (scope) => [...scope.querySelectorAll('button')].filter((entry) => entry.textContent.trim() === '删除');
+    const removeButtons = (scope) => [...scope.querySelectorAll('button')].filter((entry) => entry.textContent.trim() === '移除');
 
     function Editor({ initialIds = [12] }) {
         const [ids, setIds] = useState(initialIds);
@@ -1213,26 +1294,48 @@ describe('作业指导图片', () => {
         expect(active.map((img) => img.getAttribute('src'))).toEqual(ids.map((id) => (id === 20 ? '/sop/20' : photo(id).thumb_url)));
     });
 
-    it('点击删除立即移除图片，不等待确认或后台请求，失败也不恢复', async () => {
-        let rejectDelete;
-        const fetcher = vi.fn(async (_path, { method }) => (method === 'DELETE'
-            ? new Promise((_, reject) => { rejectDelete = reject; })
-            : ok([photo(12)])));
+    it('移除只修改草稿引用，可以从本工序历史中重新关联，不发送删除请求', async () => {
+        const fetcher = vi.fn(async () => ok([photo(12)]));
         vi.stubGlobal('fetch', fetcher);
         await act(async () => root.render(<Editor />));
-        act(() => button('删除').click());
-        expect(container.querySelector('img')).toBeNull();
-        expect(fetcher).toHaveBeenCalledWith(url + '/sop-media/12', expect.objectContaining({ method: 'DELETE' }));
-        await act(async () => rejectDelete(new Error('断网')));
-        expect(container.querySelector('img')).toBeNull();
+        await act(async () => button('移除').click());
+        expect(removeButtons(container)).toHaveLength(0);
+        expect(container.querySelector('details img').alt).toBe('示意图 12');
+        await act(async () => button('关联本工序').click());
+        expect(removeButtons(container)).toHaveLength(1);
+        expect(container.querySelector('details')).toBeNull();
+        expect(fetcher).toHaveBeenCalledTimes(1);
     });
 
-    it('抽屉内快速连续删除到最后一张，撤销后按恢复的编号重新加载', async () => {
+    it('刚上传的图片移除后撤销，缩略图和草稿编号均完整恢复', async () => {
+        const fetcher = await mountEditor();
+        const save = vi.fn((body) => receipt(body, newerToken));
+        fetcher.mockImplementation(async (path, { method, body }) => {
+            if (method === 'POST' && path === url + '/sop-media') return ok(photo(18));
+            if (method === 'PUT' && path === url + '/draft') return save(JSON.parse(body));
+            throw new Error('非预期的图片请求');
+        });
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        await act(async () => button('SOP 与工装').click());
+        const input = container.querySelector('input[type="file"]');
+        Object.defineProperty(input, 'files', { value: [new File(['x'], 'step.png', { type: 'image/png' })] });
+        await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+        const section = input.closest('.rd-box');
+        await act(async () => button('移除', section).click());
+        expect(removeButtons(section)).toHaveLength(0);
+        await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true })));
+        expect(removeButtons(section)).toHaveLength(1);
+        expect(section.querySelector('img').getAttribute('src')).toBe(photo(18).thumb_url);
+        await act(async () => button('保存草稿').click());
+        expect(save.mock.calls[0][0].design.steps[0].sop_media_ids).toEqual([18]);
+        expect(fetcher.mock.calls.filter(([path]) => path.includes('/sop-media'))).toHaveLength(1);
+    });
+
+    it('抽屉内快速连续移除到最后一张，撤销仅恢复最后一张，无需重新请求', async () => {
         const local = { ...design, steps: [{ ...design.steps[0], sop_media_ids: [12, 13, 14] }] };
         const fetcher = await mountEditor(undefined, () => ({ ...draftView, design: local, draft: { token: initialToken, design: local } }));
         const reads = [];
-        fetcher.mockImplementation(async (path, { method }) => {
-            if (method === 'DELETE') return ok({ deleted: true });
+        fetcher.mockImplementation(async (path) => {
             const ids = new URL(path, location.origin).searchParams.getAll('media_ids[]').map(Number);
             reads.push(ids);
             return ok(ids.map(photo));
@@ -1240,12 +1343,14 @@ describe('作业指导图片', () => {
         await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
         await act(async () => button('SOP 与工装').click());
         const section = container.querySelector('img[alt="示意图 12"]').closest('.rd-box');
-        const buttons = deleteButtons(section);
+        const buttons = removeButtons(section);
         expect(buttons).toHaveLength(3);
         act(() => buttons.forEach((entry) => entry.click()));
-        expect(deleteButtons(section)).toHaveLength(0);
+        expect(removeButtons(section)).toHaveLength(0);
         await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true })));
-        expect(reads).toEqual([[12, 13, 14], [14]]);
+        expect(reads).toEqual([[12, 13, 14]]);
+        expect(fetcher.mock.calls.some(([, options]) => options.method === 'DELETE')).toBe(false);
+        expect(removeButtons(section)).toHaveLength(1);
         expect(section.querySelector('img').alt).toBe('示意图 14');
     });
 });

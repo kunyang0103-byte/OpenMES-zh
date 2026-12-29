@@ -24,6 +24,12 @@ async function submit(modal, label = '确认') {
     await modal.waitFor({ state: 'hidden' });
 }
 
+async function voucherMenu(page, name, item) {
+    const panel = detail(page);
+    await btn(panel, name).click();
+    await panel.getByRole('menu', { name, exact: true }).getByRole('menuitem', { name: item, exact: true }).click();
+}
+
 async function scan(drawer, lot) {
     const input = field(drawer, '扫描批次条码');
     await input.fill(lot);
@@ -117,7 +123,7 @@ export async function run(ctx, fixtures) {
     for (const byStation of [false, true]) {
         const label = byStation ? '按工位打印备料单' : '导出 ERP 备料清单';
         await voucherStep(byStation ? 'print' : 'export', label, 'warehouse', 'pendingIssue', async (page, frame) => {
-            await btn(detail(page), label).click();
+            await voucherMenu(page, '打印 / 导出', byStation ? '按工位打印备料单' : '导出 / 打印备料清单');
             const modal = dialog(page, byStation ? '按工位分组备料与发料单' : label);
             await btn(modal, '打印备料单').waitFor();
             await frame('preview');
@@ -187,7 +193,7 @@ export async function run(ctx, fixtures) {
         await submit(drawer, '确认批量发料');
     });
     await voucherStep('erp', '登记 ERP 凭证号', 'warehouse', 'pendingIssue', async page => {
-        await btn(detail(page), '登记 ERP 凭证号').click();
+        await voucherMenu(page, '更多', '登记 ERP 凭证号（手工）');
         const modal = dialog(page, '登记 ERP 凭证号');
         await field(modal, '凭证状态').selectOption('posted');
         await field(modal, 'ERP 凭证号').fill('WT-ERP-' + unique);

@@ -4,7 +4,9 @@ namespace Tests\Feature\Api;
 
 use App\Models\AuditLog;
 use App\Models\Batch;
+use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionDefectCode;
+use App\Models\ExecutionMaterialVoucher;
 use App\Models\ExecutionShiftStaffing;
 use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
@@ -23,6 +25,7 @@ use App\Services\Execution\StationBadgeAccess;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\LoginPin;
 use App\Support\TenantContext;
+use Carbon\Carbon;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -608,7 +611,7 @@ class MesCoreBffTest extends TestCase
     {
         config(['app.timezone' => 'Asia/Shanghai']);
         DB::table('system_settings')->updateOrInsert(['key' => 'app_timezone'], ['value' => json_encode('Asia/Shanghai')]);
-        $this->travelTo(\Carbon\Carbon::parse('2026-12-06T19:00:00+08:00'));
+        $this->travelTo(Carbon::parse('2026-12-06T19:00:00+08:00'));
         $actor = $this->actor('Supervisor');
         $reviewer = $this->actor('Supervisor', ['tenant_id' => $actor->tenant_id]);
         $unqualified = $this->actor('Admin', ['tenant_id' => $actor->tenant_id]);
@@ -709,12 +712,51 @@ class MesCoreBffTest extends TestCase
         $result = $this->post(self::API."/settings/terminals/{$station->id}/bind")
             ->assertOk()->assertJsonPath('data.redirect', '/mes/terminal')->assertHeaderMissing('Location')->assertCookie(StationBadgeAccess::COOKIE);
         $this->assertTrue($result->getCookie(StationBadgeAccess::COOKIE, false)->isHttpOnly());
+        $this->assertSame('/', $result->getCookie(StationBadgeAccess::COOKIE, false)->getPath());
         $fresh = $this->getJson(self::API.'/csrf-token')->assertOk()->json('data.csrf_token');
         $this->assertNotSame($before, $fresh);
         $result->assertHeader('X-CSRF-TOKEN', $fresh);
         $this->assertGuest();
         $this->get(self::API.'/me')->assertUnauthorized();
         $this->actingAs($admin)->delete(self::API."/settings/terminals/{$station->id}/binding")->assertOk()->assertJsonPath('data.bound', false);
+    }
+
+    public function test_terminal_cookie_creation_and_revocation_are_confined_to_the_session_path(): void
+    {
+        $admin = $this->actor('Admin');
+        [$line] = $this->schedule($admin);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $base = self::API.'/settings/terminals';
+        foreach (['/app/mes' => true, '/app-test/mes' => false] as $mount => $byTerminal) {
+            config(['session.path' => $mount]);
+            $binding = $this->actingAs($admin)->withCredentials()->withCookie(StationBadgeAccess::COOKIE, '')
+                ->postJson("$base/{$station->id}/bind")->assertOk();
+            $cookie = $binding->getCookie(StationBadgeAccess::COOKIE);
+            $this->assertSame($mount, $cookie->getPath());
+            $this->assertTrue($cookie->isHttpOnly());
+            $terminal = $binding->json('data.terminal.id');
+            $path = $byTerminal ? "$base/bindings/$terminal" : "$base/{$station->id}/binding";
+            $expired = $this->actingAs($admin)->withCookie(StationBadgeAccess::COOKIE, $cookie->getValue())
+                ->deleteJson($path)->assertOk()->assertCookieExpired(StationBadgeAccess::COOKIE);
+            $this->assertSame($mount, $expired->getCookie(StationBadgeAccess::COOKIE, false)->getPath());
+        }
+    }
+
+    public function test_admin_station_screen_expires_only_the_matching_local_binding(): void
+    {
+        config(['session.path' => '/app-test/mes']);
+        $admin = $this->actor('Admin');
+        [$line] = $this->schedule($admin);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $url = "/admin/station-terminals/{$station->id}";
+        $this->actingAs($admin)->post("$url/bind", ['label' => str_repeat('x', 81)])
+            ->assertSessionHasErrors('label')->assertCookieMissing(StationBadgeAccess::COOKIE);
+        $bound = $this->post("$url/bind")->assertRedirect('/app-test/mes/station-terminal');
+        $cookie = $bound->getCookie(StationBadgeAccess::COOKIE);
+        $this->assertSame('/app-test/mes', $cookie->getPath());
+        $expired = $this->actingAs($admin)->withCookie(StationBadgeAccess::COOKIE, $cookie->getValue())
+            ->delete("$url/binding")->assertCookieExpired(StationBadgeAccess::COOKIE);
+        $this->assertSame('/app-test/mes', $expired->getCookie(StationBadgeAccess::COOKIE, false)->getPath());
     }
 
     public function test_two_browser_bindings_can_be_replaced_and_revoked_independently(): void
@@ -757,7 +799,8 @@ class MesCoreBffTest extends TestCase
         $this->withCookie(StationBadgeAccess::COOKIE, $secondToken)->getJson('/station-terminal/session')
             ->assertOk()->assertJsonPath('terminal.id', $secondId);
 
-        $this->actingAs($admin)->deleteJson("$url/bindings/$firstId")->assertOk()->assertJsonPath('data.id', $firstId);
+        $this->actingAs($admin)->deleteJson("$url/bindings/$firstId")->assertOk()->assertJsonPath('data.id', $firstId)
+            ->assertCookieMissing(StationBadgeAccess::COOKIE);
         $this->getJson($url)->assertOk()->assertJsonPath('data.stations.0.bound_count', 1)
             ->assertJsonPath('data.stations.0.terminals.0.id', $secondId);
 
@@ -985,7 +1028,7 @@ class MesCoreBffTest extends TestCase
 
     public function test_home_overview_counts_cross_midnight_night_shift_output_and_open_reworks(): void
     {
-        $this->travelTo(\Carbon\Carbon::parse('2026-12-11 02:30:00'));
+        $this->travelTo(Carbon::parse('2026-12-11 02:30:00'));
         $admin = $this->actor('Admin');
         $tenant = $admin->tenant_id;
         $line = Line::factory()->create(['tenant_id' => $tenant, 'is_active' => true]);
@@ -1031,12 +1074,25 @@ class MesCoreBffTest extends TestCase
         DB::table('execution_holds')->insert(['batch_id' => $batch->id, 'card_id' => $reworkCard,
             'kind' => 'ipqc', 'step_no' => 1, 'reason' => '绝缘损伤', 'defect_code_id' => $defect->id,
             'raised_by' => $admin->id, 'created_at' => now()]);
+        ExecutionBadPartCase::create([
+            'tenant_id' => $tenant, 'work_order_id' => $order->id, 'serial_unit_id' => $reworkUnit->id, 'case_no' => 'BP-ISOLATION',
+            'defect_reason' => '绝缘损伤', 'reported_by' => $admin->id, 'reported_at' => now(), 'status' => ExecutionBadPartCase::REISSUE_REQUESTED,
+        ]);
+        ExecutionMaterialVoucher::create([
+            'tenant_id' => $tenant, 'work_order_id' => $order->id, 'voucher_no' => 'MV-ISOLATION', 'requested_at' => now(),
+            'voucher_type' => ExecutionMaterialVoucher::PRODUCTION_REQUEST, 'status' => ExecutionMaterialVoucher::REQUESTED,
+        ]);
         $staff = $this->actor('Operator', ['tenant_id' => $tenant]);
         $staff->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
         $this->actingAs($staff)->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 0)
+            ->assertJsonPath('data.open_quality_holds_count', 0)->assertJsonPath('data.open_reworks_count', 0)
+            ->assertJsonPath('data.urgent_bad_part_cases_count', 0)->assertJsonPath('data.pending_material_vouchers_count', 0)
             ->assertJsonCount(0, 'data.severe_quality_holds');
         $staff->lines()->attach($line);
-        $this->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 1);
+        $this->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 1)
+            ->assertJsonPath('data.open_quality_holds_count', 1)->assertJsonPath('data.open_reworks_count', 1)
+            ->assertJsonPath('data.urgent_bad_part_cases_count', 1)->assertJsonPath('data.pending_material_vouchers_count', 1)
+            ->assertJsonPath('data.severe_quality_holds.0.defect_code', 'ISOLATION');
         $this->actingAs($admin)->getJson(self::API.'/home')
             ->assertOk()->assertJsonPath('data.critical_quality_holds_count', 1)->assertJsonPath('data.major_quality_holds_count', 0)
             ->assertJsonPath('data.severe_quality_holds.0.defect_code', 'ISOLATION')
@@ -1054,6 +1110,7 @@ class MesCoreBffTest extends TestCase
         $staff->syncRoles([]);
         $staff->syncPermissions([Permission::findOrCreate('manage system settings', 'web')]);
         $this->actingAs($staff)->getJson(self::API.'/home')->assertOk()->assertJsonPath('data.severe_quality_holds_count', 1)
+            ->assertJsonPath('data.severe_quality_holds', [])->assertJsonMissing(['defect_code' => 'ISOLATION'])
             ->assertJsonPath('data.pending_shortage_requests_count', 0)->assertJsonPath('data.pending_shortage_requests', []);
     }
 

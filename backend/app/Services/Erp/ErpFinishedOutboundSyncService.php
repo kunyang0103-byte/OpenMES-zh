@@ -7,7 +7,6 @@ use App\Models\Shipment;
 use App\Models\StockDocument;
 use App\Services\Execution\Execution;
 use App\Support\TenantContext;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -52,7 +51,7 @@ class ErpFinishedOutboundSyncService
         $documents = $this->issueDocuments($shipment, $docNo);
         Execution::require($shipment || $documents->isNotEmpty(), '未找到匹配的发运单或已过账成品出库单。');
 
-        $outboundAt = Carbon::parse($data['outbound_at'] ?? now())->utc();
+        $outboundAt = ErpTimestamp::local($data['outbound_at'] ?? null);
         $links = [];
         if ($shipment) {
             $message = '发运单已关联其他 ERP 出库单号，不能覆盖。';

@@ -5,10 +5,11 @@ namespace App\Console\Commands;
 use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\StockMovement;
-use App\Models\WarehouseStock;
 use App\Services\Warehouse\MaterialStockReconciler;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class ReconcileInventoryCommand extends Command
 {
@@ -23,29 +24,29 @@ class ReconcileInventoryCommand extends Command
         $fix = (bool) $this->option('fix');
         $tenantOption = $this->option('tenant');
 
-        $query = Material::withoutGlobalScopes()->orderBy('id');
+        $query = Material::withoutGlobalScopes();
         if ($tenantOption !== null && $tenantOption !== '') {
             $query->where('tenant_id', (int) $tenantOption);
         }
 
-        $materials = $query->get();
-        if ($materials->isEmpty()) {
-            $this->info('未找到需要核对的物料记录。');
-
-            return self::SUCCESS;
-        }
-
+        $scanned = 0;
         $discrepancies = 0;
         $fixedCount = 0;
 
-        foreach ($materials as $material) {
-            $report = $this->inspectMaterial($material);
+        foreach ($this->reports($query) as [$material, $report]) {
+            $scanned++;
 
             if ($report['issues'] === []) {
                 continue;
             }
 
             $discrepancies++;
+            Log::warning('库存守恒核对发现差异', [
+                'tenant_id' => $material->tenant_id,
+                'material_id' => $material->id,
+                'issues' => $report['issues'],
+                'fix_requested' => $fix,
+            ]);
             $this->warn(sprintf(
                 '[%s #%d] %s',
                 $material->code,
@@ -57,9 +58,9 @@ class ReconcileInventoryCommand extends Command
                 continue;
             }
 
-            if ($this->applySafeFix($material, $reconciler)) {
-                $after = $this->inspectMaterial($material->fresh());
-                if ($after['issues'] === []) {
+            if ($this->applySafeFix($material, $report, $reconciler)) {
+                $after = $this->reports((clone $query)->whereKey($material->id))->current();
+                if ($after && $after[1]['issues'] === []) {
                     $fixedCount++;
                     $discrepancies--;
                     $this->info(sprintf('[%s #%d] 已安全核对修复。', $material->code, $material->id));
@@ -67,10 +68,16 @@ class ReconcileInventoryCommand extends Command
             }
         }
 
+        if ($scanned === 0) {
+            $this->info('未找到需要核对的物料记录。');
+
+            return self::SUCCESS;
+        }
+
         $this->newLine();
         $this->line(sprintf(
             '扫描物料数：%d，剩余不一致数：%d，已修复数：%d',
-            $materials->count(),
+            $scanned,
             $discrepancies,
             $fixedCount
         ));
@@ -78,40 +85,59 @@ class ReconcileInventoryCommand extends Command
         return $discrepancies > 0 ? self::FAILURE : self::SUCCESS;
     }
 
-    /**
-     * @return array{
-     *     global: float,
-     *     ledger: float,
-     *     reserved: float,
-     *     expected_reserved: float,
-     *     has_bulk_warehouses: bool,
-     *     expected_from_warehouses: float|null,
-     *     issues: list<string>
-     * }
-     */
-    private function inspectMaterial(Material $material): array
+    /** Read balances and allocations in one snapshot, then check lots once per batch. */
+    private function reports(Builder $query): \Generator
+    {
+        $query = (clone $query)->select('materials.*')
+            ->selectSub(DB::table('stock_movements')
+                ->whereColumn('material_id', 'materials.id')->where('affects_global', true)
+                ->selectRaw('SUM(quantity)'), 'ledger_total')
+            ->selectSub(DB::table('material_allocations')
+                ->whereColumn('material_id', 'materials.id')->where('status', MaterialAllocation::STATUS_ALLOCATED)
+                ->selectRaw('SUM(allocated_qty)'), 'allocation_total')
+            ->selectSub(DB::table('warehouse_stocks')
+                ->whereColumn('material_id', 'materials.id')->whereNull('material_lot_id')
+                ->selectRaw('SUM(quantity)'), 'bulk_total')
+            ->selectSub(DB::table('material_allocations as ma')
+                ->join('batches as b', 'b.id', '=', 'ma.batch_id')
+                ->join('work_orders as wo', 'wo.id', '=', 'b.work_order_id')
+                ->whereColumn('ma.material_id', 'materials.id')
+                ->where('ma.status', MaterialAllocation::STATUS_ALLOCATED)
+                ->whereNotIn('b.status', ['done', 'cancelled'])
+                ->whereNotIn('wo.status', ['DONE', 'CANCELLED', 'REJECTED'])
+                ->selectRaw('SUM(CASE WHEN ma.allocated_qty > ma.location_deducted_qty THEN ma.allocated_qty - ma.location_deducted_qty ELSE 0 END)'), 'unbooked');
+
+        foreach ($query->lazyById(250)->chunk(250) as $chunk) {
+            $materials = $chunk->collect();
+            $overflow = DB::table('warehouse_stocks')
+                ->whereIn('material_id', $materials->pluck('id'))
+                ->whereNotNull('warehouse_id')
+                ->selectRaw(
+                    'material_id, warehouse_id, '
+                    .'SUM(CASE WHEN material_lot_id IS NULL THEN quantity ELSE 0 END) as bulk_qty, '
+                    .'SUM(CASE WHEN material_lot_id IS NOT NULL THEN quantity ELSE 0 END) as lot_qty'
+                )
+                ->groupBy('material_id', 'warehouse_id')
+                ->get()
+                ->filter(fn ($row) => round((float) $row->lot_qty - (float) $row->bulk_qty, 4) > 0.0001)
+                ->keyBy('material_id');
+
+            foreach ($materials as $material) {
+                yield [$material, $this->inspectMaterial($material, $overflow->get($material->id))];
+            }
+        }
+    }
+
+    private function inspectMaterial(Material $material, ?object $lotOverflow): array
     {
         $global = round((float) ($material->getRawOriginal('stock_quantity') ?? $material->stock_quantity ?? 0), 4);
         $reserved = round((float) ($material->getRawOriginal('reserved_quantity') ?? $material->reserved_quantity ?? 0), 4);
 
-        $ledger = round((float) DB::table('stock_movements')
-            ->where('material_id', $material->id)
-            ->where('affects_global', true)
-            ->sum('quantity'), 4);
-
-        $hasBulkWarehouses = WarehouseStock::withoutGlobalScopes()
-            ->where('material_id', $material->id)
-            ->whereNull('material_lot_id')
-            ->exists();
-
-        $expectedFromWarehouses = $hasBulkWarehouses
-            ? $this->expectedFromWarehouses($material->id)
+        $ledger = round((float) $material->ledger_total, 4);
+        $expectedFromWarehouses = $material->bulk_total !== null
+            ? round((float) $material->bulk_total - (float) $material->unbooked, 4)
             : null;
-
-        $expectedReserved = round((float) DB::table('material_allocations')
-            ->where('material_id', $material->id)
-            ->where('status', MaterialAllocation::STATUS_ALLOCATED)
-            ->sum('allocated_qty'), 4);
+        $expectedReserved = round((float) $material->allocation_total, 4);
 
         $issues = [];
 
@@ -127,18 +153,6 @@ class ReconcileInventoryCommand extends Command
             $issues[] = sprintf('预留库存(%s)与有效分配汇总(%s)不一致', $reserved, $expectedReserved);
         }
 
-        $lotOverflow = DB::table('warehouse_stocks')
-            ->where('material_id', $material->id)
-            ->whereNotNull('warehouse_id')
-            ->selectRaw(
-                'warehouse_id, '
-                .'COALESCE(SUM(CASE WHEN material_lot_id IS NULL THEN quantity ELSE 0 END), 0) as bulk_qty, '
-                .'COALESCE(SUM(CASE WHEN material_lot_id IS NOT NULL THEN quantity ELSE 0 END), 0) as lot_qty'
-            )
-            ->groupBy('warehouse_id')
-            ->get()
-            ->first(fn ($row) => round((float) $row->lot_qty - (float) $row->bulk_qty, 4) > 0.0001);
-
         if ($lotOverflow !== null) {
             $issues[] = sprintf(
                 '仓库#%d 批次库存合计(%s)大于仓库汇总库存(%s)',
@@ -150,31 +164,20 @@ class ReconcileInventoryCommand extends Command
 
         return [
             'global' => $global,
-            'ledger' => $ledger,
-            'reserved' => $reserved,
-            'expected_reserved' => $expectedReserved,
-            'has_bulk_warehouses' => $hasBulkWarehouses,
             'expected_from_warehouses' => $expectedFromWarehouses,
             'issues' => $issues,
         ];
     }
 
-    private function applySafeFix(Material $material, MaterialStockReconciler $reconciler): bool
+    private function applySafeFix(Material $material, array $report, MaterialStockReconciler $reconciler): bool
     {
         $applied = false;
 
-        $hasBulkWarehouses = WarehouseStock::withoutGlobalScopes()
-            ->where('material_id', $material->id)
-            ->whereNull('material_lot_id')
-            ->exists();
-
-        if ($hasBulkWarehouses) {
-            $globalBefore = round((float) ($material->getRawOriginal('stock_quantity') ?? $material->stock_quantity ?? 0), 4);
-            $expected = $this->expectedFromWarehouses($material->id);
-            if (abs($globalBefore - $expected) >= 0.0001) {
-                $reconciler->reconcile($material->id);
-                $applied = true;
-            }
+        $expected = $report['expected_from_warehouses'];
+        if ($expected !== null && abs($report['global'] - $expected) >= 0.0001) {
+            // The reconciler re-reads balances after locking the material.
+            $reconciler->reconcile($material->id);
+            $applied = true;
         }
 
         DB::transaction(function () use ($material, &$applied) {
@@ -222,25 +225,5 @@ class ReconcileInventoryCommand extends Command
         });
 
         return $applied;
-    }
-
-    private function expectedFromWarehouses(int $materialId): float
-    {
-        $bulkBalance = (float) WarehouseStock::withoutGlobalScopes()
-            ->where('material_id', $materialId)
-            ->whereNull('material_lot_id')
-            ->sum('quantity');
-
-        $unbooked = (float) DB::table('material_allocations as ma')
-            ->join('batches as b', 'b.id', '=', 'ma.batch_id')
-            ->join('work_orders as wo', 'wo.id', '=', 'b.work_order_id')
-            ->where('ma.material_id', $materialId)
-            ->where('ma.status', MaterialAllocation::STATUS_ALLOCATED)
-            ->whereNotIn('b.status', ['done', 'cancelled'])
-            ->whereNotIn('wo.status', ['DONE', 'CANCELLED', 'REJECTED'])
-            ->selectRaw('COALESCE(SUM(CASE WHEN ma.allocated_qty > ma.location_deducted_qty THEN ma.allocated_qty - ma.location_deducted_qty ELSE 0 END), 0) as unbooked')
-            ->value('unbooked');
-
-        return round($bulkBalance - $unbooked, 4);
     }
 }

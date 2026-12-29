@@ -3,18 +3,25 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\DynamicCors;
+use App\Http\Requests\Api\V1\UpdateSystemSettingRequest;
 use App\Models\DashboardWidget;
-use App\Models\Issue;
 use App\Models\MachineConnection;
-use App\Models\MaintenanceEvent;
 use App\Models\WorkOrder;
+use App\Rules\VisibleToCaller;
+use App\Scopes\TenantScope;
 use App\Services\ModuleManager;
 use App\Services\OctaneReloader;
+use App\Support\CurrencyRegistry;
+use App\Support\ProductionFlow;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Laravel\Octane\Events\RequestTerminated;
+use Laravel\Octane\Octane;
 
 class SystemController extends Controller
 {
@@ -22,9 +29,8 @@ class SystemController extends Controller
 
     public function listSettings(Request $request): JsonResponse
     {
-        if (! $request->user()->hasRole('Admin')) {
-            return response()->json(['message' => 'Forbidden'], 403);
-        }
+        abort_unless($request->user()->hasRole('Admin') && $request->user()->tenant_id === null,
+            403, '仅平台管理员可访问全局设置。');
         $rows = DB::table('system_settings')->orderBy('key')->get()
             ->map(fn ($r) => [
                 'key' => $r->key,
@@ -38,9 +44,8 @@ class SystemController extends Controller
 
     public function showSetting(Request $request, string $key): JsonResponse
     {
-        if (! $request->user()->hasRole('Admin')) {
-            return response()->json(['message' => 'Forbidden'], 403);
-        }
+        abort_unless($request->user()->hasRole('Admin') && $request->user()->tenant_id === null,
+            403, '仅平台管理员可访问全局设置。');
         $row = DB::table('system_settings')->where('key', $key)->first();
         if (! $row) {
             return response()->json(['message' => 'Setting not found'], 404);
@@ -54,23 +59,24 @@ class SystemController extends Controller
         ]]);
     }
 
-    public function updateSetting(\App\Http\Requests\Api\V1\UpdateSystemSettingRequest $request, string $key): JsonResponse
+    public function updateSetting(UpdateSystemSettingRequest $request, string $key): JsonResponse
     {
+        abort_unless($request->user()->tenant_id === null, 403, '仅平台管理员可修改全局设置。');
         $row = DB::table('system_settings')->where('key', $key)->first();
         if (! $row) {
             return response()->json(['message' => 'Setting not found'], 404);
         }
-        if ($key === \App\Support\CurrencyRegistry::SETTING_KEY) {
+        if ($key === CurrencyRegistry::SETTING_KEY) {
             // Same path as Settings → System: relabels amounts in the old currency.
-            \App\Support\CurrencyRegistry::change($request->input('value'));
+            CurrencyRegistry::change($request->input('value'));
         } else {
             DB::table('system_settings')->where('key', $key)->update([
                 'value' => json_encode($request->input('value')),
                 'updated_at' => now(),
             ]);
         }
-        \App\Support\ProductionFlow::forget();
-        \Illuminate\Support\Facades\Cache::forget(\App\Http\Middleware\DynamicCors::CACHE_KEY);
+        ProductionFlow::forget();
+        Cache::forget(DynamicCors::CACHE_KEY);
 
         return response()->json([
             'message' => 'Setting updated',
@@ -163,8 +169,8 @@ class SystemController extends Controller
                 return;
             }
 
-            if (class_exists(\Laravel\Octane\Octane::class)) {
-                Event::listen(\Laravel\Octane\Events\RequestTerminated::class, function () {
+            if (class_exists(Octane::class)) {
+                Event::listen(RequestTerminated::class, function () {
                     app(OctaneReloader::class)->reload();
                 });
             }
@@ -172,8 +178,8 @@ class SystemController extends Controller
             return;
         }
 
-        if (class_exists(\Laravel\Octane\Octane::class) && (isset($_SERVER['LARAVEL_OCTANE']) || config('app.laravel_octane'))) {
-            Event::listen(\Laravel\Octane\Events\RequestTerminated::class, function () {
+        if (class_exists(Octane::class) && (isset($_SERVER['LARAVEL_OCTANE']) || config('app.laravel_octane'))) {
+            Event::listen(RequestTerminated::class, function () {
                 app(OctaneReloader::class)->reload();
             });
 
@@ -194,7 +200,9 @@ class SystemController extends Controller
         $request->validate([
             'from' => ['required', 'date'],
             'to' => ['required', 'date'],
-            'line_id' => ['nullable', 'integer', 'exists:lines,id'],
+            'line_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(
+                fn () => TenantScope::linesFor($request->user()->tenant_id, $request->user())
+            )],
             'type' => ['nullable', 'in:maintenance,work_order,all'],
         ]);
 
@@ -207,7 +215,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'maintenance') {
             $events = $events->concat(
-                MaintenanceEvent::query()
+                TenantScope::maintenanceFor($request->user())
                     ->whereBetween('scheduled_at', [$from, $to])
                     ->when($lineId, fn ($q) => $q->where('line_id', $lineId))
                     ->get()
@@ -226,7 +234,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'work_order') {
             $events = $events->concat(
-                WorkOrder::query()
+                TenantScope::ordersFor($request->user()->tenant_id, $request->user())
                     ->whereBetween('due_date', [$from, $to])
                     ->when($lineId, fn ($q) => $q->where('line_id', $lineId))
                     ->get()
@@ -290,18 +298,18 @@ class SystemController extends Controller
         if (! $request->user()->hasAnyRole(['Admin', 'Supervisor'])) {
             return response()->json(['message' => 'Forbidden'], 403);
         }
-        $issues = Issue::whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])->count();
-        $maintenance = MaintenanceEvent::whereIn('status', ['pending', 'in_progress'])->count();
+        $issues = TenantScope::openIssuesFor($request->user())->count();
+        $maintenance = TenantScope::maintenanceFor($request->user())->whereIn('status', ['pending', 'in_progress'])->count();
         $machinesOffline = MachineConnection::where('is_active', true)
             ->whereIn('status', ['error', 'disconnected'])->count();
 
         // Web AlertController categories — keep mobile + web in lockstep.
-        $overdueOrders = WorkOrder::whereNotNull('due_date')
+        $overdueOrders = TenantScope::ordersFor($request->user()->tenant_id, $request->user())->whereNotNull('due_date')
             ->whereDate('due_date', '<', today())
             ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
             ->count();
-        $blockedOrders = WorkOrder::where('status', WorkOrder::STATUS_BLOCKED)->count();
-        $blockingIssues = Issue::whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])
+        $blockedOrders = TenantScope::ordersFor($request->user()->tenant_id, $request->user())->where('status', WorkOrder::STATUS_BLOCKED)->count();
+        $blockingIssues = TenantScope::openIssuesFor($request->user())
             ->where('blocks_work_order', true)
             ->count();
 
@@ -329,7 +337,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'issue') {
             $alerts = $alerts->concat(
-                Issue::whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])
+                TenantScope::openIssuesFor($request->user())
                     ->with(['issueType', 'workOrder'])
                     ->orderByDesc('reported_at')
                     ->limit(50)
@@ -348,7 +356,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'maintenance') {
             $alerts = $alerts->concat(
-                MaintenanceEvent::whereIn('status', ['pending', 'in_progress'])
+                TenantScope::maintenanceFor($request->user())->whereIn('status', ['pending', 'in_progress'])
                     ->orderByDesc('scheduled_at')
                     ->limit(50)
                     ->get()
@@ -383,7 +391,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'overdue_order') {
             $alerts = $alerts->concat(
-                WorkOrder::with('line')
+                TenantScope::ordersFor($request->user()->tenant_id, $request->user())->with('line')
                     ->whereNotNull('due_date')
                     ->whereDate('due_date', '<', today())
                     ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
@@ -403,7 +411,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'blocked_order') {
             $alerts = $alerts->concat(
-                WorkOrder::with('line')
+                TenantScope::ordersFor($request->user()->tenant_id, $request->user())->with('line')
                     ->where('status', WorkOrder::STATUS_BLOCKED)
                     ->orderByDesc('updated_at')
                     ->get()
@@ -421,7 +429,7 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'blocking_issue') {
             $alerts = $alerts->concat(
-                Issue::whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])
+                TenantScope::openIssuesFor($request->user())
                     ->where('blocks_work_order', true)
                     ->with(['issueType', 'workOrder'])
                     ->orderByDesc('reported_at')

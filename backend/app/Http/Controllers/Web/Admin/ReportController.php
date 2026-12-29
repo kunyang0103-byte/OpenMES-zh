@@ -249,9 +249,9 @@ class ReportController extends Controller
             ->whereColumn('completed_at', '<=', 'due_date')->count();
 
         // Average execution time across the matching orders (minutes).
-        $ids = (clone $base)->pluck('id');
+        $ids = (clone $base)->select('id');
         $avgMinutes = null;
-        if ($ids->isNotEmpty()) {
+        if ($count > 0) {
             $expr = match (DB::getDriverName()) {
                 'pgsql' => 'AVG(EXTRACT(EPOCH FROM (completed_at - started_at)) / 60)',
                 'sqlite' => "AVG((strftime('%s', completed_at) - strftime('%s', started_at)) / 60.0)",
@@ -259,6 +259,7 @@ class ReportController extends Controller
             };
             $avgMinutes = DB::table('batches')
                 ->whereIn('work_order_id', $ids)
+                ->whereNull('deleted_at')
                 ->whereNotNull('started_at')
                 ->whereNotNull('completed_at')
                 ->selectRaw("$expr as v")
@@ -337,8 +338,8 @@ class ReportController extends Controller
             'description' => $wo->description,
             'line_name' => $wo->line?->name,
             'product' => $wo->productType ? [
-                'name' => $wo->productType->name,
-                'code' => $wo->productType->code,
+                'name' => $wo->productType?->name,
+                'code' => $wo->productType?->code,
             ] : null,
             'planned_qty' => (float) $wo->planned_qty,
             'produced_qty' => (float) $wo->produced_qty,

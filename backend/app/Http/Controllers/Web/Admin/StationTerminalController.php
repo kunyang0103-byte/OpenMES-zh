@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\RedirectMesBrowserEntry;
 use App\Http\Requests\StationTerminalBindingRequest;
 use App\Models\StationBadge;
 use App\Models\StationTerminal;
@@ -69,17 +70,23 @@ class StationTerminalController extends Controller
             $request->session()->put('locale', $locale);
         }
 
-        return redirect('/station-terminal')->withCookie(cookie(
-            name: StationBadgeAccess::COOKIE, value: $token, minutes: 60 * 24 * StationBadgeAccess::BINDING_DAYS, path: '/',
+        return redirect(RedirectMesBrowserEntry::browserUrl($request, url('/station-terminal')))->withCookie(cookie(
+            name: StationBadgeAccess::COOKIE, value: $token, minutes: 60 * 24 * StationBadgeAccess::BINDING_DAYS,
+            path: config('session.path', '/') ?: '/',
             secure: $request->isSecure() || (bool) config('session.secure'), httpOnly: true, sameSite: 'strict',
         ));
     }
 
     public function unbind(Request $request, int $station): RedirectResponse
     {
+        $thisBrowser = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
+            ->where('tenant_id', $request->user()->tenant_id)->where('workstation_id', $station)->exists();
         $this->badges->unbind($request->user(), $station);
+        $result = back()->with('success', '已解绑工位终端。');
 
-        return back()->with('success', '已解绑工位终端。');
+        return $thisBrowser
+            ? $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, config('session.path', '/') ?: '/'))
+            : $result;
     }
 
     public function assign(Request $request, int $user): JsonResponse

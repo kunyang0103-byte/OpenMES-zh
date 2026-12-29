@@ -80,6 +80,7 @@ class PalletLifecycleTest extends TestCase
         ]);
 
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line->id);
         $this->wo = WorkOrder::factory()->create([
             'line_id' => $this->line->id,
             'status' => WorkOrder::STATUS_DONE,
@@ -149,6 +150,7 @@ class PalletLifecycleTest extends TestCase
         // its accumulated qty and line grouping intact.
         $nextOperator = User::factory()->create();
         $nextOperator->assignRole('Operator');
+        $nextOperator->lines()->attach($this->line->id);
 
         $open = $this->actingAs($nextOperator)
             ->getJson(route('packaging.pallets.open', ['line_id' => $this->line->id]))
@@ -197,7 +199,7 @@ class PalletLifecycleTest extends TestCase
         $this->travelTo(Carbon::create(2026, 6, 10, 15, 30, 0));
 
         // The pallet must have passed quality before it can ship (#106 gate).
-        \App\Models\Pallet::whereKey($palletId)->update(['quality_status' => 'pass']);
+        Pallet::whereKey($palletId)->update(['quality_status' => 'pass']);
 
         $this->actingAs($this->admin)
             ->put(route('admin.pallets.update', $palletId), [

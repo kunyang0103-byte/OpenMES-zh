@@ -72,7 +72,6 @@ function PartActions({ part, batch, open, allowed }) {
 function BatchForm({ action, onDone, setBusy }) {
     const { kind, batch, part, reservation } = action;
     const [catalog, setCatalog] = useState(null);
-    const [lookup, setLookup] = useState(null);
     const [orders, setOrders] = useState([]);
     const [order, setOrder] = useState('');
     const [orderNo, setOrderNo] = useState('');
@@ -88,17 +87,15 @@ function BatchForm({ action, onDone, setBusy }) {
 
     useEffect(() => {
         const controller = new AbortController();
-        const path = kind === 'create' ? `${base}/catalog` : kind === 'detach'
-            ? `${MES_API}/trace/search?${new URLSearchParams({ type: 'preassembly', q: part.code })}` : null;
-        if (path) api(path, { signal: controller.signal }).then(({ data }) => {
-            if (!controller.signal.aborted) (kind === 'create' ? setCatalog : setLookup)(data);
+        if (kind === 'create') api(`${base}/catalog`, { signal: controller.signal }).then(({ data }) => {
+            if (!controller.signal.aborted) setCatalog(data);
         }).catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
         return () => {
             controller.abort();
             request.current?.abort();
             lookupRequest.current?.abort();
         };
-    }, [kind, part]);
+    }, [kind]);
 
     async function findOrder() {
         if (lookupBusy.current || mutationBusy.current || !orderNo.trim()) return;
@@ -146,7 +143,7 @@ function BatchForm({ action, onDone, setBusy }) {
 
     async function submit(event) {
         event.preventDefault();
-        if (mutationBusy.current || reading) return;
+        if (mutationBusy.current || reading || (kind === 'detach' && blocked)) return;
         const form = new FormData(event.currentTarget);
         const fields = Object.fromEntries(form);
         let path = `${base}/batches/${batch?.id}/${kind}`;
@@ -188,12 +185,15 @@ function BatchForm({ action, onDone, setBusy }) {
         }
     }
 
-    const bindings = (lookup?.bindings ?? []).filter((row) => !row.detached_at);
+    const binding = part?.binding ?? {};
+    const bindingId = binding.id ?? part?.binding_id;
+    const stepNo = binding.step_no ?? part?.step_no;
     const stations = (batch?.workstations ?? []).filter((row) =>
         part?.target_line_id != null && String(row.line_id) === String(part.target_line_id));
+    const installedAt = stations.find((row) => String(row.id) === String(binding?.workstation_id));
     const locations = (catalog?.locations ?? []).filter((row) => !row.is_quarantine);
     const blocked = (kind === 'create' && (!catalog?.options?.length || !locations.length))
-        || (kind === 'allocate' && !demands.length) || (kind === 'detach' && (!bindings.length || !stations.length));
+        || (kind === 'allocate' && !demands.length) || (kind === 'detach' && (!bindingId || !stations.length));
     return (
         <form className="mes-form mes-numeric" onSubmit={submit}>
             {batch && <p className="mes-muted break-all">{batch.code} · {batch.item} {batch.revision}</p>}
@@ -239,16 +239,18 @@ function BatchForm({ action, onDone, setBusy }) {
                 {kind === 'detach' && (
                     <>
                         <p>预装单件 <strong>{part.code}</strong></p>
-                        <Select label="实际安装记录" name="binding" defaultValue="" required>
-                            <option value="" disabled>{lookup ? '请选择安装记录' : '正在查询安装记录…'}</option>
-                            {bindings.map((row) => <option key={row.id} value={row.id}>记录 #{row.id} · 工序 {row.step_no}</option>)}
+                        <Select label="实际安装记录" name="binding" defaultValue={bindingId ?? ''} required>
+                            {bindingId ? <option value={bindingId}>{[
+                                `记录 #${bindingId}`, binding.order_no, binding.serial_no || binding.psn,
+                                stepNo && `工序 ${stepNo}`, installedAt?.code,
+                            ].filter(Boolean).join(' · ')}</option> : <option value="">暂无可用安装记录</option>}
                         </Select>
                         <Input label="主机 SN / PSN" name="serial" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                         <Select label="拆除工位" name="station" defaultValue={stations.length === 1 ? stations[0].id : ''} required>
                             <option value="" disabled>请选择返工工位</option>
                             {stations.map((row) => <option key={row.id} value={row.id}>{row.code} · {row.name}</option>)}
                         </Select>
-                        {lookup && blocked && <InlineAlert tone="warning">未找到可操作的安装记录或工位，请核对主工单产线权限。</InlineAlert>}
+                        {blocked && <InlineAlert tone="warning">未找到可操作的安装记录或工位，请刷新批次并核对主工单产线权限。</InlineAlert>}
                     </>
                 )}
                 {['create', 'allocate', 'release'].includes(kind) && (
@@ -282,6 +284,7 @@ export default function PreassemblyPage() {
     const [busy, setBusy] = useState(false);
     const [expanded, setExpanded] = useState(null);
     const searchText = search.trim();
+    const lastSearch = useRef(searchText);
 
     useEffect(() => {
         if (tab === 'semi_finished') return;
@@ -298,6 +301,7 @@ export default function PreassemblyPage() {
 
         async function load() {
             const response = await api(`${base}/batches?${query}`, { signal });
+            if (signal.aborted) return;
             const rows = await Promise.all(response.data.map(async (batch) => {
                 if (tab === 'batches') return batch;
                 const { data } = await api(`${base}/batches/${batch.id}`, { signal });
@@ -306,8 +310,16 @@ export default function PreassemblyPage() {
             if (!signal.aborted) setResult({ rows, lastPage: response.meta?.last_page ?? 1 });
         }
 
-        load().catch((failure) => { if (!signal.aborted) setError(failure.message); });
-        return () => controller.abort();
+        const run = () => load().catch((failure) => { if (!signal.aborted) setError(failure.message); });
+        let timer;
+        const changed = lastSearch.current !== searchText;
+        lastSearch.current = searchText;
+        if (changed && (tab === 'parts' || tab === 'allocations')) timer = setTimeout(run, 300);
+        else run();
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+        };
     }, [page, status, tab, searchText, refresh]);
 
     const active = tab === 'batches' && result?.rows.find((batch) => batch.id === expanded);

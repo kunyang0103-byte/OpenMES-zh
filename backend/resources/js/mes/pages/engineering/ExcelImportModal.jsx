@@ -252,13 +252,17 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
                 <form className="rd-fields" onSubmit={handleParse}>
                     <div className="rd-grid">
                         <label className="mes-field">选择 .xlsx 工作簿
-                            <input type="file" accept=".xlsx" className="mes-input" required disabled={busy}
+                            <input type="file" accept=".xlsx" className="mes-input" disabled={busy}
                                 onChange={(event) => {
-                                    setFile(event.target.files?.[0] ?? null);
+                                    const picked = event.target.files?.[0] ?? null;
+                                    event.target.value = '';
+                                    setError('');
+                                    setFile(picked);
                                     setPreview(null);
                                     setConfirmed(false);
                                     setNotice('');
                                 }} />
+                            {file && <span className="mes-muted" role="status">已选择 {file.name}</span>}
                         </label>
                         <Input label="指定工作表名称（可选）" maxLength={100} value={sheetFilter}
                             onChange={(event) => setSheetFilter(event.target.value)} placeholder="留空解析全部工作表" />

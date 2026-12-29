@@ -39,10 +39,16 @@ async function swipe(page, code) {
 }
 
 async function clockIn(page, fixtures, index) {
-    const result = await swipe(page, badge(fixtures, index));
-    const expected = index === 1 ? '装配一岗' : '装配二岗';
+    const result = await swipe(page, index === 'quality' ? fixtures.users.quality.badge : badge(fixtures, index));
+    const expected = index === 'quality' ? '过程质量员' : index === 1 ? '装配一岗' : '装配二岗';
     if (result.status !== 'entered' || result.worker?.name !== expected) throw new Error('未切换至' + expected);
     await seen(page.locator('.st-operator').getByText(expected, { exact: true }));
+}
+
+async function handover(page, fixtures, worker) {
+    await terminalAction(page, '换人交接');
+    await seen(field(page, '扫描接班员工牌'));
+    await clockIn(page, fixtures, worker);
 }
 
 async function enter(page, go, fixtures, station, shot, worker) {
@@ -334,14 +340,18 @@ export async function run(ctx, fixtures) {
         await choose(d.locator('[name=material_lot_id]'), fixtures.materials.valve.lot);
         await seen(d.locator('button[type=submit]:enabled'));
     });
-    await atStation('16-ng', '保存 NG 检验并冻结登记异常', async (p, shot) => {
+    await atStation('16-ng', '操作员保存 NG 检验，质量员刷卡复判并冻结登记异常', async (p, shot) => {
         const sheet = p.locator('[aria-label="工序检验"]');
         const review = btn(p, /^查看整机装配过程检验/);
         if (await review.isVisible() && await review.getAttribute('aria-pressed') === 'false') await review.click();
         await click(sheet.getByRole('group', { name: '水泵方向正确' }), '不合格');
         await click(sheet, '保存检验记录');
-        await seen(btn(p, '提交 NG 冻结并登记异常'));
+        await seen(p.locator('.st-finish').getByText(/已记录 NG 检验结果，请通知质量员/));
+        if (await btn(p, '提交 NG 冻结并登记异常').isVisible()) throw new Error('操作员不应有 NG 冻结权限');
         await shot('saved');
+        await handover(p, fixtures, 'quality');
+        await startUnit(p, terminalSn);
+        await seen(btn(p, '提交 NG 冻结并登记异常'));
         await click(p, '提交 NG 冻结并登记异常');
         const d = dialog(p);
         await d.locator('[name=reason]').fill('走查复测值异常');
@@ -352,6 +362,7 @@ export async function run(ctx, fixtures) {
         await seen(p.getByText(/已冻结|本台设备已冻结/));
     });
     await atStation('16-rework', '回扫待返工整机，签收返工单并查看复测要求', async (p, shot) => {
+        await handover(p, fixtures, 1);
         await startUnit(p, fixtures.units.heldRework.sn);
         const panel = p.locator('[aria-label="本站返工"]');
         await seen(panel);
@@ -362,9 +373,7 @@ export async function run(ctx, fixtures) {
         await seen(btn(panel, '完成返工修复并提交复测'));
     });
     await atStation('17-handover', '换人交接并刷接班员工牌离岗', async (p, shot) => {
-        await terminalAction(p, '换人交接');
-        await seen(field(p, '扫描接班员工牌'));
-        await clockIn(p, fixtures, 2);
+        await handover(p, fixtures, 2);
         await shot('successor');
         await leave(p, fixtures, 2);
     });

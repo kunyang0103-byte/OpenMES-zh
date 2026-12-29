@@ -4,6 +4,7 @@ namespace Tests\Feature\Web;
 
 use App\Models\Line;
 use App\Models\User;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -24,7 +25,7 @@ class MalformedModelKeyTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
     }
 
     private function admin(): User
@@ -66,6 +67,18 @@ class MalformedModelKeyTest extends TestCase
 
         $hits = $this->queriesWith('abc', fn () => $this->getJson('/api/v1/material-lots/abc/where-used')->assertNotFound());
         $this->assertSame([], $hits);
+    }
+
+    public function test_bigint_overflow_is_rejected_before_binding(): void
+    {
+        $this->actingAs($this->admin());
+        foreach (['9223372036854775808', '0009223372036854775808', str_repeat('9', 80)] as $id) {
+            $this->assertSame([], $this->queriesWith($id, fn () => $this->get("/admin/lines/$id")->assertNotFound()));
+        }
+        $max = '9223372036854775807';
+        $this->assertNotEmpty($this->queriesWith($max, fn () => $this->get("/admin/lines/$max")->assertNotFound()));
+        $line = Line::factory()->create();
+        $this->get('/admin/lines/'.str_repeat('0', 25).$line->id)->assertOk();
     }
 
     public function test_numeric_ids_still_bind(): void

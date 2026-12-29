@@ -27,7 +27,7 @@ class OpeningStockController extends Controller
             ->when($request->validated('reference'), fn ($q, $reference) => $q->where('source_reference', $reference))
             ->when($request->validated('q'), fn ($q, $term) => $q->where(fn ($w) => $w
                 ->whereLike('source_reference', '%'.$term.'%')->orWhereLike('source_row', '%'.$term.'%')))
-            ->with('recordedBy:id,name', 'reviewedBy:id,name')->latest('id')
+            ->with('recordedBy:id,name', 'reviewedBy:id,name', 'stockDocument:id,document_no')->latest('id')
             ->paginate($request->perPage(), page: $request->pageNumber());
         $bins = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)
             ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->active()->forMaterials())
@@ -82,11 +82,13 @@ class OpeningStockController extends Controller
 
     private function present(OpeningStockCount $count): array
     {
-        $count->loadMissing('recordedBy:id,name', 'reviewedBy:id,name');
+        $count->loadMissing('recordedBy:id,name', 'reviewedBy:id,name', 'stockDocument:id,document_no');
 
         return [
             ...$count->only('id', 'source_reference', 'source_row', 'quality_state', 'initial_count', 'review_count',
-                'initial_unit', 'review_unit', 'lot_id', 'stock_document_id', 'created_at', 'reviewed_at'),
+                'initial_unit', 'review_unit', 'material_lot_id', 'stock_document_id', 'created_at', 'reviewed_at'),
+            'lot_id' => $count->material_lot_id,
+            'document_no' => $count->stockDocument?->document_no,
             'recorded_by' => $count->recordedBy, 'reviewed_by' => $count->reviewedBy,
         ];
     }

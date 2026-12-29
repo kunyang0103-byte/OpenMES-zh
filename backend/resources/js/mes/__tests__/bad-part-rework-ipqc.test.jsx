@@ -84,6 +84,70 @@ async function change(name, value, scope = container) {
     });
 }
 
+describe('返工拆下预装件', () => {
+    const row = {
+        id: 31, preassembly_binding_id: 19, unit_id: 15, order_no: 'WO-3', identifier: 'PA-U-19',
+        serial_no: 'SN-15', removed_by: 6, removed_at: '2026-01-03T08:00:00Z',
+    };
+    const path = 'POST /preassembly/bindings/19/disposition';
+    const signature = path + '/signature';
+
+    it.each([[HoldsReworkTab, 'recover'], [IpqcReworkVerifyPanel, 'quarantine']])(
+        '核对实物后按相同载荷准备挑战并签核（%s，%s）', async (Panel, decision) => {
+            let pending = true;
+            const challenge = crypto.randomUUID();
+            const credential = crypto.randomUUID();
+            await mount(<Panel userId={7} />, {
+                'GET /quality/holds': () => ok([], { pending_recoveries: pending ? [row] : [] }),
+                [signature]: () => ({ challenge, methods: ['password'], expires_at: new Date(Date.now() + 90_000).toISOString() }),
+                [path]: () => {
+                    pending = false;
+                    return { binding_id: 19, recovery_id: 31, decision, decided_at: new Date().toISOString() };
+                },
+            });
+            expect(button('质量放行回库')).toBeUndefined();
+            await click('预装件处置签核');
+            await change('decision', decision);
+            await change('reason', '  核对拆件记录  ');
+            await change('code', 'PA-U-20');
+            await click('进入签署');
+            expect(container.textContent).toContain('与拆下记录不符');
+            expect(calls(signature)).toHaveLength(0);
+            await change('code', ' pa-u-19 ');
+            await click('进入签署');
+            const body = { code: row.identifier, unit_id: 15, decision, reason: '核对拆件记录' };
+            expect(calls(signature).map((request) => request.body)).toEqual([body]);
+            const input = find('input[type="password"]');
+            await act(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, credential);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            const confirm = button('确认签署');
+            await act(async () => { confirm.click(); confirm.click(); });
+            expect(calls(path).map((request) => request.body)).toEqual([{
+                ...body, quality_method: 'password', quality_challenge: challenge, quality_credential: credential,
+            }]);
+            expect(calls('GET /quality/holds')).toHaveLength(2);
+            expect(button('预装件处置签核')).toBeUndefined();
+            expect(container.textContent).toContain('预装件处置签核完成');
+        },
+    );
+
+    it('本人拆件、未拆件、缺少整机或已有判定均不允许发起签核', async () => {
+        await mount(<HoldsReworkTab userId={6} />, {
+            'GET /quality/holds': () => ok([], { pending_recoveries: [
+                row, { ...row, id: 32, removed_at: null }, { ...row, id: 33, unit_id: null },
+                { ...row, id: 34, removed_by: 7, decision: 'released' },
+            ] }),
+        });
+        expect(container.textContent).toContain('拆件人以外的质量人员');
+        expect(container.textContent).toContain('请先登记拆件');
+        expect(container.textContent).toContain('缺少件码或整机信息');
+        expect(button('预装件处置签核')).toBeUndefined();
+        expect(requests).toHaveLength(1);
+    });
+});
+
 describe('缺陷代码与隔离处置', () => {
     it('只有生产主管权限也能打开缺陷代码库', async () => {
         await mount(<AuthProvider><QualityPage /></AuthProvider>, {
@@ -230,7 +294,7 @@ describe('缺陷代码与隔离处置', () => {
         expect(Boolean(button('发起紧急补发单（已处置待补料）'))).toBe(visible);
     });
 
-    it.each(['reissue_requested', 'reinstalled'])('平板在 %s 状态仍可处置已隔离实物，处置后隐藏入口', async (status) => {
+    it.each(['quarantined', 'reissue_requested', 'reinstalled'])('平板在 %s 状态仍可处置已隔离实物，处置后隐藏入口', async (status) => {
         const path = 'POST /quality/bad-parts/7/dispose';
         let row = { ...part, status, evidences_count: 0 };
         await mount(<IpqcBadPartPanel />, {
@@ -241,10 +305,13 @@ describe('缺陷代码与隔离处置', () => {
                 return row;
             },
         });
+        expect(Boolean(button('作废坏件单'))).toBe(status !== 'reinstalled');
         await click('隔离区实物处置');
         await click('退回供应商');
         expect(calls(path)[0].body).toEqual({ disposition: 'returned_to_supplier' });
         expect(button('隔离区实物处置')).toBeUndefined();
+        expect(button('作废坏件单')).toBeUndefined();
+        expect(button('确认作废')).toBeUndefined();
     });
 
     it('平板按真实 SN 展示坏件，无启用缺陷代码时可按原因登记并作废', async () => {

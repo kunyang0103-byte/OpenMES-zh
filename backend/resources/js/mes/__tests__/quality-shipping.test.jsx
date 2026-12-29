@@ -38,6 +38,7 @@ afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
     vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
 });
 
@@ -133,6 +134,42 @@ describe('质量工作台', () => {
         expect(requests.map(({ path }) => path)).toEqual([base + '/me', base + '/home']);
     });
 
+    it('高频广播只合并补读一次总览，失败保留上次统计，后台不轮询', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        let emit;
+        const channel = { listen: (_, cb) => { emit = cb; }, on: vi.fn(), off: vi.fn(), stopListening: vi.fn() };
+        vi.stubGlobal('Echo', { private: () => channel, leave: vi.fn() });
+        let finish;
+        const signals = [];
+        vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+            if (path.endsWith('/me')) return Response.json({ data: { id: 9, permissions: ['execution.quality'] } });
+            if (path.endsWith('/summary')) {
+                signals.push(options.signal);
+                if (signals.length === 1) return new Promise((resolve) => { finish = resolve; });
+                return Response.json({ message: '暂时无法读取' }, { status: 503 });
+            }
+            return Response.json({ data: [] });
+        }));
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=routes');
+        await act(async () => {
+            for (let i = 0; i < 50; i++) emit();
+            await vi.advanceTimersByTimeAsync(800);
+        });
+        expect(signals).toHaveLength(1);
+        expect(signals[0].aborted).toBe(false);
+        await act(async () => finish(Response.json({ data: { route_approvals: 7 } })));
+        expect(signals).toHaveLength(2);
+        expect(container.textContent).toContain('待工艺路线签核 7');
+        expect(container.textContent).toContain('质量总览读取失败');
+        hidden.mockReturnValue(true);
+        await act(async () => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            await vi.advanceTimersByTimeAsync(60_000);
+        });
+        expect(signals).toHaveLength(2);
+    });
+
     it('质量签核只查询待签核路线，隐藏终检计数', async () => {
         mockApi(({ path }) => {
             if (path === base + '/me') return { id: 9, roles: [], permissions: ['execution.quality'] };
@@ -193,6 +230,7 @@ describe('质量工作台', () => {
         expect(button('签署 FQC 放行')).toBeUndefined();
         await click(view);
         expect((await waitFor(() => button('确认清单并进入签署'))).disabled).toBe(true);
+        expect(button('确认清单并进入签署').title).toContain('补齐欠料');
         expect(button('FQC 不合格 / 打回返工').disabled).toBe(true);
         for (const text of ['欠料放行与补齐记录', '等调拨', '张师傅', '补齐前无法签署']) expect(container.textContent).toContain(text);
         expect(container.querySelector('dialog details, dialog summary, a[href^="/orders/"]')).toBeNull();
@@ -220,6 +258,7 @@ describe('质量工作台', () => {
         expect(requests.find(({ path }) => path === queue).query.get('status')).toBe('all');
         await click(button('签署 FQC 放行'));
         await waitFor(() => button('确认清单并进入签署'));
+        expect(button('确认清单并进入签署').title).toContain('勾选全部终检要求');
         expect(requests.filter(({ query }) => query.has('unit_id')).map(({ query }) => query.get('unit_id'))).toEqual(['1']);
         expect(container.textContent).toContain('复检合格回库');
         expect(container.querySelector('[name="target_step"]').value).toBe('');
@@ -658,6 +697,7 @@ describe('质量工作台', () => {
         await act(async () => vi.advanceTimersByTime(119_000));
         expect(timer()).toBe('挑战已过期');
         expect(button('确认签署').disabled).toBe(true);
+        expect(button('确认签署').title).toContain('重新获取签字挑战');
         await submit(field('个人密码'));
         expect(submitted).toBe(0);
 
@@ -673,6 +713,49 @@ describe('质量工作台', () => {
         await submit(field('个人PIN'));
         expect(onVerified).toHaveBeenCalledWith({ receipt: { verified: true, id: 'signed' } });
         expect(submitted).toBe(2);
+    });
+
+    it.each([
+        ['仅上限', '', '0'], ['仅下限', '-1.5', ''], ['双限', '0', '0'], ['不限', '', ''],
+    ])('新建和编辑 IQC 测量项目保留%s，空值传 null', async (_, min, max) => {
+        const path = quality + '/iqc/plans';
+        mockApi(({ method, body }) => method === 'GET' ? [] : { ...body, id: 81, version: 1 });
+        await mount(<IqcTab />);
+        await click(button('来料检验方案'));
+        await click(await waitFor(() => button('新建方案')));
+        await change(field('方案名称'), '来料尺寸');
+        await click(button('添加项目'));
+        await change(field('检验项目'), '偏差');
+        await change(field('下限'), min);
+        await change(field('上限'), max);
+        await click(button('保存草稿'));
+        const limits = { spec_min: min || null, spec_max: max || null };
+        expect(requests.find(({ method }) => method === 'POST')).toMatchObject({
+            path, body: { criteria: [{ name: '偏差', type: 'measurement', ...limits }] },
+        });
+        expect(field('下限').value).toBe(min);
+        expect(field('上限').value).toBe(max);
+        await change(field('检验项目'), '尺寸偏差');
+        await click(button('保存草稿'));
+        expect(requests.find(({ method }) => method === 'PUT')).toMatchObject({
+            path: path + '/81', body: { criteria: [{ name: '尺寸偏差', ...limits }] },
+        });
+    });
+
+    it('IQC 上限低于下限时显示项目序号并拦截保存，清空下限后允许仅上限', async () => {
+        const path = quality + '/iqc/plans';
+        const plan = { id: 81, name: '来料尺寸', criteria: [{ name: '尺寸', type: 'measurement', spec_min: '0', spec_max: '1' }] };
+        mockApi(({ path: url, method, body }) => method === 'GET' ? (url === path ? [plan] : []) : { ...plan, ...body });
+        await mount(<IqcTab />);
+        await click(button('来料检验方案'));
+        await click(await waitFor(() => button('编辑项目')));
+        await change(field('上限'), '-1');
+        await click(button('保存草稿'));
+        expect(container.textContent).toContain('第 1 个检验项上限不能小于下限。');
+        expect(requests.some(({ method }) => method === 'PUT')).toBe(false);
+        await change(field('下限'), '');
+        await click(button('保存草稿'));
+        expect(requests.find(({ method }) => method === 'PUT').body.criteria[0]).toMatchObject({ spec_min: null, spec_max: '-1' });
     });
 
     it('根据闭区间规格和布尔检验值即时判定 OK / NG', async () => {
@@ -997,6 +1080,7 @@ describe('质量工作台', () => {
         await mount(<HoldsReworkTab />);
         expect(button('批准拆件回收')).toBeUndefined();
         expect(button('登记拆件')).toBeUndefined();
+        expect(button('查看返工记录').title).toContain('扫描或输入整机');
         await fillAndSubmit('查询整机 SN / PSN', 'SN-12');
         expect(button('PMC 授权补投').disabled).toBe(true);
         await click(button('登记整机报废'));
@@ -1008,6 +1092,7 @@ describe('质量工作台', () => {
         await change(field('批准日期'), '2026-12-01');
         await fillAndSubmit('原因 / 说明', '整机损坏');
         expect(button('登记整机报废').disabled).toBe(true);
+        expect(button('登记整机报废').title).toContain('已报废');
         expect(button('发起返工')).toBeUndefined();
         await click(button('PMC 授权补投'));
         expect(field('工单 ID')).toBeFalsy();
@@ -1122,6 +1207,71 @@ describe('质量工作台', () => {
 });
 
 describe('同屏装车与发运', () => {
+    it('清单扫码与物理回扫同帧连续提交时按顺序处理，队列清空前不能发运', async () => {
+        const path = `${shipping}/shipments`;
+        const ids = ['BOX-1', 'BOX-2'];
+        const shipment = {
+            id: 6, shipment_no: 'SHIP-6', status: 'planned', totals: { expected: 2, loaded: 0 },
+            items: ids.map((identifier, id) => ({ id: id + 1, unit_type: 'carton', identifier, unit_count: 1 })),
+        };
+        const manifest = [];
+        const scanned = [];
+        let finish;
+        vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+            const { pathname, searchParams } = new URL(url, location.origin);
+            const ok = (data) => Response.json({ data });
+            if (pathname.endsWith('/dispatch-scan')) {
+                const identifier = searchParams.get('barcode');
+                manifest.push(identifier);
+                return ok({ identifier, unit_type: 'carton', rows: [
+                    { serial: 'SN-' + identifier, choices: [{ order_no: 'SO-1', line_no: '1', remaining_qty: 3 }] },
+                ] });
+            }
+            if (pathname === path && !options.method) return ok([]);
+            if (pathname === path) {
+                const body = JSON.parse(options.body);
+                expect(body.rows.map((row) => row.serial)).toEqual(['SN-BOX-1', 'SN-BOX-2']);
+                return ok(shipment);
+            }
+            if (pathname.endsWith('/scan')) {
+                const { code } = JSON.parse(options.body);
+                scanned.push(code);
+                const id = scanned.length;
+                if (id === 1) await new Promise((resolve) => { finish = resolve; });
+                return ok({ status: 'loading', totals: { loaded: id, expected: 2 },
+                    scan: { id, scanned_code: code, result: 'loaded' },
+                    item: { id, loaded_at: '2026-01-03T08:00:00Z' } });
+            }
+            return ok(shipment);
+        }));
+        async function burst(label) {
+            const input = field(label);
+            await act(async () => {
+                for (const code of ids) {
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, code);
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                    input.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                }
+            });
+        }
+        await mount(<ShippingPage />);
+        expect(button('加入清单').title).toContain('输入或扫描');
+        expect(button('创建装车单').title).toContain('加入清单');
+        await burst('清单扫描');
+        expect(manifest).toEqual(ids);
+        await click(button('创建装车单'));
+        expect(button('确认装车并发运过账').title).toContain('完成全部容器回扫装车');
+        await burst('物理容器回扫');
+        expect(scanned).toEqual(ids.slice(0, 1));
+        expect(field('物理容器回扫').disabled).toBe(false);
+        expect(button('确认装车并发运过账').disabled).toBe(true);
+        await act(async () => finish());
+        expect(scanned).toEqual(ids);
+        expect(container.textContent).toContain('已扫 2 / 总 2 容器');
+        expect(button('确认装车并发运过账').disabled).toBe(false);
+        expect(button('确认装车并发运过账').title).toBe('');
+    });
+
     it.each([
         ['Pallet P-12 carries 2 held unit(s).', '托盘 P-12 有 2 台处于冻结状态。'],
         ['CT-9 loaded.', 'CT-9 已装车。'],

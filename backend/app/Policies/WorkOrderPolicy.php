@@ -4,7 +4,7 @@ namespace App\Policies;
 
 use App\Models\User;
 use App\Models\WorkOrder;
-use Illuminate\Auth\Access\Response;
+use App\Services\Traceability\ShippedUnitTrace;
 
 class WorkOrderPolicy
 {
@@ -13,17 +13,9 @@ class WorkOrderPolicy
      */
     public function viewAny(User $user): bool
     {
-        // Admin and Supervisor can always list work orders
-        if ($user->hasAnyRole(['Admin', 'Supervisor'])) {
-            return true;
-        }
-
-        // Operators can list (scoped by line via WorkOrder::scopeForUser)
-        if ($user->hasRole('Operator')) {
-            return true;
-        }
-
-        return false;
+        // List queries still apply the tenant and WorkOrder::scopeForUser line filters.
+        return $user->canLoginWorkbench() && ! $user->isWorkstationAccount() && ! $user->hasRole(ShippedUnitTrace::ROLE)
+            && $user->can('view work orders');
     }
 
     /**
@@ -32,7 +24,7 @@ class WorkOrderPolicy
     public function view(User $user, WorkOrder $workOrder): bool
     {
         // Check permission
-        if (!$user->can('view work orders')) {
+        if (! $user->can('view work orders')) {
             return false;
         }
 
@@ -58,7 +50,7 @@ class WorkOrderPolicy
      */
     public function update(User $user, WorkOrder $workOrder): bool
     {
-        if (!$user->can('edit work orders')) {
+        if (! $user->can('edit work orders')) {
             return false;
         }
 

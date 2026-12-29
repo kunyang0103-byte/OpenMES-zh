@@ -13,6 +13,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory as Inventory;
 use App\Services\Execution\SemiFinishedWorkbench;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
 class PreassemblyApiController
@@ -72,16 +73,27 @@ class PreassemblyApiController
         $actor = $request->user();
         $this->guard($actor);
         $row = $this->inventory->batches($actor)->where('id', $batch)->firstOrFail();
-        $targets = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id', 'line_id');
+        $targets = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id', 'line_id', 'order_no');
         $parts = DB::table(Inventory::PARTS.' as p')->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->leftJoin(Inventory::BINDINGS.' as b', 'b.preassembly_part_id', '=', 'p.id')
             ->leftJoin('execution_cards as installed', 'installed.id', '=', 'b.card_id')
             ->leftJoinSub($targets, 'target', 'target.id', '=', 'installed.work_order_id')
+            ->leftJoin('serial_units as host', fn ($join) => $join->on('host.id', '=', 'installed.serial_unit_id')
+                ->on('host.work_order_id', '=', 'target.id')->where('host.tenant_id', $actor->tenant_id))
             ->where('u.tenant_id', $actor->tenant_id)->where('p.preassembly_batch_id', $batch)->orderBy('p.id')
             ->get(['p.id', 'p.code', 'p.recorded_at', 'b.bound_at', 'b.detached_at', 'u.id as unit_id', 'u.psn', 'u.serial_no',
-                'target.line_id as target_line_id'])
-            ->map($this->partData(...));
+                'target.line_id as target_line_id', 'target.id as order_id', 'target.order_no',
+                'b.id as binding_id', 'b.step_no', 'b.workstation_id', 'host.id as host_id', 'host.serial_no as host_sn', 'host.psn as host_psn'])
+            ->map(fn (object $part) => [
+                ...Arr::only($this->partData($part), ['id', 'code', 'recorded_at', 'bound_at', 'detached_at',
+                    'unit_id', 'psn', 'serial_no', 'target_line_id', 'label_url']),
+                'binding' => $part->host_id && ! $part->detached_at ? [
+                    'id' => $part->binding_id, 'step_no' => $part->step_no, 'workstation_id' => $part->workstation_id,
+                    'order_id' => $part->order_id, 'order_no' => $part->order_no, 'serial_unit_id' => $part->host_id,
+                    'serial_no' => $part->host_sn, 'psn' => $part->host_psn,
+                ] : null,
+            ]);
         $lines = $parts->whereNull('detached_at')->pluck('target_line_id')->filter()->unique();
         $stations = $lines->isEmpty() || ! Execution::can($actor, Execution::OPERATE) ? [] : Workstation::active()
             ->whereIn('line_id', $lines)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
@@ -169,6 +181,12 @@ class PreassemblyApiController
     public function label(Request $request, string $code)
     {
         return app(PreassemblyController::class)->label($request, $code);
+    }
+
+    public function disposition(ExecutionRequest $request, int $binding)
+    {
+        return ExecutionJson::success($this->inventory->decideRemoval($request, $binding, $request->validated(),
+            $request->user(), $request->command() === 'preassembly-disposition-prepare'));
     }
 
     private function batchData(object $row): array

@@ -73,12 +73,7 @@ class ErpInboundReceiptSyncService
         $warehouse = $code === '' ? Warehouse::resolveDefault(Warehouse::KIND_RAW_MATERIAL)
             : Warehouse::where('tenant_id', $tenantId)->active()->forMaterials()
                 ->where(fn ($q) => $q->where('code', $code)->orWhere('erp_code', $code))->first();
-        Execution::require($warehouse !== null && $warehouse->tenant_id === $tenantId, '未找到可用的原料仓。');
-        $location = null;
-        if (filled($data['location_code'] ?? null)) {
-            $location = ReceivingLocation::where('tenant_id', $tenantId)->where('code', trim($data['location_code']))->first();
-            Execution::require($location && $location->is_active && $location->warehouse_id === $warehouse->id, '入库库位不存在、未启用或不属于指定仓库。');
-        }
+        Execution::require($warehouse !== null && $warehouse->tenant_id === $tenantId && $warehouse->acceptsMaterials(), '未找到可用的原料仓。');
 
         $reference = $data['erp_receipt_no'];
         $key = ['tenant_key' => $tenantId ?? 0, 'erp_receipt_no' => $reference];
@@ -97,9 +92,9 @@ class ErpInboundReceiptSyncService
                 'stock_document_id' => $link->stock_document_id, 'material_lot_id' => $link->material_lot_id];
         }
 
-        $receivedAt = Carbon::parse($data['received_at'] ?? now())->utc();
+        $receivedAt = ErpTimestamp::local($data['received_at'] ?? null);
         $booked = (bool) ($data['booked_at_source'] ?? false);
-        $lot = $this->receiveLot($data, $material, $warehouse, $location, $receivedAt);
+        $lot = $this->receiveLot($data, $material, $warehouse, $receivedAt);
         $document = $this->stock->createDraft([
             'type' => StockDocument::TYPE_MATERIAL_RECEIPT, 'tenant_id' => $tenantId,
             'warehouse_id' => $warehouse->id, 'notes' => $data['notes'] ?? $reference,
@@ -120,11 +115,21 @@ class ErpInboundReceiptSyncService
         return ['status' => 'imported', 'idempotent_replay' => false, 'stock_document_id' => $posted->id, 'material_lot_id' => $lot->id];
     }
 
-    private function receiveLot(array $data, Material $material, Warehouse $warehouse, ?ReceivingLocation $location, Carbon $receivedAt): MaterialLot
+    private function receiveLot(array $data, Material $material, Warehouse $warehouse, Carbon $receivedAt): MaterialLot
     {
         $lot = MaterialLot::where('tenant_id', $material->tenant_id)->where('lot_number', $data['lot_number'])->lockForUpdate()->first();
         $revision = $data['material_revision'] ?? null;
         $quantity = (float) $data['quantity'];
+        if (isset($data['expiry_date'])) {
+            Execution::require(! (new MaterialLot(['expiry_date' => $data['expiry_date']]))->isExpired(), '入库批次已过有效期。');
+        }
+        $location = null;
+        if (filled($data['location_code'] ?? null)) {
+            $location = Execution::lockForNoKeyUpdate(ReceivingLocation::where('tenant_id', $material->tenant_id)
+                ->where('warehouse_id', $warehouse->id)->where('is_active', true)->where('is_quarantine', false)
+                ->where('code', trim($data['location_code'])))->first();
+            Execution::require($location !== null, '入库库位不存在、未启用、属于隔离区或不属于指定仓库。');
+        }
         if (! $lot) {
             return MaterialLot::create([
                 'tenant_id' => $material->tenant_id, 'material_id' => $material->id, 'lot_number' => $data['lot_number'],
@@ -140,7 +145,13 @@ class ErpInboundReceiptSyncService
         }
 
         Execution::require($lot->material_id === $material->id, '入库批次已属于其他物料。');
-        Execution::require(! in_array($lot->status, [MaterialLot::STATUS_QUARANTINE, MaterialLot::STATUS_REJECTED, MaterialLot::STATUS_EXPIRED], true)
+        Execution::require(($lot->warehouse_id === null || $lot->warehouse_id === $warehouse->id)
+            && ! $lot->warehouseStocks()->where('warehouse_id', '!=', $warehouse->id)->where('quantity', '!=', 0)->exists(),
+            '该批次已在其他仓库，请使用不同批号入库。');
+        $lot->warehouse_id = $warehouse->id;
+        Execution::require(MaterialHandoffService::issueLocations(collect([$lot]), $material->tenant_id, lock: true)->has($lot->id),
+            '原批次所在库位已隔离、停用或与仓库不匹配。');
+        Execution::require(! $lot->isExpired() && ! in_array($lot->status, [MaterialLot::STATUS_QUARANTINE, MaterialLot::STATUS_REJECTED, MaterialLot::STATUS_EXPIRED], true)
             && ! MaterialLotStopService::isStopped($lot->id), '批次已隔离、拒收、过期或停用，不能入库。');
         $existingRevision = $this->handoff->revision($lot);
         Execution::require($revision === null || $existingRevision === null || $existingRevision === $revision, '入库物料版本与批次不一致。');

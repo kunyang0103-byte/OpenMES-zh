@@ -2,6 +2,7 @@
 
 namespace App\Sync;
 
+use App\Extension\FilterRegistry;
 use App\Sync\Shapes\DataImportsRecentShape;
 use App\Sync\Shapes\IssuesOpenShape;
 use App\Sync\Shapes\IssueTypesShape;
@@ -33,6 +34,16 @@ use App\Sync\Shapes\WorkstationTypesShape;
  */
 class ShapeRegistry
 {
+    /** Bound only the initial live snapshot. Historical searches use paginated endpoints. */
+    public const SNAPSHOT_LIMITS = [
+        'work_orders_all' => 5000,
+        'stock_documents' => 5000,
+        'webhook_deliveries' => 1000,
+        'issues_all' => 5000,
+        'serial_units' => 5000,
+        'serial_units_recent' => 5000,
+    ];
+
     protected array $shapes = [
         // Shapes with non-trivial scoping live in dedicated classes.
         'work_orders_active' => WorkOrdersActiveShape::class,
@@ -353,7 +364,7 @@ class ShapeRegistry
      */
     public function shapes(): array
     {
-        return app(\App\Extension\FilterRegistry::class)->filter('sync.shapes', $this->shapes);
+        return app(FilterRegistry::class)->filter('sync.shapes', $this->shapes);
     }
 
     public function find(string $name): ?Shape

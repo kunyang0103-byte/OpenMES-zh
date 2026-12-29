@@ -3,7 +3,7 @@ import {
     LayoutDashboard, ListChecks, Monitor, Package, PackageCheck, PackageOpen, ScanBarcode, Search, Settings,
     ShieldCheck, ShoppingCart, Truck, Warehouse, Workflow, Wrench,
 } from 'lucide-react';
-import { matchPath } from 'react-router-dom';
+import { matchPath, parsePath } from 'react-router-dom';
 import { appPath } from './appPath.js';
 
 const operate = 'execution.operate';
@@ -40,10 +40,11 @@ export const pages = {
         permissions: [warehouse, 'warehouse.issue', receive, planning, 'edit work orders', operate, materialSign, engineer, quality] },
     inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse,
         permissions: [warehouse, 'warehouse.inventory', receive, disposition, ship], roles: ['warehouse-manager'] },
+    // The workspace includes a change queue. Listing orders and opening travelers require the read grant.
     orders: { path: '/orders', title: '生产工单', icon: ClipboardList,
         permissions: [supervise, planning, 'edit work orders', 'view work orders', 'approve work order changes'], roles: ['admin', 'supervisor'] },
-    order: { path: '/orders/:orderId', title: '工单详情', icon: FileText, permissions: [supervise, planning, 'view work orders'], roles: ['admin', 'supervisor'] },
-    preassembly: { path: '/preassembly', title: '半成品与预装工作台', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
+    order: { path: '/orders/:orderId', title: '工单详情', icon: FileText, permissions: ['view work orders'] },
+    preassembly: { path: '/preassembly', title: '半成品与预装工作台', icon: Workflow, permissions: [operate, quality] },
     lineside: { path: '/lineside', title: '线边仓', icon: Forklift,
         permissions: [operate, materialSign, supervise, 'view work orders', planning, 'edit work orders', 'manage system settings'] },
     connectivity: { path: '/connectivity', title: '设备联网', icon: Cpu, permissions: ['manage system settings', 'tab:connectivity', 'tab:machine_counters', supervise], roles: ['admin', 'supervisor'] },
@@ -75,12 +76,23 @@ export function canAccessPage(page, { hasAny, role, user }) {
     if (role === 'after-sales' && page !== pages.trace) return false;
     if (user?.account_type === 'workstation') return page === pages.terminal;
     if (page === pages.settings && user?.id) return true;
+    if (page === pages.preassembly) {
+        return hasAny(page.permissions) || (hasAny(['view work orders']) && hasAny([planning, 'edit work orders', supervise]));
+    }
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }
 
 export function canAccessRoute(page, auth, search) {
     const view = page === pages.trace ? new URLSearchParams(search).get('view') : null;
     return canAccessPage(page, auth) && (!Object.hasOwn(tracePermissions, view) || auth.hasAny(tracePermissions[view]));
+}
+
+export function canAccessHome(home, auth) {
+    if (typeof home !== 'string') return false;
+    const { pathname, search } = parsePath(home);
+    if (home !== '/mes' && !/^\/mes\/[a-z0-9-]+(?:\/[a-z0-9-]+)*\/?$/.test(pathname)) return false;
+    const page = currentPage(toMesRoute(pathname));
+    return Boolean(page && (!auth || canAccessRoute(page, auth, search)));
 }
 
 export function toMesRoute(path) {

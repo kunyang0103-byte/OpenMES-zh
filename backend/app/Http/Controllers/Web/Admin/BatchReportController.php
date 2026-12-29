@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Batch;
+use App\Services\Packaging\SerialUnitPdfFontMetrics;
+use App\Support\DownloadName;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Inertia\Inertia;
 
@@ -23,9 +25,9 @@ class BatchReportController extends Controller
         $pdf = Pdf::loadView('admin.reports.batch-report-pdf', $data)
             ->setPaper('a4', 'portrait');
 
-        $filename = 'report-'.\App\Support\DownloadName::safe($batch->lot_number ?? 'batch-'.$batch->id).'.pdf';
+        $filename = 'report-'.DownloadName::safe($batch->lot_number ?? 'batch-'.$batch->id).'.pdf';
 
-        return $pdf->download($filename);
+        return SerialUnitPdfFontMetrics::register($pdf)->download($filename);
     }
 
     private function gatherReportData(Batch $batch): array

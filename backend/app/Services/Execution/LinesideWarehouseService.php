@@ -134,6 +134,13 @@ class LinesideWarehouseService
             return;
         }
         $lines = Line::where('tenant_id', $first->tenant_id)->whereIn('id', $lineIds)->get()->keyBy('id');
+        // Initialisation takes the exclusive topology lock. Resolve missing
+        // warehouses before taking a shared lock to avoid lock upgrades.
+        $warehouses = $lines->map(fn (Line $line) => $this->resolveForLine($line));
+        if (DB::getDriverName() === 'pgsql') {
+            $this->lockTopologyForPosting($first->tenant_id);
+            $warehouses = $lines->map(fn (Line $line) => $this->findAssignedOrWorkshop($line, writePdo: true));
+        }
         $buckets = [];
         $materialIds = [];
         foreach ($groups as $group) {
@@ -143,7 +150,8 @@ class LinesideWarehouseService
             if (! $line) {
                 continue;
             }
-            $warehouse = $this->resolveForLine($line);
+            $warehouse = $warehouses->get($line->id);
+            Execution::require($warehouse !== null, '线边仓归属已变更，请刷新后重试。');
             $buckets[$warehouse->id]['warehouse'] ??= $warehouse;
             foreach ($group['entries'] as $entry) {
                 $materialIds[] = $entry['material_id'];
@@ -357,6 +365,26 @@ class LinesideWarehouseService
                     'is_active' => true,
                     'high_value_threshold' => 500,
                 ]);
+                $trashedIds = LinesideWarehouse::onlyTrashed()
+                    ->where('tenant_id', $line->tenant_id)
+                    ->where('tenant_key', $tenantKey)
+                    ->whereExists(fn ($q) => $q->from('lineside_warehouse_lines as lwl')
+                        ->whereColumn('lwl.lineside_warehouse_id', 'lineside_warehouses.id')
+                        ->where('lwl.tenant_key', $tenantKey)
+                        ->where('lwl.line_id', $line->id))
+                    ->pluck('id')
+                    ->all();
+                if ($trashedIds !== []) {
+                    DB::table('lineside_warehouse_lines')
+                        ->where('tenant_key', $tenantKey)
+                        ->where('line_id', $line->id)
+                        ->whereIn('lineside_warehouse_id', $trashedIds)
+                        ->delete();
+                    LinesideWarehouse::onlyTrashed()
+                        ->whereIn('id', $trashedIds)
+                        ->where('line_id', $line->id)
+                        ->update(['line_id' => null]);
+                }
                 $now = now();
                 DB::table('lineside_warehouse_lines')->insert([
                     'tenant_id' => $line->tenant_id,
@@ -447,6 +475,9 @@ class LinesideWarehouseService
 
             $fields = array_intersect_key($data, array_flip(['name', 'high_value_threshold', 'is_active', 'notes']));
             if ($switchingScope) {
+                if ($warehouse->scope === LinesideWarehouse::SCOPE_WORKSHOP) {
+                    $this->assertEmptyBalances([$warehouse->id]);
+                }
                 $fields['scope'] = $targetScope;
             }
             if ($fields !== []) {
@@ -569,6 +600,7 @@ class LinesideWarehouseService
                     ->get();
                 if ($others->isNotEmpty()) {
                     $otherIds = $others->modelKeys();
+                    $this->assertEmptyBalances($otherIds);
                     DB::table('lineside_warehouse_lines')->whereIn('lineside_warehouse_id', $otherIds)->delete();
                     foreach ($others as $other) {
                         if ($other->line_id !== null) {
@@ -580,6 +612,20 @@ class LinesideWarehouseService
             }
 
             return;
+        }
+
+        // A line without an explicit link currently draws from the workshop store.
+        $linked = $this->activeLineLinks($actor->tenant_id, $tenantKey, $targetLineIds);
+        if (array_diff($targetLineIds, $linked->keys()->all()) !== []) {
+            $workshop = LinesideWarehouse::where('tenant_key', $tenantKey)->where('scope', LinesideWarehouse::SCOPE_WORKSHOP)
+                ->whereKeyNot($warehouse->id)->lockForUpdate()->first();
+            if ($workshop) {
+                $this->assertEmptyBalances([$workshop->id]);
+            }
+        }
+        if (DB::table('lineside_warehouse_lines')->where('lineside_warehouse_id', $warehouse->id)
+            ->whereNotIn('line_id', $targetLineIds)->exists()) {
+            $this->assertEmptyBalances([$warehouse->id]);
         }
 
         $affectedIds = DB::table('lineside_warehouse_lines')
@@ -602,10 +648,27 @@ class LinesideWarehouseService
                 ->get()
                 ->keyBy('id');
 
+        $affectedIds = $affectedWarehouses->keys()->all();
+        $trashedIds = DB::table('lineside_warehouse_lines')
+            ->where('tenant_key', $tenantKey)
+            ->whereIn('line_id', $targetLineIds)
+            ->where('lineside_warehouse_id', '!=', $warehouse->id)
+            ->whereNotIn('lineside_warehouse_id', $affectedIds)
+            ->distinct()
+            ->pluck('lineside_warehouse_id')
+            ->all();
+
+        $this->assertEmptyBalances($affectedIds);
         DB::table('lineside_warehouse_lines')
             ->where('tenant_key', $tenantKey)
             ->whereIn('line_id', $targetLineIds)
             ->delete();
+        if ($trashedIds !== []) {
+            LinesideWarehouse::onlyTrashed()
+                ->whereIn('id', $trashedIds)
+                ->whereIn('line_id', $targetLineIds)
+                ->update(['line_id' => null]);
+        }
         DB::table('lineside_warehouse_lines')
             ->where('lineside_warehouse_id', $warehouse->id)
             ->whereNotIn('line_id', $targetLineIds)
@@ -640,6 +703,23 @@ class LinesideWarehouseService
             if ($remaining->isEmpty()) {
                 $this->archiveIfEmpty($affected);
             }
+        }
+    }
+
+    private function lockTopologyForPosting(?int $tenantId): void
+    {
+        if (DB::getDriverName() === 'pgsql') {
+            DB::select('SELECT pg_advisory_xact_lock_shared(hashtext(?))', ['lineside-topology:'.($tenantId ?? 0)]);
+        }
+    }
+
+    private function assertEmptyBalances(array $warehouseIds): void
+    {
+        if ($warehouseIds !== []) {
+            $balances = LinesideBalance::whereIn('lineside_warehouse_id', $warehouseIds)->orderBy('id')
+                ->lockForUpdate()->pluck('on_hand_qty');
+            Execution::require(! $balances->contains(fn ($qty) => (float) $qty != 0),
+                '原线边仓仍有非零库存，请先完成盘点并结清余额，再调整产线归属。');
         }
     }
 
@@ -912,7 +992,13 @@ class LinesideWarehouseService
             'idempotency_key' => $key, 'payload_hash' => $hash,
         ];
         try {
-            $movement = DB::transaction(fn () => $this->ledger->post($warehouse, [$entry], manual: true)->sole());
+            $movement = DB::transaction(function () use ($actor, $data, $warehouse, $entry) {
+                $this->lockTopologyForPosting($actor->tenant_id);
+                $current = $this->resolveTarget($actor, ['lineside_warehouse_id' => $warehouse->id] + $data);
+                Execution::require($current->id === $warehouse->id && $current->is_active, '线边仓归属或状态已变更，请刷新后重试。');
+
+                return $this->ledger->post($current, [$entry], manual: true)->sole();
+            });
         } catch (UniqueConstraintViolationException $exception) {
             // Different materials do not share a row lock. Re-read only after the losing insert rolls back.
             return $this->replayManual($actor, $warehouse, $key, $hash) ?? throw $exception;

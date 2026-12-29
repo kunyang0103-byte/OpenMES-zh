@@ -69,7 +69,7 @@ class ShiftMonitorBroadcaster
      * messages on one channel, and the client coalesces them into a single
      * re-fetch anyway, so only the first is worth sending.
      *
-     * @var array<int, true>
+     * @var array<int, int> workstation id => transaction depth owning the callback
      */
     private static array $queued = [];
 
@@ -83,16 +83,27 @@ class ShiftMonitorBroadcaster
             }
         }
 
-        // A rollback discards the after-commit callbacks, including the one that
-        // would have cleared the flag. Without this the station stays marked as
-        // "already queued" for the life of the process — which under Octane or a
-        // queue worker means its channel goes permanently silent after a single
-        // failed transaction. The rolled-back writes never happened, so dropping
-        // the whole window is right: there is nothing left to announce.
-        Event::listen(TransactionRolledBack::class, fn () => self::reset());
-        Event::listen(TransactionCommitted::class, function (TransactionCommitted $e): void {
+        Event::listen([TransactionRolledBack::class, TransactionCommitted::class], function ($e): void {
+            if ($e->connectionName !== DB::getDefaultConnection()) {
+                return;
+            }
             if (self::atCommitBoundary($e->connection)) {
                 self::reset();
+
+                return;
+            }
+
+            // Savepoint release transfers ownership to the parent. Rollback
+            // only removes flags whose callbacks Laravel actually discarded.
+            $level = $e->connection->transactionLevel();
+            foreach (self::$queued as $station => $owner) {
+                if ($owner > $level) {
+                    if ($e instanceof TransactionRolledBack) {
+                        unset(self::$queued[$station]);
+                    } else {
+                        self::$queued[$station] = $level;
+                    }
+                }
             }
         });
         Event::listen([JobProcessed::class, JobFailed::class, CommandFinished::class, RequestHandled::class], function (): void {
@@ -135,7 +146,7 @@ class ShiftMonitorBroadcaster
             return;
         }
 
-        self::$queued[$workstationId] = true;
+        self::$queued[$workstationId] = DB::transactionLevel();
 
         DB::afterCommit(function () use ($workstationId, $reason) {
             unset(self::$queued[$workstationId]);

@@ -26,6 +26,7 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\SemiFinishedStockService;
 use App\Services\Execution\UnitShortageService;
 use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Quality\ComponentRecoveryService;
 use App\Services\Traceability\BindingException;
 use App\Services\Traceability\LotWhereUsedService;
 use App\Services\Traceability\SerialTraceService;
@@ -739,5 +740,40 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $this->assertThrows(fn () => $stock->post($forged, $this->admin), ValidationException::class);
         $this->assertSame(StockDocument::STATUS_DRAFT, $forged->refresh()->status);
         $this->assertEquals(2, Material::findOrFail($first['material']['id'])->stock_quantity);
+    }
+
+    public function test_recovered_subassembly_tracks_its_new_lot_and_cannot_be_issued_from_quarantine_or_reversed(): void
+    {
+        $box = $this->completeBox($this->boxOrder());
+        $stock = $this->putAway($box);
+        $box->refresh();
+        $lot = MaterialLot::findOrFail($stock['lot']['id']);
+        $order = $this->mainOrder($lot->material);
+        $voucher = $this->releaseVoucher($order);
+        $line = $voucher->lines->sole();
+        $url = self::WAREHOUSE."/vouchers/$voucher->id/lines/$line->id";
+        $input = ['lot' => $lot->lot_number, 'quantity' => 1];
+        $transfer = $this->useFixtureRole('receiving')->postJson("$url/issue", $input + ['reference' => 'REC-ISSUE'])
+            ->assertOk()->json('data.execution_transfers.0.id');
+        $this->useFixtureRole('operator')->postJson("$url/receive", $input + ['transfer_id' => $transfer])->assertOk();
+        $parent = $this->launchUnit($order, 'CDU-REC');
+        $this->scan($box->serial_no, $this->startUnit($parent))->assertOk();
+        $binding = $parent->components()->installed()->sole();
+        $binding->update(['unbound_at' => now()]);
+        $service = app(ComponentRecoveryService::class);
+        $service->recordRemoval($binding, $this->operator);
+        DB::transaction(fn () => $service->decide($binding, true, 'QUARANTINE', '拆回待转库', $this->fixture['users']['quality']));
+
+        $recovery = DB::table('execution_component_recoveries')->where('binding_id', $binding->id)->sole();
+        $returned = MaterialLot::findOrFail($recovery->recovered_lot_id);
+        $this->assertSame($recovery->location_id, $returned->extra_data['receiving_location_id']);
+        $this->assertSame($returned->id, $box->refresh()->extra_data['received_lot_id']);
+        $this->assertSame($returned->id, LotSerialRegistry::releasedSemiFinishedLots($box->tenant_id, collect([$box->id]))->get($box->id));
+        $this->assertTrue(MaterialHandoffService::issueLocations(collect([$returned]), $box->tenant_id)->isEmpty());
+        $doc = StockDocument::findOrFail($recovery->stock_document_id);
+        $this->assertThrows(fn () => app(StockDocumentService::class)->cancel($doc, $this->admin), ValidationException::class);
+        $this->assertTrue($doc->refresh()->isPosted());
+        $this->assertEquals(1, $returned->refresh()->quantity_available);
+        $this->assertEquals(0, $lot->refresh()->quantity_available);
     }
 }

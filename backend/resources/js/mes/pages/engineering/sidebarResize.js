@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { storageKey as scopedKey } from '../../lib/appPath.js';
 
 export const PRODUCTS_RAIL_STORAGE_KEY = 'openmes.products.railWidth';
 export const PRODUCTS_RAIL_DEFAULT = 288;
@@ -37,7 +38,7 @@ export function readStoredSidebarWidth(storageKey = PRODUCTS_RAIL_STORAGE_KEY, o
     const defaultWidth = options.defaultWidth ?? PRODUCTS_RAIL_DEFAULT;
     try {
         if (typeof window === 'undefined' || !window.localStorage) return defaultWidth;
-        const raw = window.localStorage.getItem(storageKey);
+        const raw = window.localStorage.getItem(scopedKey(storageKey));
         if (raw === null || raw.trim() === '') return defaultWidth;
         const parsed = Number(raw);
         if (!Number.isFinite(parsed) || parsed <= 0) return defaultWidth;
@@ -50,7 +51,7 @@ export function readStoredSidebarWidth(storageKey = PRODUCTS_RAIL_STORAGE_KEY, o
 export function writeStoredSidebarWidth(width, storageKey = PRODUCTS_RAIL_STORAGE_KEY) {
     try {
         if (typeof window === 'undefined' || !window.localStorage) return;
-        window.localStorage.setItem(storageKey, String(Math.round(width)));
+        window.localStorage.setItem(scopedKey(storageKey), String(Math.round(width)));
     } catch {
         // Ignore storage errors (private browsing / quota / restricted storage).
     }

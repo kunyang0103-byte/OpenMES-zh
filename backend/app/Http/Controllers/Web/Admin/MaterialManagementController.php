@@ -4,13 +4,19 @@ namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Concerns\StaysOnList;
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Web\Admin\ReceiveMaterialRequest;
 use App\Http\Requests\Web\Admin\StoreMaterialRequest;
 use App\Http\Requests\Web\Admin\UpdateMaterialRequest;
 use App\Models\Material;
+use App\Models\MaterialLot;
 use App\Models\MaterialTrackingChange;
 use App\Models\MaterialType;
+use App\Models\StockMovement;
 use App\Services\CustomFieldService;
+use App\Services\Execution\RouteDesignService;
+use App\Services\Material\ManualMaterialReceiptService;
 use App\Services\Material\MaterialTrackingChangeService;
+use App\Support\StockMovementReason;
 use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
@@ -44,9 +50,9 @@ class MaterialManagementController extends Controller
         ]);
     }
 
-    public function receive(\App\Http\Requests\Web\Admin\ReceiveMaterialRequest $request, Material $material)
+    public function receive(ReceiveMaterialRequest $request, Material $material)
     {
-        app(\App\Services\Material\ManualMaterialReceiptService::class)->receive(
+        app(ManualMaterialReceiptService::class)->receive(
             $material, (float) $request->validated('quantity'), $request->validated('reference'), $request->user(),
         );
 
@@ -76,7 +82,7 @@ class MaterialManagementController extends Controller
     {
         $material->load(['materialType', 'sources.integrationConfig', 'bomItems.processTemplate.productType']);
 
-        $lots = \App\Models\MaterialLot::where('material_id', $material->id)
+        $lots = MaterialLot::where('material_id', $material->id)
             ->orderByRaw("CASE WHEN status = 'available' THEN 0 ELSE 1 END")
             ->orderByRaw('expiry_date IS NULL, expiry_date ASC')
             ->limit(20)
@@ -92,7 +98,7 @@ class MaterialManagementController extends Controller
                 'is_expired' => $lot->isExpired(),
             ]);
 
-        $recentMovements = \App\Models\StockMovement::forMaterial($material->id)
+        $recentMovements = StockMovement::forMaterial($material->id)
             ->limit(15)
             ->get()
             ->map(fn ($mv) => [
@@ -105,7 +111,7 @@ class MaterialManagementController extends Controller
                 'source_id' => $mv->source_id,
                 'reason' => $mv->reason,
                 // System-written notes in the UI locale; a user's own note as typed.
-                'reason_display' => \App\Support\StockMovementReason::translate($mv->reason),
+                'reason_display' => StockMovementReason::translate($mv->reason),
                 'performed_by' => $mv->performedBy ? ['name' => $mv->performedBy->name] : null,
             ]);
 
@@ -199,7 +205,13 @@ class MaterialManagementController extends Controller
                 ->with('error', 'Cannot delete material used in BOM. Deactivate it instead.');
         }
 
-        $material->delete();
+        DB::transaction(function () use ($material) {
+            $locked = Material::lockForUpdate()->findOrFail($material->id);
+            if ($reason = RouteDesignService::materialDeletionBlocker($locked)) {
+                abort(422, $reason);
+            }
+            $locked->delete();
+        });
 
         return redirect()->route('admin.materials.index')
             ->with('success', 'Material deleted successfully.');

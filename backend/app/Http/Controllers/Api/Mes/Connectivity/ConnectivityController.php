@@ -456,8 +456,8 @@ class ConnectivityController extends Controller
     {
         $stations = $this->stations($request->user()->tenant_id)->orderBy('line_id')->orderBy('name')->get();
 
-        return $this->ok($stations->map(fn ($station) => $station->only(['id', 'line_id', 'name', 'code'])
-            + Arr::only($monitor->liveStatus($station), ['state', 'since', 'availability', 'quality', 'good', 'reject', 'is_live'])));
+        return $this->ok($monitor->statuses($stations)->map(fn ($status) => $status['workstation']->only(['id', 'line_id', 'name', 'code'])
+            + Arr::only($status, ['state', 'since', 'availability', 'quality', 'good', 'reject', 'is_live'])));
     }
 
     public function state(ConnectivityRequest $request, int $workstation, WorkstationStateMachine $machine): JsonResponse

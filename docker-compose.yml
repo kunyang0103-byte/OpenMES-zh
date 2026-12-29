@@ -55,8 +55,13 @@ services:
       APP_ENV: ${APP_ENV:-production}
       # Plant timezone: every rendered timestamp, report boundary and scheduled job
       # uses it (config/app.php → app.timezone, and the `timezone` Inertia prop).
-      # Without this passthrough a Docker install is stuck on UTC.
-      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Shanghai}
+      APP_LOCALE: ${APP_LOCALE:-zh-CN}
+      APP_FALLBACK_LOCALE: ${APP_FALLBACK_LOCALE:-zh-CN}
+      OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
+      LOG_CHANNEL: ${LOG_CHANNEL:-daily}
+      LOG_STACK: ${LOG_STACK:-daily}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_DEBUG: ${APP_DEBUG:-false}
       # The key every service encrypts with — sessions, webhook secrets, integration
       # credentials. It has to be the host's .env value: a key the container makes
@@ -96,19 +101,13 @@ services:
       # entrypoint runs a queue worker on the primary, so this works out of the
       # box. (Live-sync broadcasts are ShouldBroadcastNow and unaffected.)
       QUEUE_CONNECTION: ${QUEUE_CONNECTION:-database}
-      # Anonymous usage reports. Unset: a new installation records "on" at
-      # first start, an existing one keeps its stored setting. false forces
-      # reporting off without touching the database.
-      OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@openmmes.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin1234!}
-      LOG_CHANNEL: ${LOG_CHANNEL:-stack}
-      LOG_STACK: ${LOG_STACK:-daily}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
       # Server-side sessions — NOT the "cookie" driver (which spawns a cookie per
       # session id and bloats request headers). See .env.example.
       SESSION_DRIVER: ${SESSION_DRIVER:-database}
+      SESSION_PATH: ${SESSION_PATH:-/}
       # Reverb (WebSocket broadcasting) — live sync. REVERB_HOST points at the
       # reverb service for server-side publishing; clients connect via Caddy.
       BROADCAST_CONNECTION: ${BROADCAST_CONNECTION:-reverb}
@@ -162,8 +161,13 @@ services:
       APP_ENV: ${APP_ENV:-production}
       # Plant timezone: every rendered timestamp, report boundary and scheduled job
       # uses it (config/app.php → app.timezone, and the `timezone` Inertia prop).
-      # Without this passthrough a Docker install is stuck on UTC.
-      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Shanghai}
+      APP_LOCALE: ${APP_LOCALE:-zh-CN}
+      APP_FALLBACK_LOCALE: ${APP_FALLBACK_LOCALE:-zh-CN}
+      OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
+      LOG_CHANNEL: ${LOG_CHANNEL:-daily}
+      LOG_STACK: ${LOG_STACK:-daily}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
       DB_HOST: postgres
@@ -191,6 +195,8 @@ services:
   # picks up newly-created / newly-activated ones automatically (no restart).
   # To pin it to a single connection instead, set MQTT_CONNECTION_ID and add
   # `--connection=${MQTT_CONNECTION_ID}` back to the command below.
+  # Optional mTLS secrets per connection in the shared storage volume:
+  # app/private/mqtt/<id>/client.crt and app/private/mqtt/<id>/client.key.
   mqtt-listener:
     image: ghcr.io/mes-open/openmes:${OPENMES_VERSION:-latest}
     # Default to building from the cloned source so `docker compose up` always
@@ -214,8 +220,13 @@ services:
       APP_ENV: ${APP_ENV:-production}
       # Plant timezone: every rendered timestamp, report boundary and scheduled job
       # uses it (config/app.php → app.timezone, and the `timezone` Inertia prop).
-      # Without this passthrough a Docker install is stuck on UTC.
-      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Shanghai}
+      APP_LOCALE: ${APP_LOCALE:-zh-CN}
+      APP_FALLBACK_LOCALE: ${APP_FALLBACK_LOCALE:-zh-CN}
+      OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
+      LOG_CHANNEL: ${LOG_CHANNEL:-daily}
+      LOG_STACK: ${LOG_STACK:-daily}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
       DB_HOST: postgres
@@ -273,8 +284,13 @@ services:
       APP_ENV: ${APP_ENV:-production}
       # Plant timezone: every rendered timestamp, report boundary and scheduled job
       # uses it (config/app.php → app.timezone, and the `timezone` Inertia prop).
-      # Without this passthrough a Docker install is stuck on UTC.
-      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Shanghai}
+      APP_LOCALE: ${APP_LOCALE:-zh-CN}
+      APP_FALLBACK_LOCALE: ${APP_FALLBACK_LOCALE:-zh-CN}
+      OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
+      LOG_CHANNEL: ${LOG_CHANNEL:-daily}
+      LOG_STACK: ${LOG_STACK:-daily}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
       DB_HOST: postgres
@@ -322,6 +338,8 @@ services:
       OPENMES_API_TOKEN: ${OPENMES_API_TOKEN}
       OPCUA_CONNECTION_ID: ${OPCUA_CONNECTION_ID:-1}
       OPCUA_PASSWORD: ${OPCUA_PASSWORD:-}
+    volumes:
+      - opcua_data:/data
     extra_hosts:
       # Docker Desktop defines this already; on Linux it has to be mapped.
       - "host.docker.internal:host-gateway"
@@ -360,8 +378,13 @@ services:
       APP_ENV: ${APP_ENV:-production}
       # Plant timezone: every rendered timestamp, report boundary and scheduled job
       # uses it (config/app.php → app.timezone, and the `timezone` Inertia prop).
-      # Without this passthrough a Docker install is stuck on UTC.
-      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Shanghai}
+      APP_LOCALE: ${APP_LOCALE:-zh-CN}
+      APP_FALLBACK_LOCALE: ${APP_FALLBACK_LOCALE:-zh-CN}
+      OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
+      LOG_CHANNEL: ${LOG_CHANNEL:-daily}
+      LOG_STACK: ${LOG_STACK:-daily}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       QUEUE_CONNECTION: ${QUEUE_CONNECTION:-database}
       DB_CONNECTION: pgsql
@@ -413,6 +436,7 @@ volumes:
   postgres_data:
   backend_storage:
   backend_cache:
+  opcua_data:
   caddy_data:
   caddy_config:
 

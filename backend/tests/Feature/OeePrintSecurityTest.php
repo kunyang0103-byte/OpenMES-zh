@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Line;
 use App\Models\User;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -18,7 +19,7 @@ class OeePrintSecurityTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
 
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
@@ -171,5 +172,14 @@ class OeePrintSecurityTest extends TestCase
         $this->actingAs($this->admin)
             ->get('/admin/oee/print/pdf?date_from=2000-01-01&date_to=2030-01-01')
             ->assertStatus(422);
+    }
+
+    public function test_dashboard_and_line_reject_bad_dates_before_querying(): void
+    {
+        $line = Line::factory()->create();
+        foreach (['/admin/oee', '/admin/oee/'.$line->id] as $url) {
+            $this->actingAs($this->admin)->getJson($url.'?date_from=2026-02-30')->assertUnprocessable();
+            $this->getJson($url.'?date_to=2026-02-01&date_from=2026-02-02')->assertUnprocessable();
+        }
     }
 }

@@ -3,6 +3,10 @@
 namespace Tests\Feature\Admin;
 
 use App\Models\Pallet;
+use App\Models\SerialUnit;
+use App\Models\Shipment;
+use App\Models\ShipmentItem;
+use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -147,5 +151,27 @@ class PalletCrudTest extends TestCase
             ->assertRedirect(route('admin.pallets.index'));
 
         $this->assertSoftDeleted('pallets', ['id' => $pallet->id]);
+    }
+
+    public function test_web_and_api_refuse_shipped_loaded_and_occupied_pallets(): void
+    {
+        $shipped = Pallet::factory()->closed()->create();
+        Pallet::whereKey($shipped->id)->update(['status' => 'shipped', 'shipped_at' => now()]);
+        $loaded = Pallet::factory()->closed()->create();
+        $shipment = Shipment::factory()->create(['status' => 'loading']);
+        ShipmentItem::create(['shipment_id' => $shipment->id, 'unit_type' => 'pallet',
+            'identifier' => $loaded->pallet_no, 'pallet_id' => $loaded->id, 'loaded_at' => now()]);
+        $boxed = Pallet::factory()->create();
+        UnitCarton::create(['work_order_id' => $boxed->work_order_id, 'pallet_id' => $boxed->id,
+            'status' => 'open', 'qty' => 0, 'created_by_id' => $this->admin->id]);
+        $loose = Pallet::factory()->create();
+        SerialUnit::create(['serial_no' => 'PALLET-DELETE', 'work_order_id' => $loose->work_order_id,
+            'psn' => 'PALLET-PSN', 'pallet_id' => $loose->id, 'status' => 'completed']);
+
+        foreach ([$shipped, $loaded, $boxed, $loose] as $pallet) {
+            $this->actingAs($this->admin, 'web')->delete(route('admin.pallets.destroy', $pallet))->assertSessionHasErrors('execution');
+            $this->actingAs($this->admin, 'sanctum')->deleteJson('/api/v1/pallets/'.$pallet->id)->assertUnprocessable();
+            $this->assertNotSoftDeleted($pallet);
+        }
     }
 }

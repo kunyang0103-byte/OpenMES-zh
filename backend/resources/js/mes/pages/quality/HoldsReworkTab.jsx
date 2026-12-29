@@ -19,6 +19,7 @@ import { ActionDialog, ReworkHistory, ReworkTransfers } from '../orders/OrderTra
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 import { ReworkFields, travelerReworkSteps } from './ReworkScopePicker.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
+import PreassemblyDisposition, { PreassemblyAction } from './PreassemblyDisposition.jsx';
 
 const reason = { name: 'reason', label: '原因 / 说明', maxLength: 1000 };
 const serialField = { name: 'serial', label: '整机 SN / PSN', scanner: true, maxLength: UNIT_IDENTIFIER_MAX_LENGTH };
@@ -220,7 +221,7 @@ function RecoveryDecision({ id, subject, bins, start, release = '质量放行', 
     </div>;
 }
 
-function PendingRecoveries({ rows, bins, start, loading }) {
+function PendingRecoveries({ rows, bins, start, loading, userId, canDecide }) {
     return <Card title="待判定拆回件（返工换件 / 报废拆件）">
         <DataTable label="待判定拆回件" rows={rows} rowKey={(row) => row.id ?? row.binding_id}
             loading={loading} searchable={false} columns={[
@@ -231,6 +232,10 @@ function PendingRecoveries({ rows, bins, start, loading }) {
                 { key: 'status', label: '状态', render: (row) => row.removed_at
                     ? <Badge tone="warning">待质量判定</Badge> : <Badge tone="info">待拆件</Badge> },
                 { key: 'actions', label: '操作', sortable: false, render: (row) => {
+                    if (row.preassembly_binding_id) return canDecide
+                        ? <PreassemblyAction row={row} disabled={loading} userId={userId}
+                            onOpen={() => start({ title: '预装件处置签核', preassembly: row })} />
+                        : '请由质量人员签核';
                     if (!row.binding_id) return '预装件无单台绑定记录';
                     if (!row.removed_at) return '请先登记拆件';
                     return <RecoveryDecision id={row.binding_id} bins={bins} start={start}
@@ -389,7 +394,7 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
                 <QualityPager meta={holds.meta} onPage={setPage} />
             </Card>
             <PendingRecoveries rows={holds.meta?.pending_recoveries ?? []} bins={holds.meta?.recovery_bins ?? []}
-                start={setAction} loading={holds.loading} />
+                start={setAction} loading={holds.loading} userId={userId} canDecide={can('execution.quality')} />
             {canViewOrders && <Card title="返工与复测" className="grid gap-3">
                 <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
                     event.preventDefault();
@@ -401,7 +406,8 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
                             setSerial(event.target.value);
                             if (lookup !== event.target.value.trim()) setLookup('');
                         }} />
-                    <Button type="submit" variant="secondary" disabled={!serial.trim()}>查看返工记录</Button>
+                    <Button type="submit" variant="secondary" disabled={!serial.trim()}
+                        title={!serial.trim() ? '请先扫描或输入整机 SN / PSN。' : undefined}>查看返工记录</Button>
                 </form>
                 {(trace.error || traveler.error) && <InlineAlert tone="danger">{qualityError(trace.error ?? traveler.error)}</InlineAlert>}
                 {loading && <p role="status">正在读取整机记录…</p>}
@@ -415,8 +421,12 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
             <Card title="整机报废与拆件回收（REC-*）" className="grid gap-3">
                 {!loading && unit && <p className="mes-numeric">{unitLabel(context)}</p>}
                 <div className="mes-button-row">
-                    <Button variant="secondary" disabled={loading || unavailable} onClick={() => startScrap(scrapAction)}>登记整机报废</Button>
-                    {can('create work orders') && <Button variant="secondary" disabled={loading || (unit && !scrapped)} onClick={() => startScrap(replacementAction)}>PMC 授权补投</Button>}
+                    <Button variant="secondary" disabled={loading || unavailable} onClick={() => startScrap(scrapAction)}
+                        title={loading ? '正在读取整机记录，请稍候。' : scrapped ? '该整机已报废。'
+                            : unit?.status === 'shipped' ? '已发运的整机不能登记报废。' : packed ? '请先拆包再登记整机报废。' : undefined}>登记整机报废</Button>
+                    {can('create work orders') && <Button variant="secondary" disabled={loading || (unit && !scrapped)}
+                        title={loading ? '正在读取整机记录，请稍候。' : unit && !scrapped ? '仅已报废整机可发起补投。' : undefined}
+                        onClick={() => startScrap(replacementAction)}>PMC 授权补投</Button>}
                 </div>
                 {!loading && !holds.loading && scrapped && detail &&
                     <RecoveryTable can={can} materials={detail.materials ?? []} bins={holds.meta?.recovery_bins} start={setAction} />}
@@ -424,7 +434,9 @@ export default function HoldsReworkTab({ onChange = () => {}, can = () => true, 
             <AnimatedDrawer open={lotOpen} size="lg" title="批次停用与影响范围追查" onClose={() => setLotOpen(false)}>
                 {lotOpen && <LotImpact canViewOrders={canViewOrders} onChange={refresh} />}
             </AnimatedDrawer>
-            {action && <QualityAction key={action.title} action={action} onClose={() => setAction(null)} onDone={(result) => complete(result, action)} />}
+            {action?.preassembly ? <PreassemblyDisposition row={action.preassembly} onClose={() => setAction(null)}
+                onDone={(result) => complete(result, action)} />
+                : action && <QualityAction key={action.title} action={action} onClose={() => setAction(null)} onDone={(result) => complete(result, action)} />}
         </div>
     );
 }

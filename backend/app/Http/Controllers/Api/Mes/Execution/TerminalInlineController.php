@@ -8,6 +8,7 @@ use App\Http\Controllers\Web\Packaging\LabelPrintController;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Http\Requests\Execution\StationTerminalWorkRequest;
+use App\Models\ExecutionBadPartCase;
 use App\Models\Pallet;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
@@ -26,8 +27,11 @@ use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitQualitySignature;
+use App\Services\Execution\UnitShortageService;
 use App\Services\Packaging\UnitPackingService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Support\UnitSerialisation;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -233,7 +237,7 @@ class TerminalInlineController
         OrderTravelerController::checkFocus($card, $data);
         $task = DB::table('execution_test_tasks')->where(['id' => $data['task'], 'card_id' => $card->id])->firstOrFail();
         abort_if((int) $task->step_no !== (int) $data['step'] || (int) $task->cycle !== (int) $data['cycle']
-            || (int) $task->workstation_id !== $station->id, 409, 'The test task does not match the current station focus.');
+            || (int) $task->workstation_id !== $station->id, 409, '当前测试任务与工位焦点整机不一致，请刷新后重试。');
         abort_unless((int) $task->tester_id === $actor->id, 403);
         $step = Execution::unitStep(Execution::plan($card->release_id), (int) $task->step_no);
         app(StationAssignments::class)->at($unit, $card, $step, $actor, $station->id, critical: true);
@@ -271,6 +275,9 @@ class TerminalInlineController
             $this->goods->assertPackable($unit);
         }
         [$carton, $pallet] = $this->packingContainers($request, $unit, $station, $container);
+        if (in_array($command, ['carton-pallet', 'carton-close', 'pallet-close'], true)) {
+            $this->assertContainerReady($unit, $carton, $pallet);
+        }
         if ($command === 'carton-discard') {
             $this->packing->discardEmptyCarton($carton, $actor);
 
@@ -338,7 +345,7 @@ class TerminalInlineController
             }
             $this->assertPackingBench($request, $unit, $station, $pallet);
             abort_if(in_array($command, ['pallet-close', 'put-away'], true)
-                && (int) ($unit->pallet_id ?? $carton?->pallet_id) !== $pallet->id, 409, 'The pallet does not contain the focused unit.');
+                && (int) ($unit->pallet_id ?? $carton?->pallet_id ?? $unit->carton?->pallet_id) !== $pallet->id, 409, '当前设备不在所选托盘内。');
         }
         if ($carton?->pallet_id && $carton->pallet_id !== $pallet?->id) {
             $parent = (clone $pallets)->lockForUpdate()->findOrFail($carton->pallet_id);
@@ -467,7 +474,7 @@ class TerminalInlineController
         $carton = $this->packing->openCarton($request->user(), $unit->workOrder, $pallet, $station->id);
         if ($code = $request->validated('code')) {
             abort_if(UnitCarton::where('tenant_id', $unit->tenant_id)->where('carton_no', $code)->whereKeyNot($carton->id)->exists(),
-                409, 'This carton code is already assigned.');
+                409, '该箱号已被占用，请更换箱号或扫描已有纸箱。');
             $carton->update(['carton_no' => $code]);
         }
 
@@ -527,9 +534,44 @@ class TerminalInlineController
 
     private function openPallet(SerialUnit $unit, Workstation $station, Request $request, ?string $code = null): Pallet
     {
-        return Pallet::create(['tenant_id' => $unit->tenant_id, 'work_order_id' => $unit->work_order_id, 'batch_id' => $unit->batch_id,
-            'pallet_no' => $code, 'qty' => 0, 'status' => PalletStatus::Open, 'active_by_id' => $request->user()->id,
-            'active_workstation_id' => $station->id, 'activated_at' => now()]);
+        try {
+            // Roll back the insert savepoint before rendering a duplicate-code error on PostgreSQL.
+            return DB::transaction(fn () => Pallet::create(['tenant_id' => $unit->tenant_id, 'work_order_id' => $unit->work_order_id, 'batch_id' => $unit->batch_id,
+                'pallet_no' => $code, 'qty' => 0, 'status' => PalletStatus::Open, 'active_by_id' => $request->user()->id,
+                'active_workstation_id' => $station->id, 'activated_at' => now()]));
+        } catch (UniqueConstraintViolationException) {
+            abort(409, '托盘码已被占用，请更换后重试。');
+        }
+    }
+
+    private function assertContainerReady(SerialUnit $unit, ?UnitCarton $carton, ?Pallet $pallet): void
+    {
+        $palletId = $pallet?->id ?? $carton?->pallet_id;
+        $members = Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $unit->tenant_id)
+            ->where(function ($query) use ($carton, $palletId) {
+                if ($carton) {
+                    $query->where('carton_id', $carton->id);
+                }
+                if ($palletId) {
+                    $query->orWhere('pallet_id', $palletId)->orWhereHas('carton', fn ($q) => $q->where('pallet_id', $palletId));
+                }
+            })->orderBy('id'))->get();
+        $ids = $members->modelKeys();
+        $shortages = app(UnitShortageService::class);
+        if ($blocked = $shortages->openCountsForUnits($ids)) {
+            $shortages->assertNoOpenShortages($members->findOrFail(array_key_first($blocked)));
+        }
+        $cards = DB::table('execution_cards')->where('work_order_id', $unit->work_order_id)
+            ->whereIn('serial_unit_id', $ids)->whereNotNull('fqc_at')->pluck('id');
+        Execution::require($cards->count() === count($ids)
+            && $members->every(fn ($member) => $member->work_order_id === $unit->work_order_id && empty($member->extra_data['hold'])
+                && ! in_array($member->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true))
+            && ! MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $ids)->exists()
+            && ! DB::table('execution_holds')->whereNull('cleared_at')->whereIn('batch_id', $members->pluck('batch_id')->filter()->unique()->all())
+                ->where(fn ($q) => $q->whereNull('card_id')->orWhereIn('card_id', $cards))->exists()
+            && ! DB::table('execution_reworks')->whereNull('closed_at')->whereIn('card_id', $cards)->exists()
+            && ! ExecutionBadPartCase::whereIn('serial_unit_id', $ids)->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])->exists(),
+            '同箱或同托整机尚未全部放行，请先处理质量冻结、返工或坏件单。');
     }
 
     private function closePallet(Pallet $pallet): Pallet
@@ -651,11 +693,8 @@ class TerminalInlineController
         abort_unless((int) $order->line_id === (int) $station->line_id && $this->container($row)['status'] === 'closed', 404);
         $request->query->remove('template');
         $labels = app(LabelPrintController::class);
-        if ($type === 'pallet') {
-            return $format === 'pdf' ? $labels->palletPdf($request, $row) : $labels->palletZpl($request, $row);
-        }
-        if ($format === 'pdf') {
-            return $labels->cartonPdf($request, $row);
+        if ($type === 'pallet' || $format === 'pdf') {
+            return $labels->renderContainerForAuthorized($request, $row, $format);
         }
 
         $code = str_replace(['^', '~', "\r", "\n"], '', $row->carton_no);

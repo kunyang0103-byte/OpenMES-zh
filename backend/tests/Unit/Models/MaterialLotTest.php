@@ -101,4 +101,19 @@ class MaterialLotTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $lot->consume(-5);
     }
+
+    public function test_expiry_is_inclusive_and_four_decimal_consumption_is_exact(): void
+    {
+        $this->travelTo(today()->setTime(23, 59, 59));
+        $lot = MaterialLot::factory()->create(['expiry_date' => today(), 'quantity_available' => '0.3000']);
+        $this->assertTrue($lot->isAvailable());
+        $this->assertFalse($lot->fresh()->isExpired());
+        $this->assertThrows(fn () => $lot->consume(0.3001), \DomainException::class);
+        $this->assertThrows(fn () => $lot->consume(0.00001), \InvalidArgumentException::class);
+        $lot->consume(0.1 + 0.2);
+        $this->assertSame(MaterialLot::STATUS_CONSUMED, $lot->refresh()->status);
+        $this->assertSame('0.0000', $lot->quantity_available);
+        $this->travel(1)->second();
+        $this->assertTrue($lot->isExpired());
+    }
 }

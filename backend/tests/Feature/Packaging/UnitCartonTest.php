@@ -9,8 +9,10 @@ use App\Models\SerialUnit;
 use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Traceability\SerialTraceService;
 use Database\Seeders\LabelTemplatesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -26,10 +28,14 @@ class UnitCartonTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        if (DB::getDriverName() === 'pgsql') {
+            DB::statement("SELECT setval('unit_cartons_carton_no_seq', 1, false)");
+        }
         Role::findOrCreate('Operator', 'web');
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
         $this->wo = WorkOrder::factory()->create();
+        $this->operator->lines()->attach($this->wo->line_id);
     }
 
     private function hit(string $route, array $params = [], array $body = [])
@@ -108,7 +114,7 @@ class UnitCartonTest extends TestCase
         $carton = UnitCarton::create(['status' => 'open', 'work_order_id' => $this->wo->id]);
         foreach (['P-1', 'P-2'] as $i => $psn) {
             $unit = SerialUnit::create(['serial_no' => "SN-$i", 'psn' => $psn]);
-            app(\App\Services\Traceability\SerialTraceService::class)->recordStep($unit, $this->operator, null, ['result' => 'pass', 'parameters' => ['event' => 'test']]);
+            app(SerialTraceService::class)->recordStep($unit, $this->operator, null, ['result' => 'pass', 'parameters' => ['event' => 'test']]);
             $this->hit('packaging.scan-unit', [], ['psn' => $psn, 'carton_id' => $carton->id])->assertOk();
         }
 
@@ -123,7 +129,7 @@ class UnitCartonTest extends TestCase
         $pallet = Pallet::create(['work_order_id' => $this->wo->id, 'qty' => 0, 'status' => PalletStatus::Open->value]);
         $good = SerialUnit::create(['serial_no' => 'SN-1', 'psn' => 'P-1']);
         // Tested and passed before packing: that is what lets the pallet ship.
-        app(\App\Services\Traceability\SerialTraceService::class)->recordStep($good, $this->operator, null, ['result' => 'pass', 'parameters' => ['event' => 'test']]);
+        app(SerialTraceService::class)->recordStep($good, $this->operator, null, ['result' => 'pass', 'parameters' => ['event' => 'test']]);
         $this->hit('packaging.scan-unit', [], ['psn' => 'P-1', 'pallet_id' => $pallet->id])->assertOk();
         $this->assertSame(Pallet::QUALITY_PASS, $pallet->fresh()->quality_status);
         $pallet->fresh()->update(['status' => PalletStatus::Closed->value]);
@@ -155,7 +161,7 @@ class UnitCartonTest extends TestCase
     public function test_pallet_quality_follows_the_units_test_verdicts(): void
     {
         $pallet = Pallet::create(['work_order_id' => $this->wo->id, 'qty' => 0, 'status' => PalletStatus::Open->value]);
-        $svc = app(\App\Services\Traceability\SerialTraceService::class);
+        $svc = app(SerialTraceService::class);
         $a = SerialUnit::create(['serial_no' => 'SN-A', 'psn' => 'P-A']);
         $b = SerialUnit::create(['serial_no' => 'SN-B', 'psn' => 'P-B']);
         $svc->recordStep($a, $this->operator, null, ['result' => 'pass', 'parameters' => ['event' => 'test']]);

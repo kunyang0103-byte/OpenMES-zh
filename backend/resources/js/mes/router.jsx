@@ -4,6 +4,7 @@ import { appPath } from './lib/appPath.js';
 import { AuthProvider, useAuth } from './lib/auth.jsx';
 import { canAccessRoute, currentPage, pages, toMesRoute } from './lib/navigation.js';
 import { PageTransition } from './components/MotionPrimitives.jsx';
+import MesErrorBoundary from './components/MesErrorBoundary.jsx';
 import AccessDenied, { accessDeniedTitle } from './components/ui/AccessDenied.jsx';
 import Button from './components/ui/Button.jsx';
 import InlineAlert from './components/ui/InlineAlert.jsx';
@@ -112,13 +113,18 @@ function Workspace() {
 }
 
 function RouteContent({ children }) {
-    return <Suspense fallback={<Loading />}>{children}</Suspense>;
+    const { pathname } = useLocation();
+    return <MesErrorBoundary key={pathname}><Suspense fallback={<Loading />}>{children}</Suspense></MesErrorBoundary>;
 }
 
 function TerminalEntry() {
-    const { status } = useAuth();
+    const auth = useAuth();
+    const { status, role } = auth;
     // A bound station uses badge authentication independently of personal login.
     if (!['guest', 'authenticated'].includes(status)) return <RequireSession />;
+    if (status === 'authenticated' && role !== 'after-sales' && !canAccessRoute(pages.terminal, auth)) {
+        return <RouteContent><TerminalPage restricted={<RequirePermission page={pages.terminal} />} /></RouteContent>;
+    }
     return <RequirePermission page={pages.terminal} allowGuest><RouteContent><TerminalPage /></RouteContent></RequirePermission>;
 }
 

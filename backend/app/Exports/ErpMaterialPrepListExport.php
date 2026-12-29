@@ -5,12 +5,16 @@ namespace App\Exports;
 use App\Services\Execution\MaterialPrepListService;
 use Maatwebsite\Excel\Concerns\FromArray;
 use Maatwebsite\Excel\Concerns\ShouldAutoSize;
+use Maatwebsite\Excel\Concerns\WithCustomValueBinder;
 use Maatwebsite\Excel\Concerns\WithHeadings;
 use Maatwebsite\Excel\Concerns\WithStyles;
 use Maatwebsite\Excel\Concerns\WithTitle;
+use Maatwebsite\Excel\DefaultValueBinder;
+use PhpOffice\PhpSpreadsheet\Cell\Cell;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 
-class ErpMaterialPrepListExport implements FromArray, ShouldAutoSize, WithHeadings, WithStyles, WithTitle
+class ErpMaterialPrepListExport extends DefaultValueBinder implements FromArray, ShouldAutoSize, WithCustomValueBinder, WithHeadings, WithStyles, WithTitle
 {
     public function __construct(private readonly array $list) {}
 
@@ -27,6 +31,19 @@ class ErpMaterialPrepListExport implements FromArray, ShouldAutoSize, WithHeadin
 
         return ['ERP项目号', 'ERP任务号', 'MES工单号', '发料单号', '物料编码', '物料名称', '版本', '供料属性', '单位',
             ...$quantities, 'ERP参考可用量', '推荐批次/库位', '涉及工序'];
+    }
+
+    public function bindValue(Cell $cell, $value): bool
+    {
+        $quantities = ($this->list['mode'] ?? 'summary') === 'by_workstation'
+            ? ['L', 'M', 'N', 'O', 'P'] : ['J', 'K', 'L', 'M'];
+        if (is_string($value) && ! in_array($cell->getColumn(), $quantities, true)) {
+            $cell->setValueExplicit($value, DataType::TYPE_STRING);
+
+            return true;
+        }
+
+        return parent::bindValue($cell, $value);
     }
 
     public function title(): string

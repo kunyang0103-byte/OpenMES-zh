@@ -196,7 +196,22 @@ export class JsonlOutbox {
   }
 }
 
-const defaultDelay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function within(promise, ms, onTimeout = () => {}) {
+  let timer;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          onTimeout();
+          resolve();
+        }, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const DEACTIVATED = "Connection is deactivated in OpenMES - not reading the machine";
 
@@ -226,7 +241,6 @@ export function createGateway(env = {}, deps = {}) {
       : path.join(os.tmpdir(), `opcua-outbox-${CONNECTION_ID}.jsonl`);
 
   const fetchImpl = deps.fetch ?? fetch;
-  const delayImpl = deps.delay ?? defaultDelay;
   const randomImpl = deps.random ?? Math.random;
   const nowImpl = deps.now ?? Date.now;
   const log = deps.logger ?? ((...a) => console.log(new Date().toISOString(), ...a));
@@ -257,29 +271,42 @@ export function createGateway(env = {}, deps = {}) {
   let readingSeq = 0;
   let activeFlushPromise = null;
   let outboxFailures = 0;
-  let cancelSleep = null;
+  const stop = new AbortController();
+  const sleepers = new Map();
+  let activeDrainPromise = null;
+  let drainDeadline = null;
+  let posting = null;
 
-  function interruptibleDelay(ms) {
-    if (deps.delay) {
-      return delayImpl(ms);
-    }
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        cancelSleep = null;
-        resolve();
-      }, ms);
-      cancelSleep = () => {
+  function interruptibleDelay(ms, loop) {
+    return new Promise((resolve, reject) => {
+      let timer;
+      const wake = () => {
+        sleepers.delete(wake);
         clearTimeout(timer);
-        cancelSleep = null;
         resolve();
       };
+      sleepers.set(wake, loop);
+      if (deps.delay) {
+        Promise.resolve().then(() => deps.delay(ms)).then(wake, (error) => {
+          sleepers.delete(wake);
+          reject(error);
+        });
+      } else {
+        timer = setTimeout(wake, ms);
+      }
     });
+  }
+
+  function wakeSleepers(loop) {
+    for (const [wake, owner] of sleepers) {
+      if (!loop || owner === loop) wake();
+    }
   }
 
   async function fetchConfig() {
     const res = await fetchImpl(api(`/machine-connections/${CONNECTION_ID}/gateway-config`), {
       headers: authHeaders,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
     });
     if (res.status === 401) {
       throw new Error(
@@ -299,12 +326,13 @@ export function createGateway(env = {}, deps = {}) {
 
   async function postBatch(batch, timeoutMs = REQUEST_TIMEOUT_MS * 2) {
     let res;
+    posting = new AbortController();
     try {
       res = await fetchImpl(api(`/machine-connections/${CONNECTION_ID}/signals`), {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({ readings: batch }),
-        signal: AbortSignal.timeout(Math.max(250, timeoutMs)),
+        signal: AbortSignal.any([posting.signal, AbortSignal.timeout(Math.max(1, timeoutMs))]),
       });
     } catch (e) {
       outboxFailures += 1;
@@ -348,17 +376,30 @@ export function createGateway(env = {}, deps = {}) {
 
   function flushOutbox() {
     if (activeFlushPromise) return activeFlushPromise;
+    if (!outbox.length || (stopping && drainDeadline === null)) return Promise.resolve();
 
     activeFlushPromise = (async () => {
+      // Publish the promise before any synchronous dependency can re-enter.
+      await Promise.resolve();
       try {
-        while (outbox.length > 0 && !stopping) {
+        while (outbox.length > 0 && (!stopping || drainDeadline !== null)) {
+          const remaining = drainDeadline === null ? Infinity : drainDeadline - nowImpl();
+          if (remaining <= 0) break;
           const batch = outbox.peek(BATCH_SIZE);
-          const result = await postBatch(batch);
-          if (!result.ok && !stopping) {
-            await interruptibleDelay(result.waitMs);
+          const result = await postBatch(batch, Math.min(REQUEST_TIMEOUT_MS * 2, remaining));
+          posting = null;
+          if (!result.ok) {
+            if (drainDeadline !== null) {
+              const wait = Math.min(result.waitMs, drainDeadline - nowImpl());
+              if (wait <= 0) break;
+              await interruptibleDelay(wait, "flush");
+            } else if (!stopping) {
+              await interruptibleDelay(result.waitMs, "flush");
+            }
           }
         }
       } finally {
+        posting = null;
         activeFlushPromise = null;
       }
     })();
@@ -366,29 +407,20 @@ export function createGateway(env = {}, deps = {}) {
     return activeFlushPromise;
   }
 
-  async function drainOutbox(timeoutMs = DRAIN_TIMEOUT_MS) {
-    cancelSleep?.();
-    if (activeFlushPromise) {
-      await Promise.race([activeFlushPromise, delayImpl(timeoutMs)]);
-    }
-
-    const deadline = nowImpl() + timeoutMs;
-    while (outbox.length > 0 && nowImpl() < deadline) {
-      const remaining = deadline - nowImpl();
-      if (remaining <= 0) break;
-      const batch = outbox.peek(BATCH_SIZE);
-      const result = await postBatch(batch, Math.min(REQUEST_TIMEOUT_MS * 2, remaining));
-      if (!result.ok) {
-        const after = deadline - nowImpl();
-        if (after <= 0) break;
-        const sleepMs = Math.min(result.waitMs, after);
-        if (sleepMs > 0) {
-          await delayImpl(sleepMs);
-        } else {
-          break;
-        }
-      }
-    }
+  function drainOutbox(timeoutMs = DRAIN_TIMEOUT_MS) {
+    if (activeDrainPromise) return activeDrainPromise;
+    // A drain changes the deadline of the one existing sender. Never start
+    // another HTTP request for a batch still awaiting acknowledgement.
+    drainDeadline = nowImpl() + timeoutMs;
+    wakeSleepers("flush");
+    activeDrainPromise = within(flushOutbox(), timeoutMs, () => {
+      posting?.abort();
+      wakeSleepers("flush");
+    }).finally(() => {
+      drainDeadline = null;
+      activeDrainPromise = null;
+    });
+    return activeDrainPromise;
   }
 
   function queueReading(tag, value) {
@@ -423,7 +455,7 @@ export function createGateway(env = {}, deps = {}) {
       await fetchImpl(api(`/machine-connections/${CONNECTION_ID}/heartbeat`), {
         method: "POST",
         headers: authHeaders,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
         body: JSON.stringify(opcuaProblem ? { status: "error", message: opcuaProblem.slice(0, 500) } : {}),
       });
     } catch (e) {
@@ -458,7 +490,10 @@ export function createGateway(env = {}, deps = {}) {
 
   function watchConfig(cfg) {
     let timer;
+    let onStop;
     const changed = new Promise((_, reject) => {
+      onStop = () => reject(new Error("gateway stopping"));
+      stop.signal.addEventListener("abort", onStop, { once: true });
       timer = setInterval(async () => {
         try {
           if (configKey(await fetchConfig()) !== configKey(cfg)) {
@@ -468,7 +503,13 @@ export function createGateway(env = {}, deps = {}) {
       }, CONFIG_REFRESH_MS);
     });
     changed.catch(() => {});
-    return { changed, stop: () => clearInterval(timer) };
+    return {
+      changed,
+      stop: () => {
+        clearInterval(timer);
+        stop.signal.removeEventListener("abort", onStop);
+      },
+    };
   }
 
   async function closeClient(client, session, subscription) {
@@ -478,12 +519,14 @@ export function createGateway(env = {}, deps = {}) {
         await session?.close();
       } catch {}
     };
-    await Promise.race([closeSession(), delayImpl(CLOSE_TIMEOUT_MS)]);
-    await Promise.race([client.disconnect().catch(() => {}), delayImpl(CLOSE_TIMEOUT_MS)]);
+    await within(closeSession(), CLOSE_TIMEOUT_MS);
+    await within(client.disconnect().catch(() => {}), CLOSE_TIMEOUT_MS);
   }
 
   async function runOnce() {
+    if (stopping) return;
     const cfg = await fetchConfig();
+    if (stopping) return;
     if (!cfg.opcua) throw new Error("connection has no OPC UA config");
     const endpoint = cfg.opcua.endpoint_url;
 
@@ -505,7 +548,8 @@ export function createGateway(env = {}, deps = {}) {
         return;
       }
 
-      const opcua = await loadOpcua();
+      const opcua = await Promise.race([config.changed, loadOpcua()]);
+      if (stopping) return;
       const { securityMode, securityPolicy } = resolveSecurityConfig(cfg.opcua, opcua);
 
       log(`config: ${cfg.connection.name}, ${cfg.tags.length} nodes, endpoint ${endpoint}`);
@@ -567,10 +611,12 @@ export function createGateway(env = {}, deps = {}) {
     }
   }
 
-  async function shutdown() {
+  function shutdown() {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
       stopping = true;
+      stop.abort();
+      wakeSleepers();
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
       await closeOpcua?.();
@@ -605,7 +651,7 @@ export function createGateway(env = {}, deps = {}) {
           random: randomImpl,
         });
         log("fatal:", e.message, `- retrying in ${waitMs}ms`);
-        await interruptibleDelay(waitMs);
+        await interruptibleDelay(waitMs, "reconnect");
       }
     }
   }

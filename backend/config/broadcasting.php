@@ -52,7 +52,8 @@ return [
                 'useTLS' => env('REVERB_SCHEME', 'https') === 'https',
             ],
             'client_options' => [
-                // Guzzle client options (server → Reverb publish calls).
+                'connect_timeout' => 1.5,
+                'timeout' => 3.0,
             ],
         ],
 

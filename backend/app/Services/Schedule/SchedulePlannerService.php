@@ -13,11 +13,14 @@ use App\Models\Shift;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderPlacement;
 use App\Models\Workstation;
+use App\Services\Material\MaterialAllocationService;
 use App\Services\Schedule\Finite\ResourceCalendar;
+use App\Services\Schedule\Insights\StaffingSnapshots;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\TenantContext;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -34,7 +37,7 @@ class SchedulePlannerService
     public const VIEW_MODES = ['weekly', 'daily', 'hourly', 'monthly'];
 
     public function __construct(
-        private readonly \App\Services\Material\MaterialAllocationService $allocation,
+        private readonly MaterialAllocationService $allocation,
     ) {}
 
     /**
@@ -241,9 +244,9 @@ class SchedulePlannerService
      * blocks under it.
      *
      * @param  iterable<int>  $lineIds
-     * @return \Illuminate\Database\Eloquent\Collection<int, WorkOrder>
+     * @return Collection<int, WorkOrder>
      */
-    public function boardOrders(iterable $lineIds, Carbon $rangeStart, Carbon $rangeEnd): \Illuminate\Database\Eloquent\Collection
+    public function boardOrders(iterable $lineIds, Carbon $rangeStart, Carbon $rangeEnd): Collection
     {
         $lineIds = collect($lineIds)->values();
 
@@ -429,7 +432,7 @@ class SchedulePlannerService
         }
 
         $change = $this->logChange($workOrder, $snapshotBefore);
-        app(\App\Services\Schedule\Insights\StaffingSnapshots::class)->capture($workOrder);
+        app(StaffingSnapshots::class)->capture($workOrder);
 
         // Batch preparation may write the snapshot the cross-line check reads.
         $batchWarnings = $this->prepareBatchAndWarn($workOrder);
@@ -466,7 +469,16 @@ class SchedulePlannerService
     {
         $snapshotBefore = $this->placementSnapshot($workOrder);
 
-        if (! empty($input['planned_start_at']) && ! empty($input['planned_end_at'])) {
+        if (isset($input['planned_start_at']) || isset($input['planned_end_at'])) {
+            $input['planned_start_at'] ??= $workOrder->planned_start_at?->toDateTimeString();
+            $input['planned_end_at'] ??= $workOrder->planned_end_at?->toDateTimeString();
+            if (! $input['planned_start_at'] || ! $input['planned_end_at']) {
+                throw ValidationException::withMessages(['planned_end_at' => '请填写完整的计划起止时间。']);
+            }
+            if (Carbon::parse($input['planned_end_at'])->lte(Carbon::parse($input['planned_start_at']))) {
+                throw ValidationException::withMessages(['planned_end_at' => '计划结束时间必须晚于开始时间。']);
+            }
+
             // Minute windows live on the primary placement only.
             if ($workOrder->line_id) {
                 $conflict = $this->minuteConflictExists(
@@ -489,7 +501,7 @@ class SchedulePlannerService
                 'planned_end_at' => $input['planned_end_at'],
             ]);
             $this->logChange($workOrder, $snapshotBefore);
-            app(\App\Services\Schedule\Insights\StaffingSnapshots::class)->capture($workOrder);
+            app(StaffingSnapshots::class)->capture($workOrder);
 
             return ['conflict' => false];
         }
@@ -504,7 +516,7 @@ class SchedulePlannerService
             ]);
         }
         $this->logChange($workOrder, $snapshotBefore);
-        app(\App\Services\Schedule\Insights\StaffingSnapshots::class)->capture($workOrder);
+        app(StaffingSnapshots::class)->capture($workOrder);
 
         return ['conflict' => false];
     }
@@ -578,7 +590,7 @@ class SchedulePlannerService
             'before' => $current,
             'after' => $this->placementSnapshot($workOrder->fresh('extraPlacements')),
         ]);
-        app(\App\Services\Schedule\Insights\StaffingSnapshots::class)->capture($workOrder);
+        app(StaffingSnapshots::class)->capture($workOrder);
 
         return true;
     }

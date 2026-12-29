@@ -22,12 +22,34 @@ class RedirectMesBrowserEntry
         'wallboard' => '/mes/wallboard',
     ];
 
+    public static function mount(Request $request): string
+    {
+        // Symfony includes X-Forwarded-Prefix only for trusted proxies.
+        $prefix = rtrim($request->getBaseUrl() ?: (string) config('session.path'), '/');
+
+        return preg_match('#^(/[a-zA-Z0-9_-]+)+$#D', $prefix) ? $prefix : '';
+    }
+
+    public static function browserUrl(Request $request, string $url): string
+    {
+        // Laravel already signed the exact URL it will receive. A gateway
+        // without a prefix header strips the browser-only mount before validation.
+        $prefix = self::mount($request);
+        $origin = $request->getSchemeAndHttpHost();
+        if ($prefix === '' || $request->getBaseUrl() || ! str_starts_with($url, $origin.'/')
+            || str_starts_with($url, $origin.$prefix.'/')) {
+            return $url;
+        }
+
+        return $origin.$prefix.substr($url, strlen($origin));
+    }
+
     public function handle(Request $request, Closure $next): Response
     {
         if (config('execution.default_ui') === 'mes' && $request->isMethod('GET')) {
             $path = $request->path();
             if ($path === '/' && is_file(storage_path('installed'))) {
-                return redirect('/mes');
+                return redirect(self::browserUrl($request, url('/mes')));
             }
             if ($request->acceptsHtml() && ! $request->expectsJson()) {
                 $destination = match ($path) {
@@ -36,7 +58,7 @@ class RedirectMesBrowserEntry
                     default => self::ALIASES[$path] ?? null,
                 };
                 if ($destination !== null) {
-                    return redirect($destination);
+                    return redirect(self::browserUrl($request, url($destination)));
                 }
             }
         }

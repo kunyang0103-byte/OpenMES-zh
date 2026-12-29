@@ -122,6 +122,12 @@ async function expectDetail(requests, pathname, title) {
 }
 
 describe('仓库 ERP 只读同步', () => {
+    it('同步服务返回配置项名称时仅提示联系管理员', async () => {
+        await mount(InventoryErpPage, { ...sync, last_error: '请配置 MES_ERP_INVENTORY_READ_URL' });
+        expect(container.textContent).toContain('请联系管理员检查 ERP 只读数据源配置');
+        expect(container.textContent).not.toContain('MES_ERP_');
+    });
+
     it('仓库主管按范围同步库存，刷新对账数据并按需查看部分成功的明细', async () => {
         const requests = await mount(InventoryErpPage, sync, { trigger: () => ok({ ...detail, source_scope: 'inventory' }) });
         expect(requests.map(({ pathname }) => pathname)).toEqual([

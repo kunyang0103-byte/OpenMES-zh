@@ -3,14 +3,17 @@
 namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\V1\IndexOeeRecordsRequest;
 use App\Models\Line;
 use App\Models\OeeRecord;
+use App\Services\Packaging\SerialUnitPdfFontMetrics;
 use App\Services\Production\DowntimeService;
 use App\Services\Production\OeeCalculationService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class OeeController extends Controller
@@ -20,12 +23,11 @@ class OeeController extends Controller
         protected OeeCalculationService $oeeService,
     ) {}
 
-    public function index(Request $request)
+    public function index(IndexOeeRecordsRequest $request)
     {
         $lines = Line::where('is_active', true)->orderBy('name')->get();
         $lineId = $request->query('line_id');
-        $dateFrom = $request->query('date_from', today()->subDays(6)->toDateString());
-        $dateTo = $request->query('date_to', today()->toDateString());
+        [$dateFrom, $dateTo] = $this->dateRange($request);
         $granularity = in_array($request->query('granularity'), ['day', 'week', 'month'], true)
             ? $request->query('granularity')
             : 'day';
@@ -111,10 +113,9 @@ class OeeController extends Controller
         ]);
     }
 
-    public function show(Line $line, Request $request)
+    public function show(Line $line, IndexOeeRecordsRequest $request)
     {
-        $dateFrom = $request->query('date_from', today()->subDays(6)->toDateString());
-        $dateTo = $request->query('date_to', today()->toDateString());
+        [$dateFrom, $dateTo] = $this->dateRange($request);
 
         $this->ensureOeeCalculated();
 
@@ -156,13 +157,29 @@ class OeeController extends Controller
         $pdf = Pdf::loadView('admin.oee.print-pdf', $data)
             ->setPaper('a4', 'portrait');
 
-        $rangeSlug = $data['dateFrom'] . '_' . $data['dateTo'];
+        $rangeSlug = $data['dateFrom'].'_'.$data['dateTo'];
         $scopeSlug = $data['singleLine'] && $data['perLine']->count() === 1
             ? str(($data['perLine']->first()['line']->code ?? 'line'))->slug()
             : 'all-lines';
         $filename = "oee-report-{$scopeSlug}-{$rangeSlug}.pdf";
 
-        return $pdf->download($filename);
+        return SerialUnitPdfFontMetrics::register($pdf)->download($filename);
+    }
+
+    private function dateRange(IndexOeeRecordsRequest $request): array
+    {
+        $from = $request->validated('date_from') ?? today()->subDays(6)->toDateString();
+        $to = $request->validated('date_to') ?? today()->toDateString();
+        foreach (['date_from' => $from, 'date_to' => $to] as $field => $date) {
+            if (! is_string($date) || ! Carbon::hasFormat($date, 'Y-m-d') || str_starts_with($date, '0000')) {
+                throw ValidationException::withMessages([$field => '日期须使用有效的 YYYY-MM-DD 格式。']);
+            }
+        }
+        if ($to < $from) {
+            throw ValidationException::withMessages(['date_to' => '结束日期不能早于开始日期。']);
+        }
+
+        return [$from, $to];
     }
 
     private function gatherPrintData(Request $request): array
@@ -236,7 +253,7 @@ class OeeController extends Controller
      */
     private function ensureOeeCalculated(): void
     {
-        Cache::remember('oee_calculated_'.today()->toDateString(), 900, function () {
+        Cache::remember(OeeCalculationService::dailyCacheKey(), 900, function () {
             $this->oeeService->calculateAll(today());
             $this->oeeService->calculateAll(Carbon::yesterday());
 

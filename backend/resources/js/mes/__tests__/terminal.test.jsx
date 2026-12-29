@@ -492,8 +492,16 @@ describe('fixed station terminal', () => {
         expect(JSON.parse(calls(path)[1][1].body)).toMatchObject({ kind: 'unbind_mistake', component_id: 33, reason: '现场误扫撤销' });
     });
 
-    it('未装坏件必须选择锁定 BOM 物料并附带版本', async () => {
-        await mountTerminal({ job: { ...jobBase, materials: [{ id: 11, code: 'M-11', revision: 'A' }] } }, (path) => {
+    it('未装坏件按锁定 BOM 物料和版本筛选签收批次，提交所选批次和数量', async () => {
+        const lot = { material_id: 11, material_revision: 'A', available_quantity: 1 };
+        await mountTerminal({ job: { ...jobBase, materials: [{ id: 11, code: 'M-11', revision: 'A' }] }, signedLots: [
+            { ...lot, material_lot_id: 41, lot_number: 'L-41' },
+            { ...lot, material_lot_id: 42, lot_number: 'L-42', available_quantity: 0.5 },
+            { ...lot, material_lot_id: 43, lot_number: 'L-43', material_revision: 'B' },
+            { ...lot, material_lot_id: 44, lot_number: 'L-44', material_id: 12 },
+            { ...lot, material_lot_id: 45, lot_number: 'L-45', available_quantity: 0 },
+            { ...lot, lot_number: 'NO-ID' },
+        ] }, (path) => {
             if (path.endsWith('/bad-part')) return data({ id: 31 });
         });
         await click('快速报坏件');
@@ -501,13 +509,77 @@ describe('fixed station terminal', () => {
         expect(material.required).toBe(true);
         expect([...material.options].every((option) => option.value !== '')).toBe(true);
         expect(container.textContent).toContain('误扫未坏请使用物料清单中的“撤销误绑”');
+        const batch = await until(() => container.querySelector('dialog[open] select[name="material_lot_id"]'));
+        expect(batch.required).toBe(true);
+        expect([...batch.options].map((option) => option.value)).toEqual(['', '41', '42']);
+        expect((await button('登记坏件')).disabled).toBe(true);
+        expect((await button('登记坏件')).title).toContain('请选择已签收物料批次');
+        await act(async () => {
+            batch.value = '42';
+            batch.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        expect(container.querySelector('dialog[open] input[name="quantity"]').max).toBe('0.5');
         await write('dialog[open] input[name="quantity"]', '0.0001');
         await selectDefect();
         await write('dialog[open] textarea[name="reason"]', '外观破损');
         await click('登记坏件');
         expect(JSON.parse(calls('/station-terminal/inline/bad-part')[0][1].body)).toMatchObject({
-            material_id: 11, material_revision: 'A', quantity: '0.0001', defect_reason: '外观破损', defect_code_id: 8,
+            unit_id: 7, material_id: 11, material_revision: 'A', material_lot_id: 42,
+            quantity: '0.0001', defect_reason: '外观破损', defect_code_id: 8,
         });
+    });
+
+    it('切换 BOM 后不得沿用原批次，无签收批次时即使直接提交表单也不会登记', async () => {
+        await mountTerminal({ job: { ...jobBase, materials: [{ id: 11, code: 'M-11' }, { id: 12, code: 'M-12' }] },
+            signedLots: [{ id: 41, material_id: 11, lot_number: 'L-41', available_quantity: 1 }] });
+        await click('快速报坏件');
+        const material = await until(() => container.querySelector('dialog[open] select[name="material"]'));
+        const batch = material.form.elements.material_lot_id;
+        expect(batch.value).toBe('41');
+        await act(async () => {
+            material.selectedIndex = 1;
+            material.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        expect(batch.value).toBe('');
+        const submit = await button('登记坏件');
+        expect(submit.disabled).toBe(true);
+        expect(submit.title).toContain('该物料暂无可用的已签收批次');
+        expect(material.form.textContent).toContain(submit.title);
+        await selectDefect();
+        await write('dialog[open] textarea[name="reason"]', '外观破损');
+        await act(async () => material.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        expect(calls('/station-terminal/inline/bad-part')).toHaveLength(0);
+    });
+
+    it('无签收批次时提示核对签收，切回原装件后不要求物料批次', async () => {
+        await mountTerminal({ job: { ...jobBase, installed_components: [{ id: 94, identifier: 'PART-94', quantity: 1 }] } });
+        await click('快速报坏件');
+        const original = await until(() => container.querySelector('dialog[open] select[name="component_binding_id"]'));
+        const choose = (value) => act(async () => {
+            original.value = value;
+            original.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await choose('');
+        expect((await button('登记坏件')).disabled).toBe(true);
+        expect((await button('登记坏件')).title).toContain('请先核对签收情况');
+        await choose('94');
+        expect(original.form.querySelector('[name="material_lot_id"]')).toBeNull();
+        expect((await button('登记坏件')).disabled).toBe(false);
+    });
+
+    it('切换开箱模式只传已签收批次及工单，不携带在制整机焦点', async () => {
+        await mountTerminal({ job: { ...jobBase, materials: [{ id: 11, code: 'M-11' }] },
+            signedLots: [{ material_lot_id: 51, material_id: 12, material_revision: 'B', lot_number: 'L-51', available_quantity: 1 }] },
+        (path) => path.endsWith('/bad-part') ? data({ id: 31 }) : undefined);
+        await click('快速报坏件');
+        await click('开箱坏件（无整机）');
+        await selectDefect();
+        await write('dialog[open] textarea[name="reason"]', '开箱时破损');
+        await click('登记坏件');
+        const payload = JSON.parse(calls('/station-terminal/inline/bad-part')[0][1].body);
+        expect(payload).toMatchObject({ work_order_id: 20, material_id: 12, material_lot_id: 51, material_revision: 'B', quantity: '1' });
+        expect(payload).not.toHaveProperty('unit_id');
+        expect(payload).not.toHaveProperty('component_binding_id');
     });
 
     it('快速报坏件自动选中唯一在装件', async () => {
@@ -595,7 +667,7 @@ describe('fixed station terminal', () => {
         expect(field.inputMode).toBe('decimal');
         expect(container.querySelector('.st-inspection-row .mes-badge').textContent).toBe('不合格');
         expect(findButton('提交 NG 冻结并登记异常')).toBeUndefined();
-        expect(container.textContent).toContain('请先保存检验记录并通知质量员复判处理');
+        expect(container.textContent).toContain('请先保存检验记录并通知质量员现场复判');
         expect((await button('先保存检验记录')).closest('.st-finish')).toBeTruthy();
         await click('先保存检验记录');
         expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body)).toMatchObject({
@@ -604,7 +676,8 @@ describe('fixed station terminal', () => {
         });
         await until(() => container.textContent.includes('存在 NG，完工已阻止'));
         expect(findButton('提交 NG 冻结并登记异常')).toBeUndefined();
-        expect(container.textContent).toContain('已记录 NG 检验结果，请通知质量员复判处理');
+        expect(container.textContent).toContain('已记录 NG 检验结果，请通知质量员现场复判并执行冻结');
+        expect(container.textContent).toContain('可点击「异常 / 停工」，或刷卡交接、离岗处理其他任务');
         await scan('SN-1234');
         expect(calls('/station-terminal/scan')).toHaveLength(0);
     });
@@ -870,19 +943,21 @@ describe('mobile photo grant', () => {
         expect(photo.type).toBe('image/jpeg');
     });
 
-    it('压缩超过 8 MiB 的 JPEG 后再上传并释放图像资源', async () => {
+    it.each(['jpeg', 'png', 'webp'])('压缩超过 8 MiB 的 %s 后再上传并释放图像资源', async (format) => {
         const bitmap = { width: 8000, height: 4000, close: vi.fn() };
         vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
         const drawImage = vi.fn();
         vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage });
         vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob(['jpeg'], { type })));
-        const photo = new File(['camera'], 'large.jpg', { type: 'image/jpeg' });
+        const photo = new File(['camera'], 'large.' + format, { type: 'image/' + format });
         Object.defineProperty(photo, 'size', { value: 8 * 1024 * 1024 + 1 });
         await selectCameraFile(photo);
         expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 4000, 2000);
         expect(bitmap.close).toHaveBeenCalledOnce();
         await click('上传照片');
-        expect(calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo').size).toBe(4);
+        const uploaded = calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo');
+        expect(uploaded.size).toBe(4);
+        expect(uploaded.type).toBe('image/jpeg');
     });
 
     it('普通手机竖拍 JPEG 直传保留 EXIF 交由后端权威扶正，不触发前端画布重绘', async () => {
@@ -942,7 +1017,7 @@ describe('mobile photo grant', () => {
         </MemoryRouter>));
         expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
         const camera = await until(() => container.querySelector('input[type="file"]'));
-        expect(camera.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
+        expect(camera.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp,image/heic,image/heif');
         expect(camera.getAttribute('capture')).toBe('environment');
         expect(container.textContent).toContain('••••1234');
         const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
@@ -1703,6 +1778,35 @@ describe('固定工位常驻作业区与扫码流程', () => {
         expect(record).toMatchObject({ action_id: 'sheet', items: [{ item_id: 'torque', value: '20', note: null }] });
         const sign = JSON.parse(calls('/station-terminal/inline/inspection/sign')[0][1].body);
         expect(sign).toMatchObject({ action_id: 'sheet', role: 'self', quality_method: 'session' });
+    });
+
+    it.each(['required_on_ng', 'required'])('已保存的 NG 更正为合格后按 %s 拍照策略处理回扫完工', async (photo) => {
+        const job = { ...jobBase, inspection: sheet({ photo, signs: 'self', rows: [measurement('17', 'ng')],
+            gate: { ng_items: [reference], missing_photos: [reference] } }) };
+        await mountTerminal({ job }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/inspection/record')) {
+                job.inspection = sheet({ photo, signs: 'self', rows: [measurement('20', 'ok')] });
+                return data(job.inspection);
+            }
+            if (path.endsWith('/inspection/sign')) return data({ status: 'signed' });
+            if (path.endsWith('/scan')) return Response.json({ status: 'completed', job: null });
+        });
+        expect(container.textContent).toContain('螺钉 1 扭矩 · 缺少照片');
+        await write('input[aria-label="螺钉 1 扭矩"]', '20');
+        expect(container.textContent).not.toContain('存在 NG，完工已阻止');
+        expect(container.textContent.includes('螺钉 1 扭矩 · 缺少照片')).toBe(photo === 'required');
+        await scan(job.serial);
+        if (photo === 'required_on_ng') await until(() => calls('/station-terminal/scan').length);
+        const writes = fetcher.mock.calls.map(([url]) => new URL(url, location.origin).pathname)
+            .filter((path) => path.includes('/inspection/') || path.endsWith('/scan'));
+        if (photo === 'required') {
+            expect(writes).toEqual([]);
+            expect(container.textContent).toContain('需要拍照留证');
+        } else {
+            expect(writes).toEqual(['/station-terminal/inline/inspection/record', '/station-terminal/inline/inspection/sign', '/station-terminal/scan']);
+            expect(JSON.parse(calls(writes[0])[0][1].body).items).toEqual([{ item_id: 'torque', value: '20', note: null }]);
+        }
     });
 
     it.each([false, true])('回扫先保存自检并提示等待 IPQC，服务端已列出缺失复核项为 %s', async (listed) => {

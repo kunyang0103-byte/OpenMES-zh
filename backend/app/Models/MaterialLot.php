@@ -5,6 +5,8 @@ namespace App\Models;
 use App\Casts\CalendarDate;
 use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Services\Execution\Execution;
+use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -93,31 +95,31 @@ class MaterialLot extends Model
             if ($lot->isDirty('status')) {
                 $original = $lot->getOriginal('status');
 
-                \App\Services\Execution\Execution::require(
+                Execution::require(
                     $original !== self::STATUS_REJECTED || $lot->status === self::STATUS_REJECTED,
                     '已拒收批次为终态，不能变更为其他状态。',
                 );
 
-                \App\Services\Execution\Execution::require(
+                Execution::require(
                     ! ($original === self::STATUS_EXPIRED && in_array($lot->status, [self::STATUS_RELEASED, self::STATUS_CONSUMED], true)),
                     '已过期批次不能重新放行或转为已领用。',
                 );
 
-                \App\Services\Execution\Execution::require(
+                Execution::require(
                     ! ($lot->status === self::STATUS_RELEASED && $lot->isExpired()),
                     '批次已过有效期，不能变更为已放行状态。',
                 );
 
                 if (in_array($lot->status, [self::STATUS_RELEASED, self::STATUS_CONSUMED], true)) {
-                    \App\Services\Execution\Execution::require(
-                        ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id),
+                    Execution::require(
+                        ! MaterialLotStopService::isStopped($lot->id),
                         '此批次有质量停用单，须从停用单本人签署放行。',
                     );
                 }
             }
         });
-        static::deleting(fn (self $lot) => \App\Services\Execution\Execution::require(
-            ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '有生效质量停用单的批次不能删除。',
+        static::deleting(fn (self $lot) => Execution::require(
+            ! MaterialLotStopService::isStopped($lot->id), '有生效质量停用单的批次不能删除。',
         ));
     }
 
@@ -212,7 +214,7 @@ class MaterialLot extends Model
         return $this->status === self::STATUS_RELEASED
             && (float) $this->quantity_available > 0
             && ! $this->isExpired()
-            && ! \App\Services\Quality\MaterialLotStopService::isStopped($this->id);
+            && ! MaterialLotStopService::isStopped($this->id);
     }
 
     /**
@@ -231,8 +233,8 @@ class MaterialLot extends Model
             throw new \DomainException("批次 {$this->lot_number} 当前状态为 {$this->status}，不可投入生产。");
         }
 
-        if ($this->id !== null && \App\Services\Quality\MaterialLotStopService::isStopped((int) $this->id)) {
-            throw new \DomainException(\App\Services\Quality\MaterialLotStopService::MESSAGE);
+        if ($this->id !== null && MaterialLotStopService::isStopped((int) $this->id)) {
+            throw new \DomainException(MaterialLotStopService::MESSAGE);
         }
 
         if ($this->isExpired()) {
@@ -242,7 +244,7 @@ class MaterialLot extends Model
 
     public function isExpired(): bool
     {
-        return $this->expiry_date !== null && $this->expiry_date->isPast();
+        return $this->expiry_date !== null && $this->expiry_date->copy()->endOfDay()->isPast();
     }
 
     /**
@@ -270,7 +272,8 @@ class MaterialLot extends Model
      */
     public function consume(float $quantity): void
     {
-        if ($quantity <= 0) {
+        $quantity = round($quantity, 4);
+        if (! is_finite($quantity) || $quantity <= 0) {
             throw new \InvalidArgumentException('Consume quantity must be positive.');
         }
 
@@ -285,7 +288,7 @@ class MaterialLot extends Model
             ));
         }
 
-        $remaining = $available - $quantity;
+        $remaining = round($available - $quantity, 4);
         $this->quantity_available = $remaining;
         if ($remaining <= 0) {
             $this->quantity_available = 0;
@@ -300,7 +303,7 @@ class MaterialLot extends Model
     public function scopeReleased(Builder $query): Builder
     {
         return $query->where('status', self::STATUS_RELEASED)
-            ->whereNotIn('material_lots.id', \App\Services\Quality\MaterialLotStopService::stoppedLots());
+            ->whereNotIn('material_lots.id', MaterialLotStopService::stoppedLots());
     }
 
     /**
@@ -315,7 +318,7 @@ class MaterialLot extends Model
     public function softDeleteCascades(): array
     {
         return [
-            [\App\Models\MaterialSublot::class, 'parent_lot_id'],
+            [MaterialSublot::class, 'parent_lot_id'],
         ];
     }
 }

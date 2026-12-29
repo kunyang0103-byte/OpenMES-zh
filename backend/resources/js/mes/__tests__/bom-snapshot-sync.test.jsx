@@ -7,6 +7,7 @@ import { AuthProvider } from '../lib/auth.jsx';
 import { defaultSupplyMode, SupplyModeBadge } from '../pages/engineering/BomCsvImportModal.jsx';
 import BomManagerDrawer from '../pages/engineering/BomManagerDrawer.jsx';
 import ExcelImportModal from '../pages/engineering/ExcelImportModal.jsx';
+import ProductsPage from '../pages/engineering/ProductsPage.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
 
 const base = '/api/mes/v1/engineering';
@@ -172,6 +173,54 @@ it('打开模板时延迟加载快照，优先合并最新非空发布版本并�
     await click('编辑', table);
     expect(field('模板工序').value).toBe('31');
     expect(field('模板工序').textContent).toContain('50 · 终检');
+});
+
+it('产品页同步后刷新模板列表，切换到另一个模板再返回仍能选择新增工序', async () => {
+    const product = { id: 2, name: '样件', code: 'DEMO', is_active: true, product_kind: 'finished', unit_of_measure: '台' };
+    const second = { ...template, id: 23, name: '测试模板', is_active: true, steps: [] };
+    let synced = false;
+    const templates = vi.fn(() => ok([{ ...template, is_active: true, steps: synced ? steps : [] }, second]));
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+        const path = url.split('?')[0];
+        if (path === '/api/mes/v1/me') return ok(session);
+        if (path === base + '/products') return ok([product]);
+        if (path === base + '/products/2/templates') return templates();
+        if (path === base + '/products/2/revisions') return ok([]);
+        if (path === base + '/products/2/subassembly-tree') return ok({
+            root: { ...product, route_status: 'none' }, selected_revision: null, available_revisions: [],
+            summary: { direct_count: 0, total_count: 0, unique_count: 0, max_depth: 0, has_cycle: false },
+            children: [], used_in_parents: [],
+        });
+        if (path === base + '/materials') return ok([material, pump]);
+        if (path === bom || path === base + '/templates/23/bom') return ok([]);
+        if (path === bom + '/snapshots') return ok(snapshots);
+        if (path === bom + '/sync-from-snapshot' && options.method === 'POST') {
+            synced = true;
+            return ok({ created: 1, updated: 0, steps_created: steps.length, steps });
+        }
+        throw new Error('未预期的请求 ' + path);
+    }));
+    await act(async () => root.render(<MemoryRouter initialEntries={['/engineering/products']}>
+        <AuthProvider><ProductsPage /></AuthProvider>
+    </MemoryRouter>));
+    const openTemplate = async (name) => {
+        const row = [...container.querySelectorAll('tr')].find((item) => item.textContent.includes(name));
+        await click('管理 BOM', row);
+    };
+    const close = () => act(async () => container.querySelector('dialog[open] .mes-overlay__header button').click());
+    await openTemplate(template.name);
+    expect(field('筛选工序').textContent).not.toContain('50 · 终检');
+    await click('从路线 / ERP 快照同步');
+    await click('确认同步');
+    expect(templates).toHaveBeenCalledTimes(2);
+    await close();
+    await openTemplate(second.name);
+    expect(field('筛选工序').textContent).not.toContain('50 · 终检');
+    await close();
+    await openTemplate(template.name);
+    await click('新增 BOM 行');
+    expect(field('模板工序').textContent).toContain('50 · 终检');
+    expect(templates).toHaveBeenCalledTimes(2);
 });
 
 it('从快照卡片预选对应的草稿，批次物料按属性展示，覆盖仅对物料行生效', async () => {

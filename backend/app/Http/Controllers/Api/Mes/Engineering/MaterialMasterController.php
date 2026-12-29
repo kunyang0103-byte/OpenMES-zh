@@ -20,6 +20,7 @@ use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\UnitAlias;
 use App\Scopes\TenantScope;
+use App\Services\Execution\RouteDesignService;
 use App\Services\Material\ManufacturedMaterialService;
 use App\Services\Material\MaterialTrackingChangeService;
 use Illuminate\Database\Eloquent\Collection;
@@ -154,6 +155,9 @@ class MaterialMasterController extends Controller
             }
             if ($row->lots()->where('quantity_available', '>', 0)->exists()) {
                 throw ValidationException::withMessages(['material' => '该物料仍有可用库存批次，无法删除。']);
+            }
+            if ($reason = RouteDesignService::materialDeletionBlocker($row)) {
+                throw ValidationException::withMessages(['material' => $reason]);
             }
             $row->delete();
 

@@ -8,6 +8,7 @@ use App\Models\Material;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\RouteGraph;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -265,7 +266,7 @@ class ProductSubassemblyTreeService
         $seen = [];
 
         $isDraft = (int) $route->version === 0;
-        $snapshot = $this->decodeRouteSnapshot($route, $isDraft);
+        $snapshot = $this->enabledRoute($this->decodeRouteSnapshot($route, $isDraft), $isDraft);
 
         $steps = is_array($snapshot['steps'] ?? null) ? $snapshot['steps'] : [];
         $stepByKey = collect($steps)->keyBy($isDraft ? 'id' : 'number');
@@ -593,9 +594,33 @@ class ProductSubassemblyTreeService
         $matchingMaterialsById = $matchingMaterials->keyBy(fn (Material $m) => (int) $m->id);
         $matchingMaterialsByCode = $matchingMaterials->keyBy('code');
 
-        // Fetch all non-deleted revisions of other products in this tenant that have at least one route version.
+        // Narrow by parent product, not by revision. A newer route without this part must
+        // still supersede an older matching route in the smart-default selection below.
+        $ids = $matchingMaterialsById->keys()->all();
+        $codes = $matchingMaterialsByCode->keys()->push($product->code)->filter()->unique()->all();
+        $parents = DB::table('product_revisions as pr')
+            ->join('execution_route_versions as rv', 'rv.product_revision_id', '=', 'pr.id')
+            ->leftJoin('execution_boms as eb', 'eb.product_revision_id', '=', 'pr.id')
+            ->where(function ($q) use ($codes, $ids, $ownRevisionIds) {
+                foreach (['rv.frozen', 'rv.definition', 'eb.materials'] as $column) {
+                    foreach ($codes as $code) {
+                        $q->orWhereJsonTextContains($column, $code);
+                    }
+                    // Bound text prefilter only. Exact keys, quantities, tenant ownership and
+                    // ERP assignments are checked against the effective snapshot below.
+                    $compact = "replace(cast($column as text), ' ', '')";
+                    foreach (['id' => $ids, 'material_id' => $ids, 'product_revision_id' => $ownRevisionIds] as $key => $values) {
+                        foreach ($values as $id) {
+                            $q->orWhereRaw("$compact LIKE ?", ['%"'.$key.'":'.$id.'%'])
+                                ->orWhereRaw("$compact LIKE ?", ['%"'.$key.'":"'.$id.'"%']);
+                        }
+                    }
+                }
+            })
+            ->select('pr.product_type_id');
         $candidateRevisions = ProductRevision::query()
             ->where('product_type_id', '!=', $product->id)
+            ->whereIn('product_type_id', $parents)
             ->whereHas('productType', fn ($q) => $q->where('tenant_id', $tenantId))
             ->whereExists(function ($query) {
                 $query->selectRaw('1')
@@ -642,7 +667,7 @@ class ProductSubassemblyTreeService
         $routeRows = collect();
         if ($publishedRevIds !== []) {
             $publishedRows = DB::table('execution_route_versions as erv')
-                ->whereIn('erv.product_revision_id', $publishedRevIds)
+                ->whereIntegerInRaw('erv.product_revision_id', $publishedRevIds)
                 ->where('erv.version', '>', 0)
                 ->whereRaw('erv.version = (select max(v2.version) from execution_route_versions v2 where v2.product_revision_id = erv.product_revision_id and v2.version > 0)')
                 ->selectRaw('erv.id, erv.product_revision_id, erv.version, erv.source, case when erv.frozen is not null then erv.frozen else erv.definition end as snapshot')
@@ -651,7 +676,7 @@ class ProductSubassemblyTreeService
         }
         if ($draftRevIds !== []) {
             $draftRows = DB::table('execution_route_versions')
-                ->whereIn('product_revision_id', $draftRevIds)
+                ->whereIntegerInRaw('product_revision_id', $draftRevIds)
                 ->where('version', 0)
                 ->selectRaw('id, product_revision_id, version, source, definition as snapshot')
                 ->get();
@@ -699,7 +724,7 @@ class ProductSubassemblyTreeService
             }
 
             $isDraft = (int) $route->version === 0;
-            $snapshot = $this->decodeRouteSnapshot($route, $isDraft);
+            $snapshot = $this->enabledRoute($this->decodeRouteSnapshot($route, $isDraft), $isDraft);
             $steps = is_array($snapshot['steps'] ?? null) ? $snapshot['steps'] : [];
             $stepByKey = collect($steps)->keyBy($isDraft ? 'id' : 'number');
 
@@ -929,7 +954,7 @@ class ProductSubassemblyTreeService
         }
 
         $rows = DB::table('execution_route_versions')
-            ->whereIn('product_revision_id', $revisionIds)
+            ->whereIntegerInRaw('product_revision_id', $revisionIds)
             ->selectRaw('product_revision_id, max(case when version > 0 then version else null end) as published_version, max(case when version = 0 then 1 else 0 end) as has_draft')
             ->groupBy('product_revision_id')
             ->get();
@@ -996,6 +1021,51 @@ class ProductSubassemblyTreeService
     /**
      * @return array<string, mixed>
      */
+    private function enabledRoute(array $snapshot, bool $draft): array
+    {
+        $steps = array_filter((array) ($snapshot['steps'] ?? []), 'is_array');
+        $graph = $snapshot['graph'] ?? [];
+        $disabled = [];
+        if (! empty($graph['conditions']) && ! empty($graph['options'])) {
+            // Reuse execution's typed any/all/neq rules. Layout edges may still be
+            // incomplete in a draft, so evaluate selections independently of topology.
+            $nodes = [];
+            foreach ($steps as $i => $step) {
+                if (isset($step['id'])) {
+                    $nodes[] = ['id' => $step['id'], 'number' => $i, 'depends_on' => []];
+                }
+            }
+            $active = RouteGraph::applicable([
+                'steps' => $nodes,
+                'graph' => $graph + ['version' => 1, 'positions' => []],
+            ]);
+            $disabled = array_fill_keys(array_diff(array_column($nodes, 'id'), array_column($active['steps'], 'id')), true);
+        }
+
+        $excluded = [];
+        $snapshot['steps'] = [];
+        foreach ($steps as $step) {
+            if (isset($disabled[$step['id'] ?? '']) || ! $this->enabled($step)) {
+                $key = $step[$draft ? 'id' : 'number'] ?? null;
+                if ($key !== null) {
+                    $excluded[$key] = true;
+                }
+
+                continue;
+            }
+            $snapshot['steps'][] = $step;
+        }
+        $snapshot['bom'] = array_values(array_filter((array) ($snapshot['bom'] ?? []),
+            fn ($row) => is_array($row) && $this->enabled($row) && ! isset($excluded[$row[$draft ? 'step_id' : 'step'] ?? ''])));
+
+        return $snapshot;
+    }
+
+    private function enabled(array $entry): bool
+    {
+        return empty($entry['disabled']) && ($entry['enabled'] ?? true) !== false;
+    }
+
     private function decodeRouteSnapshot(object $route, bool $isDraft): array
     {
         if (property_exists($route, 'snapshot')) {
@@ -1156,7 +1226,7 @@ class ProductSubassemblyTreeService
         }
 
         $records = DB::table('execution_boms')
-            ->whereIn('product_revision_id', $revisionIds)
+            ->whereIntegerInRaw('product_revision_id', $revisionIds)
             ->get(['product_revision_id', 'materials']);
 
         $map = [];
@@ -1207,7 +1277,7 @@ class ProductSubassemblyTreeService
 
             if (! $isDraft) {
                 foreach ($step['traveler']['stock_feeders'] ?? [] as $feeder) {
-                    if (! is_array($feeder)) {
+                    if (! is_array($feeder) || ! $this->enabled($feeder)) {
                         continue;
                     }
                     $code = trim((string) ($feeder['item_code'] ?? ''));
@@ -1235,11 +1305,11 @@ class ProductSubassemblyTreeService
             }
 
             foreach ($step['actions'] ?? [] as $action) {
-                if (! is_array($action)) {
+                if (! is_array($action) || ! $this->enabled($action)) {
                     continue;
                 }
                 foreach ($action['parallel_preassembly'] ?? [] as $task) {
-                    if (! is_array($task)) {
+                    if (! is_array($task) || ! $this->enabled($task)) {
                         continue;
                     }
                     $code = trim((string) ($task['item_code'] ?? ''));

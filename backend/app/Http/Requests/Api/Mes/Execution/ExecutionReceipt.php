@@ -2,17 +2,33 @@
 
 namespace App\Http\Requests\Api\Mes\Execution;
 
+use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ShippingCommandAccess;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class ExecutionReceipt
 {
     public function __construct(private ExecutionReplayAuthorization $authorization) {}
+
+    /** Only decoded bytes cross the transaction boundary. The receipt still fingerprints the original upload. */
+    public static function prepareEvidence(Request $request): void
+    {
+        $badPart = $request->routeIs('mes-execution.bad-part-evidence-upload', 'mes-inline.bad-part-evidence-upload');
+        $file = $request->file('photo') ?? ($badPart ? $request->file('file') : null);
+        try {
+            $photo = app(ProcessInspectionService::class)->preparePhoto($file);
+        } catch (ValidationException) {
+            throw ValidationException::withMessages(['photo' => '请上传可解码且尺寸合规、不超过 10 MB 的 JPEG、PNG 或 WebP 照片。']);
+        }
+        $request->attributes->set('inspectionPhotoUpload', $photo);
+    }
 
     public function handle(Request $request, Closure $next): mixed
     {
@@ -20,6 +36,12 @@ class ExecutionReceipt
             return $next($request);
         }
         ShippingCommandAccess::authorizeCommand($request);
+        if ($request->routeIs('mes-execution.evidence-upload', 'mes-execution.bad-part-evidence-upload')) {
+            if ($request->routeIs('mes-execution.bad-part-evidence-upload')) {
+                abort_unless(BadPartEvidenceRequest::createFrom($request)->authorize(), 403);
+            }
+            self::prepareEvidence($request);
+        }
 
         $key = $request->header('Idempotency-Key') ?? $request->input('operation');
         if ($key === null) {
@@ -97,7 +119,7 @@ class ExecutionReceipt
         }
 
         return array_map(function ($value) {
-            if ($value instanceof \Illuminate\Http\UploadedFile) {
+            if ($value instanceof UploadedFile) {
                 return ['name' => $value->getClientOriginalName(), 'sha256' => $value->isValid() ? hash_file('sha256', $value->getRealPath()) : null];
             }
 

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web\Packaging;
 use App\Http\Controllers\Controller;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderEan;
+use App\Rules\VisibleToCaller;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ReleaseService;
 use Illuminate\Http\Request;
@@ -32,7 +33,7 @@ class PackagingEanController extends Controller
     public function store(Request $request)
     {
         $validated = $request->validate([
-            'work_order_id' => 'required|exists:work_orders,id',
+            'work_order_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => WorkOrder::query())],
             'ean' => 'required|string|max:100|unique:work_order_eans,ean',
         ]);
 

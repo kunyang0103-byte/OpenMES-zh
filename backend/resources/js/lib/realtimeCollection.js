@@ -1,6 +1,7 @@
 import { createCollection } from '@tanstack/react-db';
 import { echo } from './echo';
 import { createSharedChannels } from './sharedChannels';
+import { appPath } from '../mes/lib/appPath.js';
 
 // Collections for the same shape share one channel (see sharedChannels.js).
 const channels = createSharedChannels(echo);
@@ -25,9 +26,12 @@ const isSeq = (v) => typeof v === 'number' && Number.isFinite(v);
  * Read-only: writes go through Laravel.
  */
 export function realtimeCollection(name, getKey = (row) => row.id, options = {}) {
-    const channelManager = options.channels ?? (options.echo ? createSharedChannels(options.echo) : channels);
+    const connection = options.echo === undefined ? echo : options.echo;
+    const channelManager = options.channels ?? (connection && connection.options?.broadcaster !== 'null'
+        ? (connection === echo ? channels : createSharedChannels(connection)) : null);
     const fetcher = options.fetch ?? fetch;
-    const initialChannel = options.channel ?? channelManager.channelFor?.(name) ?? null;
+    const initialChannel = options.channel ?? channelManager?.channelFor?.(name) ?? null;
+    const fallbackMs = options.fallbackMs ?? 60_000;
 
     return createCollection({
         id: name,
@@ -38,6 +42,8 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                 let alive = true;
                 let release = null;
                 let activeChannel = initialChannel;
+                let subscribed = false;
+                let snapshotFailed = false;
 
                 const keys = new Set();
                 const rowSeqs = new Map();
@@ -87,7 +93,7 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                 };
 
                 const subscribe = (ch) => {
-                    if (!ch) return false;
+                    if (!ch || !channelManager) return false;
                     if (release && activeChannel === ch) return false;
                     if (release && activeChannel !== ch) {
                         release();
@@ -98,9 +104,17 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                     channelManager.rememberChannel?.(name, ch);
                     // Re-fetch once subscribed (and on every reconnect) so writes
                     // that landed before subscription aren't lost.
-                    release = channelManager.join(ch, '.changed', onChanged, () => {
-                        if (alive) load();
-                    });
+                    subscribed = false;
+                    try {
+                        release = channelManager.join(ch, '.changed', onChanged, () => {
+                            subscribed = true;
+                            if (alive) load();
+                        });
+                    } catch {
+                        // A missing transport must not prevent applying the snapshot.
+                        activeChannel = null;
+                        return false;
+                    }
                     return alreadyHeld;
                 };
 
@@ -212,17 +226,21 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                         // the session's "previous URL": without it, a later
                         // back() redirect (language switch, a failed form)
                         // lands the browser on this JSON instead of the page.
-                        const res = await fetcher(`/api/collections/${name}`, {
+                        const res = await fetcher(appPath(`/api/collections/${name}`), {
                             headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                            credentials: 'same-origin',
+                            credentials: 'same-origin', cache: 'no-store',
                         });
                         if (!res.ok) throw new Error(`snapshot ${name}: HTTP ${res.status}`);
                         const { rows, channel, watermarkSeq } = await res.json();
                         if (!alive || gen !== generation) return;
+                        snapshotFailed = false;
 
                         if (channel && activeChannel && channel !== activeChannel) {
                             resetCollectionRows();
                             deltaBuffer = [];
+                            activeChannel = channel;
+                            release?.();
+                            release = null;
                             subscribe(channel);
                             pendingReload = true;
                             return;
@@ -242,6 +260,7 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                         flushBuffer(appliedWatermark);
                     } catch (e) {
                         if (alive && gen === generation) {
+                            snapshotFailed = true;
                             flushBuffer(lastWatermarkSeq >= 0 ? lastWatermarkSeq : null);
                             // Leave whatever we have; don't hang the UI. Surface the
                             // reason so a failed snapshot (e.g. a 401 auth issue) is
@@ -268,8 +287,26 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                 }
                 load();
 
+                // Connection alone doesn't imply private-channel authorization.
+                // Check the subscription too, including channels shared before this mount.
+                const fallback = () => {
+                    if (!alive || inFlight || globalThis.document?.hidden) return;
+                    const pusher = connection?.connector?.pusher;
+                    const live = pusher
+                        ? pusher.connection?.state === 'connected' && pusher.channel?.('private-' + activeChannel)?.subscribed
+                        : subscribed;
+                    if (!release || !live || snapshotFailed) load();
+                };
+                let timer;
+                if (fallbackMs > 0) {
+                    timer = setInterval(fallback, fallbackMs);
+                    globalThis.document?.addEventListener('visibilitychange', fallback);
+                }
+
                 return () => {
                     alive = false;
+                    clearInterval(timer);
+                    globalThis.document?.removeEventListener('visibilitychange', fallback);
                     generation++;
                     inFlight = false;
                     buffering = false;

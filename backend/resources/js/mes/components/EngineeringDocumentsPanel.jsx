@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError, MES_API } from '../lib/api.js';
-import { appPath } from '../lib/appPath.js';
+import { appPath, localPath } from '../lib/appPath.js';
 import { inlineRoot } from '../pages/terminal/terminalApi.js';
 import { useAuth } from '../lib/auth.jsx';
 import { localizeApiErrorData } from '../lib/errorMessages.js';
@@ -27,6 +27,20 @@ function message(error) {
     })[error?.status] ?? '操作失败，请重试。';
 }
 
+function viewerSource(value) {
+    if (!value) return null;
+    try {
+        const url = new URL(value, window.location.origin);
+        if (url.origin !== window.location.origin || url.username || url.password
+            || !localPath(url.pathname).startsWith('/engineering/viewer/')) return null;
+        // Never reserialize signed parameters with URLSearchParams.
+        const path = appPath(url.pathname) + url.search + url.hash;
+        return value.startsWith('/') ? path : url.origin + path;
+    } catch {
+        return null;
+    }
+}
+
 export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, packageType, loading, error, onRetry, onClose }) {
     const dialog = useRef(null);
     const pressedInside = useRef(false);
@@ -42,7 +56,7 @@ export function InteractiveViewerModal({ open, title, viewerUrl, downloadUrl, pa
     useEffect(() => { setFailed(false); }, [viewerUrl, downloadUrl, loading]);
     if (!open) return null;
     const interactive = packageType === 'interactive_html';
-    const source = appPath(interactive ? viewerUrl : downloadUrl);
+    const source = interactive ? viewerSource(viewerUrl) : appPath(downloadUrl);
     const unavailable = failed || !source || error;
 
     return (

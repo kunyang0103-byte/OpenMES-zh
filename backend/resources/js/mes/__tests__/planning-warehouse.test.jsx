@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MotionConfig } from 'motion/react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider, useAuth } from '../lib/auth.jsx';
 import { canAccessPage, pages } from '../lib/navigation.js';
@@ -105,6 +105,92 @@ async function change(label, value, scope = container) {
 }
 
 describe('生产计划与仓库', () => {
+    it('销售单深链首个请求就带查询词，切换或移除 q 后回到第一页', async () => {
+        const queries = [];
+        function PlanningLinks() {
+            return <>
+                <Link to="/planning?q=SO-B">另一个销售单</Link><Link to="/planning">移除搜索条件</Link>
+                <PlanningPage />
+            </>;
+        }
+        await mount(PlanningLinks, ['view work orders'], (url) => {
+            if (url.pathname.endsWith('/planning/options')) return json({});
+            if (url.pathname.endsWith('/planning/orders')) {
+                queries.push([url.searchParams.get('q'), url.searchParams.get('page')]);
+                return json([], { ...listMeta(30), last_page: 2 });
+            }
+        }, { path: '/planning?q=SO%2FA%2B1' });
+        expect(field('搜索工单').value).toBe('SO/A+1');
+        expect(queries).toEqual([['SO/A+1', '1']]);
+        await click('下一页');
+        expect(queries.at(-1)).toEqual(['SO/A+1', '2']);
+        await act(async () => container.querySelector('a[href="/planning?q=SO-B"]').click());
+        expect(field('搜索工单').value).toBe('SO-B');
+        expect(queries.at(-1)).toEqual(['SO-B', '1']);
+        await act(async () => container.querySelector('a[href="/planning"]').click());
+        expect(field('搜索工单').value).toBe('');
+        expect(queries.at(-1)).toEqual([null, '1']);
+    });
+
+    it('连续跨供应商扫描采购单和电子送货单，仅保留手工限定的供应商', async () => {
+        const queries = [];
+        await mount(ReceivingPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/receipts')) return json([], listMeta(0));
+            const supplier = url.searchParams.get('supplier_code');
+            if (url.pathname.endsWith('/purchase-lines')) {
+                const code = url.searchParams.get('order_no');
+                queries.push([code, supplier]);
+                if (code.startsWith('SHD-')) return json([]);
+                return json([{ order_no: code, line_no: '1', supplier_code: 'SUP-' + code.slice(3),
+                    material: { code: 'MAT' }, receivable: true, remaining_qty: 1 }]);
+            }
+            if (url.pathname.endsWith('/delivery')) {
+                const code = url.searchParams.get('barcode');
+                queries.push([code, supplier]);
+                return json({ header: { supplier_code: 'SUP-C', delivery_no: code, delivery_date: '2026-12-03' },
+                    rows: [{ delivery_line_no: '1', order_no: 'PO-C', material_code: 'MAT-C', expected_qty: '1' }] });
+            }
+        }, { path: '/warehouse/receiving' });
+        async function scan(code) {
+            await change('采购单号 / 电子送货单号', code);
+            await click('查单');
+        }
+        await scan('PO-A');
+        expect(field('供应商编码').value).toBe('SUP-A');
+        await scan('PO-B');
+        expect(field('供应商编码').value).toBe('SUP-B');
+        await scan('SHD-03');
+        expect(field('供应商编码').value).toBe('SUP-C');
+        expect(field('送货单号').value).toBe('SHD-03');
+        await scan('PO-D');
+        expect(field('送货单号').value).toBe('');
+        expect(field('送货日期').value).toBe('');
+        await change('供应商编码', 'SUP-C');
+        await scan('SHD-04');
+        await change('供应商编码', '');
+        await scan('PO-A');
+        expect(queries).toEqual([
+            ['PO-A', null], ['PO-B', null], ['SHD-03', null], ['SHD-03', null], ['PO-D', null],
+            ['SHD-04', 'SUP-C'], ['SHD-04', 'SUP-C'], ['PO-A', null],
+        ]);
+        expect(field('供应商编码').value).toBe('SUP-A');
+    });
+
+    it.each([['receiving.close', false], ['receiving.receive', true]])('%s 的收货标签链接与右键菜单使用相同权限', async (permission, printable) => {
+        const receipt = { id: 95, delivery_no: 'DN-95', delivery_line_no: '1', supplier_code: 'SUP', received_qty: 1,
+            intake_hold: 'over', status: 'pending', label_url: '/operator/receiving/95/label' };
+        await mount(ReceivingPage, [permission], (url) => {
+            if (url.pathname.endsWith('/receipts')) return json([receipt], listMeta(1));
+        }, { path: '/warehouse/receiving' });
+        const row = container.querySelector('tbody tr');
+        expect(row.textContent).toContain('DN-95');
+        expect(Boolean(row.querySelector('a[href="/operator/receiving/95/label"]'))).toBe(printable);
+        await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+        const menu = document.querySelector('[role="menu"]');
+        expect(menu.textContent.includes('打印标签')).toBe(printable);
+        if (!printable) expect(menu.textContent).toContain('采购匹配核对');
+    });
+
     it('采购核对超收后解除挂起，允许有权限的人员短关余量', async () => {
         let receipt = { id: 45, delivery_no: 'DN-O', delivery_line_no: '1', supplier_code: 'S', purchase_line_id: 4,
             row: { order_no: 'PO-O', purchase_line_no: '1', material_code: 'PUMP' },
@@ -678,6 +764,25 @@ describe('生产计划与仓库', () => {
         expect(button(substituteAction)).toBeTruthy();
     });
 
+    it.each(['create work orders', 'edit work orders', 'tab:warehouse', 'warehouse.issue'])('%s 只读查看超领和替代料，不提供申请或审批操作', async (permission) => {
+        const voucher = { id: 31, voucher_no: 'V-31', status: 'requested', work_order_id: 22, release_id: 9, lines: [] };
+        await mount(MaterialVouchersPage, [permission], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.searchParams.get('work_order_id') !== '22') return;
+            if (url.pathname.endsWith('/extra-requests')) return json([{ id: 11, quantity: 1, reason: '追加试装', status: 'pending' }], listMeta(1));
+            if (url.pathname.endsWith('/substitutes')) return json([{ id: 12, status: 'pending_quality', label: '备选泵体' }], listMeta(1));
+        }, { path: '/warehouse/issues?voucher=31' });
+        for (const [tab, record] of [['超领申请与审批', '追加试装'], ['替代料登记与质量确认', '备选泵体']]) {
+            await click(tab);
+            const panel = container.querySelector('[id^="voucher-actions-panel-"]');
+            expect(panel.textContent).toContain(record);
+            expect(panel.textContent).toContain('只读');
+            const actions = [...panel.querySelectorAll('button')].map((node) => node.textContent.trim());
+            expect(actions).not.toContainEqual(expect.stringMatching(/申请超领|工艺审批|质量审批|登记替代料|质量确认|撤销/));
+        }
+    });
+
     it('以已下达工单锁版的 BOM 行发起紧急生产领料', async () => {
         const created = {
             id: 71, voucher_no: 'ISS-202612-PROD', voucher_type: 'production_request', status: 'requested',
@@ -876,6 +981,45 @@ describe('生产计划与仓库', () => {
         expect(container.querySelector('table[aria-label="期初盘点"]').textContent).toContain('DEC-COUNT / 3');
     });
 
+    it('同帧连点只提交一次，网关超时沿用原单号，修改明细和成功后才生成新单号', async () => {
+        const writes = [];
+        let finish;
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json([], listMeta(0));
+            if (url.pathname.endsWith('/purchase-lines')) return json([{
+                id: 14, order_no: 'PO-14', line_no: '1', supplier_code: 'SUP', receivable: true,
+                remaining_qty: '4.000', material: { code: 'MAT', name: '物料' },
+            }]);
+            if (url.pathname.endsWith('/intake-delivery')) {
+                writes.push(JSON.parse(options.body));
+                if (writes.length === 1) return new Promise((resolve) => { finish = resolve; });
+                if (writes.length === 2) return new Response('', { status: 502 });
+                return json({ summary: { total: 1 } });
+            }
+        });
+        const load = async () => {
+            await change('采购单号 / 电子送货单号', 'PO-14');
+            await click('查单');
+        };
+        await load();
+        const confirm = button('确认收货（1 行）');
+        await act(async () => { confirm.click(); confirm.click(); });
+        expect(writes).toHaveLength(1);
+        await act(async () => finish(new Response('', { status: 502 })));
+        expect(container.textContent).toContain(writes[0].header.delivery_no);
+        await click('批次/详情');
+        await click('确认收货（1 行）');
+        expect(writes[1]).toEqual(writes[0]);
+        await change('MAT 行 1 实收数量', '3');
+        await click('确认收货（1 行）');
+        expect(writes[2].header.delivery_no).not.toBe(writes[1].header.delivery_no);
+        await load();
+        await change('MAT 行 1 实收数量', '3');
+        await click('确认收货（1 行）');
+        expect(writes[3].header.delivery_no).not.toBe(writes[2].header.delivery_no);
+        expect(writes).toHaveLength(4);
+    });
+
     it('仅填采购单号即可查单，连扫物料条码直接勾选不弹窗，支持一步入库并在今日记录立即显示', async () => {
         let submitted = null;
         let todayReceipts = [];
@@ -975,7 +1119,7 @@ describe('生产计划与仓库', () => {
         await click('确认收货并入库（1 行）');
 
         expect(submitted.header.supplier_code).toBe('SUP-AUTO');
-        expect(submitted.header.delivery_no).toMatch(/^PO-PO-SCAN-1-\d{14}$/);
+        expect(submitted.header.delivery_no).toMatch(/^PO-PO-SCAN-1-\d{14}-[0-9a-f]{12}$/);
         expect(submitted.header.location_code).toBe('RM-A01');
         expect(submitted.rows).toHaveLength(1);
         expect(submitted.rows[0].material_code).toBe('MAT-01');
@@ -1083,6 +1227,18 @@ describe('生产计划与仓库', () => {
             expect(form.getAttribute('aria-label')).toBe(`${label}表单`);
             expect(form.querySelector('input[type="search"]').labels[0].textContent).toBe(label);
         }
+    });
+
+    it('库存列表在分页边界说明不能继续翻页的原因', async () => {
+        await mount(InventoryErpPage, ['warehouse.inventory'], (url) => {
+            if (url.pathname.endsWith('/inventory/materials')) return json([], { ...listMeta(30), last_page: 2 });
+        }, { path: '/warehouse/inventory' });
+        expect(button('上一页').disabled).toBe(true);
+        expect(button('上一页').title).toContain('第一页');
+        await click('下一页');
+        expect(button('下一页').disabled).toBe(true);
+        expect(button('下一页').title).toContain('最后一页');
+        expect(button('上一页').title).toBe('');
     });
 
     it('仅有库存查询权限时显示候选 SN 和待装数量，不提供无权限的追溯链接', async () => {

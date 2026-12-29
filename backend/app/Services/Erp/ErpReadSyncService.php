@@ -140,7 +140,7 @@ class ErpReadSyncService
             $start = hrtime(true);
             $run = ExecutionErpSyncRun::create([
                 'tenant_key' => $tenantKey, 'tenant_id' => $tenant, 'trigger' => $trigger, 'source_scope' => $scope,
-                'status' => 'running', 'triggered_by' => $triggeredBy, 'started_at' => now()->utc(),
+                'status' => 'running', 'triggered_by' => $triggeredBy, 'started_at' => now(),
             ]);
 
             return $this->context->within($tenant, fn () => $this->execute($run, $feeds, $file, $sha256, $start));
@@ -161,7 +161,8 @@ class ErpReadSyncService
                 $digest = hash('sha256', $raw);
                 Execution::require($sha256 === null || hash_equals(strtolower($sha256), $digest), '快照摘要不符。');
                 $digests[] = $digest;
-                $payloads[] = $this->decode($raw, $keys);
+                $unified = $url !== '' && $url === trim((string) config('execution.erp_snapshot_url'));
+                $payloads[] = $this->decode($raw, $keys, $unified);
             }
             $run->sha256 = count($digests) === 1 ? $digests[0] : hash('sha256', implode('', $digests));
             $run->snapshot_at = max(array_column($payloads, 'snapshot_at'));
@@ -170,6 +171,11 @@ class ErpReadSyncService
             $summary = DB::transaction(function () use ($payloads, $run) {
                 $counts = [];
                 foreach ($payloads as $payload) {
+                    if (Arr::only($payload, self::OPERATIONS['inventory']) !== []) {
+                        $latest = DB::table('execution_erp_sync_states')->where('tenant_key', $run->tenant_key)
+                            ->lockForUpdate()->value('inventory_at');
+                        Execution::require(! $latest || $payload['snapshot_at']->gte(ErpTimestamp::local($latest)), '拒绝较早的库存快照。');
+                    }
                     $this->applySnapshot($payload, $run, $counts);
                 }
 
@@ -203,7 +209,7 @@ class ErpReadSyncService
             $run->fill([
                 'summary' => $summary, 'error_samples' => $samples, 'error_message' => $error,
                 'meta' => ['synced_lot_ids' => array_keys($lotSources), 'lot_sources' => $lotSources],
-                'finished_at' => now()->utc(), 'duration_ms' => (int) ((hrtime(true) - $start) / 1_000_000),
+                'finished_at' => now(), 'duration_ms' => (int) ((hrtime(true) - $start) / 1_000_000),
             ])->save();
         }, 3);
 
@@ -260,10 +266,10 @@ class ErpReadSyncService
         return $feeds !== [];
     }
 
-    private function decode(string $raw, array $keys): array
+    private function decode(string $raw, array $keys, bool $unified): array
     {
         $dispatch = $keys === self::OPERATIONS['material_dispatch'];
-        $payload = $dispatch ? $this->bridge->dispatchPayload($raw) : json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $payload = $dispatch ? $this->bridge->dispatchPayload($raw, $unified) : json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
         Execution::require(is_array($payload), '快照格式无效。');
         $operational = array_intersect($keys, Arr::flatten(self::OPERATIONS));
         // A dedicated feed may return its rows directly. Unified feeds must name the business keys.
@@ -284,7 +290,7 @@ class ErpReadSyncService
         ])->validate();
         Execution::require(array_filter(Arr::except($snapshot, ['locations'])) !== [] || Arr::only($payload, $operational) !== [],
             '快照没有业务记录。');
-        $payload['snapshot_at'] = Carbon::parse($payload['snapshot_at'] ?? now())->utc()->startOfSecond();
+        $payload['snapshot_at'] = ErpTimestamp::local($payload['snapshot_at'] ?? null)->startOfSecond();
 
         return $payload;
     }
@@ -376,9 +382,9 @@ class ErpReadSyncService
                 'quantity' => (int) $line['quantity'], 'active' => (bool) $line['active']];
             $old = DB::table('execution_sales_lines')->where($key)->lockForUpdate()->first();
             if ($old) {
-                Execution::require(Carbon::parse($old->snapshot_at, 'UTC')->lte($at), '拒绝较早的销售快照。');
+                Execution::require(ErpTimestamp::local($old->snapshot_at)->lte($at), '拒绝较早的销售快照。');
                 $action = 'updated';
-                if (Carbon::parse($old->snapshot_at, 'UTC')->eq($at)) {
+                if (ErpTimestamp::local($old->snapshot_at)->eq($at)) {
                     $action = 'skipped';
                     foreach ($values as $k => $v) {
                         Execution::require($v == $old->$k, '相同时间的销售快照内容冲突。');
@@ -662,8 +668,8 @@ class ErpReadSyncService
 
         return [
             'sources' => $sources,
-            'last_success_at' => $state?->last_success_at ? Carbon::parse($state->last_success_at, 'UTC')->toIso8601String() : null,
-            'failed_at' => $state?->failed_at ? Carbon::parse($state->failed_at, 'UTC')->toIso8601String() : null,
+            'last_success_at' => $state?->last_success_at ? ErpTimestamp::local($state->last_success_at)->toIso8601String() : null,
+            'failed_at' => $state?->failed_at ? ErpTimestamp::local($state->failed_at)->toIso8601String() : null,
             'configured' => $configured,
             'configured_feeds' => $feeds,
             'available_scopes' => array_values($scopes),

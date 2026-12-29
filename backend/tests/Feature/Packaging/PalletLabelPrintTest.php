@@ -44,6 +44,7 @@ class PalletLabelPrintTest extends TestCase
     private function pallet(): Pallet
     {
         $wo = WorkOrder::factory()->create();
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
 
         return Pallet::create(['work_order_id' => $wo->id, 'status' => 'open', 'qty' => 5]);
     }

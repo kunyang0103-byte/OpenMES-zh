@@ -11,13 +11,11 @@ use App\Models\ExecutionBadPartEvidence;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionPhotoUpload;
 use App\Services\Execution\StationAssignments;
-use App\Services\Media\ImageSanitizer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
-use InvalidArgumentException;
 use League\Flysystem\FilesystemException;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -31,19 +29,13 @@ class BadPartEvidenceController
         return ExecutionJson::success($photos->map($this->metadata(...)));
     }
 
-    public function store(BadPartEvidenceRequest $request, int $case, ImageSanitizer $images): JsonResponse
+    public function store(BadPartEvidenceRequest $request, int $case): JsonResponse
     {
-        $row = $this->accessibleCase($request, $case, write: true);
-        $file = $request->file('photo');
-        try {
-            $image = $images->sanitize($file->getRealPath());
-        } catch (InvalidArgumentException) {
-            throw ValidationException::withMessages(['photo' => '照片无法解码或尺寸超限，请更换 JPEG、PNG 或 WebP 照片。']);
-        }
-        $photo = new InspectionPhotoUpload($image['bytes'], $image['mime'], $image['extension'],
-            mb_substr(basename(str_replace('\\', '/', $file->getClientOriginalName())), 0, 255));
+        $photo = $request->attributes->get('inspectionPhotoUpload');
+        abort_unless($photo instanceof InspectionPhotoUpload, 409, '上传会话已变化，请重新选择照片。');
 
-        return $photo->transaction(function () use ($request, $row, $photo) {
+        return $photo->transaction(function () use ($request, $case, $photo) {
+            $row = $this->accessibleCase($request, $case, write: true);
             $tenant = $row->tenant_id ?? 0;
             try {
                 $path = $photo->store("bad-part-evidence/{$tenant}/case-{$row->id}");

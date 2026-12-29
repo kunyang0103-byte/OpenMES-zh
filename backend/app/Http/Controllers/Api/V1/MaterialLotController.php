@@ -3,9 +3,9 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\V1\ConsumeMaterialLotRequest;
 use App\Http\Requests\Api\V1\IndexMaterialLotRequest;
 use App\Http\Requests\Api\V1\MaterialLotWhereUsedRequest;
-use App\Models\BatchStep;
 use App\Models\BatchStepLotConsumption;
 use App\Models\Material;
 use App\Models\MaterialLot;
@@ -18,9 +18,7 @@ use App\Services\Traceability\TraceabilityService;
 use App\Services\Warehouse\WarehouseStockService;
 use App\Support\ModuleRegistry;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\Rule;
 
 /**
  * Read API + consumption recording for {@see MaterialLot}.
@@ -188,14 +186,10 @@ class MaterialLotController extends Controller
      * own decrement-and-status update happen atomically — partial writes would
      * leave the lot/qty out of sync with the audit trail.
      */
-    public function consume(Request $request, MaterialLot $materialLot): JsonResponse
+    public function consume(ConsumeMaterialLotRequest $request, MaterialLot $materialLot): JsonResponse
     {
-        $data = $request->validate([
-            'batch_step_id' => ['required', 'integer', 'exists:batch_steps,id'],
-            'quantity' => ['required', 'numeric', 'gt:0'],
-            'sublot_id' => ['nullable', 'integer', Rule::exists('material_sublots', 'id')
-                ->where('parent_lot_id', $materialLot->id)],
-        ]);
+        $data = $request->validated();
+        abort_unless($materialLot->tenant_id === $request->user()->tenant_id, 404);
 
         if (! $materialLot->isAvailable() || $materialLot->isExpired()) {
             return response()->json([
@@ -210,6 +204,7 @@ class MaterialLotController extends Controller
 
         try {
             $consumption = DB::transaction(function () use ($materialLot, $data, $quantity, $request) {
+                $request->steps()->whereKey($data['batch_step_id'])->lockForUpdate()->firstOrFail();
                 $material = $materialLot->material_id
                     ? Material::whereKey($materialLot->material_id)->lockForUpdate()->first()
                     : null;

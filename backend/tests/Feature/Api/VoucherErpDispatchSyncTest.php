@@ -636,4 +636,23 @@ class VoucherErpDispatchSyncTest extends TestCase
         $this->flushSession();
         $this->getJson($path)->assertUnauthorized();
     }
+
+    public function test_invalid_dispatch_rows_are_reported_and_missing_unified_section_is_safe(): void
+    {
+        $voucher = $this->voucher();
+        $this->rows[] = ['quantity' => -1];
+        $this->rows[] = 'invalid';
+        $path = $this->url($voucher);
+        $this->getJson($path)->assertOk()->assertJsonCount(1, 'data.candidates')
+            ->assertJsonPath('data.auto_sync_candidate_group_key', null)
+            ->assertJsonPath('data.warnings.0', '已过滤 2 条无效发料记录，请核对源文件行号 2、3。');
+        $url = 'https://unified.example.test/erp';
+        config(['execution.erp_read_feeds' => [], 'execution.erp_snapshot_url' => $url]);
+        Http::fake([$url => Http::response(['sales' => []])]);
+        $this->getJson($path)->assertOk()->assertJsonCount(0, 'data.candidates')
+            ->assertJsonPath('data.message', '统一快照未提供发料记录，请核对 ERP 只读数据源。');
+        config(['execution.erp_read_feeds.material_dispatch' => $url]);
+        $this->getJson($path)->assertUnprocessable();
+        $this->assertDatabaseCount('execution_transfers', 0);
+    }
 }

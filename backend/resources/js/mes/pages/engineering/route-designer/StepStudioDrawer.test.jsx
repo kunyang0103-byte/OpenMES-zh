@@ -154,6 +154,117 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
+describe('工序协作与测试报告', () => {
+    const control = (name) => [...container.querySelectorAll('label')].find((el) => el.textContent.trim().startsWith(name)).control;
+    const choices = (name) => [...control(name).options].map((option) => option.value);
+    const stations = [
+        { ...baseData.stations[0], is_active: true, capability_ids: [11] },
+        { ...baseData.stations[1], is_active: false, capability_ids: [12] },
+        { ...baseData.stations[2], is_active: true, capability_ids: [12] },
+        { id: 103, name: '二号装配工位', line_id: 1, is_active: true, capability_ids: [11] },
+    ];
+    const openCooperation = () => act(async () => container.querySelector('[aria-label="协作设置"]').click());
+
+    it.each([
+        [{ station_id: 103 }, { station: 103 }],
+        [{ capability_id: 11 }, { capability_id: 11 }],
+        [{ station_id: 201 }, { station: 101 }],
+        [{ station_id: 102 }, { station: 101 }],
+    ])('双签默认岗位及工位按当前工序配置初始化 %j', async (initialStep, binding) => {
+        let latest;
+        await act(async () => root.render(<Harness initialStep={initialStep} initialTab="actions" dataOverrides={{ stations }}
+            onStepSnapshot={(step) => { latest = step; }} />));
+        await openCooperation();
+        await act(async () => container.querySelector('[aria-label="双人签认"]').click());
+        expect(latest.actions[0].dual_sign).toEqual([
+            { label: '一签', responsible: '一签', ...binding }, { label: '二签', responsible: '二签', ...binding },
+        ]);
+        expect(choices('一签工位')).toEqual(['', '101', '103']);
+        expect(choices('二签工位能力')).toEqual(['', '11']);
+        await enter(control('一签作业名称'), '扭矩确认');
+        await enter(control('一签责任岗位'), '装配岗');
+        await selectValue(control('一签工位'), 103);
+        await selectValue(control('二签工位能力'), 11);
+        expect(latest.actions[0].dual_sign).toEqual([
+            { label: '扭矩确认', responsible: '装配岗', station: 103, capability_id: null },
+            { label: '二签', responsible: '二签', station: null, capability_id: 11 },
+        ]);
+    });
+
+    it('旧双签未填责任岗位时不借用作业名称，只读图标说明原因', async () => {
+        const actions = [{ id: 'check', action_version_id: 2, dual_sign: [{ label: '签名甲' }, { label: '签名乙' }] }];
+        await act(async () => root.render(<Harness initialStep={{ actions }} initialTab="actions" readOnly />));
+        expect(control('一签责任岗位').value).toBe('');
+        expect(control('二签作业名称').value).toBe('签名乙');
+        expect(control('一签工位').disabled).toBe(true);
+        const more = container.querySelector('.rd2-ac-tools button:disabled');
+        expect(more.title).toContain('只读');
+        expect(more.getAttribute('aria-label')).toContain('只读');
+        const next = container.querySelector('.rd2-dr-nav button:disabled');
+        expect(next.title).toContain('最后一道工序');
+        expect(next.getAttribute('aria-label')).toContain('下一道工序');
+    });
+
+    it('普通预装限本线，备库可跨线并指定版本和质检，清空编码时清除跨线绑定', async () => {
+        let latest;
+        await act(async () => root.render(<Harness initialTab="actions" dataOverrides={{ stations }}
+            onStepSnapshot={(step) => { latest = step; }} />));
+        const feeder = () => latest.actions[0].parallel_preassembly[0];
+        await openCooperation();
+        await act(async () => container.querySelector('[aria-label="允许并行预装"]').click());
+        expect(choices('预装工位')).toEqual(['', '101', '103']);
+        expect(choices('预装工位能力')).toEqual(['', '11']);
+        await enter(control('预装作业名称'), '组装支架');
+        await enter(control('预装责任岗位'), '预装岗');
+        await selectValue(control('预装工位能力'), 11);
+        expect(feeder()).toMatchObject({ station: null, capability_id: 11 });
+        await enter(control('预装件编码'), 'MOD');
+        expect(choices('预装工位')).toEqual(['', '101', '201', '103']);
+        await selectValue(control('预装工位'), 201);
+        await selectValue(control('预装工位能力'), 12);
+        await enter(control('预装件版本'), 'B2');
+        await act(async () => control('预装件需要质检').click());
+        const quantity = control('预装数量');
+        expect(quantity.max).toBe('20');
+        await enter(quantity, '');
+        expect(quantity.value).toBe('');
+        await enter(quantity, '20');
+        await enter(quantity, '21');
+        expect(feeder()).toEqual({
+            label: '组装支架', responsible: '预装岗', station: 201, capability_id: 12, quantity: 20,
+            item_code: 'MOD', revision: 'B2', requires_quality: true, bom_mode: 'module',
+        });
+        await act(async () => quantity.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+        expect(quantity.value).toBe('20');
+        await enter(control('预装件编码'), '  ');
+        expect(choices('预装工位')).toEqual(['', '101', '103']);
+        expect(feeder()).toMatchObject({ station: null, capability_id: null });
+    });
+
+    it.each(['沿用设备结果', '移除动作'])('%s会同步清除无报告支撑的复测规则', async (operation) => {
+        let latest;
+        const actions = [...baseData.actions, { id: 4, kind: 'device_test', name: '设备测试' }];
+        const step = {
+            actions: [{ id: 'test', action_version_id: 4, test_report: { mode: 'manual', min_reports: 1 } }],
+            quality_disposition: { mode: 'direct_retest' }, failure_routing: { mode: 'direct_recheck' },
+        };
+        await act(async () => root.render(<Harness initialStep={step} initialTab="actions" dataOverrides={{ actions }}
+            onStepSnapshot={(s) => { latest = s; }} />));
+        if (operation === '移除动作') {
+            await act(async () => container.querySelector('[aria-label="更多动作操作"]').click());
+        }
+        await act(async () => findButton(operation).click());
+        expect(latest).not.toHaveProperty('quality_disposition');
+        if (operation === '沿用设备结果') {
+            expect(latest.actions[0].test_report).toBeNull();
+            expect(latest.failure_routing).toEqual({ mode: 'direct_recheck' });
+        } else {
+            expect(latest.actions).toEqual([]);
+            expect(latest.failure_routing).toBeUndefined();
+        }
+    });
+});
+
 describe('StepStudioDrawer — 工位绑定方式与 patchClean 重置行为', () => {
     it('每日首件独立启用，切换每 N 台时保持选中，只读时禁用', async () => {
         let step;
@@ -383,19 +494,45 @@ describe('StepStudioDrawer — 工位绑定方式与 patchClean 重置行为', (
         expect('min_operators' in latestStep).toBe(false);
         expect(input.value).toBe('1');
 
-        // Set to 3 then clear to '' -> deletes key and displays 1
+        // Clearing and invalid input stay local until a valid integer is entered.
         await enter(input, '3');
         expect(latestStep.min_operators).toBe(3);
         await enter(input, '');
-        expect('min_operators' in latestStep).toBe(false);
-        expect(input.value).toBe('1');
-
-        // Set to 2 then enter 0 -> deletes key and displays 1
-        await enter(input, '2');
-        expect(latestStep.min_operators).toBe(2);
+        expect(latestStep.min_operators).toBe(3);
+        expect(input.value).toBe('');
         await enter(input, '0');
-        expect('min_operators' in latestStep).toBe(false);
-        expect(input.value).toBe('1');
+        expect(latestStep.min_operators).toBe(3);
+        await enter(input, '11');
+        await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+        expect(input.value).toBe('3');
+        expect(latestStep.min_operators).toBe(3);
+        await enter(input, '10');
+        expect(latestStep.min_operators).toBe(10);
+    });
+
+    it('巡检频率与工装数量可清空重输，范围外的数值不修改工序', async () => {
+        let latest;
+        await act(async () => root.render(<Harness initialStep={{ ipqc_every: 5, tools: [{ name: '扳手', quantity: 2 }] }}
+            onStepSnapshot={(step) => { latest = step; }} />));
+        const ipqc = container.querySelector('[aria-label="IPQC 巡检频率"]');
+        await enter(ipqc, '');
+        expect(ipqc.value).toBe('');
+        expect(latest.ipqc_every).toBe(5);
+        await enter(ipqc, '999999');
+        await enter(ipqc, '1000000');
+        expect(latest.ipqc_every).toBe(999999);
+        await enter(ipqc, '0');
+        expect(latest.ipqc_every).toBe(0);
+        await act(async () => findButtonContaining('SOP 与工装').click());
+        const quantity = container.querySelector('[aria-label="工装数量 1"]');
+        await enter(quantity, '');
+        expect(quantity.value).toBe('');
+        expect(latest.tools[0].quantity).toBe(2);
+        await enter(quantity, '999');
+        await enter(quantity, '1000');
+        expect(latest.tools[0].quantity).toBe(999);
+        await act(async () => quantity.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+        expect(quantity.value).toBe('999');
     });
 
     it('clears join_mode, failure_routing, and cross_role_stations back to empty/default', async () => {
@@ -688,6 +825,17 @@ describe('StepStudioDrawer — SOP 辅料清单渐进式 Combobox', () => {
         await enter(codeInput(), '');
         expect(latestStep.consumables).toEqual([{ name: '螺纹防松胶 243', qty_note: '按需' }]);
         expect('code' in latestStep.consumables[0]).toBe(false);
+    });
+
+    it('选择自定义辅料只清除旧物料绑定，保留手输名称及用量', async () => {
+        let latest;
+        const initialStep = { consumables: [{ name: sampleMaterials[0].name, code: sampleMaterials[0].code, material_id: 1, qty_note: '按需' }] };
+        await act(async () => root.render(<Harness initialTab="sop" initialStep={initialStep}
+            dataOverrides={{ materials: sampleMaterials }} onStepSnapshot={(s) => { latest = s; }} />));
+        await enter(consumableInput(), '擦拭棉');
+        await act(async () => listbox().querySelector('.rd2-ccombo-custom').click());
+        expect(codeInput().value).toBe('');
+        expect(latest.consumables).toEqual([{ name: '擦拭棉', qty_note: '按需' }]);
     });
 
     it('preserves free-text uncatalogued consumables on Enter and blur without clearing or blocking', async () => {

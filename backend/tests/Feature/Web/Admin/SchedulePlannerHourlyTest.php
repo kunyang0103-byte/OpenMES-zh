@@ -6,9 +6,12 @@ use App\Models\Line;
 use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Schedule\SchedulePlannerService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Inertia\Testing\AssertableInertia;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -87,7 +90,7 @@ class SchedulePlannerHourlyTest extends TestCase
         // Inertia props (nested under the root Blade view's `page` variable)
         // rather than Blade view variables.
         $response->assertInertia(
-            fn (\Inertia\Testing\AssertableInertia $page) => $page
+            fn (AssertableInertia $page) => $page
                 ->component('admin/schedule/Planner')
                 ->where('viewMode', 'daily')
                 ->where('slotMinutes', 15)
@@ -147,7 +150,7 @@ class SchedulePlannerHourlyTest extends TestCase
 
         $response->assertOk();
         $response->assertInertia(
-            fn (\Inertia\Testing\AssertableInertia $page) => $page
+            fn (AssertableInertia $page) => $page
                 ->component('admin/schedule/Planner')
                 ->where('viewMode', 'weekly')
                 ->has('workOrders')
@@ -586,5 +589,23 @@ class SchedulePlannerHourlyTest extends TestCase
 
         $response->assertOk();
         $this->assertSame(15, $response->viewData('page')['props']['slotMinutes']);
+    }
+
+    public function test_resize_rejects_zero_or_negative_time_even_when_conflict_override_is_set(): void
+    {
+        $this->actingAs($this->admin);
+        $order = $this->createWO($this->createLine(), [
+            'planned_start_at' => $this->mondayAt('08:00'), 'planned_end_at' => $this->mondayAt('09:00'),
+        ]);
+        $service = app(SchedulePlannerService::class);
+        foreach (['08:00', '07:00'] as $end) {
+            try {
+                $service->resizeOrder($order, ['planned_end_at' => $this->mondayAt($end)->toDateTimeString()], true);
+                $this->fail('不能保存无效时间窗口。');
+            } catch (ValidationException $e) {
+                $this->assertArrayHasKey('planned_end_at', $e->errors());
+            }
+            $this->assertSame('09:00', $order->fresh()->planned_end_at->format('H:i'));
+        }
     }
 }

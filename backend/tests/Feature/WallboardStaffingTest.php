@@ -20,6 +20,7 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
 class WallboardStaffingTest extends TestCase
@@ -407,9 +408,29 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame(2, $line['good_output_today']);
         $this->assertEquals(2, $line['planned_output']);
 
-        $this->actor->assignRole(\Spatie\Permission\Models\Role::findOrCreate('Admin', 'web'));
+        $this->actor->assignRole(Role::findOrCreate('Admin', 'web'));
         $this->actingAs($this->actor)->getJson('/api/mes/v1/wallboard')
             ->assertOk()
             ->assertJsonFragment(['available_shifts' => [ExecutionShiftStaffing::DEFAULT_SHIFT, '夜班', 'Day shift']]);
+    }
+
+    public function test_history_keeps_unresolved_alerts_without_a_bound_order_id_list_or_schema_probe(): void
+    {
+        $this->actingAs($this->actor);
+        $orders = WorkOrder::factory()->count(40)->create(['tenant_id' => $this->actor->tenant_id,
+            'line_id' => $this->line->id, 'status' => WorkOrder::STATUS_DONE]);
+        Issue::factory()->create(['work_order_id' => $orders->first()->id, 'reported_by_id' => $this->actor->id]);
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        $snapshot = $this->wallboard->snapshot($this->actor->tenant_id);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertSame([], $snapshot['lines'][0]['active_work_orders']);
+        $this->assertSame(1, $snapshot['summary']['active_alerts_count']);
+        foreach ($queries as $query) {
+            $this->assertLessThan(40, count($query['bindings']), $query['query']);
+            $this->assertStringNotContainsString('information_schema', strtolower($query['query']));
+        }
     }
 }

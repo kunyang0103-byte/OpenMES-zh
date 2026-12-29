@@ -32,6 +32,9 @@ class TestLogParser
     /** @throws InvalidArgumentException when no format recognises the content */
     public function parseString(string $jsonl): ?TestRun
     {
+        if (str_starts_with($jsonl, "\xEF\xBB\xBF")) {
+            $jsonl = substr($jsonl, 3);
+        }
         $records = [];
         foreach (preg_split('/\r?\n/', $jsonl) as $line) {
             $line = trim($line);

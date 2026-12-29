@@ -7,6 +7,7 @@ use App\Models\BatchStep;
 use App\Models\BatchStepLotConsumption;
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -26,6 +27,20 @@ class MaterialLotGenealogyTest extends TestCase
         Role::findOrCreate('Admin', 'web');
         $this->user = User::factory()->create();
         $this->user->assignRole('Admin');
+    }
+
+    public function test_consume_denies_unrelated_actor_and_foreign_step_without_stock_changes(): void
+    {
+        $order = WorkOrder::factory()->create(['tenant_id' => Tenant::factory(), 'process_snapshot' => []]);
+        $step = BatchStep::factory()->create(['batch_id' => Batch::factory()->create(['work_order_id' => $order->id])->id]);
+        $lot = MaterialLot::factory()->create(['quantity_available' => 10, 'status' => MaterialLot::STATUS_RELEASED]);
+        $path = "/api/v1/material-lots/$lot->id/consume";
+        $data = ['batch_step_id' => $step->id, 'quantity' => 2];
+        $this->postJson($path, $data)->assertUnauthorized();
+        $this->actingAs(User::factory()->create())->postJson($path, $data)->assertForbidden();
+        $this->actingAs($this->user)->postJson($path, $data)->assertUnprocessable()->assertJsonValidationErrors('batch_step_id');
+        $this->assertEquals(10, $lot->fresh()->quantity_available);
+        $this->assertDatabaseCount('batch_step_lot_consumption', 0);
     }
 
     public function test_forward_genealogy_returns_consumptions_with_batch_chain(): void

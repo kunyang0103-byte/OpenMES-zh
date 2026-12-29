@@ -8,12 +8,21 @@ use App\Models\OeeRecord;
 use App\Models\ProcessTemplate;
 use App\Models\Shift;
 use App\Support\ShiftWindow;
+use App\Support\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 class OeeCalculationService
 {
+    public static function dailyCacheKey(): string
+    {
+        $context = app(TenantContext::class);
+        $tenant = $context->isEstablished() ? $context->id() : auth()->user()?->tenant_id;
+
+        return 'oee_calculated_'.($tenant ?? 'global').'_'.today()->toDateString();
+    }
+
     public function __construct(
         protected DowntimeService $downtimeService,
     ) {}
@@ -78,6 +87,7 @@ class OeeCalculationService
                 'record_date' => $date->toDateString(),
             ],
             [
+                'tenant_id' => $line->tenant_id,
                 'planned_minutes' => $netPlannedMinutes,
                 'operating_minutes' => $operatingMinutes,
                 'downtime_minutes' => $lossDowntime,
@@ -96,14 +106,26 @@ class OeeCalculationService
     /**
      * Calculate OEE for all active lines for a given date.
      */
-    public function calculateAll(Carbon $date): array
+    public function calculateAll(Carbon $date, ?Line $only = null, bool $scheduled = false): array
     {
-        $lines = Line::where('is_active', true)->get();
+        $lines = $only ? [$only] : Line::where('is_active', true)->get();
         $records = [];
         // Loaded once: each shift's coverage is then worked out once, not per line.
         $active = Shift::where('is_active', true)->get();
 
         foreach ($lines as $line) {
+            // At 01:00 yesterday's night shift can still be running. Finalize the
+            // preceding occurrence on this run and leave the open occurrence for tomorrow.
+            if ($scheduled) {
+                $prior = $date->copy()->subDay();
+                foreach ($this->shiftsSetFor($line, $prior, $active) as $night) {
+                    $window = ShiftWindow::startingOn($night, $prior);
+                    if ($window->end->gt($date->copy()->startOfDay()) && $window->end->lte(now())
+                        && ($record = $this->calculateForDate($line, $prior, $night))) {
+                        $records[] = $record;
+                    }
+                }
+            }
             $shifts = $this->shiftsSetFor($line, $date, $active);
 
             if ($shifts->isEmpty()) {
@@ -114,6 +136,9 @@ class OeeCalculationService
                 }
             } else {
                 foreach ($shifts as $shift) {
+                    if ($scheduled && ShiftWindow::startingOn($shift, $date)->end->gt(now())) {
+                        continue;
+                    }
                     $record = $this->calculateForDate($line, $date, $shift);
                     if ($record) {
                         $records[] = $record;
@@ -254,6 +279,7 @@ class OeeCalculationService
             ->whereDate('batches.completed_at', '>=', $date->copy()->subDays(30))
             ->join('work_orders', 'batches.work_order_id', '=', 'work_orders.id')
             ->where('work_orders.line_id', $line->id)
+            ->whereNull('work_orders.deleted_at')
             ->whereNotNull('work_orders.process_snapshot')
             ->selectRaw("work_orders.process_snapshot->>'template_id' as tpl_id")
             ->groupBy('tpl_id')

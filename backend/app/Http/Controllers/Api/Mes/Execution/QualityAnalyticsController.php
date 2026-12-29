@@ -72,8 +72,21 @@ class QualityAnalyticsController
 
     private function yieldSummary(?int $tenantId, Closure $orders, CarbonImmutable $from, CarbonImmutable $until, array &$daily): array
     {
-        // One execution card per unit. Use the decision / final check once, even if shipment is later.
-        $units = SerialUnit::where('serial_units.tenant_id', $tenantId)->whereHas('workOrder', $orders)
+        // Narrow by individual wall-clock columns before resolving the effective date.
+        $orderIds = $orders(WorkOrder::query())->select('id');
+        $window = fn ($q, $column) => $q->where($column, '>=', $from)->where($column, '<', $until);
+        $candidates = DB::table('serial_units')->where('tenant_id', $tenantId)->whereIn('work_order_id', $orderIds)
+            ->where(fn ($q) => $q->where(fn ($q) => $window($q, 'produced_at'))
+                ->orWhere(fn ($q) => $window($q->whereNull('produced_at'), 'shipped_at'))
+                ->orWhere(fn ($q) => $window($q->whereNull('produced_at')->whereNull('shipped_at'), 'updated_at')))
+            ->select('id')
+            ->unionAll(DB::table('execution_cards')->select('serial_unit_id')->whereIn('work_order_id', $orderIds)
+                ->where(fn ($q) => $q->where(fn ($q) => $window($q, 'fqc_at'))
+                    ->orWhere(fn ($q) => $window($q->whereNull('fqc_at'), 'completed_at'))))
+            ->unionAll($window(DB::table('execution_scrap_decisions as d')->join('execution_cards as c', 'c.id', '=', 'd.original_card_id'),
+                'd.created_at')->whereIn('c.work_order_id', $orderIds)->select('c.serial_unit_id'));
+        $units = SerialUnit::where('serial_units.tenant_id', $tenantId)->whereIn('serial_units.work_order_id', $orderIds)
+            ->whereIn('serial_units.id', $candidates)
             ->leftJoin('execution_cards as c', fn ($join) => $join->on('c.serial_unit_id', '=', 'serial_units.id')
                 ->on('c.work_order_id', '=', 'serial_units.work_order_id'))
             ->leftJoin('execution_scrap_decisions as d', 'd.original_card_id', '=', 'c.id')
@@ -82,36 +95,47 @@ class QualityAnalyticsController
             ->select(['serial_units.id', 'serial_units.status', 'serial_units.work_order_id', 'c.id as card_id', 'c.batch_id', 'd.id as decision_id'])
             ->selectRaw('COALESCE(d.created_at, c.fqc_at, c.completed_at, serial_units.produced_at, serial_units.shipped_at, serial_units.updated_at) as finished_at');
 
-        // Legacy rework/scrap rows identify an order, not a serial. Only a routed issue
-        // can attribute one to an individual unit without penalising its siblings.
-        $routed = Issue::query()->join('execution_issue_routing as r', 'r.issue_id', '=', 'issues.id')
-            ->whereColumn('r.serial_unit_id', 'u.id')->whereColumn('issues.work_order_id', 'u.work_order_id')
-            ->select('issues.id');
-        $rows = DB::query()->fromSub($units, 'u')->where('finished_at', '>=', $from->utc())->where('finished_at', '<', $until->utc())
-            ->select('u.*')
-            ->selectSub(DB::table('execution_reworks')->whereColumn('card_id', 'u.card_id')->selectRaw('1')->limit(1), 'reworked')
-            ->selectSub(ReworkOperation::whereColumn('work_order_id', 'u.work_order_id')->whereIn('issue_id', $routed)->selectRaw('1')->limit(1), 'issue_rework')
-            ->selectSub(ScrapEntry::whereColumn('work_order_id', 'u.work_order_id')->whereIn('issue_id', $routed)->selectRaw('1')->limit(1), 'issue_scrap')
-            ->selectSub(ExecutionBadPartCase::where('tenant_id', $tenantId)->whereColumn('serial_unit_id', 'u.id')
-                ->whereColumn('work_order_id', 'u.work_order_id')->where('status', '!=', ExecutionBadPartCase::CANCELLED)->selectRaw('1')->limit(1), 'bad_part')
-            ->selectSub(DB::table('execution_holds')->whereColumn('batch_id', 'u.batch_id')
-                ->where(fn ($q) => $q->whereNull('card_id')->orWhereColumn('card_id', 'u.card_id'))
-                ->whereIn('kind', ['test', 'ipqc', ProcessInspectionService::HOLD_KIND])->selectRaw('1')->limit(1), 'held')
-            ->selectSub(DB::table('unit_step_history')->whereColumn('serial_unit_id', 'u.id')
-                ->where(fn ($q) => $q->where('result', 'fail')->orWhere('parameters->event', 'blocked'))->selectRaw('1')->limit(1), 'failed');
+        DB::query()->fromSub($units, 'u')->where('finished_at', '>=', $from)->where('finished_at', '<', $until)
+            ->chunkById(500, function (Collection $rows) use ($tenantId, &$daily) {
+                $ids = $rows->pluck('id');
+                $cards = $rows->pluck('card_id')->filter();
+                $reworks = DB::table('execution_reworks')->whereIn('card_id', $cards)->distinct()->pluck('card_id')->flip();
+                $holds = DB::table('execution_holds')->whereIn('batch_id', $rows->pluck('batch_id')->filter()->unique())
+                    ->where(fn ($q) => $q->whereNull('card_id')->orWhereIn('card_id', $cards))
+                    ->whereIn('kind', ['test', 'ipqc', ProcessInspectionService::HOLD_KIND])->distinct()->get(['card_id', 'batch_id']);
+                $heldBatches = $holds->whereNull('card_id')->pluck('batch_id')->flip();
+                $heldCards = $holds->whereNotNull('card_id')->pluck('card_id')->flip();
+                $failed = DB::table('unit_step_history')->whereIn('serial_unit_id', $ids)
+                    ->where(fn ($q) => $q->where('result', 'fail')->orWhere('parameters->event', 'blocked'))
+                    ->distinct()->pluck('serial_unit_id')->flip();
+                $badParts = ExecutionBadPartCase::where('tenant_id', $tenantId)->whereIn('serial_unit_id', $ids)
+                    ->where('status', '!=', ExecutionBadPartCase::CANCELLED)->distinct()->get(['serial_unit_id', 'work_order_id'])
+                    ->keyBy(fn ($row) => $row->serial_unit_id.':'.$row->work_order_id);
 
-        foreach ($rows->cursor() as $unit) {
-            $date = CarbonImmutable::parse($unit->finished_at, 'UTC')->setTimezone($from->timezone)->toDateString();
-            $daily[$date] ??= $this->emptyDay($date);
-            $reworked = $unit->reworked || $unit->issue_rework;
-            $scrapped = $unit->status === SerialUnit::STATUS_SCRAPPED || $unit->decision_id || $unit->issue_scrap;
-            $defective = $reworked || $scrapped || $unit->held || $unit->failed || $unit->bad_part;
-            $daily[$date]['total_units']++;
-            $daily[$date]['first_pass_units'] += (int) ! $defective;
-            $daily[$date]['reworked_units'] += (int) $reworked;
-            $daily[$date]['scrapped_units'] += (int) $scrapped;
-            $daily[$date]['defective_units'] += (int) $defective;
-        }
+                // Order-level rework and scrap count only when explicitly routed to this serial on the same order.
+                $routed = Issue::query()->join('execution_issue_routing as r', 'r.issue_id', '=', 'issues.id')
+                    ->whereIn('r.serial_unit_id', $ids)->select(['issues.id', 'issues.work_order_id', 'r.serial_unit_id']);
+                $affected = fn ($query, $table) => $query->joinSub($routed, 'r', fn ($join) => $join->on('r.id', '=', $table.'.issue_id')
+                    ->on('r.work_order_id', '=', $table.'.work_order_id'))->distinct()->get(['r.serial_unit_id', 'r.work_order_id'])
+                    ->keyBy(fn ($row) => $row->serial_unit_id.':'.$row->work_order_id);
+                $issueReworks = $affected(ReworkOperation::query(), 'rework_operations');
+                $issueScrap = $affected(ScrapEntry::query(), 'scrap_entries');
+
+                foreach ($rows as $unit) {
+                    $date = substr($unit->finished_at, 0, 10);
+                    $daily[$date] ??= $this->emptyDay($date);
+                    $key = $unit->id.':'.$unit->work_order_id;
+                    $reworked = $reworks->has($unit->card_id) || $issueReworks->has($key);
+                    $scrapped = $unit->status === SerialUnit::STATUS_SCRAPPED || $unit->decision_id || $issueScrap->has($key);
+                    $defective = $reworked || $scrapped || $heldCards->has($unit->card_id) || $heldBatches->has($unit->batch_id)
+                        || $failed->has($unit->id) || $badParts->has($key);
+                    $daily[$date]['total_units']++;
+                    $daily[$date]['first_pass_units'] += (int) ! $defective;
+                    $daily[$date]['reworked_units'] += (int) $reworked;
+                    $daily[$date]['scrapped_units'] += (int) $scrapped;
+                    $daily[$date]['defective_units'] += (int) $defective;
+                }
+            }, 'u.id', 'id');
 
         $summary = [];
         foreach (['total_units', 'first_pass_units', 'reworked_units', 'scrapped_units', 'defective_units'] as $key) {

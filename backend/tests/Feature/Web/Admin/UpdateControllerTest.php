@@ -5,8 +5,10 @@ namespace Tests\Feature\Web\Admin;
 use App\Http\Controllers\Web\Admin\UpdateController;
 use App\Jobs\ApplyUpdateJob;
 use App\Models\SystemUpdate;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Services\UpdateApplier;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
@@ -18,12 +20,13 @@ class UpdateControllerTest extends TestCase
     use RefreshDatabase;
 
     protected User $admin;
+
     protected User $operator;
 
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
 
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
@@ -52,8 +55,8 @@ class UpdateControllerTest extends TestCase
     {
         Http::fake([
             'getopenmes.com/*' => Http::response([
-                'version'     => 'v999.0.0',
-                'name'        => 'OpenMES v999.0.0',
+                'version' => 'v999.0.0',
+                'name' => 'OpenMES v999.0.0',
                 'release_url' => 'https://example.com/r',
             ], 200),
         ]);
@@ -63,7 +66,7 @@ class UpdateControllerTest extends TestCase
         $response->assertOk();
         $response->assertJson([
             'available' => true,
-            'latest'    => 'v999.0.0',
+            'latest' => 'v999.0.0',
         ]);
     }
 
@@ -74,7 +77,7 @@ class UpdateControllerTest extends TestCase
         Http::fake([
             'getopenmes.com/*' => Http::response([
                 'version' => $current,
-                'name'    => "OpenMES {$current}",
+                'name' => "OpenMES {$current}",
             ], 200),
         ]);
 
@@ -85,6 +88,32 @@ class UpdateControllerTest extends TestCase
     }
 
     // ── apply() ──────────────────────────────────────────────────────────────
+
+    public function test_production_apply_requires_explicit_enablement_before_lock_or_dispatch(): void
+    {
+        Bus::fake();
+        Cache::put(UpdateApplier::CHECK_CACHE_KEY, ['version' => 'v9.0.0'], 60);
+        $this->app->instance('env', 'production');
+        try {
+            $this->actingAs($this->admin)->post('/admin/update/apply')->assertForbidden();
+            Bus::assertNothingDispatched();
+            config(['openmmes.self_update_enabled' => true]);
+            $this->post('/admin/update/apply')->assertRedirect();
+            Bus::assertDispatchedTimes(ApplyUpdateJob::class, 1);
+        } finally {
+            $this->app->instance('env', 'testing');
+        }
+    }
+
+    public function test_named_tenant_admin_cannot_access_update_endpoints(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $tenantAdmin = User::factory()->admin()->create(['tenant_id' => $tenant->id]);
+        $this->actingAs($tenantAdmin)->getJson('/admin/update/check')->assertForbidden();
+        $this->actingAs($tenantAdmin)->getJson('/admin/update/status')->assertForbidden();
+        $this->actingAs($tenantAdmin)->getJson('/admin/update/history')->assertForbidden();
+        $this->actingAs($tenantAdmin)->post('/admin/update/apply')->assertForbidden();
+    }
 
     public function test_apply_returns_error_when_no_cached_check(): void
     {
@@ -127,8 +156,8 @@ class UpdateControllerTest extends TestCase
     public function test_apply_rejects_when_update_already_in_progress(): void
     {
         Cache::put(UpdateApplier::STATUS_CACHE_KEY, [
-            'state'      => 'copying',
-            'version'    => 'v9.0.0',
+            'state' => 'copying',
+            'version' => 'v9.0.0',
             'started_at' => now()->toIso8601String(),
             'updated_at' => now()->toIso8601String(),
         ], 60);
@@ -209,7 +238,7 @@ class UpdateControllerTest extends TestCase
     public function test_status_returns_cached_state(): void
     {
         Cache::put(UpdateApplier::STATUS_CACHE_KEY, [
-            'state'    => 'downloading',
+            'state' => 'downloading',
             'progress' => 20,
         ], 60);
 
@@ -252,26 +281,26 @@ class UpdateControllerTest extends TestCase
     public function test_history_returns_recent_updates_with_user(): void
     {
         $completed = SystemUpdate::create([
-            'user_id'              => $this->admin->id,
-            'from_version'         => 'v1.0.0',
-            'to_version'           => 'v1.1.0',
-            'state'                => SystemUpdate::STATE_COMPLETED,
-            'started_at'           => now()->subMinutes(5),
-            'finished_at'          => now()->subMinutes(4),
-            'duration_seconds'     => 60,
-            'files_copied'         => 42,
+            'user_id' => $this->admin->id,
+            'from_version' => 'v1.0.0',
+            'to_version' => 'v1.1.0',
+            'state' => SystemUpdate::STATE_COMPLETED,
+            'started_at' => now()->subMinutes(5),
+            'finished_at' => now()->subMinutes(4),
+            'duration_seconds' => 60,
+            'files_copied' => 42,
             'composer_install_ran' => true,
-            'checksum_verified'    => true,
+            'checksum_verified' => true,
         ]);
 
         $failed = SystemUpdate::create([
-            'user_id'      => $this->admin->id,
+            'user_id' => $this->admin->id,
             'from_version' => 'v1.1.0',
-            'to_version'   => 'v1.2.0',
-            'state'        => SystemUpdate::STATE_FAILED,
-            'started_at'   => now()->subMinute(),
-            'finished_at'  => now(),
-            'error'        => 'boom',
+            'to_version' => 'v1.2.0',
+            'state' => SystemUpdate::STATE_FAILED,
+            'started_at' => now()->subMinute(),
+            'finished_at' => now(),
+            'error' => 'boom',
         ]);
 
         $response = $this->actingAs($this->admin)->getJson('/admin/update/history');

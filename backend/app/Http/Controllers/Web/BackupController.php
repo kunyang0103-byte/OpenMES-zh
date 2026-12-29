@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\EnsureStandaloneAdmin;
 use App\Http\Requests\ResetSystemRequest;
 use App\Http\Requests\UploadBackupRequest;
 use App\Models\AuditLog;
@@ -10,12 +11,18 @@ use App\Models\Tenant;
 use App\Models\User;
 use App\Support\SafeZipExtractor;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Controllers\HasMiddleware;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
-class BackupController extends Controller
+class BackupController extends Controller implements HasMiddleware
 {
+    public static function middleware(): array
+    {
+        return [EnsureStandaloneAdmin::class];
+    }
+
     private function getBackupsDir(): string
     {
         $dir = storage_path('app/backups');

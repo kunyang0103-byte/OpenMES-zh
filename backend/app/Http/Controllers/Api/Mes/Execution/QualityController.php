@@ -42,6 +42,7 @@ use App\Services\Quality\ReceivingSamplingService;
 use App\Services\Traceability\LotWhereUsedService;
 use App\Services\Traceability\SerialTraceService;
 use App\Support\UnitSerialisation;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -95,7 +96,18 @@ class QualityController
 
     private function fqcCandidates(User $actor, ?int $unitId = null, string $shortageScope = 'ready')
     {
-        $query = $this->cards($actor)->when($unitId !== null, fn ($q) => $q->where('serial_unit_id', $unitId))
+        $query = $this->fqcBase($actor, $unitId);
+        $ready = [];
+        $this->eachReadyFqc(clone $query, function (Collection $cards) use (&$ready) {
+            array_push($ready, ...$cards->pluck('id')->all());
+        });
+
+        return $this->shortageScope($query->whereIntegerInRaw('execution_cards.id', $ready), $actor, $shortageScope);
+    }
+
+    private function fqcBase(User $actor, ?int $unitId = null)
+    {
+        return $this->cards($actor)->when($unitId !== null, fn ($q) => $q->where('serial_unit_id', $unitId))
             ->whereNull('fqc_at')->whereIn('serial_unit_id',
                 SerialUnit::where('tenant_id', $actor->tenant_id)->whereNotNull('serial_no')
                     ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
@@ -110,14 +122,19 @@ class QualityController
                 ->where(fn ($q) => $q->whereNull('h.card_id')->orWhereColumn('h.card_id', 'execution_cards.id'))->whereNull('h.cleared_at'))
             ->whereExists(fn ($q) => $q->from('execution_passes as p')->whereColumn('p.card_id', 'execution_cards.id')
                 ->whereNull('p.invalidated_at')->whereNotNull('p.finished_at'));
-        $plans = [];
-        $ready = (clone $query)->lazyById()->filter(function ($card) use (&$plans) {
-            $plan = $plans[$card->release_id] ??= Execution::plan($card->release_id);
+    }
 
-            return UnitQualityService::routeReadyForFqc($card, $plan);
-        })->pluck('id')->all();
-
-        return $this->shortageScope($query->whereIntegerInRaw('execution_cards.id', $ready), $actor, $shortageScope);
+    private function eachReadyFqc($query, callable $consume): void
+    {
+        $query->select(['id', 'serial_unit_id', 'release_id', 'completed_at', 'fqc_at'])->chunkById(500, function ($cards) use ($consume) {
+            $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())
+                ->pluck('plan', 'id')->map(fn ($raw) => json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
+            $passes = DB::table('execution_passes')->whereIn('card_id', $cards->pluck('id'))
+                ->whereNull('invalidated_at')->whereNotNull('finished_at')->get(['card_id', 'step_no'])->groupBy('card_id');
+            $consume($cards->filter(fn ($card) => UnitQualityService::routeReadyForFqc(
+                $card, $plans[$card->release_id], $passes->get($card->id, collect())->pluck('step_no')->all()
+            )));
+        });
     }
 
     public function canViewFqcEvidence(User $actor, int $unitId, int $cardId): bool
@@ -135,7 +152,13 @@ class QualityController
         $actor = $request->user();
         abort_unless(Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL), 403);
         $cards = $this->cards($actor)->select('id');
-        $fqc = $this->fqcCandidates($actor, shortageScope: 'all');
+        $ready = $blocked = 0;
+        $this->eachReadyFqc($this->fqcBase($actor), function (Collection $rows) use ($actor, &$ready, &$blocked) {
+            $short = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('status', ExecutionUnitShortage::STATUS_OPEN)
+                ->whereIn('serial_unit_id', $rows->pluck('serial_unit_id'))->distinct()->count('serial_unit_id');
+            $blocked += $short;
+            $ready += $rows->count() - $short;
+        });
 
         return ExecutionJson::success([
             'pending_iqc' => Inspection::where('tenant_id', $actor->tenant_id)->where('status', Inspection::STATUS_PENDING)->count(),
@@ -143,8 +166,8 @@ class QualityController
             'open_holds' => $this->holdRows($actor)->whereNull('cleared_at')->count(),
             'active_bad_parts' => BadPartController::visible($actor)->whereNotIn('status', ['closed', 'cancelled'])->count(),
             'pending_ipqc' => Execution::can($actor, Execution::QUALITY) ? $this->ipqcQueueService->summaryCount($actor) : 0,
-            'pending_fqc' => $this->shortageScope(clone $fqc, $actor, 'ready')->count(),
-            'shortage_blocked_fqc' => $this->shortageScope($fqc, $actor, 'shortage_blocked')->count(),
+            'pending_fqc' => $ready,
+            'shortage_blocked_fqc' => $blocked,
             'rework_queue' => DB::table('execution_reworks')->whereIn('card_id', $cards)->whereNull('closed_at')->count(),
         ]);
     }
@@ -885,7 +908,7 @@ class QualityController
             'tests' => DB::table('execution_tests')->where('card_id', $card->id)->orderBy('id')
                 ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'tested_at', 'reason'])
                 ->each(function ($test) {
-                    $test->tested_at = $test->tested_at ? \Carbon\CarbonImmutable::parse($test->tested_at, 'UTC')->toIso8601String() : null;
+                    $test->tested_at = $test->tested_at ? CarbonImmutable::parse($test->tested_at, 'UTC')->toIso8601String() : null;
                 }),
             'holds' => DB::table('execution_holds')->where('batch_id', $card->batch_id)
                 ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))

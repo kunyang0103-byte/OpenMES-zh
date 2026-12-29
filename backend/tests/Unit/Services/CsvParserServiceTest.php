@@ -3,6 +3,8 @@
 namespace Tests\Unit\Services;
 
 use App\Services\CsvImport\CsvParserService;
+use App\Services\Traceability\TestLog\TestLogFormat;
+use App\Services\Traceability\TestLog\TestLogParser;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -23,15 +25,16 @@ class CsvParserServiceTest extends TestCase
 
     private function writeTempCsv(string $content): string
     {
-        $path = sys_get_temp_dir() . '/test_' . uniqid() . '.csv';
+        $path = sys_get_temp_dir().'/test_'.uniqid().'.csv';
         file_put_contents($path, $content);
+
         return $path;
     }
 
     protected function tearDown(): void
     {
         // Clean up any temp files created during tests
-        foreach (glob(sys_get_temp_dir() . '/test_*.csv') as $file) {
+        foreach (glob(sys_get_temp_dir().'/test_*.csv') as $file) {
             @unlink($file);
         }
         parent::tearDown();
@@ -63,7 +66,7 @@ class CsvParserServiceTest extends TestCase
 
     public function test_parse_counts_total_rows_correctly(): void
     {
-        $rows = implode("\n", array_map(fn($i) => "WO-00{$i},{$i}00,LINE-A", range(1, 7)));
+        $rows = implode("\n", array_map(fn ($i) => "WO-00{$i},{$i}00,LINE-A", range(1, 7)));
         $csv = "OrderNo,Quantity,Line\n{$rows}";
         $path = $this->writeTempCsv($csv);
 
@@ -74,7 +77,7 @@ class CsvParserServiceTest extends TestCase
 
     public function test_parse_limits_preview_rows(): void
     {
-        $rows = implode("\n", array_map(fn($i) => "WO-00{$i},{$i}00,LINE-A", range(1, 10)));
+        $rows = implode("\n", array_map(fn ($i) => "WO-00{$i},{$i}00,LINE-A", range(1, 10)));
         $csv = "OrderNo,Quantity,Line\n{$rows}";
         $path = $this->writeTempCsv($csv);
 
@@ -100,10 +103,10 @@ class CsvParserServiceTest extends TestCase
     {
         $headers = ['OrderNo', 'Line', 'Product', 'Qty'];
         $mapping = [
-            'order_no'          => ['csv_column' => 'OrderNo'],
-            'line_code'         => ['csv_column' => 'Line'],
+            'order_no' => ['csv_column' => 'OrderNo'],
+            'line_code' => ['csv_column' => 'Line'],
             'product_type_code' => ['csv_column' => 'Product'],
-            'planned_qty'       => ['csv_column' => 'Qty'],
+            'planned_qty' => ['csv_column' => 'Qty'],
         ];
 
         $errors = $this->service->validateMapping($headers, $mapping);
@@ -115,9 +118,9 @@ class CsvParserServiceTest extends TestCase
     {
         $headers = ['Line', 'Product', 'Qty'];
         $mapping = [
-            'line_code'         => ['csv_column' => 'Line'],
+            'line_code' => ['csv_column' => 'Line'],
             'product_type_code' => ['csv_column' => 'Product'],
-            'planned_qty'       => ['csv_column' => 'Qty'],
+            'planned_qty' => ['csv_column' => 'Qty'],
             // 'order_no' missing
         ];
 
@@ -131,10 +134,10 @@ class CsvParserServiceTest extends TestCase
     {
         $headers = ['OrderNo', 'Line', 'Product', 'Qty'];
         $mapping = [
-            'order_no'          => ['csv_column' => 'NonExistentColumn'],
-            'line_code'         => ['csv_column' => 'Line'],
+            'order_no' => ['csv_column' => 'NonExistentColumn'],
+            'line_code' => ['csv_column' => 'Line'],
             'product_type_code' => ['csv_column' => 'Product'],
-            'planned_qty'       => ['csv_column' => 'Qty'],
+            'planned_qty' => ['csv_column' => 'Qty'],
         ];
 
         $errors = $this->service->validateMapping($headers, $mapping);
@@ -161,7 +164,7 @@ class CsvParserServiceTest extends TestCase
         $csv = "OrderNo,Qty\nWO-001,100\nWO-002,200";
         $path = $this->writeTempCsv($csv);
         $mapping = [
-            'order_no'   => ['csv_column' => 'OrderNo'],
+            'order_no' => ['csv_column' => 'OrderNo'],
             'planned_qty' => ['csv_column' => 'Qty'],
         ];
 
@@ -190,8 +193,8 @@ class CsvParserServiceTest extends TestCase
         $csv = "OrderNo\nWO-001";
         $path = $this->writeTempCsv($csv);
         $mapping = [
-            'order_no'   => ['csv_column' => 'OrderNo'],
-            'priority'   => ['csv_column' => 'Priority', 'default' => 3],
+            'order_no' => ['csv_column' => 'OrderNo'],
+            'priority' => ['csv_column' => 'Priority', 'default' => 3],
         ];
 
         $result = $this->service->parseWithMapping($path, $mapping);
@@ -268,7 +271,7 @@ class CsvParserServiceTest extends TestCase
 
     public function test_cleanup_temporary_removes_file(): void
     {
-        $tmpPath = sys_get_temp_dir() . '/test_cleanup_' . uniqid() . '.csv';
+        $tmpPath = sys_get_temp_dir().'/test_cleanup_'.uniqid().'.csv';
         file_put_contents($tmpPath, 'test');
 
         $this->service->cleanupTemporary($tmpPath);
@@ -280,5 +283,26 @@ class CsvParserServiceTest extends TestCase
     {
         $this->expectNotToPerformAssertions();
         $this->service->cleanupTemporary('/nonexistent/path/file.csv');
+    }
+
+    public function test_preview_and_mapping_ignore_bom_and_invalid_calendar_dates_fail(): void
+    {
+        $file = $this->writeTempCsv("\xEF\xBB\xBF\"日期\",名称\n2024-02-29,物料\n");
+        $mapping = ['due_date' => ['csv_column' => '日期', 'transform' => 'date']];
+        $this->assertSame(['日期', '名称'], $this->service->parse($file)['headers']);
+        $this->assertSame('2024-02-29', $this->service->parseWithMapping($file, $mapping)[0]['due_date']);
+        foreach (['2026-02-29', 'bad-date', '2026-13-99'] as $invalid) {
+            $file = $this->writeTempCsv("日期\n{$invalid}\n");
+            $this->assertThrows(fn () => $this->service->parseWithMapping($file, $mapping), \InvalidArgumentException::class);
+        }
+    }
+
+    public function test_utf8_bom_preserves_the_first_jsonl_record(): void
+    {
+        $format = $this->createMock(TestLogFormat::class);
+        $format->expects($this->once())->method('supports')->with(['sn' => '001'])->willReturn(true);
+        $format->expects($this->once())->method('parse')->with([['sn' => '001']])->willReturn(null);
+        $parser = new TestLogParser([$format]);
+        $this->assertNull($parser->parseString("\xEF\xBB\xBF".'{"sn":"001"}'));
     }
 }

@@ -5,9 +5,12 @@ namespace App\Http\Controllers\Web\Packaging;
 use App\Enums\PalletStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AfterSalesTraceRequest;
+use App\Http\Requests\PrintMultipleLabelsRequest;
 use App\Models\Pallet;
 use App\Services\Packaging\LabelGenerator;
+use App\Services\Packaging\SerialUnitPdfFontMetrics;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\DownloadName;
 use App\Support\PalletPackingList;
 use Barryvdh\DomPDF\Facade\Pdf;
 
@@ -16,8 +19,10 @@ class PackingListController extends Controller
 {
     public function __construct(private readonly LabelGenerator $labels) {}
 
-    public function pallet(Pallet $pallet)
+    public function pallet(PrintMultipleLabelsRequest $request, Pallet $pallet)
     {
+        $request->ensureVisible($pallet);
+
         return $this->render($pallet, PalletPackingList::data($pallet));
     }
 
@@ -45,10 +50,12 @@ class PackingListController extends Controller
 
     private function render(Pallet $pallet, array $list)
     {
-        return Pdf::loadView('packaging.pdf.packing-list', [
+        $pdf = Pdf::loadView('packaging.pdf.packing-list', [
             'list' => $list,
             'qrPng' => $this->labels->qrPng($pallet->pallet_no, 200),
             'generatedAt' => now()->format('Y-m-d H:i'),
-        ])->setPaper('a4')->stream('packing-list-'.\App\Support\DownloadName::safe($pallet->pallet_no).'.pdf');
+        ])->setPaper('a4');
+
+        return SerialUnitPdfFontMetrics::register($pdf)->stream('packing-list-'.DownloadName::safe($pallet->pallet_no).'.pdf');
     }
 }

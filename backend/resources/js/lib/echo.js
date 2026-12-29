@@ -18,7 +18,7 @@ const port = window.location.port
     ? Number(window.location.port)
     : (isHttps ? 443 : 80);
 
-export const echo = new Echo({
+const options = {
     broadcaster: 'reverb',
     key: import.meta.env.VITE_REVERB_APP_KEY || 'openmeskey',
     wsHost: window.location.hostname,
@@ -28,4 +28,17 @@ export const echo = new Echo({
     wssPort: port,
     forceTLS: isHttps,
     enabledTransports: ['ws', 'wss'],
-});
+};
+
+function createEcho() {
+    if (document.querySelector('meta[name="mes-realtime"]')?.content !== 'off') {
+        try {
+            return new Echo(options);
+        } catch {
+            // Keep Echo's public channel interface available to legacy consumers.
+        }
+    }
+    return new Echo({ broadcaster: 'null' });
+}
+
+export const echo = createEcho();

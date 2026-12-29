@@ -320,12 +320,34 @@ export async function run(ctx, fixtures) {
         await click(d, '确认删除');
         await seen(p.getByText('缺陷代码已删除'));
     });
-    await quality('13-route', '核对工艺路线队列无待签核草稿', 'routes', async p => {
+    await quality('13-route', '核对工艺路线待签核草稿与刷新结果', 'routes', async p => {
         const queue = card(p, '待签核工艺路线');
         const empty = queue.getByRole('heading', { name: '本页暂无待签核草稿' });
-        await seen(empty);
-        await click(queue, '刷新');
-        await seen(empty);
+        const drafts = queue.getByRole('article');
+        await seen(empty.or(drafts));
+        const [response] = await Promise.all([
+            p.waitForResponse(r => {
+                const url = new URL(r.url());
+                return r.request().method() === 'GET' && url.pathname.endsWith('/engineering/routes')
+                    && url.searchParams.get('quality_review_status') === 'pending';
+            }),
+            click(queue, '刷新'),
+        ]);
+        const { data } = await response.json();
+        if (!response.ok() || !Array.isArray(data) || data.some(row => !row.has_draft || row.quality_review_status !== 'pending')) {
+            throw new Error('工艺路线队列未返回有效的待签核草稿列表');
+        }
+        const revision = fixtures.products?.cdu?.draftRevisionId ?? fixtures.draftRevisionId;
+        const cdu = data.find(row => row.product.code === 'CDU-200' && (!revision || String(row.id) === String(revision)));
+        if (!cdu && ctx.steps?.some(step => step.id === 'ch05-drag-save' && step.status === 'passed')) {
+            throw new Error('未找到前序章节保存的 CDU-200 待签核草稿');
+        }
+        if (!data.length) return seen(empty);
+        const draft = cdu ?? data[0];
+        const article = drafts.filter({ has: p.getByText(draft.product.code, { exact: true }) })
+            .filter({ has: p.locator('a[href$="/engineering/routes/' + draft.id + '"]') });
+        await seen(article.getByRole('heading'));
+        await seen(btn(article, '质量签核通过'));
     });
     await quality('14-analytics', '对比日期范围与异常、报废原因帕累托', 'analytics', async (p, shot) => {
         for (const [preset, name] of [['近 7 天', 'week'], ['近 30 天', 'month'], ['本月', 'current']]) {

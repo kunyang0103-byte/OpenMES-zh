@@ -97,7 +97,7 @@ class VoucherErpDispatchSyncService
     public function candidates(Voucher $voucher, User $actor, ?string $search): array
     {
         abort_unless($this->canRead($actor), 403);
-        $source = $this->bridge->voucherRows();
+        $source = $this->bridge->voucherRows($warnings);
         $order = $voucher->workOrder;
         [$lines, $pending, $mode, $hasPending] = $this->context($voucher);
         $rows = $this->unclaimed($actor->tenant_id, $source ?? []);
@@ -110,13 +110,14 @@ class VoucherErpDispatchSyncService
         }
         $candidates = $this->preview($voucher, $order, $actor, $lines, $pending, $mode, $groups);
         $exact = $candidates->where('match_type', 'exact');
-        $auto = $search === '' && $this->open($voucher) && $mode === 'import' && $exact->count() === 1
+        $auto = $warnings === [] && $search === '' && $this->open($voucher) && $mode === 'import' && $exact->count() === 1
             && ! $candidates->contains('match_type', 'suggested') && $exact->first()['total_row_count'] <= 200
             && $exact->first()['eligible_row_count'] === $exact->first()['total_row_count']
             && $this->canImportAll($order, $voucher, $lines, $pending, $exact->first()['rows']);
 
         return [
-            'configured' => $source !== null, 'message' => $source === null ? '尚未配置 ERP 发料只读数据源。' : null,
+            'configured' => $source !== null, 'message' => $source === null ? '尚未配置 ERP 发料只读数据源。' : ($warnings[0] ?? null),
+            'warnings' => $warnings,
             'recommended_mode' => $mode, 'has_pending_issue' => $hasPending,
             'voucher_has_erp_jobs' => $order->erpJobs->isNotEmpty(),
             'auto_sync_candidate_group_key' => $auto ? $exact->first()['group_key'] : null,

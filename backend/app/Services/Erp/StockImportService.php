@@ -10,6 +10,7 @@ use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
 use App\Services\Warehouse\MaterialStockReconciler;
 use App\Support\Units\UnitNormalizer;
+use Illuminate\Support\Facades\DB;
 
 /**
  * ERP → OpenMES available-quantity sync (#212).
@@ -39,6 +40,18 @@ class StockImportService
      */
     public function import(array $rows, ?string $defaultWarehouseCode = null): array
     {
+        return DB::transaction(function () use ($rows, $defaultWarehouseCode) {
+            // Lock before replacing balances so a concurrent issue cannot be
+            // reconciled against a partially applied warehouse snapshot.
+            $codes = collect($rows)->pluck('material_code')->map(fn ($code) => trim((string) $code))->unique();
+            Material::whereIn('code', $codes)->orderBy('id')->lockForUpdate()->get(['id']);
+
+            return $this->importLocked($rows, $defaultWarehouseCode);
+        }, 3);
+    }
+
+    private function importLocked(array $rows, ?string $defaultWarehouseCode): array
+    {
         /** @var array<int, int> materials whose global quantity must be re-derived */
         $touchedMaterials = [];
         $units = UnitNormalizer::forCurrentTenant();
@@ -50,7 +63,7 @@ class StockImportService
                 return $this->error('warehouse_code', __('Warehouse code is required'));
             }
 
-            $warehouse = Warehouse::where('code', $warehouseCode)->orWhere('erp_code', $warehouseCode)->first();
+            $warehouse = Warehouse::where(fn ($q) => $q->where('code', $warehouseCode)->orWhere('erp_code', $warehouseCode))->first();
 
             if (! $warehouse) {
                 return $this->error('warehouse_code', __("Warehouse ':code' not found", ['code' => $warehouseCode]));
@@ -138,7 +151,7 @@ class StockImportService
      */
     private function writeBalance(int $warehouseId, array $keys, float $quantity, ?string $unit): bool
     {
-        $stock = WarehouseStock::updateOrCreate(
+        $stock = WarehouseStock::query()->withCasts(['quantity' => 'decimal:4'])->updateOrCreate(
             ['warehouse_id' => $warehouseId, ...$keys],
             [
                 'quantity' => $quantity,

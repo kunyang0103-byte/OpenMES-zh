@@ -28,6 +28,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -48,7 +50,7 @@ class PreassemblyInventoryTest extends TestCase
         parent::setUp();
         $this->withoutVite();
         $this->seed([RolesAndPermissionsSeeder::class, IssueTypesSeeder::class]);
-        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
         $this->branch = Workstation::create(['line_id' => $this->fixture['line']->id, 'code' => 'PA-BENCH', 'name' => '预装独立支线', 'is_active' => true]);
         $product = ProductType::create(['code' => 'PA-MODULE', 'name' => '通用泵阀模组', 'unit_of_measure' => '套', 'is_active' => true]);
         $template = ProcessTemplate::create(['product_type_id' => $product->id, 'name' => '通用模组预装', 'version' => 1, 'is_active' => true]);
@@ -112,7 +114,10 @@ class PreassemblyInventoryTest extends TestCase
         $this->assertDatabaseCount('work_orders', 1);
     }
 
-    public function test_stock_before_main_order_release_and_explicit_reallocation_have_one_physical_destination(): void
+    #[TestWith(['web'])]
+    #[TestWith(['quarantine'])]
+    #[TestWith(['recover'])]
+    public function test_stock_before_main_order_release_and_explicit_reallocation_have_one_physical_destination(string $mode): void
     {
         $location = ReceivingLocation::where('code', 'CDU-R01')->sole();
         $pmc = $this->fixture['users']['pmc'];
@@ -214,12 +219,42 @@ class PreassemblyInventoryTest extends TestCase
         $this->get('/preassembly?code='.$part->code)->assertOk()->assertInertia(fn ($page) => $page->where('trace.destination.id', $destination->id)
             ->where('trace.decision', null)->has('trace.detached_at'));
 
-        $signatureUrl = '/production-containment/stock-preassembly-decide/'.$oldBinding->id;
-        $decision = ['reason' => '原件异常，隔离审结并批准更换'];
-        $challenge = $this->as('quality')->postJson($signatureUrl.'/challenge', $decision)->assertOk()->json('challenge');
-        $this->withCookie(config('session.cookie'), session()->getId());
-        $this->post($signatureUrl.'/sign', [...$decision, 'quality_challenge' => $challenge, 'quality_method' => 'password',
-            'quality_credential' => 'synthetic-test-password'])->assertRedirect()->assertSessionHasNoErrors();
+        if ($mode === 'web') {
+            $signatureUrl = '/production-containment/stock-preassembly-decide/'.$oldBinding->id;
+            $decision = ['reason' => '原件异常，隔离审结并批准更换'];
+            $challenge = $this->as('quality')->postJson($signatureUrl.'/challenge', $decision)->assertOk()->json('challenge');
+            $this->withCookie(config('session.cookie'), session()->getId());
+            $this->post($signatureUrl.'/sign', [...$decision, 'quality_challenge' => $challenge, 'quality_method' => 'password',
+                'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertRedirect()->assertSessionHasNoErrors();
+        } else {
+            $url = '/api/mes/v1/preassembly/bindings/'.$oldBinding->id.'/disposition';
+            $body = ['unit_id' => $destination->id, 'code' => $part->code, 'decision' => $mode, 'reason' => '独立复检确认'];
+            $this->as('operator')->postJson($url.'/signature', $body)->assertForbidden();
+            $this->as('quality')->postJson($url.'/signature', ['decision' => 'unknown'] + $body)->assertUnprocessable();
+            $this->postJson($url.'/signature', ['code' => 'WRONG-MODULE'] + $body)->assertUnprocessable();
+            $this->postJson($url.'/signature', ['unit_id' => $destination->id + 1000] + $body)->assertNotFound();
+            $challenge = $this->postJson($url.'/signature', $body)->assertOk()->json('data.challenge');
+            $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
+            $body += ['quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD];
+            $this->postJson($url, ['decision' => $mode === 'recover' ? 'quarantine' : 'recover'] + $body)
+                ->assertConflict()->assertJsonPath('code', 'STALE_SIGNATURE');
+            $headers = ['Idempotency-Key' => (string) Str::uuid()];
+            $this->postJson($url, $body, $headers)->assertOk()->assertJsonPath('data.decision', $mode);
+            $this->postJson($url, $body, $headers)->assertOk()->assertJsonPath('data.binding_id', $oldBinding->id);
+            $this->assertSame(1, DB::table('execution_signatures')->where('action', 'stock-preassembly-decide')->count());
+            $this->postJson($url.'/signature', $body)->assertUnprocessable();
+            if ($mode === 'recover') {
+                $this->assertDatabaseHas('execution_component_recoveries', ['preassembly_binding_id' => $oldBinding->id, 'decision' => 'released']);
+                $this->act('operator', 'repair', ['serial' => $mainSerial, 'reason' => '复检后复装原件']);
+                $this->act('operator', 'finish', [...$merge, 'stock_feeders' => [$this->feeder['key'] => [$part->code]]]);
+                $this->assertDatabaseCount(Inventory::BINDINGS, 1);
+                $this->assertDatabaseHas(Inventory::BINDINGS, ['id' => $oldBinding->id, 'card_id' => $oldBinding->card_id, 'detached_at' => null]);
+                $this->assertSame(0, app(Inventory::class)->available(DB::table(Inventory::BATCHES)->find($batch->id)));
+                $this->assertDatabaseCount('execution_transfers', 1);
+
+                return;
+            }
+        }
         $this->assertDatabaseHas('execution_component_recoveries', ['preassembly_binding_id' => $oldBinding->id,
             'decision' => 'rejected', 'decided_by' => $this->fixture['users']['quality']->id]);
         $this->act('operator', 'repair', ['serial' => $mainSerial, 'reason' => '已判隔离，扫码装入新件']);

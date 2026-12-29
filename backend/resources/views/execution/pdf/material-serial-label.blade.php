@@ -8,7 +8,7 @@
         html, body {
             margin: 0;
             padding: 0;
-            font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, 'OpenMES Label Sans', sans-serif;
+            font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif;
             font-size: 9pt;
             color: #000;
         }

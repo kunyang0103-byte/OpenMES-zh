@@ -24,11 +24,13 @@ use App\Services\Quality\MaterialLotStopService;
 use App\Services\Warehouse\StockDocumentService;
 use App\Support\InspectionPermissions;
 use App\Support\TenantContext;
+use App\Support\TimezoneRegistry;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -93,7 +95,7 @@ class StationMaterialSignTest extends TestCase
         try {
             app(UnitQualitySignature::class)->verifyBadge($plainOperator, 'CLERK-001');
             $this->fail('A pure material_sign badge passed quality counter-sign verification.');
-        } catch (\Illuminate\Validation\ValidationException) {
+        } catch (ValidationException) {
             $this->assertTrue(true);
         }
 
@@ -219,6 +221,21 @@ class StationMaterialSignTest extends TestCase
             ->assertJsonPath('signed.lot_number', $lot1->lot_number)
             ->assertJsonPath('signed.received_qty', 1);
         $this->assertSame('1.0000', $lineA->fresh()->qty_received);
+
+        $zone = config('app.timezone');
+        try {
+            TimezoneRegistry::save('Asia/Shanghai');
+            DB::table('execution_transfers')->whereIn('id', $lineB->fresh()->linked_transfer_ids)->update(['created_at' => '2026-12-09 23:30:00']);
+            DB::table('execution_transfers')->whereIn('id', $lineA->fresh()->linked_transfer_ids)
+                ->whereNotNull('signed_at')->update(['signed_at' => '2026-12-10 00:30:00']);
+            $queue = $this->getJson('/station-terminal/material-sign/queue', $headers)->assertOk()
+                ->assertJsonPath('recent_signed.0.signed_at', '2026-12-10T00:30:00+08:00');
+            $item = collect($queue->json('vouchers'))->firstWhere('id', $voucherB->id)['items'][0];
+            $this->assertSame('2026-12-09T23:30:00+08:00', $item['issued_at']);
+        } finally {
+            TimezoneRegistry::save($zone);
+            TimezoneRegistry::apply();
+        }
 
         // Idempotent replay with same UUID returns saved result without double-signing.
         $this->postJson('/station-terminal/material-sign/scan', [

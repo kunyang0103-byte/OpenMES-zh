@@ -55,7 +55,7 @@ const snapshotConditions = { current: '正常', stale: '快照已过期', missin
 const documentTypes = { material_issue: '原料出库', material_receipt: '原料入库', product_receipt: '成品入库', product_issue: '成品出库' };
 const qty = (value) => value == null ? '—' : Number(value).toFixed(3);
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
-const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+const errorText = (error) => syncMessage(Object.values(error.details?.errors ?? {}).flat().join('；') || error.message);
 
 function useInventoryList(path, filters = {}) {
     const [input, setInput] = useState('');
@@ -109,9 +109,10 @@ function TableResult({ resource, rows, columns, label, rowMenu, onRowOpen, empty
         <DataTable label={label} rows={rows ?? []} columns={columns} loading={resource.loading && !resource.data} searchable={false}
             rowMenu={rowMenu} onRowOpen={onRowOpen} emptyTitle={emptyTitle} emptyDescription={emptyDescription} />
         {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric">
-            <Button variant="secondary" disabled={page <= 1} onClick={() => resource.setPage(page - 1)}>上一页</Button>
+            <Button variant="secondary" disabled={page <= 1} title={page <= 1 ? '已是第一页' : undefined} onClick={() => resource.setPage(page - 1)}>上一页</Button>
             <span>{page} / {meta?.last_page ?? '—'} 页{meta && ` · 共 ${meta.total} 条`}</span>
-            <Button variant="secondary" disabled={page >= (meta?.last_page ?? page)} onClick={() => resource.setPage(page + 1)}>下一页</Button>
+            <Button variant="secondary" disabled={page >= (meta?.last_page ?? page)}
+                title={meta?.last_page == null ? '正在读取分页信息' : page >= meta.last_page ? '已是最后一页' : undefined} onClick={() => resource.setPage(page + 1)}>下一页</Button>
         </div>}
     </>;
 }
@@ -254,7 +255,7 @@ function WarehouseForm({ warehouses, onSaved }) {
         <label><input type="checkbox" checked={isDefault} onChange={(event) => setIsDefault(event.target.checked)} /> 设为该类型默认仓库</label>
         {isDefault && previousDefault && <p className="mes-muted">保存后将替换当前默认仓库「{previousDefault.code} · {previousDefault.name}」。</p>}
         {error && <InlineAlert tone="danger" title="创建仓库失败">{error}</InlineAlert>}
-        <Button type="submit" disabled={disabled}>{busy ? '保存中…' : '保存仓库'}</Button>
+        <Button type="submit" disabled={disabled} title={busy ? '正在保存仓库' : disabled ? '请填写仓库编码和名称' : undefined}>{busy ? '保存中…' : '保存仓库'}</Button>
     </form>;
 }
 
@@ -270,6 +271,8 @@ function BinForm({ bin, warehouses, defaultWarehouseId, onSaved }) {
         bin?.warehouse?.kind ?? warehouses.find((item) => String(item.id) === String(id))?.kind,
     );
     const canQuarantine = allowsQuarantine(warehouseId);
+    const saveHint = busy ? '正在保存库位' : !bin && !warehouseId ? '请先选择所属仓库'
+        : !code.trim() || !name.trim() ? '请填写库位编码和名称' : undefined;
 
     async function save(event) {
         event.preventDefault();
@@ -305,7 +308,7 @@ function BinForm({ bin, warehouses, defaultWarehouseId, onSaved }) {
         <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用库位</label>
         {canQuarantine && <label><input type="checkbox" checked={quarantine} onChange={(event) => setQuarantine(event.target.checked)} /> 待处理隔离区</label>}
         {error && <InlineAlert tone="danger" title="保存库位失败">{error}</InlineAlert>}
-        <Button type="submit" disabled={busy || !code.trim() || !name.trim() || (!bin && !warehouseId)}>{busy ? '保存中…' : '保存库位'}</Button>
+        <Button type="submit" disabled={Boolean(saveHint)} title={saveHint}>{busy ? '保存中…' : '保存库位'}</Button>
     </form>;
 }
 
@@ -378,6 +381,7 @@ function WarehouseBins({ canManage }) {
 // Keep connection details out of the UI even if an upstream error escapes server-side masking.
 function syncMessage(value, fallback = '错误详情已隐藏，请联系系统管理员。') {
     if (typeof value !== 'string' || !value.trim()) return fallback;
+    if (/MES_ERP_|\.env\b/i.test(value)) return '请联系管理员检查 ERP 只读数据源配置。';
     const address = /:\/\/|(?:^|[\s([{:：])[\\/][\w.-]+[\\/]|(?:[\w-]+\.)+[a-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b/i;
     const credential = /authorization|bearer\s|(?:token|secret|password|api[_-]?key)\s*[:=]/i;
     return address.test(value) || credential.test(value) ? fallback : value.trim();
@@ -425,7 +429,10 @@ export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVa
     const scopes = Object.keys(snapshotNames).filter((value) => availableScope(sync, value));
     const defaultScope = scopes.length === 1 || !availableScope(sync, 'all') ? scopes[0] : 'all';
     const source = selection && availableScope(sync, selection) ? selection : defaultScope;
-    const blocked = disabled || !source || busy || pendingRun != null;
+    const pendingHint = busy ? '正在同步 ERP，请等待本次同步完成' : pendingRun != null ? '正在读取同步明细，请稍候' : undefined;
+    const syncHint = pendingHint ?? (disabled ? '尚未配置 ERP 只读同步，请先配置数据源'
+        : !source ? '暂无可用的同步范围，请检查 ERP 只读通道配置' : undefined);
+    const blocked = Boolean(syncHint);
 
     function updateRun(data) {
         setDialog((active) => active?.run.id === data.id ? { ...active, run: data } : active);
@@ -476,7 +483,7 @@ export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVa
         { key: 'source_scope', label: '同步范围', value: (row) => scopeLabel(row.source_scope) },
         { key: 'status', label: '状态', render: (row) => <RunBadge status={row.status} /> },
         { key: 'duration_ms', label: '耗时', numeric: true, render: (row) => row.duration_ms != null ? `${row.duration_ms} ms` : '—' },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" disabled={pendingRun != null || busy}
+        { key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" disabled={Boolean(pendingHint)} title={pendingHint}
             onClick={() => openRunDetail(row.id)}>{pendingRun === row.id ? '读取中…' : '查看明细'}</Button> },
     ];
 
@@ -493,10 +500,10 @@ export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVa
                     {!availableScope(sync, value) && '（未配置）'}
                 </option>)}
             </Select>
-            <Button variant={buttonVariant} disabled={blocked} onClick={triggerSync}>{busy ? '同步中…' : buttonLabel}</Button>
+            <Button variant={buttonVariant} disabled={blocked} title={syncHint} onClick={triggerSync}>{busy ? '同步中…' : buttonLabel}</Button>
         </div>}
         {notice && <InlineAlert tone={notice.tone} title={notice.title} actions={hasMissingSerials(notice.run) &&
-            <Button variant="secondary" disabled={pendingRun != null} onClick={() => openRunDetail(notice.run.id, 'missing')}>
+            <Button variant="secondary" disabled={Boolean(pendingHint)} title={pendingHint} onClick={() => openRunDetail(notice.run.id, 'missing')}>
                 查看缺 SN 清单（{notice.run.missing_serial_lots.length} 批）
             </Button>}>{notice.message}</InlineAlert>}
         {detailError && <InlineAlert tone="danger" title="无法读取同步明细">{detailError}</InlineAlert>}
@@ -595,7 +602,9 @@ function ReconcileForm({ document, onSaved }) {
             onChange={(event) => setReference(event.target.value)} />
         <Input label="对账备注" maxLength={1500} value={notes} onChange={(event) => setNotes(event.target.value)} />
         {error && <InlineAlert tone="danger" title="对账登记失败">{error}</InlineAlert>}
-        <Button type="submit" disabled={busy || !reference.trim()}>{busy ? '保存中…' : '保存人工对账'}</Button>
+        <Button type="submit" disabled={busy || !reference.trim()} title={busy ? '正在保存对账记录' : !reference.trim() ? '请填写人工对账依据' : undefined}>
+            {busy ? '保存中…' : '保存人工对账'}
+        </Button>
     </form>;
 }
 

@@ -2,8 +2,18 @@
 
 namespace App\Services\Telemetry;
 
+use App\Services\Logistics\ShipmentLoadingException;
+use App\Services\Traceability\BindingException;
 use App\Support\TelemetrySettings;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Auth\AuthenticationException;
+use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 /**
  * Where errors are counted before they are reported.
@@ -35,14 +45,14 @@ class TelemetryErrorBuffer
      * entries that matter are impossible to see.
      */
     private const IGNORED = [
-        \App\Services\Traceability\BindingException::class,
-        \App\Services\Logistics\ShipmentLoadingException::class,
-        \Illuminate\Validation\ValidationException::class,
-        \Illuminate\Auth\AuthenticationException::class,
-        \Illuminate\Auth\Access\AuthorizationException::class,
-        \Illuminate\Session\TokenMismatchException::class,
-        \Illuminate\Database\Eloquent\ModelNotFoundException::class,
-        \Symfony\Component\HttpKernel\Exception\NotFoundHttpException::class,
+        BindingException::class,
+        ShipmentLoadingException::class,
+        ValidationException::class,
+        AuthenticationException::class,
+        AuthorizationException::class,
+        TokenMismatchException::class,
+        ModelNotFoundException::class,
+        NotFoundHttpException::class,
     ];
 
     public static function record(\Throwable $e): void
@@ -64,7 +74,7 @@ class TelemetryErrorBuffer
             // get() with a closure takes the lock or gives up immediately. A
             // burst of identical errors must not turn into a queue of workers
             // waiting on each other while the user stares at an error page.
-            Cache::lock(self::LOCK_KEY, 2)->get(function () use ($store, $fingerprint, $class, $file, $line, $now, $max, $ttl) {
+            $store->lock(self::LOCK_KEY, 2)->get(function () use ($store, $fingerprint, $class, $file, $line, $now, $max, $ttl) {
                 $buffer = $store->get(self::CACHE_KEY, ['items' => [], 'overflow' => 0]);
 
                 if (isset($buffer['items'][$fingerprint])) {
@@ -149,7 +159,7 @@ class TelemetryErrorBuffer
 
         // A 404 or a 422 is the application working. Only 5xx describes a fault
         // worth reporting.
-        if ($e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
+        if ($e instanceof HttpExceptionInterface) {
             return $e->getStatusCode() < 500;
         }
 
@@ -209,8 +219,14 @@ class TelemetryErrorBuffer
         return $e::class;
     }
 
-    private static function store(): \Illuminate\Contracts\Cache\Repository
+    private static function store(): Repository
     {
-        return Cache::store(config('telemetry.buffer_store') ?: null);
+        $name = config('telemetry.buffer_store');
+        if (! $name) {
+            $default = config('cache.default');
+            $name = config("cache.stores.{$default}.driver") === 'database' ? 'file' : $default;
+        }
+
+        return Cache::store($name);
     }
 }

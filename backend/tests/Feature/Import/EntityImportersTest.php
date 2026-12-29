@@ -14,6 +14,7 @@ use App\Models\MaterialType;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
+use App\Services\CsvImport\WorkOrderImportService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -222,5 +223,36 @@ class EntityImportersTest extends TestCase
             $this->assertSame([], $importer->missingIdentifiers(array_combine($sample['headers'], $sample['headers'])), $importer->key().' sample must map every required field');
             $this->assertNotEmpty($sample['rows']);
         }
+    }
+
+    public function test_file_import_freezes_released_order_fields_and_sanitizes_erp_exceptions(): void
+    {
+        $line = Line::factory()->create();
+        $product = ProductType::factory()->create();
+        $other = Line::factory()->create();
+        $otherProduct = ProductType::factory()->create();
+        $service = app(WorkOrderImportService::class);
+        foreach ([WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_PAUSED] as $status) {
+            $order = WorkOrder::factory()->create(['line_id' => $line->id, 'product_type_id' => $product->id,
+                'planned_qty' => 10, 'status' => $status]);
+            $row = ['order_no' => $order->order_no, 'quantity' => 10];
+            $report = $service->importFromFile([
+                [...$row, 'line_code' => $other->code], [...$row, 'product_type_code' => $otherProduct->code],
+                [...$row, 'quantity' => 11], [...$row, 'description' => '更新备注'],
+            ]);
+            $this->assertSame(['line_id', 'product_type_id', 'planned_qty'], array_column($report['errors'], 'field'));
+            $this->assertSame(1, $report['updated']);
+            $this->assertSame($line->id, $order->refresh()->line_id);
+            $this->assertSame($product->id, $order->product_type_id);
+            $this->assertEquals(10, $order->planned_qty);
+        }
+
+        WorkOrder::creating(function () {
+            throw new \RuntimeException('SQLSTATE private detail');
+        });
+        $report = $service->importErp([['order_no' => 'FAILED-ERP', 'line_code' => $line->code,
+            'product_type_code' => $product->code, 'planned_qty' => 1]], 'update_or_create');
+        $this->assertCount(1, $report['errors']);
+        $this->assertSame('该行工单导入失败，请核对数据或联系管理员。', $report['errors'][0]['message']);
     }
 }

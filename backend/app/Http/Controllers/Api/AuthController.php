@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Services\Auth\AuthService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\PersonalAccessToken;
 
 class AuthController extends Controller
@@ -104,16 +105,24 @@ class AuthController extends Controller
     {
         $user = $request->user();
 
-        // Delete old token
-        $request->user()->currentAccessToken()->delete();
+        $current = $user->currentAccessToken();
+        if (! $current instanceof PersonalAccessToken) {
+            return response()->json(['message' => '请使用个人访问令牌刷新，网页会话无需刷新令牌。'], 400);
+        }
 
-        // Create new token
-        $tokenTtl = config('openmmes.default_token_ttl_minutes', 15);
-        $token = $user->createToken(
-            'api-token',
-            ['*'],
-            now()->addMinutes($tokenTtl)
-        )->plainTextToken;
+        $token = DB::transaction(function () use ($user, $current) {
+            // Serialize against password changes, logout and concurrent refresh of the same token.
+            $owner = $user->newQuery()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $original = $owner->tokens()->whereKey($current->getKey())->lockForUpdate()->first();
+            abort_unless($original && ! $original->expires_at?->isPast(), 401, '令牌已失效，请重新登录。');
+            $original->delete();
+
+            return $owner->createToken(
+                $original->name,
+                $original->abilities ?? [],
+                now()->addMinutes(config('openmmes.default_token_ttl_minutes', 15))
+            )->plainTextToken;
+        }, 3);
 
         return response()->json([
             'message' => 'Token refreshed successfully',

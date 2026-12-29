@@ -245,7 +245,7 @@ class ErpMaterialDispatchService
         Execution::require($target || $this->claim($order, $row['external_reference']), '该 ERP 发料凭据已关联本工单的发料单，不能重复发料。');
         $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $order->tenant_id)
             ->active()->forMaterials()->find($lot->warehouse_id);
-        $issuedAt = isset($row['issued_at']) ? Carbon::parse($row['issued_at'])->setTimezone(config('app.timezone')) : now();
+        $issuedAt = ErpTimestamp::local($row['issued_at'] ?? null);
         $ids = $byVoucher = $touched = $references = $warehouseIds = $autoSignedVoucherIds = [];
         $base = $row['external_reference'];
         if (count($slices) > 1 && mb_strlen($base) > 80) {

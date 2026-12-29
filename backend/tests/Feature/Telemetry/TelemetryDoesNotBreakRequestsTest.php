@@ -9,6 +9,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Route;
 use Tests\TestCase;
 
 /**
@@ -111,6 +112,29 @@ class TelemetryDoesNotBreakRequestsTest extends TestCase
         $this->assertLessThan(0.5, $elapsed, 'A contended lock must drop the event, not block on it.');
     }
 
+    public function test_database_cache_uses_an_independent_file_buffer_and_its_own_lock(): void
+    {
+        config(['cache.default' => 'database', 'telemetry.buffer_store' => null]);
+        TelemetryErrorBuffer::clear();
+        $lock = Cache::store('file')->lock('telemetry:errors:lock', 10);
+        $this->assertTrue($lock->get());
+        try {
+            TelemetryErrorBuffer::record(new \RuntimeException('contended'));
+            $this->assertSame([], TelemetryErrorBuffer::collect()['items']);
+        } finally {
+            $lock->release();
+        }
+
+        try {
+            TelemetryErrorBuffer::record(new \RuntimeException('buffered'));
+            $this->assertCount(1, TelemetryErrorBuffer::collect()['items']);
+            $this->assertTrue(Cache::store('file')->has('telemetry:errors'));
+            $this->assertFalse(Cache::store('database')->has('telemetry:errors'));
+        } finally {
+            TelemetryErrorBuffer::clear();
+        }
+    }
+
     public function test_a_real_server_error_still_renders_with_the_buffer_active(): void
     {
         // End to end: hit a route that throws and confirm the user still gets a
@@ -118,7 +142,7 @@ class TelemetryDoesNotBreakRequestsTest extends TestCase
         Http::fake();
         TelemetryErrorBuffer::clear();
 
-        \Illuminate\Support\Facades\Route::get('/__telemetry_probe', function () {
+        Route::get('/__telemetry_probe', function () {
             throw new \RuntimeException('deliberate fault for the test');
         })->middleware('web');
 

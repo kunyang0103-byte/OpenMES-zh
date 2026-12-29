@@ -337,7 +337,8 @@ describe('发料单 ERP 同步', () => {
     it('未配置源可以转到手工登记', async () => {
         await mount({ configured: false, candidates: [] });
         await click('同步 ERP 已发料');
-        expect(host.textContent).toContain('MES_ERP_DISPATCH_READ_FILE');
+        expect(host.textContent).toContain('请联系管理员配置 ERP 发料只读接口或导入文件');
+        expect(host.textContent).not.toMatch(/MES_ERP_|\.env/);
         await click('手工登记 ERP 凭证号');
         expect(host.textContent).toContain('凭证状态');
         expect(writes).toHaveLength(0);

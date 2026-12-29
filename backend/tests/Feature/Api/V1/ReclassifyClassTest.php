@@ -8,6 +8,9 @@ use App\Models\MaterialReclassification;
 use App\Models\MaterialType;
 use App\Models\StockMovement;
 use App\Models\User;
+use App\Models\Warehouse;
+use App\Models\WarehouseStock;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -26,7 +29,7 @@ class ReclassifyClassTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
 
         $gradeA = MaterialType::create(['code' => 'GRADE-A', 'name' => 'Grade A']);
         $gradeB = MaterialType::create(['code' => 'GRADE-B', 'name' => 'Grade B']);
@@ -133,5 +136,25 @@ class ReclassifyClassTest extends TestCase
             'target_material_id' => $this->target->id,
             'qty' => 10,
         ])->assertUnauthorized();
+    }
+
+    public function test_without_lot_moves_only_unassigned_quantity_in_one_unambiguous_warehouse(): void
+    {
+        $user = $this->user('Supervisor');
+        $store = Warehouse::factory()->rawMaterial()->create();
+        $base = ['warehouse_id' => $store->id, 'material_id' => $this->source->id, 'quantity' => 500];
+        WarehouseStock::create($base);
+        $request = ['source_material_id' => $this->source->id, 'target_material_id' => $this->target->id, 'qty' => 40];
+        $this->submit($user, $request)->assertOk();
+        $this->assertDatabaseHas('warehouse_stocks', [...$base, 'quantity' => 460]);
+        $this->assertDatabaseHas('warehouse_stocks', [...$base, 'material_id' => $this->target->id, 'quantity' => 40]);
+        $this->assertEquals(460, $this->source->fresh()->stock_quantity);
+        $this->assertEquals(40, $this->target->fresh()->stock_quantity);
+        $this->assertSame(2, StockMovement::where('source_type', StockMovement::SOURCE_RECLASSIFICATION)->where('warehouse_id', $store->id)->count());
+        $lot = MaterialLot::factory()->create(['material_id' => $this->source->id, 'warehouse_id' => $store->id]);
+        WarehouseStock::create([...$base, 'material_lot_id' => $lot->id, 'quantity' => 450]);
+        $this->submit($user, $request)->assertUnprocessable();
+        $this->assertEquals(460, $this->source->refresh()->stock_quantity);
+        $this->assertDatabaseCount('material_reclassifications', 1);
     }
 }

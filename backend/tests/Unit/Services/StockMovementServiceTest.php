@@ -69,12 +69,15 @@ class StockMovementServiceTest extends TestCase
 
     public function test_ledger_for_material_returns_chronological_history(): void
     {
+        $this->freezeSecond();
         $this->svc->record($this->material, StockMovement::TYPE_RECEIPT, 100, $this->user);
         $this->svc->record($this->material, StockMovement::TYPE_ALLOCATION, -40, $this->user);
         $this->svc->record($this->material, StockMovement::TYPE_RETURN, 10, $this->user);
 
         $ledger = StockMovement::forMaterial($this->material->id)->get();
         $this->assertCount(3, $ledger);
+        $this->assertCount(1, $ledger->pluck('performed_at')->unique());
+        $this->assertSame($ledger->sortByDesc('id')->modelKeys(), $ledger->modelKeys());
         // Newest first.
         $this->assertEqualsWithDelta(10.0, (float) $ledger[0]->quantity, 0.0001);
         $this->assertEqualsWithDelta(170.0, (float) $ledger[0]->balance_after, 0.0001); // 100→200→160→170

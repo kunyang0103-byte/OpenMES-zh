@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\Batch;
 use App\Models\MaterialLot;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
@@ -335,7 +336,10 @@ class StationTerminalExecution
         if (in_array($data['kind'], ['preparation', 'issue_label', 'launch_process'], true)) {
             return $this->orderAction($station, $actor, $data, $request->attributes->get('stationTerminal'), $session);
         }
-        $unit = $this->lockUnit($data['unit'], $station, $actor, $data['kind'] === 'store' ? $data['step'] : null, finishStep: isset($data['step']) ? (int) $data['step'] : null);
+        // TestReportService re-enters Execution::unit(), including on non-final operations.
+        $unit = $this->lockUnit($data['unit'], $station, $actor, $data['kind'] === 'store' ? $data['step'] : null,
+            finishStep: isset($data['step']) ? (int) $data['step'] : null,
+            lockOrder: in_array($data['kind'], ['test_open', 'test_start', 'test_match', 'test_review', 'store'], true));
         if ($data['kind'] === 'inspection_revoke_token') {
             $this->photoTokens->revokeToken($data['token_id'], $unit, $data['step'], $data['cycle'], $actor, shiftSupport: true);
 
@@ -868,7 +872,7 @@ class StationTerminalExecution
         return $job;
     }
 
-    private function lockUnit(int $id, Workstation $station, User $actor, ?int $storageStep = null, ?int $finishStep = null): SerialUnit
+    private function lockUnit(int $id, Workstation $station, User $actor, ?int $storageStep = null, ?int $finishStep = null, bool $lockOrder = false): SerialUnit
     {
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
             ->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))->find($id);
@@ -878,14 +882,15 @@ class StationTerminalExecution
         if ($storageStep !== null && $unit->packed_at && $plan !== null
             && (RouteRequirements::packStep($plan)['number'] ?? null) === $storageStep) {
             Execution::order($unit->work_order_id, $actor, lock: true, shiftSupport: true);
+            Execution::lockForNoKeyUpdate(Batch::whereKey($unit->batch_id))->first();
 
             return app(FinishedGoodsService::class)->lockPackage($unit, $actor)->find($id);
         }
-        $lockOrder = ($storageStep !== null && $card !== null && $card->completed_at !== null)
+        $lockOrder = $lockOrder || ($storageStep !== null && $card !== null && $card->completed_at !== null)
             || $this->production->shouldLockOrderForFinish($unit, $finishStep);
         Execution::order($unit->work_order_id, $actor, lock: $lockOrder, shiftSupport: true);
         if ($lockOrder && $unit->batch_id !== null) {
-            Execution::lockForNoKeyUpdate(\App\Models\Batch::whereKey($unit->batch_id))->first();
+            Execution::lockForNoKeyUpdate(Batch::whereKey($unit->batch_id))->first();
         }
 
         return Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($id);

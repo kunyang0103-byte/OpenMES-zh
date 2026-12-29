@@ -2,25 +2,50 @@
 
 namespace Tests\Feature;
 
+use App\Models\InspectionPlan;
 use App\Models\Line;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\Pallet;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
 use App\Models\ScrapReason;
 use App\Models\SerialUnit;
+use App\Models\Shift;
 use App\Models\Shipment;
 use App\Models\StockDocument;
+use App\Models\TemplateStep;
+use App\Models\Tenant;
+use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
+use App\Services\Execution\EngineeringChangeService;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\MaterialReadiness;
 use App\Services\Execution\ProductionTimeService;
+use App\Services\Execution\ReleaseService;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Execution\StationAssignments;
+use App\Services\Execution\SubstituteApprovals;
+use App\Services\Execution\Testing\TestReportService;
+use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitWorklist;
 use App\Services\Warehouse\StockDocumentService;
+use App\Services\Warehouse\WarehouseStockService;
+use App\Services\WorkOrder\ChangeRequestService;
+use App\Services\WorkOrder\WorkOrderService;
 use Database\Seeders\IssueTypesSeeder;
+use Database\Seeders\LabelTemplatesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -56,11 +81,76 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->sync(SerialExecutionFixture::snapshot());
     }
 
+    public function test_regular_change_then_engineering_change_appends_distinct_snapshots(): void
+    {
+        $this->setupOrder(3);
+        $requester = $this->fixture['users']['pmc'];
+        $reviewer = $this->fixture['users']['supervisor']->givePermissionTo('approve work order changes');
+        $requests = app(ChangeRequestService::class);
+        $draft = $requests->create($this->order, ['title' => '补充说明', 'reason' => '交付备注',
+            'proposed' => ['description' => '分批交付']], $requester);
+        $requests->submit($draft, $requester);
+        $requests->approve($draft, $reviewer);
+        $this->assertSame(2, $requests->apply($draft, $reviewer)->resulting_snapshot_version);
+
+        $revision = $this->fixture['revisions']['B'];
+        $bom = DB::table('execution_boms')->where('product_revision_id', $this->fixture['revisions']['A']->id)->value('materials');
+        DB::table('execution_boms')->where('product_revision_id', $revision->id)->update(['materials' => $bom]);
+        $fixed = ['order_id' => $this->order->id];
+        $this->act('engineer', 'engineering-change/propose', [...$fixed, 'revision_id' => $revision->id, 'reason' => '更换版本']);
+        $change = app(EngineeringChangeService::class)->workbench($this->order->fresh());
+        $fixed['change_id'] = $change['id'];
+        $this->act('supervisor', 'engineering-change/approve', $fixed);
+        if ($change['quality_required']) {
+            $this->act('quality', 'engineering-change/quality', $fixed);
+        }
+        $this->act('supervisor', 'engineering-change/apply', [...$fixed, 'impact_token' => $change['impact_token'], 'confirm_units' => true]);
+        $this->assertSame(3, $this->order->fresh()->snapshot_version);
+        $this->assertSame($revision->id, $this->order->fresh()->product_revision_id);
+        $this->assertSame([$draft->id, $change['id']], $this->order->snapshots()->where('version', '>', 1)
+            ->reorder('version')->pluck('change_request_id')->all());
+
+        // Subsequent launches under the ECO release must share one batch and honor batch holds.
+        $receipt = $this->receive(3, 10.0, 'eco-batch');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(3, 'ECO-BATCH-T');
+        $this->order->refresh();
+        $first = app(UnitProductionService::class)->launch($this->order, 'ECO-U1', $this->fixture['users']['operator']);
+        $second = app(UnitProductionService::class)->launch($this->order->fresh(), 'ECO-U2', $this->fixture['users']['operator']);
+        $this->assertSame($first->batch_id, $second->batch_id);
+        $this->assertSame(3, (int) $first->batch->snapshot_version);
+
+        DB::table('execution_holds')->insert([
+            'batch_id' => $first->batch_id,
+            'card_id' => null,
+            'step_no' => 1,
+            'kind' => 'ipqc',
+            'reason' => '批次巡检冻结',
+            'raised_by' => $this->fixture['users']['quality']->id,
+            'created_at' => now(),
+        ]);
+        $this->expectException(ValidationException::class);
+        app(UnitProductionService::class)->launch($this->order->fresh(), 'ECO-U3', $this->fixture['users']['operator']);
+    }
+
+    public function test_a_locked_revision_cannot_be_submitted_as_an_ordinary_change(): void
+    {
+        $this->setupOrder();
+        $actor = $this->fixture['users']['pmc'];
+        $requests = app(ChangeRequestService::class);
+        $draft = $requests->create($this->order, ['title' => '换版', 'reason' => '工艺调整',
+            'proposed' => ['product_revision_id' => $this->fixture['revisions']['B']->id]], $actor);
+        $this->expectException(\DomainException::class);
+        $this->expectExceptionMessage('已锁版');
+        $requests->submit($draft, $actor);
+    }
+
     private function sync(array $payload, bool $successful = true): void
     {
         config(['execution.erp_snapshot_url' => 'https://erp.example.test/snapshot']);
         Http::preventStrayRequests();
-        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::swap(new Factory);
         Http::fake(['erp.example.test/*' => Http::response($payload)]);
         $status = Artisan::call('execution:sync-erp');
         $this->assertSame($successful ? 0 : 1, $status, Artisan::output());
@@ -188,16 +278,16 @@ class SerialExecutionWorkflowTest extends TestCase
         $approval = DB::table('execution_substitute_approvals')->sole();
         $this->assertTrue((bool) $approval->requires_quality);
         $confirm = ['order_id' => $this->order->id, 'substitute_approval_id' => $approval->id, 'quality_reference' => 'QA-ALT-01'];
-        $this->fixture['users']['engineer']->givePermissionTo(\App\Services\Execution\Execution::QUALITY);
+        $this->fixture['users']['engineer']->givePermissionTo(Execution::QUALITY);
         $this->act('engineer', 'confirm-substitute-quality', $confirm, false);
 
-        $alt = \App\Models\Material::where('code', 'CDU-WRONG')->sole();
+        $alt = Material::where('code', 'CDU-WRONG')->sole();
         $alt->update(['stock_quantity' => 8]);
         $warehouseId = $this->fixture['line']->warehouse_id;
         foreach (['R1', 'R2'] as $revision) {
             $lot = MaterialLot::factory()->create(['material_id' => $alt->id, 'lot_number' => 'ALT-'.$revision, 'warehouse_id' => $warehouseId,
                 'quantity_received' => 4, 'extra_data' => ['revision' => $revision]]);
-            app(\App\Services\Warehouse\WarehouseStockService::class)->adjust([
+            app(WarehouseStockService::class)->adjust([
                 'warehouse_id' => $warehouseId, 'material_id' => $alt->id, 'material_lot_id' => $lot->id,
             ], 4);
         }
@@ -233,8 +323,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('R2', $component->actual_revision);
         $this->assertSame($approval->id, $component->substitute_approval_id);
         $this->assertSame(2.0, (float) $component->quantity);
-        $plan = \App\Services\Execution\Execution::plan($this->order->execution_release_id);
-        app(\App\Services\Execution\UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
+        $plan = Execution::plan($this->order->execution_release_id);
+        app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
         $this->act('receiving', 'return-material', $return, false);
     }
 
@@ -244,7 +334,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $orderData = ['line_id' => $this->fixture['line']->id, 'revision_id' => $this->fixture['revisions']['A']->id, 'quantity' => 2];
         $this->act('pmc', 'create-order', [...$orderData, 'order_no' => 'SAME-SCOPE']);
         $same = WorkOrder::where('order_no', 'SAME-SCOPE')->sole();
-        $service = app(\App\Services\Execution\SubstituteApprovals::class);
+        $service = app(SubstituteApprovals::class);
         $this->act('engineer', 'register-substitute', $this->substituteRegistration('order'));
         $this->act('engineer', 'register-substitute', $this->substituteRegistration('long'));
         $ids = DB::table('execution_substitute_approvals')->orderBy('id')->pluck('id');
@@ -309,7 +399,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $bom->update(['materials' => json_encode([$rows[0], [...$rows[0], 'step' => 2]], JSON_THROW_ON_ERROR)]);
         $this->setupOrder(1);
         $release = $this->order->execution_release_id;
-        $plan = \App\Services\Execution\Execution::plan($release);
+        $plan = Execution::plan($release);
         $plan['steps'][0]['actions'] = [['id' => 'first-label', 'kind' => 'unit_label_confirm']];
         $plan['steps'][0]['stations'] = [$this->stations[0], $this->stations[1]];
         DB::table('execution_releases')->where('id', $release)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
@@ -325,7 +415,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('operator')->withSession(['selected_workstation_id' => $chosen])->get($traveler)
             ->assertInertia(fn ($page) => $page->where('desk.first_stations', [$chosen])->where('desk.shortages', []));
         $this->act('operator', 'launch', ['order_id' => $this->order->id, 'station_id' => $chosen,
-            'request_key' => (string) \Illuminate\Support\Str::uuid()]);
+            'request_key' => (string) Str::uuid()]);
         $unit = SerialUnit::where('work_order_id', $this->order->id)->sole();
         $confirm = '/operator/execution/unit-label/'.$unit->id.'/confirm';
         $this->asRole('operator')->postJson($confirm, ['station_id' => $this->stations[0], 'scan' => $unit->serial_no])
@@ -383,7 +473,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertDatabaseHas('execution_transfers', ['id' => $writeOffId, 'quantity' => 10, 'received_qty' => 9, 'written_off_qty' => 1]);
         $this->assertDatabaseHas('execution_transfers', ['id' => $signed['transfer_id'], 'quantity' => 10, 'received_qty' => 9, 'supplemented_qty' => 1]);
         $lot = MaterialLot::where('lot_number', $this->lot)->sole();
-        $handoff = app(\App\Services\Execution\MaterialHandoffService::class);
+        $handoff = app(MaterialHandoffService::class);
         $this->assertSame(19.0, $handoff->netSigned($this->order->id, $lot->id));
         $this->assertEquals(0, $lot->quantity_available);
         $this->act('receiving', 'return-material', [...$writeOff, 'reference' => 'RETURN-AFTER-WRITE-OFF', 'reason' => '退回一件实物']);
@@ -417,7 +507,7 @@ class SerialExecutionWorkflowTest extends TestCase
     public function test_split_to_an_incompatible_line_leaves_no_partial_plan(): void
     {
         $this->setupOrder(2);
-        $otherLine = \App\Models\Line::factory()->create(['is_active' => true]);
+        $otherLine = Line::factory()->create(['is_active' => true]);
         $this->fixture['users']['pmc']->lines()->attach($otherLine->id);
         $this->act('pmc', 'create-order', ['order_no' => 'SPLIT', 'revision_id' => $this->fixture['revisions']['A']->id,
             'splits' => [['line_id' => $this->fixture['line']->id, 'quantity' => 2], ['line_id' => $otherLine->id, 'quantity' => 3]]], false);
@@ -455,7 +545,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('engineer', 'engineering-change/propose', [...$fixed, 'revision_id' => $target->id, 'reason' => '第二工序指导更新']);
         $this->assertSame(WorkOrder::STATUS_CHANGE_HOLD, $this->order->fresh()->status);
         $this->launch(3, false);
-        $service = app(\App\Services\Execution\EngineeringChangeService::class);
+        $service = app(EngineeringChangeService::class);
         $change = $service->workbench($this->order->fresh());
         $this->assertFalse($change['quality_required']);
         $this->assertSame(['affected', 'arrived'], array_column($change['units'], 'state'));
@@ -467,14 +557,14 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $this->order->fresh()->status);
         $this->assertSame($binding->batch_step_id, $binding->fresh()->batch_step_id);
         $this->assertNotSame($second->batch_id, $second->fresh()->batch_id);
-        $firstCard = \App\Services\Execution\Execution::card($first);
-        $secondCard = \App\Services\Execution\Execution::card($second);
+        $firstCard = Execution::card($first);
+        $secondCard = Execution::card($second);
         $this->assertSame($oldRelease, $firstCard->release_id);
         $this->assertSame($this->order->fresh()->execution_release_id, $secondCard->release_id);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $secondCard->id, 'step_no' => 1, 'invalidated_at' => null]);
-        $this->assertTrue(\App\Services\Execution\Execution::holds($firstCard)->where('kind', 'engineering_change')->exists());
+        $this->assertTrue(Execution::holds($firstCard)->where('kind', 'engineering_change')->exists());
         $this->act('supervisor', 'engineering-change/resolve', [...$fixed, 'card_id' => $firstCard->id, 'resolution' => 'retain', 'notes' => '保留已执行的原版第二工序']);
-        $this->assertFalse(\App\Services\Execution\Execution::holds($firstCard)->exists());
+        $this->assertFalse(Execution::holds($firstCard)->exists());
     }
 
     public function test_engineering_change_to_final_inspection_requires_independent_quality_signoff(): void
@@ -485,7 +575,7 @@ class SerialExecutionWorkflowTest extends TestCase
         DB::table('execution_recipes')->where('product_revision_id', $revision->id)->update(['fqc_checks' => json_encode(['外观', '铭牌复核'])]);
         $fixed = ['order_id' => $this->order->id];
         $this->act('engineer', 'engineering-change/propose', [...$fixed, 'revision_id' => $revision->id, 'reason' => '修改终检条件']);
-        $change = app(\App\Services\Execution\EngineeringChangeService::class)->workbench($this->order->fresh());
+        $change = app(EngineeringChangeService::class)->workbench($this->order->fresh());
         $this->assertTrue($change['quality_required']);
         $fixed['change_id'] = $change['id'];
         $this->act('supervisor', 'engineering-change/approve', $fixed);
@@ -536,8 +626,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->launch(3, false);
         $new = SerialUnit::where('psn', 'E-PSN-2')->sole();
         $this->assertSame($this->order->id, $new->work_order_id);
-        $this->assertDatabaseHas('execution_scrap_decisions', ['original_card_id' => \App\Services\Execution\Execution::card($unit)->id,
-            'replacement_card_id' => \App\Services\Execution\Execution::card($new)->id, 'approval_reference' => 'QA-DECISION-42']);
+        $this->assertDatabaseHas('execution_scrap_decisions', ['original_card_id' => Execution::card($unit)->id,
+            'replacement_card_id' => Execution::card($new)->id, 'approval_reference' => 'QA-DECISION-42']);
         $this->assertDatabaseCount('execution_scrap_decisions', 1);
     }
 
@@ -601,7 +691,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->transfer(1, 'FL-ERP-OUTAGE');
         $before = DB::table('execution_erp_sync_states')->sole();
 
-        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::swap(new Factory);
         Http::fake(['erp.example.test/*' => Http::response(status: 503)]);
         $this->assertSame(1, Artisan::call('execution:sync-erp'));
         Http::assertSent(fn (ClientRequest $request) => $request->method() === 'GET');
@@ -616,7 +706,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->launch(1);
         $this->assertSame($release, $this->order->fresh()->execution_release_id);
 
-        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-04T03:00:00Z'));
+        $this->travelTo(Carbon::parse('2026-12-04T03:00:00Z'));
         $this->sync(SerialExecutionFixture::snapshot());
         $this->asRole('shipping')->get('/operator/execution?area=shipping')->assertInertia(fn ($page) => $page
             ->where('erpWarning.condition', 'stale'));
@@ -665,7 +755,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->setupOrder(2);
         $planner = $this->fixture['users']['pmc'];
         $planner->syncRoles(['Supervisor']);
-        $extra = \App\Models\Line::factory()->create(['tenant_id' => $planner->tenant_id, 'is_active' => true]);
+        $extra = Line::factory()->create(['tenant_id' => $planner->tenant_id, 'is_active' => true]);
         $lineId = $this->fixture['line']->id;
         $revA = $this->fixture['revisions']['A']->id;
         $revB = $this->fixture['revisions']['B']->id;
@@ -737,13 +827,13 @@ class SerialExecutionWorkflowTest extends TestCase
     {
         $this->setupOrder();
         $revision = $this->fixture['revisions']['A'];
-        $service = app(\App\Services\Execution\ReleaseService::class);
+        $service = app(ReleaseService::class);
         $order = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_PENDING,
             'product_type_id' => $revision->product_type_id, 'product_revision_id' => $revision->id,
             'line_id' => $this->fixture['line']->id, 'planned_qty' => 2, 'produced_qty' => 0,
             'process_snapshot' => $revision->processTemplate->toSnapshot()]);
         DB::table('work_orders')->where('id', $order->id)->update(['status' => WorkOrder::STATUS_ACCEPTED]);
-        $batch = app(\App\Services\WorkOrder\WorkOrderService::class)->createBatch($order->refresh(), 2);
+        $batch = app(WorkOrderService::class)->createBatch($order->refresh(), 2);
         $stepIds = $batch->steps()->orderBy('id')->pluck('id')->all();
         $actor = $this->fixture['users']['pmc'];
         $step = $batch->steps()->orderBy('id')->firstOrFail();
@@ -781,7 +871,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $psn = ['serial' => 'E-PSN-1'];
         $this->act('operator', 'finish', [...$psn, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []], false);
         $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => 'UNREGISTERED', 'quantity' => 1], false);
-        $wrong = MaterialLot::factory()->create(['lot_number' => 'WRONG-PART', 'material_id' => \App\Models\Material::where('code', 'CDU-WRONG')->value('id')]);
+        $wrong = MaterialLot::factory()->create(['lot_number' => 'WRONG-PART', 'material_id' => Material::where('code', 'CDU-WRONG')->value('id')]);
         $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => $wrong->lot_number, 'quantity' => 1], false);
         for ($i = 1; $i <= 4; $i++) {
             $this->assemble($i);
@@ -794,7 +884,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('in_production', SerialUnit::findByIdentifier('E-PSN-2')->status);
         $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01'], false);
         $stock = app(StockDocumentService::class);
-        $draft = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_RECEIPT, 'warehouse_id' => \App\Models\Warehouse::where('code', 'CDU-FG')->value('id'),
+        $draft = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_RECEIPT, 'warehouse_id' => Warehouse::where('code', 'CDU-FG')->value('id'),
             'work_order_id' => $this->order->id, 'lines' => [['product_type_id' => $this->order->product_type_id, 'quantity' => 4]]], $this->fixture['users']['receiving']);
         try {
             $stock->post($draft, $this->fixture['users']['receiving']);
@@ -889,7 +979,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('B', $this->order->fresh()->process_snapshot['bom'][0]['material_revision']);
         $this->assertSame('batch', $this->order->fresh()->process_snapshot['bom'][0]['capture_mode']);
         $old = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->sole()->release_id;
-        $this->assertSame('A', \App\Services\Execution\Execution::plan($old)['revision']);
+        $this->assertSame('A', Execution::plan($old)['revision']);
         $this->assertEquals(1, $unit->batch->fresh()->target_qty);
         $this->launch(2, false);
         $this->act('receiving', 'return-material', ['order_id' => $this->order->id, 'transfer_id' => DB::table('execution_transfers')->value('id'),
@@ -901,7 +991,7 @@ class SerialExecutionWorkflowTest extends TestCase
     public function test_sampling_photo_is_pinned_and_only_sorted_good_pieces_enter_stock(): void
     {
         Storage::fake('local');
-        $plan = \App\Models\InspectionPlan::where('material_id', $this->fixture['material']->id)->sole();
+        $plan = InspectionPlan::where('material_id', $this->fixture['material']->id)->sole();
         $rule = ['plan_id' => $plan->id, 'revision' => 'A', 'sip_ref' => 'SIP-TEST-1', 'aql' => '企业样例', 'photo' => true, 'bands' => [
             ['min' => 1, 'max' => 4, 'size' => 1, 'accept' => 0, 'reject' => 1], ['min' => 5, 'max' => 100, 'size' => 3, 'accept' => 0, 'reject' => 1]]];
         $this->asRole('quality')->post('/operator/execution/sampling-rule', $rule)->assertSessionHasNoErrors();
@@ -1139,13 +1229,13 @@ class SerialExecutionWorkflowTest extends TestCase
         $unit = $this->setupReportTasks('device');
         $tester = $this->fixture['users']['tester'];
         $tester->givePermissionTo(Execution::OPERATE);
-        $bench = \App\Models\Workstation::findOrFail($this->stations[1]);
-        $primary = \App\Models\WorkstationType::factory()->create();
-        $additional = \App\Models\WorkstationType::factory()->create();
+        $bench = Workstation::findOrFail($this->stations[1]);
+        $primary = WorkstationType::factory()->create();
+        $additional = WorkstationType::factory()->create();
         $bench->update(['workstation_type_id' => $primary->id]);
         $bench->executionCapabilities()->attach($additional->id);
-        $card = \App\Services\Execution\Execution::card($unit);
-        $plan = \App\Services\Execution\Execution::plan($card->release_id);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
         $plan['steps'][1]['capability_id'] = $additional->id;
         DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
         DB::table('execution_qualifications')->where(['user_id' => $tester->id, 'workstation_id' => $bench->id])->delete();
@@ -1157,9 +1247,9 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('tester')->get($download)->assertOk()->assertSee('UNLINKED-CAPABILITY');
         $this->openReportTask($unit);
 
-        $otherLine = \App\Models\Line::factory()->create(['tenant_id' => $tester->tenant_id]);
+        $otherLine = Line::factory()->create(['tenant_id' => $tester->tenant_id]);
         $tester->lines()->sync([$otherLine->id]);
-        \App\Models\Shift::create([
+        Shift::create([
             'line_id' => $bench->line_id, 'name' => '临时支援班次', 'start_time' => '06:00', 'end_time' => '18:00',
             'days_of_week' => range(1, 7), 'is_active' => true,
         ]);
@@ -1174,10 +1264,10 @@ class SerialExecutionWorkflowTest extends TestCase
         ])->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->assertDatabaseCount('execution_test_reports', 1);
 
-        $this->expectException(\Illuminate\Database\Eloquent\ModelNotFoundException::class);
+        $this->expectException(ModelNotFoundException::class);
         $step = $plan['steps'][1];
         unset($step['capability_id'], $step['stations'], $step['craft_id']);
-        app(\App\Services\Execution\StationAssignments::class)->qualify($this->order, $step, $bench->id, $tester);
+        app(StationAssignments::class)->qualify($this->order, $step, $bench->id, $tester);
     }
 
     public function test_test_measurement_conflict_blocks_production_and_keeps_the_instrument_verdict(): void
@@ -1278,9 +1368,9 @@ class SerialExecutionWorkflowTest extends TestCase
     {
         $unit = $this->setupReportTasks('device');
         $first = $this->openReportTask($unit);
-        $card = \App\Services\Execution\Execution::card($unit);
-        $step = \App\Services\Execution\Execution::step(\App\Services\Execution\Execution::plan($card->release_id), 2);
-        $reports = app(\App\Services\Execution\Testing\TestReportService::class);
+        $card = Execution::card($unit);
+        $step = Execution::step(Execution::plan($card->release_id), 2);
+        $reports = app(TestReportService::class);
         $return = fn () => DB::transaction(fn () => $reports->cancelUnused($unit, $card, $step, $this->fixture['users']['operator']));
         $return();
         $this->assertDatabaseHas('execution_test_tasks', ['id' => $first, 'active_slot' => null, 'void_reason' => '工位认领退回']);
@@ -1345,13 +1435,13 @@ class SerialExecutionWorkflowTest extends TestCase
                     ['key' => 'peer', 'label' => '复核签认', 'responsible' => '复核岗', 'station' => $this->stations[1]]],
                 'fields' => [['key' => 'reference', 'label' => '作业记录号']],
             ]]]);
-            \App\Models\TemplateStep::create(['process_template_id' => $revision->process_template_id, 'step_number' => 3, 'name' => '包装入库演练',
+            TemplateStep::create(['process_template_id' => $revision->process_template_id, 'step_number' => 3, 'name' => '包装入库演练',
                 'workstation_id' => $this->stations[1], 'config' => ['traveler' => ['class' => 'general', 'responsible' => '包装岗', 'pack_to_stock' => true]]]);
         }
         $rules = SerialExecutionFixture::rules();
         $rules[0]['ipqc_every'] = 0;
         $rules[] = ['number' => 3, 'critical' => false, 'timed' => false, 'test' => false, 'ipqc_every' => 0, 'checks' => []];
-        $this->fixture['users']['tester']->givePermissionTo(\App\Services\Execution\Execution::OPERATE);
+        $this->fixture['users']['tester']->givePermissionTo(Execution::OPERATE);
         $this->setupOrder(1, $rules);
         $receipt = $this->receive(1, 10, '1');
         $this->lot = $receipt->inspection->lot_number;
@@ -1400,7 +1490,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('DONE', $this->order->fresh()->status);
         $this->assertDatabaseCount('execution_route_tasks', 3);
         $this->assertDatabaseCount('execution_stock_units', 1);
-        $admin = \App\Models\User::factory()->create();
+        $admin = User::factory()->create();
         $admin->assignRole('Admin');
         $this->app['session']->flush();
         $this->actingAs($admin, 'web')->get('/admin/work-orders/'.$this->order->id.'/traveler')->assertOk()
@@ -1456,8 +1546,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $receipt = $this->receive(2, 10, '1');
         $this->lot = $receipt->inspection->lot_number;
         $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
-        $plan = \App\Services\Execution\Execution::plan($this->order->execution_release_id);
-        $stock = app(\App\Services\Execution\MaterialReadiness::class);
+        $plan = Execution::plan($this->order->execution_release_id);
+        $stock = app(MaterialReadiness::class);
         $available = $stock->forPlan($plan, $this->fixture['users']['receiving']);
         $this->assertSame(2, $available['capacity']);
         $this->assertEquals(2, $available['items'][0]['available']);
@@ -1498,10 +1588,10 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->setupOrder(1);
         $revision = $this->fixture['revisions']['A'];
         $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->firstOrFail();
-        $fingerprint = \App\Services\Execution\ReleaseService::approvalFingerprint($rule);
-        $other = \App\Models\User::factory()->create();
+        $fingerprint = ReleaseService::approvalFingerprint($rule);
+        $other = User::factory()->create();
         $other->assignRole('Operator');
-        $other->givePermissionTo(\App\Services\Execution\Execution::QUALITY);
+        $other->givePermissionTo(Execution::QUALITY);
         $this->actingAs($other)->post('/operator/execution/approve-recipe', ['revision_id' => $revision->id, 'recipe' => $fingerprint])
             ->assertSessionHasNoErrors();
         $this->assertEquals($rule, DB::table('execution_recipes')->where('id', $rule->id)->first());
@@ -1520,10 +1610,10 @@ class SerialExecutionWorkflowTest extends TestCase
     public function test_first_station_requires_the_physical_final_label_and_reprints_the_original_number(): void
     {
         $this->setupOrder(2);
-        $this->seed(\Database\Seeders\LabelTemplatesSeeder::class);
+        $this->seed(LabelTemplatesSeeder::class);
         // Exercise execution against the frozen first-station action contract.
         $releaseId = $this->order->execution_release_id;
-        $plan = \App\Services\Execution\Execution::plan($releaseId);
+        $plan = Execution::plan($releaseId);
         $plan['steps'][0]['actions'] = [['id' => 'first-label', 'kind' => 'unit_label_confirm']];
         DB::table('execution_releases')->where('id', $releaseId)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
         $receipt = $this->receive(2, 10, '1');
@@ -1532,7 +1622,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->transfer(2, 'LABEL-ISSUE');
 
         $atFirst = ['station_id' => $this->stations[0]];
-        $prepare = [...$atFirst, 'order_id' => $this->order->id, 'request_key' => (string) \Illuminate\Support\Str::uuid()];
+        $prepare = [...$atFirst, 'order_id' => $this->order->id, 'request_key' => (string) Str::uuid()];
         $this->launch(1, false);
         $this->act('operator', 'launch', [...$prepare, 'station_id' => $this->stations[1]], false);
         $this->act('operator', 'launch', $prepare);
@@ -1541,7 +1631,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('CS-00001', $unit->serial_no);
         $this->assertSame($unit->serial_no, $unit->psn);
         $this->assertDatabaseCount('execution_unit_labels', 1);
-        $this->act('operator', 'launch', [...$prepare, 'request_key' => (string) \Illuminate\Support\Str::uuid(), 'sn' => $unit->serial_no], false);
+        $this->act('operator', 'launch', [...$prepare, 'request_key' => (string) Str::uuid(), 'sn' => $unit->serial_no], false);
         $this->act('operator', 'launch', [...$prepare, 'sn' => 'WRONG-SN'], false);
 
         $address = '/operator/execution/unit-label/'.$unit->id;
@@ -1558,8 +1648,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('operator')->postJson($address.'/confirm', ['station_id' => $this->stations[1], 'scan' => $unit->serial_no])->assertUnprocessable();
         $this->asRole('operator')->withSession(['selected_workstation_id' => $this->stations[1]])
             ->postJson($address.'/confirm', [...$atFirst, 'scan' => $unit->serial_no])->assertUnprocessable();
-        $outsider = \App\Models\User::factory()->create(['tenant_id' => \App\Models\Tenant::factory()->create()->id]);
-        $outsider->assignRole('Operator')->givePermissionTo(\App\Services\Execution\Execution::OPERATE);
+        $outsider = User::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $outsider->assignRole('Operator')->givePermissionTo(Execution::OPERATE);
         $this->app['session']->flush();
         $this->app['auth']->forgetGuards();
         $this->actingAs($outsider, 'web')->postJson($address.'/confirm', [...$atFirst, 'scan' => $unit->serial_no])->assertNotFound();
@@ -1571,7 +1661,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('operator')->postJson('/operator/unit-labels/apply', ['serial_no' => 'OTHER-SN', 'psn' => $unit->serial_no])->assertUnprocessable();
 
         $replacement = [...$atFirst, 'mode' => 'unreadable', 'reason' => '标签受损', 'evidence' => '核对本台装配卡及框架编号',
-            'request_key' => (string) \Illuminate\Support\Str::uuid()];
+            'request_key' => (string) Str::uuid()];
         $this->asRole('operator')->postJson($address.'/reprint', $replacement)->assertForbidden();
         $this->asRole('supervisor')->postJson($address.'/reprint', [...$replacement, 'evidence' => ''])->assertUnprocessable();
         $reprint = $this->asRole('supervisor')->postJson($address.'/reprint', $replacement)->assertOk()->json();
@@ -1595,7 +1685,7 @@ class SerialExecutionWorkflowTest extends TestCase
     {
         $this->setupOrder(1);
         $releaseId = $this->order->execution_release_id;
-        $plan = \App\Services\Execution\Execution::plan($releaseId);
+        $plan = Execution::plan($releaseId);
         $action = fn (string $id, string $kind, string $name, array $parameters = [], array $dependsOn = []) => [
             'id' => $id, 'kind' => $kind, 'name' => $name, 'parameters' => $parameters, 'depends_on' => $dependsOn,
         ];
@@ -1626,7 +1716,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->launch(1);
 
         $assembly = ['serial' => 'E-PSN-1', 'number' => 1, 'station_id' => $this->stations[0]];
-        $worklist = fn (string $role) => collect(app(\App\Services\Execution\UnitWorklist::class)
+        $worklist = fn (string $role) => collect(app(UnitWorklist::class)
             ->forOrder($this->order->fresh(), $this->fixture['users'][$role])['tasks'])->pluck('action')->all();
         $this->assertContains('核对装配指导', $worklist('operator'));
         $this->assertNotContains('扫描安装', $worklist('operator'));

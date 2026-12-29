@@ -324,3 +324,114 @@ test("runOnce refuses to connect when OPC UA security settings are unknown", asy
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("shutdown wakes the reconnect and sender backoffs independently", { timeout: 1500 }, async () => {
+  const waits = [];
+  let accepting = false;
+  let posts = 0;
+  const gateway = createGateway(
+    { OUTBOX_FILE: null, RECONNECT_MS: "45000", RETRY_MS: "30000" },
+    {
+      logger: () => {},
+      random: () => 1,
+      delay: (ms) => {
+        waits.push(ms);
+        return new Promise(() => {});
+      },
+      fetch: async (url) => {
+        if (url.endsWith("/gateway-config")) throw new Error("offline");
+        posts++;
+        return { ok: accepting, status: accepting ? 200 : 503, json: async () => ({}) };
+      },
+    }
+  );
+  gateway.queueReading({ id: 1 }, 5);
+  const run = gateway.start();
+  const sending = gateway.flushOutbox();
+  await new Promise(setImmediate);
+  assert.deepEqual(waits.sort(), [30000, 45000]);
+  accepting = true;
+  const shutdown = gateway.shutdown();
+  assert.equal(gateway.shutdown(), shutdown);
+  await Promise.all([run, sending, shutdown]);
+  assert.equal(posts, 2);
+  assert.equal(gateway.outbox.length, 0);
+});
+
+test("flush and drain share a sender even when another reading arrives during a post", async () => {
+  const batches = [];
+  let release;
+  const gateway = createGateway(
+    { OUTBOX_FILE: null, BATCH_SIZE: "1" },
+    {
+      fetch: async (_url, init) => {
+        batches.push(JSON.parse(init.body).readings.map((r) => r.value));
+        if (batches.length === 1) await new Promise((resolve) => { release = resolve; });
+        return { ok: true, json: async () => ({}) };
+      },
+    }
+  );
+  await gateway.flushOutbox(); // An empty call must not pin a resolved promise.
+  gateway.queueReading({ id: 1 }, 10);
+  await new Promise(setImmediate);
+  const drain = gateway.drainOutbox();
+  assert.equal(drain, gateway.drainOutbox());
+  gateway.queueReading({ id: 1 }, 11);
+  const shutdown = gateway.shutdown();
+  await new Promise(setImmediate);
+  assert.deepEqual(batches, [[10]]);
+  release();
+  await Promise.all([drain, shutdown]);
+  assert.deepEqual(batches, [[10], [11]]);
+  assert.equal(gateway.outbox.length, 0);
+});
+
+test("a timed-out in-flight post is aborted once and survives restart without a second sender", { timeout: 1500 }, async () => {
+  const { dir, filePath } = makeTempOutboxPath();
+  try {
+    let posts = 0;
+    let aborted = 0;
+    const gateway = createGateway(
+      { OUTBOX_FILE: filePath, DRAIN_TIMEOUT_MS: "25" },
+      {
+        logger: () => {},
+        fetch: (_url, { signal }) => new Promise((_, reject) => {
+          posts++;
+          signal.addEventListener("abort", () => {
+            aborted++;
+            reject(new Error("aborted"));
+          }, { once: true });
+        }),
+      }
+    );
+    gateway.queueReading({ id: 4 }, 42);
+    const flush = gateway.flushOutbox();
+    await new Promise(setImmediate);
+    await gateway.shutdown();
+    await flush;
+    assert.equal(posts, 1);
+    assert.equal(aborted, 1);
+    assert.deepEqual(new JsonlOutbox({ filePath }).all(), gateway.outbox.all());
+    assert.equal(gateway.outbox.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shutdown releases a deactivated connection waiting for config changes", { timeout: 1500 }, async () => {
+  const gateway = createGateway(
+    { OUTBOX_FILE: null, CONFIG_REFRESH_MS: "60000" },
+    {
+      logger: () => {},
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({ connection: { is_active: false }, opcua: {}, tags: [] }),
+      }),
+    }
+  );
+  const run = gateway.start();
+  await new Promise(setImmediate);
+  await gateway.shutdown();
+  await run;
+  assert.equal(gateway.outbox.length, 0);
+});

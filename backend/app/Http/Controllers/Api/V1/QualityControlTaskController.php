@@ -11,22 +11,24 @@ use App\Models\QualityControlTask;
 use App\Models\QualityControlTrigger;
 use App\Services\Quality\QualityTriggerService;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 /**
  * REST twin of the web QualityControlTaskController queue (#105): the
  * outstanding quality-control controls (due + in_progress), skipping one,
  * recording a control (perform), and raising an ad-hoc roaming control.
- * index + skip are behind auth:sanctum (operators and supervisors both work
- * the queue); perform + storeRoaming are role-gated Supervisor|Admin.
+ * Only supervisors, admins and quality approvers can skip a control.
  */
 class QualityControlTaskController extends Controller
 {
     public function __construct(private QualityTriggerService $triggerService) {}
 
     /** GET /api/v1/quality-control-tasks — outstanding (due + in_progress) controls + perform/roaming metadata. */
-    public function index(): JsonResponse
+    public function index(Request $request): JsonResponse
     {
-        $tasks = QualityControlTask::whereIn('status', QualityControlTask::OPEN_STATUSES)
+        $actor = $request->user();
+        $tenantId = $actor->tenant_id;
+        $tasks = $this->triggerService->tasksFor($actor)->open()
             ->with([
                 'trigger:id,name,trigger_type,is_blocking,quality_check_template_id',
                 'trigger.template:id,parameters,samples_per_check',
@@ -63,11 +65,11 @@ class QualityControlTaskController extends Controller
             'data' => $tasks,
             'meta' => [
                 // Roaming triggers a control can be raised against ad-hoc.
-                'roaming_triggers' => QualityControlTrigger::active()
+                'roaming_triggers' => $this->triggerService->triggersFor($tenantId, $actor)->active()
                     ->ofType(QualityControlTrigger::TYPE_ROAMING)
                     ->get(['id', 'name']),
                 // In-progress batches a roaming control can target.
-                'active_batches' => Batch::where('status', Batch::STATUS_IN_PROGRESS)
+                'active_batches' => $this->triggerService->batchesFor($tenantId, $actor)->where('status', Batch::STATUS_IN_PROGRESS)
                     ->with('workOrder:id,order_no')
                     ->get()
                     ->map(fn (Batch $b) => [
@@ -75,7 +77,7 @@ class QualityControlTaskController extends Controller
                         'label' => trim(($b->workOrder?->order_no ?? '').' · #'.$b->batch_number, ' ·'),
                     ]),
                 // Pallets a recorded control can be linked to (#106) — not yet shipped.
-                'pallets' => Pallet::whereIn('status', ['open', 'closed'])
+                'pallets' => $this->triggerService->palletsFor($actor)->whereIn('status', ['open', 'closed'])
                     ->get(['id', 'pallet_no', 'work_order_id'])
                     ->map(fn (Pallet $p) => [
                         'id' => $p->id,
@@ -101,6 +103,7 @@ class QualityControlTaskController extends Controller
     /** POST /api/v1/quality-control-tasks/{task}/perform — record the control's samples and complete it. */
     public function perform(PerformQualityControlTaskRequest $request, QualityControlTask $task): JsonResponse
     {
+        $task = $this->triggerService->tasksFor($request->user())->findOrFail($task->id);
         $validated = $request->validated();
 
         $samples = collect($validated['samples'])->map(fn ($s) => [
@@ -115,7 +118,7 @@ class QualityControlTaskController extends Controller
         // Optional pallet link (#106): the pallet must belong to the task's work order.
         $pallet = null;
         if (! empty($validated['pallet_id'])) {
-            $pallet = Pallet::find($validated['pallet_id']);
+            $pallet = $this->triggerService->palletsFor($request->user())->findOrFail($validated['pallet_id']);
             if ($pallet && $task->work_order_id && $pallet->work_order_id !== $task->work_order_id) {
                 return response()->json(['message' => __('That pallet belongs to a different work order.')], 422);
             }
@@ -146,7 +149,7 @@ class QualityControlTaskController extends Controller
     {
         $validated = $request->validated();
 
-        $trigger = QualityControlTrigger::findOrFail($validated['quality_control_trigger_id']);
+        $trigger = $this->triggerService->triggersFor($request->user()->tenant_id, $request->user())->findOrFail($validated['quality_control_trigger_id']);
 
         if ($trigger->trigger_type !== QualityControlTrigger::TYPE_ROAMING) {
             return response()->json(['message' => __('Only roaming triggers can be raised manually.')], 422);
@@ -158,7 +161,7 @@ class QualityControlTaskController extends Controller
                 'workstation_id' => $validated['workstation_id'] ?? null,
                 'work_order_id' => $validated['work_order_id'] ?? null,
                 'batch_id' => $validated['batch_id'] ?? null,
-            ]);
+            ], actor: $request->user());
         } catch (\DomainException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }

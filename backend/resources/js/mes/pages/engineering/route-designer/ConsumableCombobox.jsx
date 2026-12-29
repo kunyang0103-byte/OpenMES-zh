@@ -161,6 +161,8 @@ export default function ConsumableCombobox({
         if (!entry) return;
         if (entry.type === 'material') {
             onSelectMaterial?.(entry.material);
+        } else if (entry.type === 'custom') {
+            onSelectMaterial?.({ name: entry.label, code: '', material_id: null });
         }
         closeMenu();
         inputRef.current?.focus?.();
@@ -215,6 +217,9 @@ export default function ConsumableCombobox({
             if (open && activeIndex >= 0 && activeIndex < optionEntries.length) {
                 event.preventDefault();
                 handlePickEntry(optionEntries[activeIndex]);
+            } else if (open && showCustomOption) {
+                event.preventDefault();
+                handlePickEntry(optionEntries.at(-1));
             } else if (open) {
                 event.preventDefault();
                 closeMenu();

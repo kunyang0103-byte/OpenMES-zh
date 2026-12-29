@@ -5,7 +5,7 @@
     <title>{{ __('OEE Report') }} — {{ $dateFrom }} {{ __('to') }} {{ $dateTo }}</title>
     <style>
         @page { margin: 14mm 12mm; }
-        body { font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; font-size: 10px; color: #1f2937; margin: 0; }
+        body { font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif; font-size: 10px; color: #1f2937; margin: 0; }
         h1 { font-size: 20px; margin: 0 0 4px; }
         h2 { font-size: 14px; margin: 16px 0 6px; padding-bottom: 3px; border-bottom: 2px solid #2563eb; color: #1f2937; }
         h3 { font-size: 11px; margin: 10px 0 4px; color: #4b5563; }

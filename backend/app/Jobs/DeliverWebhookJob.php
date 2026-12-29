@@ -6,6 +6,7 @@ use App\Models\WebhookDelivery;
 use App\Scopes\TenantScope;
 use App\Support\WebhookUrlGuard;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
@@ -25,21 +26,32 @@ use Throwable;
  * WebhookDelivery row is updated in place each attempt, and failed() records
  * the terminal failure once retries are exhausted.
  */
-class DeliverWebhookJob implements ShouldQueue
+class DeliverWebhookJob implements ShouldBeUnique, ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public int $tries = 5;
+
+    public const BACKOFF = [10, 30, 60, 300, 900];
+
+    // Keep the dispatch lock across releases. Bound it so a lost queue entry
+    // can still be recovered by the outbox sweeper.
+    public int $uniqueFor = 1800;
 
     /** Cap the response body we persist, to keep the log table lean. */
     private const MAX_RESPONSE_BODY = 2000;
 
     public function __construct(public int $deliveryId) {}
 
+    public function uniqueId(): string
+    {
+        return (string) $this->deliveryId;
+    }
+
     /** Exponential-ish backoff between retries (seconds). */
     public function backoff(): array
     {
-        return [10, 30, 60, 300, 900];
+        return self::BACKOFF;
     }
 
     public function handle(): void
@@ -58,6 +70,13 @@ class DeliverWebhookJob implements ShouldQueue
 
         $delivery = WebhookDelivery::find($this->deliveryId);
         if (! $delivery) {
+            return;
+        }
+
+        // A rescued row gets a new queue job, never a new HTTP attempt budget.
+        if ($delivery->attempts >= $this->tries) {
+            $this->markFailed($delivery, $delivery->error ?? '投递次数已达上限。');
+
             return;
         }
 
@@ -126,9 +145,7 @@ class DeliverWebhookJob implements ShouldQueue
                 ->withBody($body, 'application/json')
                 ->post($webhook->url);
         } catch (Throwable $e) {
-            $delivery->status = WebhookDelivery::STATUS_PENDING;
-            $delivery->error = mb_substr($e->getMessage(), 0, 500);
-            $delivery->save();
+            $this->recordFailure($delivery, $e->getMessage());
             throw $e; // retry with backoff
         }
 
@@ -146,12 +163,19 @@ class DeliverWebhookJob implements ShouldQueue
             return;
         }
 
-        $delivery->status = WebhookDelivery::STATUS_PENDING;
-        $delivery->error = "Endpoint returned HTTP {$response->status()}.";
-        $delivery->save();
+        $this->recordFailure($delivery, "Endpoint returned HTTP {$response->status()}.");
 
         // Non-2xx → retry with backoff (or land in failed() when exhausted).
         throw new \RuntimeException($delivery->error);
+    }
+
+    private function recordFailure(WebhookDelivery $delivery, string $error): void
+    {
+        $delivery->status = $delivery->attempts >= $this->tries
+            ? WebhookDelivery::STATUS_FAILED
+            : WebhookDelivery::STATUS_PENDING;
+        $delivery->error = mb_substr($error, 0, 500);
+        $delivery->save();
     }
 
     /**

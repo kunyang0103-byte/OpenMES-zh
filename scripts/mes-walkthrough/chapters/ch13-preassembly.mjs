@@ -40,7 +40,7 @@ export async function run(ctx, fixtures) {
         await tab(p, name);
         await action(p, dialog(p), shot);
     });
-    const batch = (id, title, action, role) => visit(id, title, '预装批次', action, role);
+    const batch = (id, title, action, role) => visit(id, title, '预装批次 PA-B-*', action, role);
     await batch('01-create', '新建通用预装批次并指定交接库位', async (p, d, shot) => {
         await click(p, '新建通用预装批次');
         await choose(field(d, '预装件、版本及支线'), 'CDU-MOD');

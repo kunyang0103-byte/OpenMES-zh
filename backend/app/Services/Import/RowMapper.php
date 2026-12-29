@@ -169,10 +169,8 @@ class RowMapper
      * Handles what Excel and Polish exports actually write: a space or NBSP
      * as thousands separator ("1 250,5"), a decimal comma ("24,50"), and both
      * separators together in either convention ("1,234.50", "1.234,50") — when
-     * both appear, the one that comes last is the decimal mark. A lone comma is
-     * read as the decimal mark, so "1,235" is 1.235: that is what a Polish CSV
-     * means, and XLSX cells arrive unformatted (see SpreadsheetReader) so the
-     * ambiguity never comes from Excel.
+     * both appear, the one that comes last is the decimal mark. Comma-only
+     * groups of three digits are thousands separators.
      */
     private function normaliseNumber(string $value): ?string
     {
@@ -187,7 +185,7 @@ class RowMapper
                 : str_replace(',', '', $v);              // 1,234.50
         } elseif (substr_count($v, '.') > 1) {
             $v = str_replace('.', '', $v);               // 1.234.567
-        } elseif (substr_count($v, ',') > 1) {
+        } elseif (preg_match('/^[+-]?\d{1,3}(,\d{3})+$/D', $v)) {
             $v = str_replace(',', '', $v);               // 1,234,567
         }
 

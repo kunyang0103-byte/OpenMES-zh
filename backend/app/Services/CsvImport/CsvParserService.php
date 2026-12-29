@@ -3,6 +3,7 @@
 namespace App\Services\CsvImport;
 
 use Generator;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use League\Csv\Exception as CsvException;
 use League\Csv\Reader;
@@ -21,7 +22,7 @@ class CsvParserService
     {
         try {
             $csv = Reader::createFromPath($filePath, 'r');
-            $csv->setHeaderOffset(0); // First row contains headers
+            $csv->skipInputBOM()->setHeaderOffset(0); // First row contains headers
 
             $headers = $csv->getHeader();
             $previewData = [];
@@ -60,7 +61,7 @@ class CsvParserService
     /**
      * Store uploaded CSV file temporarily.
      *
-     * @param  \Illuminate\Http\UploadedFile  $file
+     * @param  UploadedFile  $file
      * @return string Temporary file path
      */
     public function storeTemporary($file): string
@@ -77,7 +78,7 @@ class CsvParserService
      */
     public function getFullPath(string $storagePath): string
     {
-        return \Illuminate\Support\Facades\Storage::disk('local')->path($storagePath);
+        return Storage::disk('local')->path($storagePath);
     }
 
     /**
@@ -117,7 +118,7 @@ class CsvParserService
     public function streamWithMapping(string $filePath, array $mapping): Generator
     {
         $csv = Reader::createFromPath($filePath, 'r');
-        $csv->setHeaderOffset(0);
+        $csv->skipInputBOM()->setHeaderOffset(0);
 
         foreach ($csv->getRecords() as $index => $row) {
             $mappedRow = [
@@ -177,7 +178,17 @@ class CsvParserService
             case 'float':
                 return (float) $value;
             case 'date':
-                return date('Y-m-d', strtotime($value));
+                $value = trim((string) $value);
+                if ($value === '') {
+                    return null;
+                }
+                $date = date_parse($value);
+                if ($date['error_count'] || $date['warning_count'] || ! $date['year'] || ! $date['month'] || ! $date['day']
+                    || ! checkdate($date['month'], $date['day'], $date['year'])) {
+                    throw new \InvalidArgumentException('日期无效，请检查导入文件。');
+                }
+
+                return sprintf('%04d-%02d-%02d', $date['year'], $date['month'], $date['day']);
             default:
                 return trim($value);
         }

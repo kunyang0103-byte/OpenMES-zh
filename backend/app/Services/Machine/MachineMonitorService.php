@@ -3,9 +3,11 @@
 namespace App\Services\Machine;
 
 use App\Models\MachineEvent;
+use App\Models\MachineTag;
 use App\Models\Workstation;
 use App\Models\WorkstationState;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Read model for the live machine monitor. Derives current state, today's
@@ -20,64 +22,57 @@ class MachineMonitorService
      */
     public function liveStatus(Workstation $workstation): array
     {
-        $dayStart = now()->startOfDay();
-
-        $current = WorkstationState::where('workstation_id', $workstation->id)
-            ->whereNull('ended_at')
-            ->latest('started_at')
-            ->first();
-
-        $slices = WorkstationState::where('workstation_id', $workstation->id)
-            ->where('started_at', '>=', $dayStart)
-            ->get();
-
-        $counters = MachineEvent::where('workstation_id', $workstation->id)
-            ->where('event_type', MachineEvent::TYPE_COUNTER)
-            ->where('event_timestamp', '>=', $dayStart)
-            ->get();
-
-        return $this->computeStatus($workstation, $current, $slices, $counters);
+        return $this->statuses(collect([$workstation]))->first();
     }
 
-    /**
-     * Compute a workstation's live status from already-fetched state slices and
-     * counter events. Shared by liveStatus() (single) and fleetStatus() (batched)
-     * so the aggregation logic lives in one place.
-     */
-    private function computeStatus(
-        Workstation $workstation,
-        ?WorkstationState $current,
-        Collection $slices,
-        Collection $counters,
-    ): array {
-        // Sum durations per state today (closed slices + the open one up to now).
-        $runningSec = 0;
-        $lossSec = 0;
-        $totalSec = 0;
-        foreach ($slices as $s) {
-            $end = $s->ended_at ?? now();
-            $dur = max(0, (int) $s->started_at->diffInSeconds($end));
-            $totalSec += $dur;
-            if ($s->state === WorkstationState::RUNNING) {
-                $runningSec += $dur;
-            } elseif (in_array($s->state, WorkstationState::LOSS_STATES, true)) {
-                $lossSec += $dur;
-            }
+    /** Three bounded queries for the entire set, in the caller's station order. */
+    public function statuses(Collection $stations): Collection
+    {
+        if ($stations->isEmpty()) {
+            return collect();
         }
+        $ids = $stations->pluck('id');
+        $now = now();
+        $start = $now->copy()->startOfDay();
+        $pgsql = DB::getDriverName() === 'pgsql';
 
+        $open = WorkstationState::whereIntegerInRaw('workstation_id', $ids)->whereNull('ended_at')
+            ->latest('started_at')->latest('id')->get()->unique('workstation_id')->keyBy('workstation_id');
+
+        // Include a slice that began yesterday, clipping both ends to today's elapsed time.
+        $duration = $pgsql
+            ? 'greatest(0, extract(epoch from (least(coalesce(ended_at, ?::timestamp), ?::timestamp) - greatest(started_at, ?::timestamp))))'
+            : 'max(0, min(unixepoch(coalesce(ended_at, ?)), unixepoch(?)) - max(unixepoch(started_at), unixepoch(?)))';
+        $slices = WorkstationState::whereIntegerInRaw('workstation_id', $ids)
+            ->where('started_at', '<=', $now)->where(fn ($q) => $q->whereNull('ended_at')->orWhere('ended_at', '>', $start))
+            ->select('workstation_id', 'state')->selectRaw("sum($duration) as seconds", [$now, $now, $start])
+            ->groupBy('workstation_id', 'state')->toBase()->get()->groupBy('workstation_id');
+
+        // Keep MachineEvent::counterKind semantics, including legacy untyped counts.
+        $kind = $pgsql ? "payload->>'kind'" : "json_extract(payload, '$.kind')";
+        $delta = $pgsql
+            ? "case when payload->>'delta' ~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$' then (payload->>'delta')::numeric else 0 end"
+            : "cast(json_extract(payload, '$.delta') as real)";
+        $counters = MachineEvent::whereIntegerInRaw('workstation_id', $ids)
+            ->where('event_type', MachineEvent::TYPE_COUNTER)->whereBetween('event_timestamp', [$start, $now])
+            ->select('workstation_id')
+            ->selectRaw("sum(case when coalesce($kind, 'good') not in ('reject', 'total') then $delta else 0 end) as good")
+            ->selectRaw("sum(case when $kind = 'reject' then $delta else 0 end) as rejects")
+            ->groupBy('workstation_id')->toBase()->get()->keyBy('workstation_id');
+
+        return $stations->map(fn (Workstation $station) => $this->computeStatus(
+            $station, $open->get($station->id), $slices->get($station->id, collect()), $counters->get($station->id),
+        ));
+    }
+
+    private function computeStatus(Workstation $workstation, ?WorkstationState $current, Collection $slices, ?object $counters): array
+    {
+        $runningSec = (int) $slices->where('state', WorkstationState::RUNNING)->sum('seconds');
+        $lossSec = (int) $slices->whereIn('state', WorkstationState::LOSS_STATES)->sum('seconds');
+        $totalSec = (int) $slices->sum('seconds');
         $availability = $totalSec > 0 ? round($runningSec / $totalSec * 100, 1) : null;
-
-        $good = 0;
-        $reject = 0;
-        foreach ($counters as $c) {
-            $delta = (float) ($c->payload['delta'] ?? 0);
-            match (MachineEvent::counterKind($c->payload ?? [])) {
-                'reject' => $reject += $delta,
-                'good' => $good += $delta,
-                null => null,
-            };
-        }
-
+        $good = (float) ($counters->good ?? 0);
+        $reject = (float) ($counters->rejects ?? 0);
         $total = $good + $reject;
         $quality = $total > 0 ? round($good / $total * 100, 1) : null;
 
@@ -102,53 +97,11 @@ class MachineMonitorService
      */
     public function fleetStatus(): array
     {
-        $workstationIds = \App\Models\MachineTag::query()
-            ->whereNotNull('workstation_id')
-            ->distinct()
-            ->pluck('workstation_id');
-
-        if ($workstationIds->isEmpty()) {
-            return [];
-        }
-
         $workstations = Workstation::with('line:id,name')
-            ->whereIn('id', $workstationIds)
-            ->orderBy('name')
-            ->get();
+            ->whereIn('id', MachineTag::whereNotNull('workstation_id')->select('workstation_id'))
+            ->orderBy('name')->get();
 
-        $dayStart = now()->startOfDay();
-
-        // Three batched queries for the whole fleet (instead of 3 per workstation),
-        // grouped by workstation_id for O(1) lookups in computeStatus().
-        $openStates = WorkstationState::whereIn('workstation_id', $workstationIds)
-            ->whereNull('ended_at')
-            ->get()
-            ->groupBy('workstation_id');
-
-        $slices = WorkstationState::whereIn('workstation_id', $workstationIds)
-            ->where('started_at', '>=', $dayStart)
-            ->get()
-            ->groupBy('workstation_id');
-
-        $counters = MachineEvent::whereIn('workstation_id', $workstationIds)
-            ->where('event_type', MachineEvent::TYPE_COUNTER)
-            ->where('event_timestamp', '>=', $dayStart)
-            ->get()
-            ->groupBy('workstation_id');
-
-        return $workstations->map(function (Workstation $w) use ($openStates, $slices, $counters) {
-            // Mirror the single-row query's "latest open state" semantics.
-            $current = ($openStates->get($w->id) ?? collect())
-                ->sortByDesc('started_at')
-                ->first();
-
-            return $this->computeStatus(
-                $w,
-                $current,
-                $slices->get($w->id) ?? collect(),
-                $counters->get($w->id) ?? collect(),
-            );
-        })->all();
+        return $this->statuses($workstations)->all();
     }
 
     public function stateColor(string $state): string

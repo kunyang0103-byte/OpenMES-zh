@@ -3,7 +3,7 @@ import { clearSessionCache } from './sopMediaCache.js';
 import { api, ApiError } from '../../lib/api.js';
 import { focusOf, isUncertain, readDesk, sessionKey, stationRoot } from './terminalApi.js';
 
-export default function useStationDesk() {
+export default function useStationDesk({ gateOnly = false } = {}) {
     const [state, setState] = useState({});
     const [busy, setBusy] = useState(false);
     const [retry, setRetry] = useState(null);
@@ -48,7 +48,7 @@ export default function useStationDesk() {
                 setRetry(null);
                 setFeedback((previous) => previous?.shortage_diagnosis || previous?.outcome === 'completed' ? null : previous);
             }
-            if (!session.worker || session.personal_login || session.worker.can_operate === false) return;
+            if (gateOnly || !session.worker || session.personal_login || session.worker.can_operate === false) return;
             const prior = sameSession ? previous.desk : null;
             const focus = prior?.status === 'preparation_required' ? { unit: prior.unit, ...prior.focus } : focusOf(prior?.job);
             const desk = await readDesk(session, focus, signal);
@@ -61,7 +61,7 @@ export default function useStationDesk() {
         } finally {
             if (read.current === controller) read.current = null;
         }
-    }, [update]);
+    }, [update, gateOnly]);
 
     useEffect(() => {
         const poll = () => refresh();

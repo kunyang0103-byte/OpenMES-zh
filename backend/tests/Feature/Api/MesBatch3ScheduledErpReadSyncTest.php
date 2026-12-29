@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Console\Commands\ImportPurchaseReceivingSnapshot;
 use App\Models\Batch;
 use App\Models\ExecutionErpSyncRun;
 use App\Models\MaterialLot;
@@ -20,16 +21,19 @@ use App\Services\Erp\ErpReadSyncService;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use App\Services\Quality\MaterialLotStopService;
+use App\Services\Warehouse\StockDocumentService;
 use App\Support\TenantContext;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Role;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\Support\MaterialVoucherFixture;
@@ -177,7 +181,8 @@ class MesBatch3ScheduledErpReadSyncTest extends TestCase
         $this->assertSame(['finished_outbound'], array_keys($this->cli(['--source' => 'finished_outbound'])->summary));
         $this->assertDatabaseCount('execution_erp_inbound_links', 0);
         $this->assertDatabaseHas('execution_erp_sync_states', ['tenant_key' => $this->tenant,
-            'inventory_at' => now()->utc()->toDateTimeString(), 'finished_outbound_at' => '2026-12-13 22:00:00', 'receiving_at' => null]);
+            'inventory_at' => now()->toDateTimeString(), 'finished_outbound_at' => Carbon::parse('2026-12-13T22:00:00Z')
+                ->setTimezone(config('app.timezone'))->toDateTimeString(), 'receiving_at' => null]);
         $run = $this->cli();
         $this->assertSame('succeeded', $run->status);
         $this->assertSame(1, $run->summary['receiving']['imported']);
@@ -591,5 +596,95 @@ class MesBatch3ScheduledErpReadSyncTest extends TestCase
                 $this->assertSame(403, $exception->getStatusCode());
             }
         }
+    }
+
+    public function test_shanghai_plant_time_is_monotonic_for_purchase_inventory_and_operational_events(): void
+    {
+        $original = date_default_timezone_get();
+        config(['app.timezone' => 'Asia/Shanghai']);
+        date_default_timezone_set('Asia/Shanghai');
+        try {
+            $snapshot = SerialExecutionFixture::snapshot();
+            $snapshot['snapshot_at'] = '2026-12-14T02:00:00Z';
+            $snapshot['stock_balances'] = [['warehouse_code' => 'CDU-RAW', 'material_code' => 'CDU-WRONG', 'quantity' => 12]];
+            $snapshot['inbound_receipts'] = [[...$this->receipt(), 'received_at' => '2026-12-14T01:55:00Z']];
+            $doc = $this->issueDocument();
+            $snapshot['finished_outbounds'] = [['erp_outbound_no' => 'OUT-SH', 'stock_document_no' => $doc->document_no,
+                'outbound_at' => '2026-12-14T01:56:00Z']];
+            Http::fake([self::URL => Http::sequence()->push($snapshot)
+                ->push(['snapshot_at' => '2026-12-14 09:59:59', 'stock_balances' => [[...$snapshot['stock_balances'][0], 'quantity' => 999]]])]);
+            $run = $this->cli();
+            $this->assertSame('succeeded', $run->status, $run->error_message ?? '');
+            $this->assertSame('2026-12-14 10:00:00', $run->snapshot_at->toDateTimeString());
+            $this->assertDatabaseHas('purchase_order_lines', ['order_no' => 'CDU-PO', 'snapshot_at' => '2026-12-14 10:00:00']);
+            $this->assertDatabaseHas('execution_erp_inbound_links', ['erp_receipt_no' => 'IN-1', 'received_at' => '2026-12-14 09:55:00']);
+            $this->assertSame('2026-12-14 09:56:00', $doc->refresh()->erp_synced_at->toDateTimeString());
+            $state = DB::table('execution_erp_sync_states')->where('tenant_key', $this->tenant)->sole();
+            $this->assertSame('2026-12-14 10:00:00', $state->sales_at);
+            $this->assertSame('2026-12-14T10:00:00+08:00', app(ErpSnapshotStatus::class)->source($this->tenant, 'purchase', $state)['snapshotAt']);
+            $purchase = app(ImportPurchaseReceivingSnapshot::class);
+            $purchase->importData(['snapshot_at' => '2026-12-14 10:00:00', 'lines' => $snapshot['lines']], $this->tenant);
+            $this->assertThrows(fn () => $purchase->importData(['snapshot_at' => '2026-12-14T09:59:59+08:00',
+                'lines' => $snapshot['lines']], $this->tenant), \DomainException::class);
+            $this->assertSame('failed', $this->cli([], 1)->status);
+            $this->assertDatabaseMissing('warehouse_stocks', ['quantity' => 999]);
+        } finally {
+            date_default_timezone_set($original);
+        }
+    }
+
+    public function test_receiving_rejects_cross_warehouse_splits_quarantine_and_expired_lots_atomically(): void
+    {
+        $other = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $this->tenant]);
+        $service = app(ErpInboundReceiptSyncService::class);
+        $good = [...$this->receipt(), 'expiry_date' => today()->toDateString()];
+        $report = $service->import([$good, $good,
+            [...$this->receipt('SPLIT'), 'warehouse_code' => $other->code, 'location_code' => null],
+            [...$this->receipt('QUAR'), 'location_code' => 'QUAR-01', 'lot_number' => 'QUAR'],
+            [...$this->receipt('FG'), 'warehouse_code' => 'CDU-FG', 'location_code' => null],
+            [...$this->receipt('OLD'), 'expiry_date' => today()->subDay()->toDateString(), 'lot_number' => 'OLD'],
+        ]);
+        $this->assertSame(1, $report['imported']);
+        $this->assertSame(1, $report['skipped']);
+        $this->assertCount(4, $report['errors']);
+        $lot = MaterialLot::where('lot_number', 'RECEIVED')->sole();
+        $lot->update(['expiry_date' => today()->subDay()]);
+        $this->assertCount(1, $service->import([$this->receipt('EXPIRED')])['errors']);
+        $this->assertSame('3.1250', $lot->refresh()->quantity_available);
+        $this->assertDatabaseCount('execution_erp_inbound_links', 1);
+        $this->assertDatabaseCount('stock_documents', 1);
+        $doc = StockDocument::sole();
+        $this->assertThrows(fn () => app(StockDocumentService::class)->cancel($doc), ValidationException::class);
+        $this->assertTrue($doc->refresh()->isPosted());
+        $this->assertDatabaseMissing('warehouse_stocks', ['warehouse_id' => $other->id, 'material_lot_id' => $lot->id]);
+    }
+
+    public function test_planned_shipment_with_reserved_cards_must_be_cancelled_before_deletion(): void
+    {
+        $order = $this->releaseOrder(1);
+        $shipment = Shipment::factory()->create();
+        $this->dispatchUnit($order, $shipment, $this->issueDocument(), 1);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant]), 'web')
+            ->delete('/admin/shipments/'.$shipment->id)->assertSessionHas('error');
+        $this->assertNotSoftDeleted($shipment);
+        $this->assertDatabaseHas('execution_dispatch_units', ['shipment_id' => $shipment->id]);
+
+        $dispatch = DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->sole();
+        DB::table('execution_dispatch_units')->where('id', $dispatch->id)->update(['issue_document_id' => null]);
+        SerialUnit::where('serial_no', 'SN-1')->update(['status' => SerialUnit::STATUS_COMPLETED]);
+        $receipt = StockDocument::factory()->posted()->create([
+            'type' => StockDocument::TYPE_PRODUCT_RECEIPT,
+            'warehouse_id' => Warehouse::where('code', 'CDU-FG')->sole()->id,
+        ]);
+        DB::table('execution_stock_units')->insert([
+            'card_id' => $dispatch->card_id, 'stock_document_id' => $receipt->id,
+            'location_id' => ReceivingLocation::where('code', 'CDU-F01')->sole()->id,
+        ]);
+        $this->assertThrows(fn () => app(StockDocumentService::class)->cancel($receipt),
+            fn (ValidationException $e) => str_contains($e->getMessage(), '关联发运单'));
+        $this->assertTrue($receipt->refresh()->isPosted());
+        $this->assertDatabaseHas('execution_stock_units', ['card_id' => $dispatch->card_id]);
     }
 }

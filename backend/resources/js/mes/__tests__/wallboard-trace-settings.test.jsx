@@ -2119,7 +2119,7 @@ describe('系统设置与总览', () => {
                 urgent_bad_part_cases_count: 1, open_quality_holds_count: 2, pending_iqc_inspections_count: 4,
                 recent_active_work_orders: [{ id: 88, order_no: 'WO-88', status: 'IN_PROGRESS', planned_qty: 50, produced_qty: 31 }],
             });
-        }, { path: '/', user: { tenant_name: '一号工厂' } });
+        }, { path: '/', permissions: ['execution.supervise', 'view work orders'], user: { tenant_name: '一号工厂' } });
         expect(container.textContent).toContain('一号工厂');
         expect(container.querySelector('[aria-label="420"]')).toBeTruthy();
         expect(container.querySelector('nav a[href="/orders"]').textContent).toBe('生产工单');

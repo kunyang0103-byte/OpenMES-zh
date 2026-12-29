@@ -222,11 +222,12 @@ export function LinesWorkstationsPage() {
     const permissions = useEngineeringPermissions();
     const lines = useEngineeringData(permissions.read ? '/lines' : null, { list: true });
     const warehouses = useEngineeringData(permissions.read ? '/warehouses' : null);
-    const capabilities = useEngineeringData(permissions.read ? '/capabilities' : null, { list: true });
+    const capabilities = useEngineeringData(permissions.capabilityRead ? '/capabilities' : null, { list: true });
     const crafts = useEngineeringData(permissions.read ? '/crafts' : null);
     const mutation = useEngineeringMutation();
     const tabId = useId();
-    const [tab, setTab] = useState('lines');
+    const [selectedTab, setTab] = useState('lines');
+    const tab = permissions.read ? selectedTab : 'capabilities';
     const [query, setQuery] = useState('');
     const [selectedId, setSelectedId] = useState(null);
     const [editor, setEditor] = useState(null);
@@ -275,7 +276,7 @@ export function LinesWorkstationsPage() {
                 setQuery('');
             }
             if (kind === 'capability') capabilities.reload();
-            if (kind !== 'capability' || row) lines.reload();
+            if (permissions.read && (kind !== 'capability' || row)) lines.reload();
         });
     }
 
@@ -305,14 +306,11 @@ export function LinesWorkstationsPage() {
     }
 
     function toggleCapability(capability) {
-        write(`/capabilities/${capability.id}/toggle-active`, 'POST', undefined, () => {
-            capabilities.reload();
-            lines.reload();
-        });
+        write(`/capabilities/${capability.id}/toggle-active`, 'POST', undefined, refresh);
     }
 
     function refresh() {
-        lines.reload();
+        if (permissions.read) lines.reload();
         capabilities.reload();
     }
 
@@ -328,10 +326,11 @@ export function LinesWorkstationsPage() {
             id: 'line:products', group: '产线与工位', title: `维护 ${selected.code} 适用型号`, icon: Boxes,
             disabled: busy, run: () => openEditor('products'),
         },
-        permissions.read && tab === 'capabilities' && permissions.capabilityWrite && {
+        tab === 'capabilities' && permissions.capabilityWrite && {
             id: 'capability:create', group: '工位能力字典', title: '新建能力', icon: Plus, shortcut: 'n', disabled: busy, run: () => openEditor('capability'),
         },
-        permissions.read && { id: 'line:refresh', group: '产线与工位', title: '刷新产线与能力字典', icon: RefreshCw, shortcut: 'r', run: refresh },
+        permissions.capabilityRead && { id: 'line:refresh', group: '产线与工位', title: permissions.read ? '刷新产线与能力字典' : '刷新工位能力字典',
+            icon: RefreshCw, shortcut: 'r', run: refresh },
     ]);
 
     function lineMenu(line) {
@@ -436,7 +435,7 @@ export function LinesWorkstationsPage() {
     const loadError = lines.error || capabilities.error;
     const live = mutation.busy
         ? { state: 'busy', label: '正在保存…' }
-        : busy || lines.loading ? { state: 'busy', label: '正在同步…' }
+        : busy || lines.loading || capabilities.loading ? { state: 'busy', label: '正在同步…' }
             : loadError ? { state: 'error', label: '读取失败' } : { state: 'ok', label: '已同步' };
 
     const overlays = <>
@@ -460,7 +459,7 @@ export function LinesWorkstationsPage() {
         <ContextMenu {...menu.props} />
     </>;
 
-    if (!permissions.read) {
+    if (!permissions.capabilityRead) {
         return (
             <Workbench icon={Factory} tone="sky" title="产线与工位" subtitle="产线、工位终端与设备能力" layout="narrow">
                 <AccessDenied title="产线与工位" />
@@ -474,10 +473,10 @@ export function LinesWorkstationsPage() {
             icon={Factory}
             tone="sky"
             title="产线与工位"
-            subtitle={lines.data
+            subtitle={!permissions.read ? '维护工位类型与设备能力' : lines.data
                 ? `${lineRows.length} 条产线 · ${lineRows.reduce((sum, line) => sum + (line.workstations?.length ?? 0), 0)} 个工位 · ${capabilityRows.length} 项能力`
                 : '每个物理工位默认绑定 1 台固定 PC 终端'}
-            views={tabs}
+            views={permissions.read ? tabs : tabs.filter(({ value }) => value === 'capabilities')}
             view={tab}
             onViewChange={selectTab}
             viewsId={tabId}

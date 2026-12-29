@@ -62,4 +62,13 @@ class RowMapperTest extends TestCase
             throw $e;
         }
     }
+
+    public function test_pure_thousands_groups_and_mixed_decimal_conventions(): void
+    {
+        foreach (['1,235' => 1235.0, '1,234,567' => 1234567.0, '1 250,5' => 1250.5,
+            '24,50' => 24.5, '1,234.50' => 1234.5, '1.234,50' => 1234.5] as $value => $quantity) {
+            $out = (new RowMapper)->map(['q' => $value], ['q' => 'quantity'], app(WorkOrderImporter::class));
+            $this->assertSame($quantity, $out['quantity'], $value);
+        }
+    }
 }

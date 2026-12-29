@@ -9,12 +9,15 @@ use App\Models\ExecutionMaterialVoucher;
 use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
 use App\Models\LotSequence;
+use App\Models\Material;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderErpJob;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
 use App\Services\Lot\LotPatternFormatter;
 use App\Services\Lot\LotService;
 use App\Services\Material\MaterialAllocationService;
@@ -60,30 +63,137 @@ class WorkOrderPlanService
 
     public function options(User $actor, Collection $lines): array
     {
-        $release = app(ReleaseService::class);
+        return collect($this->planningOptions($actor, $lines))->filter(fn ($row) => $row['line_ids'] !== [])
+            ->map(fn ($row) => ['id' => $row['id'], 'line_ids' => $row['line_ids'],
+                'label' => $row['product']['code'].' · '.$row['product']['name'].' / '.$row['revision_code']])
+            ->values()->all();
+    }
 
-        return $this->revisions($actor)->with('productType:id,code,name', 'processTemplate.steps.workstation')
-            ->orderBy('product_type_id')->orderBy('revision_code')->get()->flatMap(function (ProductRevision $revision) use ($actor, $lines, $release) {
-                try {
-                    $source = $release->preparationSource($revision);
-                } catch (ValidationException) {
-                    return [];
+    /** Read-only compatibility projection. The actual release still validates under the order lock. */
+    public function planningOptions(User $actor, Collection $lines): array
+    {
+        $revisions = $this->revisions($actor)->with('productType:id,code,name,tenant_id', 'processTemplate.steps')
+            ->orderBy('product_type_id')->orderBy('revision_code')->orderBy('id')->get();
+        $ids = $revisions->modelKeys();
+        $routes = DB::table('execution_route_versions as rv')->whereIntegerInRaw('rv.product_revision_id', $ids)
+            ->where('rv.version', '>', 0)->whereNotExists(fn ($q) => $q->from('execution_route_versions as newer')
+            ->whereColumn('newer.product_revision_id', 'rv.product_revision_id')->whereColumn('newer.version', '>', 'rv.version'))
+            ->get(['rv.product_revision_id', 'rv.frozen'])->keyBy('product_revision_id');
+        $legacy = array_diff($ids, $routes->keys()->all());
+        $boms = DB::table('execution_boms')->whereIntegerInRaw('product_revision_id', $legacy)->pluck('materials', 'product_revision_id');
+        $recipes = DB::table('execution_recipes')->whereIntegerInRaw('product_revision_id', $legacy)
+            ->whereNotNull('quality_by')->pluck('rules', 'product_revision_id');
+
+        $types = WorkstationType::availableTo($actor->tenant_id)->active()->pluck('id')->flip();
+        $stations = Workstation::active()->onActiveLine($actor->tenant_id)->whereIntegerInRaw('line_id', $lines->modelKeys())
+            ->with('executionCapabilities:id')->orderBy('id')->get(['id', 'line_id', 'workstation_type_id']);
+        $byLine = [];
+        foreach ($stations as $station) {
+            $byLine[$station->line_id]['fixed'][$station->id] = [$station->id];
+            foreach ($station->executionCapabilities->pluck('id')->push($station->workstation_type_id)->unique() as $type) {
+                if ($type && $types->has($type)) {
+                    $byLine[$station->line_id]['types'][$type][] = $station->id;
                 }
-                $lineIds = $lines->filter(function (Line $line) use ($actor, $revision, $release, $source) {
-                    $order = new WorkOrder;
-                    $order->forceFill(['tenant_id' => $actor->tenant_id, 'line_id' => $line->id]);
+            }
+        }
+
+        $plans = [];
+        $materials = [];
+        foreach ($revisions as $revision) {
+            $id = $revision->id;
+            if ($route = $routes->get($id)) {
+                $plan = RouteDesignService::applicable($route);
+            } elseif ($boms->has($id) && $recipes->has($id)) {
+                $plan = $this->legacyPlanningOption($revision, $boms[$id], $recipes[$id]);
+            } else {
+                continue;
+            }
+            foreach ([...$plan['bom'], ...($plan['direct_bom'] ?? [])] as $item) {
+                if (filled($item['capture_mode'] ?? null)) {
+                    $materials[$item['id']] = true;
+                }
+            }
+            $plans[$id] = $plan;
+        }
+        $tracking = Material::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIntegerInRaw('id', array_keys($materials))
+            ->pluck('tracking_type', 'id');
+        $result = [];
+        foreach ($revisions as $revision) {
+            $plan = $plans[$revision->id] ?? null;
+            $lineIds = [];
+            if ($plan && $this->validPlanningOption($revision, $plan, $tracking)) {
+                foreach ($lines as $line) {
+                    $order = (new WorkOrder)->forceFill(['tenant_id' => $actor->tenant_id, 'line_id' => $line->id]);
                     try {
-                        $release->prepare($order, $revision, $source);
+                        RouteDesignService::assign($order, $plan['steps'], $byLine[$line->id] ?? []);
+                        $lineIds[] = $line->id;
                     } catch (ValidationException) {
-                        return false;
+                        // This line lacks a required station or capability.
                     }
+                }
+            }
+            $result[] = [
+                'id' => $revision->id, 'revision_code' => $revision->revision_code,
+                'product' => $revision->productType->only(['id', 'code', 'name']),
+                'line_ids' => $lineIds, 'label' => $revision->productType->code.' / '.$revision->revision_code,
+                'bom_status' => $plan ? 'published' : 'missing', 'bom_source' => $plan['source'] ?? null,
+            ];
+        }
 
-                    return true;
-                })->values()->modelKeys();
+        return $result;
+    }
 
-                return $lineIds === [] ? [] : [['id' => $revision->id, 'line_ids' => $lineIds,
-                    'label' => $revision->productType->code.' · '.$revision->productType->name.' / '.$revision->revision_code]];
-            })->values()->all();
+    private function legacyPlanningOption(ProductRevision $revision, string $materials, string $rules): array
+    {
+        $steps = $revision->processTemplate->steps->sortBy('step_number');
+        $selected = (new WorkOrder)->selectedVariantSteps($steps->toArray());
+        $policies = collect(json_decode($rules, true, flags: JSON_THROW_ON_ERROR))->keyBy('number');
+        $operations = [];
+        foreach ($steps as $step) {
+            if ($step->variant_group !== null && $selected[$step->variant_group] != $step->step_number) {
+                continue;
+            }
+            $rule = $policies->get($step->step_number);
+            $operations[] = [
+                'number' => $step->step_number, 'name' => $step->name, 'station' => $rule ? $step->workstation_id : null,
+                'traveler' => $rule['traveler'] ?? [], 'actions' => [], 'timed' => $rule['timed'] ?? false, 'test' => $rule['test'] ?? false,
+            ];
+        }
+
+        return ['source' => 'erp', 'legacy' => true, 'steps' => $operations, 'bom' => json_decode($materials, true, flags: JSON_THROW_ON_ERROR)];
+    }
+
+    private function validPlanningOption(ProductRevision $revision, array $plan, $tracking): bool
+    {
+        if ($plan['steps'] === []) {
+            return false;
+        }
+        if ($plan['legacy'] ?? false) {
+            if (! $plan['bom'] || array_diff(array_column($plan['bom'], 'step'), array_column($plan['steps'], 'number'))) {
+                return false;
+            }
+            foreach ($plan['steps'] as $index => $step) {
+                if (($step['traveler']['pack_to_stock'] ?? false)
+                    && (! $index || $index !== array_key_last($plan['steps']) || $step['timed'] || $step['test'])) {
+                    return false;
+                }
+            }
+        }
+        foreach ([...$plan['bom'], ...($plan['direct_bom'] ?? [])] as $row) {
+            if (filled($row['capture_mode'] ?? null)
+                && Execution::trackingRank($row['capture_mode']) > Execution::trackingRank($tracking->get($row['id']) ?? 'none')) {
+                return false;
+            }
+        }
+        if (! isset($plan['direct_bom']) && collect($plan['steps'])->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']))) {
+            try {
+                app(PreassemblyRequirements::class)->split($plan['bom'], $plan['steps'], $revision);
+            } catch (ValidationException) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public function orderNoPreview(User $actor, ?ProductRevision $revision, ?string $projectNo): array
@@ -378,13 +488,26 @@ class WorkOrderPlanService
 
     public function salesRemaining(object $sales): int
     {
-        $allocated = WorkOrder::where('execution_sales_line_id', $sales->id)
-            ->whereNotIn('status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED]);
-        $reserved = DB::table('execution_dispatch_units as d')->where('d.sales_line_id', $sales->id);
-        $countedInPlan = (clone $reserved)->join('execution_cards as c', 'c.id', '=', 'd.card_id')
-            ->whereIn('c.work_order_id', (clone $allocated)->select('id'))->count();
+        return $this->remainingBySalesLine(collect([$sales]))[$sales->id];
+    }
 
-        return max(0, (int) $sales->quantity - (int) $allocated->sum('planned_qty') - $reserved->count() + $countedInPlan);
+    public function remainingBySalesLine(\Illuminate\Support\Collection $sales): array
+    {
+        $ids = $sales->pluck('id');
+        $allocated = WorkOrder::whereIntegerInRaw('execution_sales_line_id', $ids)
+            ->whereNotIn('status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED]);
+        $planned = (clone $allocated)->groupBy('execution_sales_line_id')
+            ->selectRaw('execution_sales_line_id, sum(planned_qty) as planned')->pluck('planned', 'execution_sales_line_id');
+        $reserved = DB::table('execution_dispatch_units as d')->whereIntegerInRaw('d.sales_line_id', $ids)
+            ->leftJoin('execution_cards as c', 'c.id', '=', 'd.card_id')
+            ->leftJoinSub($allocated->select('id', 'execution_sales_line_id'), 'o', fn ($join) => $join
+                ->on('o.id', '=', 'c.work_order_id')->on('o.execution_sales_line_id', '=', 'd.sales_line_id'))
+            ->whereNull('o.id')->groupBy('d.sales_line_id')
+            ->selectRaw('d.sales_line_id, count(*) as reserved')->pluck('reserved', 'sales_line_id');
+
+        return $sales->mapWithKeys(fn ($row) => [
+            $row->id => max(0, (int) $row->quantity - (int) $planned->get($row->id, 0) - (int) $reserved->get($row->id, 0)),
+        ])->all();
     }
 
     public function adjust(WorkOrder $order, array $input, User $actor): void
@@ -394,6 +517,27 @@ class WorkOrderPlanService
             $order = Execution::order($order->id, $actor);
             $this->applyTargetReductionLocked($order, $input, $actor);
         });
+    }
+
+    /** Called with the order locked. Partially launched orders retain their material demand. */
+    public function assertCancellable(WorkOrder $order, int $launched, bool $allowIssuedReturn = false): void
+    {
+        Execution::require(! ExecutionUnitShortage::where('tenant_id', $order->tenant_id)
+            ->where('work_order_id', $order->id)
+            ->whereIn('status', [ExecutionUnitShortage::STATUS_PENDING, ExecutionUnitShortage::STATUS_OPEN])->exists(),
+            '工单还有未关闭的欠料单，请先处理后再取消。');
+        if ($launched > 0 || $allowIssuedReturn) {
+            return;
+        }
+
+        $received = DB::table('execution_transfers as t')
+            ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
+            ->where('t.work_order_id', $order->id)->where('d.status', StockDocument::STATUS_POSTED)
+            ->whereNotNull('t.signed_at')
+            ->whereRaw('coalesce(t.received_qty, t.quantity) + t.supplemented_qty > t.returned_qty')->exists();
+        $stock = DB::table('lineside_movements')->where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+            ->select('balance_id')->groupBy('balance_id')->havingRaw('sum(quantity_delta) > 0')->limit(1)->first() !== null;
+        Execution::require(! $received && ! $stock, '工单仍有已发至线边的库存，请先退料再取消。');
     }
 
     /**
@@ -430,6 +574,10 @@ class WorkOrderPlanService
         $target = $cancel ? $launched : (int) $input['new_target'];
         Execution::require($target >= $launched, "该工单已有 {$launched} 台上线，减量只能取消未上线范围。已上线设备继续逐台作业或处置。");
         Execution::require($target < $priorTarget, '新计划台数须少于当前计划。');
+
+        if ($cancel || $target === 0) {
+            $this->assertCancellable($order, $launched, allowIssuedReturn: $changeRequestId !== null);
+        }
 
         $remaining = $priorTarget - $target;
         foreach ($order->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->orderByDesc('id')->lockForUpdate()->get() as $batch) {

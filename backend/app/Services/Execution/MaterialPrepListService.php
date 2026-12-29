@@ -319,6 +319,6 @@ class MaterialPrepListService
 
     public static function sanitizeSpreadsheetCell(string $value): string
     {
-        return preg_match('/^[\t\r\n]|^\s*[=+\-@]/u', $value) === 1 ? "'".$value : $value;
+        return preg_match('/^[\p{Z}\p{Cf}\x00-\x20]*[=+\-@\t\r\n]/u', $value) === 1 ? "'".$value : $value;
     }
 }

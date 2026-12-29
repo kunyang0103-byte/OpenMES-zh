@@ -113,27 +113,35 @@ it.each(['erp', 'trial'])('从 %s 来源导入领料清单，同一物料和工�
     expect(container.textContent).toContain(erp ? '新增 2 项，更新 0 项，未匹配 1 项' : '新增 1 项，更新 1 项，未匹配 1 项');
 });
 
-it.each([false, true])('点击删除图片直接从当前工序移除并后台请求清理，后台成功为 %s', async (success) => {
+it.each([false, true])('移除工序图片只更新草稿引用，撤销无需重新下载，是否有其他图片 %s', async (hasOther) => {
+    const initial = hasOther ? [91, 92] : [91];
     const changeIds = vi.fn();
-    const fetcher = vi.fn(async (url, options) => {
-        if (options.method === 'DELETE') return success ? ok({ id: 91, deleted: true, file_deleted: true }) : Response.json({ message: '图片已被引用。' }, { status: 409 });
-        return ok([{ id: 91, caption: '接线图' }]);
-    });
+    const fetcher = vi.fn(async () => ok(initial.map((id) => ({ id, caption: `接线图 ${id}`, thumb_url: `/sop/${id}` }))));
+    const linked = () => [...container.querySelectorAll('img')].filter((img) => !img.closest('details')).map((img) => img.alt);
     function Holder() {
-        const [ids, setIds] = React.useState([91]);
-        return <RouteSopMediaSection revisionId={34} stepId="install" selectedIds={ids} onChangeIds={(next) => {
-            changeIds(next);
-            setIds(next);
-        }} />;
+        const [ids, setIds] = React.useState(initial);
+        return <>
+            <RouteSopMediaSection revisionId={34} stepId="install" selectedIds={ids} onChangeIds={(next) => {
+                changeIds(next);
+                setIds(next);
+            }} />
+            <button type="button" onClick={() => setIds(initial)}>撤销</button>
+        </>;
     }
     vi.stubGlobal('fetch', fetcher);
     await act(async () => root.render(<Holder />));
-    await click('删除');
+    expect(linked()).toEqual(initial.map((id) => `接线图 ${id}`));
+    await click('移除');
     expect(changeIds).toHaveBeenCalledTimes(1);
     const updater = changeIds.mock.calls[0][0];
-    expect(typeof updater === 'function' ? updater([91]) : updater).toEqual([]);
-    expect(container.textContent).not.toContain('接线图');
-    expect(fetcher.mock.calls.filter(([, options]) => options.method === 'DELETE')).toHaveLength(1);
+    expect(typeof updater === 'function' ? updater(initial) : updater).toEqual(hasOther ? [92] : []);
+    expect(linked()).toEqual(hasOther ? ['接线图 92'] : []);
+    expect(container.querySelector('details img').alt).toBe('接线图 91');
+    expect(fetcher.mock.calls.some(([, options]) => options.method === 'DELETE')).toBe(false);
+    await click('撤销');
+    expect(linked()).toEqual(initial.map((id) => `接线图 ${id}`));
+    expect(container.querySelector('details')).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
 async function mountPage(path, fetcher, role = 'Operator') {

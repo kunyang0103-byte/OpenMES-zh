@@ -3,6 +3,7 @@
 namespace Tests\Feature\Api;
 
 use App\Models\Line;
+use App\Models\Tenant;
 use App\Models\WorkstationDevice;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
@@ -92,6 +93,47 @@ class WorkstationRegistrationTest extends TestCase
     {
         $this->postJson('/api/workstations/heartbeat', ['device_uuid' => 'never-seen'])
             ->assertStatus(404)->assertJson(['reregister' => true]);
+    }
+
+    public function test_re_registration_and_heartbeat_cannot_move_or_clear_a_binding(): void
+    {
+        $line = Line::factory()->create();
+        $other = Line::factory()->create();
+        $base = ['device_uuid' => fake()->uuid(), 'name' => '工位一'];
+        $this->postJson('/api/workstations/register', $base + ['line_id' => $line->id])->assertOk();
+        $this->postJson('/api/workstations/register', $base)->assertOk();
+        $this->postJson('/api/workstations/heartbeat', $base + ['line_id' => $line->id])->assertOk();
+        foreach (['register', 'heartbeat'] as $action) {
+            foreach ([$other->id, null, 999999] as $lineId) {
+                $this->postJson('/api/workstations/'.$action, $base + ['line_id' => $lineId])
+                    ->assertUnprocessable()->assertJsonValidationErrors('line_id');
+            }
+        }
+        $this->postJson('/api/workstations/register', ['name' => '另一工位'] + $base)->assertOk();
+        $this->assertSame($base['name'], WorkstationDevice::sole()->name);
+        $this->assertSame($line->id, WorkstationDevice::sole()->line_id);
+
+        // A different source must receive the same response regardless of which line it submits.
+        WorkstationDevice::sole()->update(['ip_address' => fake()->ipv6()]);
+        foreach ([$line->id, $other->id, 999999] as $id) {
+            $this->postJson('/api/workstations/heartbeat', $base + ['line_id' => $id])->assertForbidden();
+        }
+    }
+
+    public function test_anonymous_registration_cannot_probe_tenant_lines_or_operator_panels(): void
+    {
+        $line = Line::factory()->create(['tenant_id' => Tenant::factory()]);
+        $base = ['device_uuid' => fake()->uuid(), 'name' => '工位二'];
+        $this->postJson('/api/workstations/register', $base)->assertOk();
+        foreach ([$line->id, 999999] as $id) {
+            $this->postJson('/api/workstations/register', ['device_uuid' => fake()->uuid(), 'line_id' => $id] + $base)
+                ->assertUnprocessable()->assertJsonValidationErrors('line_id');
+            $this->postJson('/api/workstations/heartbeat', ['device_uuid' => fake()->uuid(), 'line_id' => $id])->assertNotFound();
+        }
+        $panel = WorkstationDevice::factory()->offline()->create(['device_uuid' => WorkstationDevice::PANEL_UUID_PREFIX.fake()->uuid()]);
+        $this->postJson('/api/workstations/heartbeat', ['device_uuid' => $panel->device_uuid])->assertUnprocessable();
+        $this->assertFalse($panel->fresh()->isOnline());
+        $this->assertNull(WorkstationDevice::where('device_uuid', $base['device_uuid'])->sole()->line_id);
     }
 
     public function test_online_scope_and_helper(): void

@@ -19,7 +19,13 @@ class AgentJson
     {
         return $this->withLocale('zh-CN', function () use ($request, $next) {
             // Reuse the MES response envelope. The enclosed API group authenticates with Sanctum.
-            $response = $this->json->handle($request, $next, 'sanctum');
+            $response = $this->json->handle($request, function (Request $request) use ($next) {
+                if ($request->user('sanctum')?->isWorkstationAccount()) {
+                    return ExecutionJson::error('FORBIDDEN', '工位账号无权使用此接口。', 403, ['required_permissions' => []]);
+                }
+
+                return $next($request);
+            }, 'sanctum');
             if ($response instanceof JsonResponse && in_array($response->getStatusCode(), [409, 422], true)) {
                 // ExecutionReceipt returns translation keys directly for malformed or reused UUIDs.
                 $body = $response->getData(true);

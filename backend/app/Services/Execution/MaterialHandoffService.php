@@ -13,6 +13,7 @@ use App\Models\SerialUnitComponent;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Quality\MaterialLotStopService;
 use App\Services\Warehouse\StockDocumentService;
 use App\Services\Warehouse\WarehouseStockService;
 use App\Support\InspectionPermissions;
@@ -268,7 +269,7 @@ class MaterialHandoffService
         Execution::require($qty >= 0 && $qty <= (float) $row->quantity, '实收数量须介于零和仓库发料数量之间。');
         Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists()
             && in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
-            && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可签收。');
+            && ! $lot->isExpired() && ! MaterialLotStopService::isStopped($lot->id), '该批物料当前不可签收。');
         $this->verifyReceiptRevision($lot, $row);
         DB::table('execution_transfers')->where('id', $id)->update(['received_qty' => $qty, 'signed_by' => $actor->id, 'signed_at' => now()]);
         app(MaterialVoucherService::class)->syncTransfer($order, $row, $actor);
@@ -295,7 +296,7 @@ class MaterialHandoffService
         Execution::require($qty > 0 && self::decimilliunits($qty) <= $pending && $this->postedTransfers($order->id)->where('t.id', $id)->exists(), '处理数量超过原发料待核差异。');
         if (! $writeOff) {
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
-                && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可补签。');
+                && ! $lot->isExpired() && ! MaterialLotStopService::isStopped($lot->id), '该批物料当前不可补签。');
             $this->verifyReceiptRevision($lot, $row);
         }
         DB::table('execution_transfer_adjustments')->insert(['transfer_id' => $id, 'kind' => $kind, 'quantity' => $qty,
@@ -594,7 +595,11 @@ class MaterialHandoffService
             $used = $row->is_consumable ? 0 : $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id);
             Execution::require(false, '退料数量超过可退余量（当前可退 '.round($returnable, 4).'，已签收 '.round($signed, 4).'，已投用 '.round($used, 4).'）。');
         }
-        $doc = $this->document($order, $lot, $qty, StockDocument::TYPE_MATERIAL_RECEIPT, $actor, $ref);
+        // Mirror the original booking. ERP-only issues never debited the MES store.
+        $issueLine = DB::table('stock_document_lines')->where('stock_document_id', $row->stock_document_id)
+            ->where('material_lot_id', $lot->id)->whereNull('deleted_at')->first();
+        Execution::require($issueLine !== null, '找不到原发料单明细，无法退料。');
+        $doc = $this->document($order, $lot, $qty, StockDocument::TYPE_MATERIAL_RECEIPT, $actor, $ref, (bool) $issueLine->booked_at_source);
         DB::table('execution_returns')->insert(['transfer_id' => $id, 'stock_document_id' => $doc->id, 'quantity' => $qty, 'reference' => $ref,
             'reason' => $reason, 'returned_by' => $actor->id, 'created_at' => now()]);
         $this->stock->post($doc, $actor);
@@ -617,7 +622,7 @@ class MaterialHandoffService
         $lotBalance = round($this->netSigned($order->id, $lot->id, $row->substitute_approval_id, $row->release_id)
             - $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id), 4);
         $free = $lotBalance;
-        if (in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)) {
+        if (! $lot->isExpired() && in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)) {
             $stepMaterials = app(StepMaterials::class);
             $free = $row->substitute_approval_id
                 ? $stepMaterials->unreservedSubstitute($order, $row, $lotBalance, $inventory)
@@ -627,7 +632,7 @@ class MaterialHandoffService
         return max(0.0, min($lotBalance, $free, $this->transferQuantities($row)['net_qty']));
     }
 
-    private function document(WorkOrder $order, MaterialLot $lot, float $qty, string $type, User $actor, string $ref): StockDocument
+    private function document(WorkOrder $order, MaterialLot $lot, float $qty, string $type, User $actor, string $ref, bool $bookedAtSource = false): StockDocument
     {
         $materialUnit = $lot->material?->unit_of_measure;
         $unit = $lot->unit_of_measure ?? $materialUnit;
@@ -643,7 +648,7 @@ class MaterialHandoffService
 
         $doc = $this->stock->createDraft(['type' => $type, 'tenant_id' => $order->tenant_id, 'warehouse_id' => $lot->warehouse_id, 'work_order_id' => $order->id, 'notes' => $ref,
             'lines' => [['material_id' => $lot->material_id, 'material_lot_id' => $lot->id, 'lot_number' => $lot->lot_number,
-                'quantity' => $qty, 'unit_of_measure' => $unit]]], $actor);
+                'quantity' => $qty, 'unit_of_measure' => $unit, 'booked_at_source' => $bookedAtSource]]], $actor);
 
         return $doc;
     }

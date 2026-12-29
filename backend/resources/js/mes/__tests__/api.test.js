@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, setApiSession } from '../lib/api.js';
+import { api, SESSION_EXPIRED, setApiSession } from '../lib/api.js';
 import { prepareTabletPhoto } from '../components/inspection/photoUpload.js';
 
 const csrfURL = '/api/mes/v1/csrf-token';
@@ -75,6 +75,132 @@ describe('inspection photo upload', () => {
 });
 
 describe('MES API transport', () => {
+    it.each([
+        ['csrf_token', (value, other) => ({ csrf_token: value, data: { csrf_token: other } })],
+        ['data.csrf_token', (value, other) => ({ data: { csrf_token: value }, meta: { csrf_token: other } })],
+        ['meta.csrf_token', (value, other) => ({ meta: { csrf_token: value }, token: other })],
+        ['token', (value, other) => ({ token: value, data: { token: other } })],
+        ['data.token', (value) => ({ data: { token: value } })],
+        ['跳过空值和非字符串后的 data.token', (value) => ({
+            csrf_token: '', data: { csrf_token: 42, token: value }, meta: { csrf_token: false }, token: [],
+        })],
+    ])('普通响应和 419 刷新都优先使用 %s 而忽略代理令牌', async (_, payload) => {
+        const first = crypto.randomUUID();
+        const refreshed = crypto.randomUUID();
+        const gateway = crypto.randomUUID();
+        const response = (value) => Response.json(payload(value, crypto.randomUUID()), { headers: { 'X-CSRF-TOKEN': gateway } });
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(response(first))
+            .mockResolvedValueOnce(Response.json({}, { status: 419 }))
+            .mockResolvedValueOnce(response(refreshed))
+            .mockResolvedValueOnce(Response.json({ data: actor }))
+            .mockResolvedValueOnce(Response.json({ ok: true })));
+
+        await api(csrfURL);
+        await api(operationURL, { method: 'POST', body: {} });
+        expect(fetch.mock.calls.map(([path]) => path)).toEqual([csrfURL, operationURL, csrfURL, sessionURL, operationURL]);
+        expect(fetch.mock.calls[1][1].headers.get('X-CSRF-TOKEN')).toBe(first);
+        expect(fetch.mock.calls[4][1].headers.get('X-CSRF-TOKEN')).toBe(refreshed);
+        expect(document.querySelector('meta[name="csrf-token"]').content).toBe(refreshed);
+    });
+
+    it('工位代签授权的顶层令牌不覆盖页面和内存中的 CSRF 令牌', async () => {
+        const csrf = crypto.randomUUID();
+        const delegated = { token: crypto.randomUUID(), signer: { name: '签收员' } };
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({ csrf_token: csrf }))
+            .mockResolvedValueOnce(Response.json(delegated))
+            .mockResolvedValueOnce(Response.json({ ok: true })));
+
+        await api(csrfURL);
+        const result = await api('/station-terminal/material-sign/authorize', { method: 'POST', body: {} });
+        expect(result).toEqual(delegated);
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        expect(meta.content).toBe(csrf);
+        meta.remove(); // Force the next write to read the in-memory token.
+        await api('/station-terminal/material-sign/scan', {
+            method: 'POST', headers: { 'X-Material-Sign-Token': result.token }, body: {},
+        });
+        const { headers } = fetch.mock.calls[2][1];
+        expect(headers.get('X-CSRF-TOKEN')).toBe(csrf);
+        expect(headers.get('X-Material-Sign-Token')).toBe(delegated.token);
+        expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('导入预览的业务令牌不替换后续写入的会话令牌', async () => {
+        const csrf = crypto.randomUUID();
+        const preview = { token: crypto.randomUUID(), can_import: true, rows: [] };
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({ data: { token: csrf, pin_enabled: true } }))
+            .mockResolvedValueOnce(Response.json({ data: preview }))
+            .mockResolvedValueOnce(Response.json({ ok: true })));
+        await api(csrfURL);
+        const result = await api('/api/mes/v1/wallboard/staffing/import-preview', { method: 'POST', body: {} });
+        expect(result.data).toEqual(preview);
+        await api(operationURL, { method: 'POST', body: {} });
+        expect(fetch.mock.calls[2][1].headers.get('X-CSRF-TOKEN')).toBe(csrf);
+        expect(document.querySelector('meta[name="csrf-token"]').content).toBe(csrf);
+    });
+
+    it('刷新接口没有 JSON 令牌时回退到响应头', async () => {
+        const refreshed = crypto.randomUUID();
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({}, { status: 419 }))
+            .mockResolvedValueOnce(Response.json({ data: null }, { headers: { 'X-CSRF-TOKEN': refreshed } }))
+            .mockResolvedValueOnce(Response.json({ ok: true })));
+        await api(operationURL);
+        expect(fetch.mock.calls[2][1].headers.get('X-CSRF-TOKEN')).toBe(refreshed);
+    });
+
+    it('代理剥离响应头时用注销响应的元数据更新下一次工牌扫描', async () => {
+        const token = crypto.randomUUID();
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({ data: null, meta: { csrf_token: token } }))
+            .mockResolvedValueOnce(Response.json({})));
+        await api('/api/mes/v1/auth/logout', { method: 'POST', body: {} });
+        await api('/station-terminal/badge', { method: 'POST', body: {} });
+        expect(fetch.mock.calls[1][1].headers.get('X-CSRF-TOKEN')).toBe(token);
+        expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('个人会话只过期一次，忽略登录、工位、访客和上次登录的迟到响应', async () => {
+        const expired = vi.fn();
+        window.addEventListener(SESSION_EXPIRED, expired);
+        const unauthorized = () => Response.json({}, { status: 401 });
+        let finish;
+        vi.stubGlobal('fetch', vi.fn(unauthorized).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; })));
+        try {
+            const old = api(operationURL);
+            setApiSession(actor);
+            finish(unauthorized());
+            await expect(old).rejects.toMatchObject({ status: 401 });
+            for (const path of [sessionURL + '?refresh=1', '/api/mes/v1/auth/login', '/api/mes/v1/auth/2fa',
+                '/api/mes/v1/auth/pin', '/api/mes/v1/auth/logout', '/station-terminal/badge', stationSessionURL]) {
+                await expect(api(path)).rejects.toMatchObject({ status: 401 });
+            }
+            await expect(api(operationURL, { stationSession: station })).rejects.toMatchObject({ status: 401 });
+            expect(expired).not.toHaveBeenCalled();
+            await Promise.allSettled([api(operationURL + '?page=2'), api(operationURL)]);
+            expect(expired).toHaveBeenCalledOnce();
+            expect(expired.mock.calls[0][0].detail).toEqual({ source: operationURL });
+            await expect(api(operationURL)).rejects.toMatchObject({ status: 401 });
+            expect(expired).toHaveBeenCalledOnce();
+        } finally {
+            window.removeEventListener(SESSION_EXPIRED, expired);
+        }
+    });
+
+    it('刷新令牌后重试收到非 JSON 401 也通知会话过期', async () => {
+        const expired = vi.fn();
+        window.addEventListener(SESSION_EXPIRED, expired, { once: true });
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({}, { status: 419 }))
+            .mockResolvedValueOnce(Response.json({ csrf_token: crypto.randomUUID() }))
+            .mockResolvedValueOnce(new Response('', { status: 401 })));
+        await expect(api(operationURL)).rejects.toMatchObject({ status: 401 });
+        expect(expired).toHaveBeenCalledOnce();
+    });
+
     it.each([actor, null, undefined])('refreshes the token and retries logout without a /me challenge (%j)', async (session) => {
         setApiSession(session);
         const logout = '/api/mes/v1/auth/logout';

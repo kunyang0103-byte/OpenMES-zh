@@ -117,7 +117,7 @@ class ComponentRecoveryService
                 'expiry_date' => $source?->expiry_date, 'unit_of_measure' => $material->unit_of_measure,
                 'status' => MaterialLot::STATUS_RELEASED, 'quantity_received' => $binding->quantity,
                 'quantity_available' => 0, 'received_at' => now(), 'created_by_id' => $actor->id,
-                'extra_data' => ['recovery_id' => $recovery->id, 'original_lot_id' => $source?->id,
+                'extra_data' => ['receiving_location_id' => $location->id, 'recovery_id' => $recovery->id, 'original_lot_id' => $source?->id,
                     'revision' => $source?->extra_data['revision'] ?? $part?->extra_data['revision'] ?? null],
             ]);
             Execution::require(! $lot->isExpired(), '原件已过保质期，不能放回可用库存。');

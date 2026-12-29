@@ -8,6 +8,7 @@ use App\Support\TabRegistry;
 use App\Sync\ShapeRegistry;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 use Tests\TestCase;
@@ -143,5 +144,22 @@ class CollectionAccessTest extends TestCase
         $auth($operator, 'customers')->assertOk();
 
         $auth($this->userWithRole('Supervisor'), 'workers')->assertOk();
+        $auth($this->userWithRole('Supervisor'), 'data_imports')->assertForbidden();
+        $auth($this->userWithRole('Admin'), 'data_imports')->assertOk();
+    }
+
+    public function test_import_history_is_admin_only_and_history_queries_are_limited(): void
+    {
+        $this->actingAs($this->userWithRole('Supervisor'))->getJson('/api/collections/data_imports')->assertForbidden();
+        $this->actingAs($this->userWithRole('Admin'))->getJson('/api/collections/data_imports')->assertOk();
+        foreach (['work_orders_all', 'stock_documents', 'webhook_deliveries', 'issues_all', 'serial_units'] as $name) {
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            $this->getJson("/api/collections/{$name}")->assertOk();
+            $queries = DB::getQueryLog();
+            DB::disableQueryLog();
+            $this->assertStringContainsString('order by "'.app(ShapeRegistry::class)->find($name)->table().'"."id" desc limit '.ShapeRegistry::SNAPSHOT_LIMITS[$name],
+                strtolower(implode(' ', array_column($queries, 'query'))), $name);
+        }
     }
 }

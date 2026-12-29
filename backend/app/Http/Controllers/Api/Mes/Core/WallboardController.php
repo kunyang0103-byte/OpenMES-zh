@@ -10,8 +10,8 @@ use App\Models\Line;
 use App\Models\Shift;
 use App\Models\User;
 use App\Models\Workstation;
+use App\Models\WorkstationState;
 use App\Services\Execution\WallboardService;
-use App\Services\Production\ShiftMonitorService;
 use App\Support\ShiftWindow;
 use App\Sync\MesRealtimeBroadcaster;
 use Carbon\Carbon;
@@ -33,7 +33,7 @@ class WallboardController extends Controller
 
     public function __construct(private WallboardService $wallboard) {}
 
-    public function index(WallboardRequest $request, ShiftMonitorService $monitor): JsonResponse
+    public function index(WallboardRequest $request): JsonResponse
     {
         $actor = $request->user();
         $filters = $request->validated();
@@ -46,47 +46,43 @@ class WallboardController extends Controller
         if (isset($filters['shift_id'])) {
             abort_unless($shifts->contains('id', $filters['shift_id']), 404);
         }
-        $snapshots = [];
+        $windows = $lines->mapWithKeys(fn ($line) => [$line->id => $this->selectedWindow($line, $day, $filters, $shifts)]);
+        $names = $windows->map(fn ($window) => $window ? self::shiftRef($window)['name'] : null);
+        $snapshot = $this->wallboard->snapshot($actor->tenant_id, $day, lineShifts: $names->all());
+        $metricsByLine = collect($snapshot['lines'])->keyBy('line_id');
+        $holds = collect($snapshot['holds'])->countBy('line_id');
+        $stationStates = $this->stationStates($windows, $stations);
         $result = [];
         foreach ($lines as $line) {
-            $window = $this->selectedWindow($line, $day, $filters, $shifts);
+            $window = $windows->get($line->id);
             if (! $window && (isset($filters['shift_id']) || isset($filters['shift']))) {
                 continue;
             }
             $shift = $window ? self::shiftRef($window) : null;
-            $shiftName = $shift['name'] ?? null;
-            $key = $shiftName ?? '';
-            if (! isset($snapshots[$key])) {
-                $snapshot = $this->wallboard->snapshot($actor->tenant_id, $day, $shiftName);
-                $snapshots[$key] = [
-                    'lines' => collect($snapshot['lines'])->keyBy('line_id'),
-                    'holds' => collect($snapshot['holds'])->countBy('line_id'),
-                ];
-            }
-            $metrics = $snapshots[$key]['lines']->get($line->id);
+            $shiftName = $names->get($line->id);
+            $metrics = $metricsByLine->get($line->id);
             if (! $metrics) {
                 continue;
             }
             $record = $staffing->get($line->id, collect())->firstWhere('shift_name', $shiftName);
             $stationRows = $stations->get($line->id, collect());
-            $stationStates = $window ? collect($monitor->board($stationRows, $window))->keyBy('id') : collect();
             $result[] = [
                 ...$metrics,
                 'line' => $line->only('id', 'code', 'name'),
                 'shift' => $shift,
                 'planned_qty' => $metrics['planned_output'],
                 'completed_qty' => $metrics['good_output_today'],
-                'open_holds' => $snapshots[$key]['holds']->get($line->id, 0),
+                'open_holds' => $holds->get($line->id, 0),
                 'state' => $metrics['status'],
                 'staffing' => $record ? $this->present($record, $line->code, $window?->shift?->code) : null,
                 'stations' => $stationRows->map(fn (Workstation $station) => [
-                    ...$station->only('id', 'code'), 'state' => $stationStates->get($station->id)['state'] ?? 'unknown',
+                    ...$station->only('id', 'code'), 'state' => $stationStates[$station->id] ?? 'unknown',
                 ])->values(),
             ];
         }
 
         $availableShifts = collect([
-            \App\Models\ExecutionShiftStaffing::DEFAULT_SHIFT,
+            ExecutionShiftStaffing::DEFAULT_SHIFT,
             '夜班',
             ...$shifts->pluck('name')->all(),
         ])->filter()->unique()->values()->all();
@@ -374,6 +370,30 @@ class WallboardController extends Controller
         return Line::where('tenant_id', $actor->tenant_id)->active()
             ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($query) => $query
                 ->whereIn('id', $actor->lines()->where('lines.tenant_id', $actor->tenant_id)->pluck('lines.id')));
+    }
+
+    /** Only the last state in the selected occurrence is displayed on a station tile. */
+    private function stationStates(Collection $windows, Collection $stations): array
+    {
+        $windows = $windows->filter();
+        if ($windows->isEmpty() || $stations->isEmpty()) {
+            return [];
+        }
+        $byStation = $stations->flatten(1)->pluck('line_id', 'id');
+        $rows = WorkstationState::whereIntegerInRaw('workstation_id', $byStation->keys())
+            ->where('started_at', '<', $windows->max('end'))->where('started_at', '<=', now())
+            ->where(fn ($q) => $q->whereNull('ended_at')->orWhere('ended_at', '>', $windows->min('start')))
+            ->orderBy('started_at')->orderBy('id')->select('workstation_id', 'state', 'started_at', 'ended_at');
+        $states = [];
+        foreach ($rows->cursor() as $row) {
+            $window = $windows->get($byStation[$row->workstation_id]);
+            if ($window && $window->start->lte(now()) && $row->started_at->lt($window->end)
+                && (! $row->ended_at || $row->ended_at->gt($window->start))) {
+                $states[$row->workstation_id] = $row->state;
+            }
+        }
+
+        return $states;
     }
 
     private function selectedLines(User $actor, array $filters): Collection

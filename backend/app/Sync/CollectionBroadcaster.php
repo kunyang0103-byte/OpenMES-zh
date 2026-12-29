@@ -3,11 +3,18 @@
 namespace App\Sync;
 
 use App\Events\CollectionChanged;
+use App\Extension\Contracts\ScopeProvider;
+use App\Extension\FilterRegistry;
 use App\Models;
+use App\Sync\Shapes\DataImportsRecentShape;
+use ArrayObject;
+use Illuminate\Database\DatabaseTransactionRecord;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Events\TransactionCommitting;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use WeakMap;
 
 /**
@@ -26,6 +33,9 @@ use WeakMap;
  */
 class CollectionBroadcaster
 {
+    /** @var WeakMap<DatabaseTransactionRecord, ArrayObject<int, CollectionChanged>> */
+    private static WeakMap $pending;
+
     /**
      * collection name => [modelClass, membership(Model):bool|null]
      * null membership = always a member (unfiltered lookup table).
@@ -64,7 +74,7 @@ class CollectionBroadcaster
             'planning_insight_acknowledgements' => [Models\PlanningInsightAcknowledgement::class, null],
             'materials' => [Models\Material::class, null],
             'serial_units' => [Models\SerialUnit::class, null],
-            'data_imports' => [Models\CsvImport::class, fn ($m) => $m->created_at === null || $m->created_at->gte(now()->subDays(\App\Sync\Shapes\DataImportsRecentShape::DAYS))],
+            'data_imports' => [Models\CsvImport::class, fn ($m) => $m->created_at === null || $m->created_at->gte(now()->subDays(DataImportsRecentShape::DAYS))],
             'material_types' => [Models\MaterialType::class, null],
             'material_lots' => [Models\MaterialLot::class, null],
             'lot_sequences' => [Models\LotSequence::class, null],
@@ -119,7 +129,7 @@ class CollectionBroadcaster
         // in the same shape. It pairs with the 'sync.shapes' filter on
         // ShapeRegistry: that one decides what a client may load, this one
         // decides what reaches it live. A module needs both.
-        return app(\App\Extension\FilterRegistry::class)->filter('sync.broadcasts', $map);
+        return app(FilterRegistry::class)->filter('sync.broadcasts', $map);
     }
 
     /**
@@ -133,7 +143,7 @@ class CollectionBroadcaster
     {
         if (DB::getDriverName() === 'pgsql') {
             try {
-                return (int) DB::selectOne("SELECT nextval('collection_sync_seq') AS seq")->seq;
+                return (int) self::postgresSequences(1)[0]->seq;
             } catch (QueryException) {
                 // Sequence not yet created (e.g. pre-migration installer).
             }
@@ -180,14 +190,33 @@ class CollectionBroadcaster
     }
 
     /**
+     * Serialize only the last step before COMMIT, never the business writes or
+     * the HTTP calls. One round trip reserves the whole batch in capture order.
+     */
+    private static function postgresSequences(int $count): array
+    {
+        return DB::select(
+            "SELECT nextval('collection_sync_seq') AS seq
+             FROM pg_advisory_xact_lock(hashtext('collection_sync_seq')), generate_series(1, ?::integer)",
+            [$count],
+            false,
+        );
+    }
+
+    /**
      * Read the current monotonic sequence watermark without advancing it.
      */
     public static function currentSequence(): int
     {
         if (DB::getDriverName() === 'pgsql') {
             try {
+                // nextval is visible before COMMIT. Do not let a snapshot skip
+                // that writer's delta while its rows are still invisible.
                 return (int) DB::selectOne(
-                    'SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS seq FROM collection_sync_seq'
+                    "SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS seq
+                     FROM collection_sync_seq, pg_advisory_xact_lock_shared(hashtext('collection_sync_seq'))",
+                    [],
+                    false,
                 )->seq;
             } catch (QueryException) {
                 return 0;
@@ -249,7 +278,7 @@ class CollectionBroadcaster
      */
     private static function partitions(string $name, string $table, array $attributes): array
     {
-        $keys = app(\App\Extension\Contracts\ScopeProvider::class)->rowPartitions($name, $table, $attributes);
+        $keys = app(ScopeProvider::class)->rowPartitions($name, $table, $attributes);
 
         return array_values(array_unique(array_filter(
             array_map('strval', $keys),
@@ -301,18 +330,82 @@ class CollectionBroadcaster
             return;
         }
 
-        DB::afterCommit(function () use ($name, $op, $row, $tenant, $partitions, $base) {
-            try {
-                $seq = self::nextSequence();
-                event(new CollectionChanged($name, $op, $row, $tenant, $partitions, $base, $seq));
-            } catch (\Throwable $e) {
-                report($e);
+        try {
+            $delta = new CollectionChanged($name, $op, $row, $tenant, $partitions, $base);
+            $transactions = app('db.transactions')->callbackApplicableTransactions()
+                ->where('connection', DB::connection()->getName());
+            $root = $transactions->first();
+            if (! $root) {
+                $delta->seq = self::nextSequence();
+                event($delta);
+
+                return;
             }
-        });
+
+            // Laravel runs nested afterCommit callbacks before the parent's.
+            // Keep one ordered batch on the root, with a rollback checkpoint
+            // for each savepoint (including parents of committed children).
+            if (! isset(self::$pending[$root])) {
+                $batch = self::$pending[$root] = new ArrayObject;
+                $root->addCallback(static function () use ($batch) {
+                    foreach ($batch as $change) {
+                        try {
+                            event($change);
+                        } catch (\Throwable $e) {
+                            report($e);
+                        }
+                    }
+                });
+            }
+            $batch = self::$pending[$root];
+            foreach ($transactions as $transaction) {
+                if (! isset(self::$pending[$transaction])) {
+                    self::$pending[$transaction] = $batch;
+                    $offset = $batch->count();
+                    $transaction->addCallbackForRollback(static function () use ($batch, $offset) {
+                        $batch->exchangeArray(array_slice($batch->getArrayCopy(), 0, $offset));
+                    });
+                }
+            }
+
+            // SQLite's counter is transactional. PostgreSQL's nextval is not,
+            // so reserve it only at the physical commit boundary below.
+            if (DB::getDriverName() !== 'pgsql') {
+                $delta->seq = self::nextSequence();
+            }
+            $batch[] = $delta;
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 
     public static function boot(): void
     {
+        self::$pending = new WeakMap;
+        Event::listen(TransactionCommitting::class, static function (TransactionCommitting $event): void {
+            if ($event->connection->getDriverName() !== 'pgsql') {
+                return;
+            }
+
+            $root = app('db.transactions')->callbackApplicableTransactions()->firstWhere('connection', $event->connectionName);
+            $batch = $root ? (self::$pending[$root] ?? null) : null;
+            if (! $batch || ! $batch->count()) {
+                return;
+            }
+
+            try {
+                // A savepoint isolates even pre-migration sequence errors from
+                // the write being committed.
+                $numbers = $event->connection->transaction(fn () => self::postgresSequences($batch->count()));
+                foreach ($batch as $index => $change) {
+                    $change->seq = (int) $numbers[$index]->seq;
+                }
+            } catch (\Throwable $e) {
+                $batch->exchangeArray([]);
+                report($e);
+            }
+        });
+
         // Group collections by model so each model registers its events once.
         $byModel = [];
         foreach (self::map() as $name => [$model, $member]) {

@@ -14,6 +14,7 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitShortageService;
 use App\Services\Execution\WallboardService;
 use App\Services\Execution\WorkOrderPlanService;
@@ -279,6 +280,38 @@ class UnitShortageReleaseTest extends TestCase
         $this->asForeignUser(Execution::SUPERVISE)->getJson($url)->assertNotFound();
         $this->postJson($url, $this->authorization())->assertNotFound();
         $this->postJson($cancel, [...$reason, 'operation' => (string) Str::uuid()])->assertNotFound();
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_linear_rework_preserves_the_upstream_pass_and_its_shortage(bool $legacy): void
+    {
+        $design = $this->assemblyDesign(nextSteps: [['station' => 1, 'actions' => [['test', 'device_test', []], ['tested', 'finish_step', []]]]]);
+        [$unit, $lot] = $this->signedAssembly($design);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        unset($plan['graph']);
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
+        $id = $this->useFixtureRole('supervisor')->postJson(self::ORDERS."/units/{$unit->id}/shortages", $this->authorization())
+            ->assertCreated()->json('data.id');
+        $this->startUnit($unit);
+        $this->travel(3)->seconds();
+        $this->scan($unit->serial_no)->assertOk()->assertJsonPath('status', 'completed');
+        app(UnitQualityService::class)->openRework($unit->fresh(), 2, 2, '下游复测', $this->fixture['users']['quality']);
+        $current = Execution::card($unit);
+        $this->assertSame(1, Execution::stepCycle($current, 1));
+        $this->assertSame(2, Execution::stepCycle($current, 2));
+        $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'step_no' => 1, 'invalidated_at' => null, 'cycle' => 1]);
+        if ($legacy) {
+            DB::table('execution_cards')->where('id', $card->id)->update(['operation_cycles' => null]);
+        }
+        DB::table('execution_reworks')->where('card_id', $card->id)->update(['status' => 'closed', 'closed_at' => now()]);
+        DB::table('execution_holds')->where('card_id', $card->id)->update(['cleared_at' => now()]);
+        $unit->refresh()->update(['status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        $this->useFixtureRole('supervisor')->postJson(self::ORDERS."/shortages/$id/cancel", [
+            'reason' => '前序完工后撤销', 'operation' => (string) Str::uuid(),
+        ])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->resolve($unit, $id, $lot->lot_number);
     }
 
     public function test_resolving_the_last_shortage_closes_a_finished_single_step_order_once(): void

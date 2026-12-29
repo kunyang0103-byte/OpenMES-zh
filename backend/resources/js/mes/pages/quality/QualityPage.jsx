@@ -15,7 +15,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { mesRealtime } from '../../lib/realtimeChannels.js';
-import { useRealtimeNudge } from '../../lib/realtime.js';
+import { usePolledResource } from '../../lib/realtime.js';
 
 const tabs = [
     { value: 'ipqc', label: '过程检测（IPQC）', icon: ClipboardCheck, kpi: 'pending_ipqc', countLabel: '待 IPQC 复核', Component: lazy(() => import('./IpqcTab.jsx')) },
@@ -43,7 +43,10 @@ export function useQualityQuery(path, revision = 0, initialData) {
         api(path, { signal: controller.signal }).then((response) => {
             if (!controller.signal.aborted) setResult({ path, revision, ...response });
         }).catch((error) => {
-            if (!controller.signal.aborted) setResult({ path, revision, error });
+            if (!controller.signal.aborted) setResult((previous) => ({
+                ...(previous?.path === path && ![401, 403, 404].includes(error.status) ? previous : {}),
+                path, revision, error,
+            }));
         });
         return () => controller.abort();
     }, [path, revision, initialData]);
@@ -92,10 +95,12 @@ function SevereHoldSummary() {
 export default function QualityPage() {
     const { user, role, can, hasAny } = useAuth();
     const [params, setParams] = useSearchParams();
-    const [revision, setRevision] = useState(0);
-    const refresh = () => setRevision((value) => value + 1);
     const canSummary = hasAny(['execution.quality', 'execution.fqc']);
-    const summary = useQualityQuery(canSummary ? `${QUALITY_API}/summary` : null, revision);
+    const summary = usePolledResource(async ({ signal }) => (await api(`${QUALITY_API}/summary`, { signal })).data, {
+        enabled: canSummary, deps: [user?.tenant_id, user?.id], intervalMs: 30_000,
+        realtime: mesRealtime(user, 'quality'),
+    });
+    const { refresh } = summary;
     const available = tabs.filter(({ value }) => ({
         ipqc: can('execution.quality'),
         'bad-parts': hasAny(['execution.quality', 'execution.operate', 'execution.supervise', 'receiving.receive']),
@@ -113,14 +118,6 @@ export default function QualityPage() {
         available.push({ value: 'holds', label: '严重及致命异常', icon: TriangleAlert, Component: SevereHoldSummary });
     }
     const selected = requested === null ? available[0] : available.find(({ value }) => value === requested);
-
-    useEffect(() => {
-        if (!canSummary) return;
-        const timer = setInterval(() => setRevision((value) => value + 1), 30_000);
-        return () => clearInterval(timer);
-    }, [canSummary]);
-
-    useRealtimeNudge(canSummary ? mesRealtime(user, 'quality') : undefined, refresh, { enabled: canSummary });
 
     function select(value) {
         setParams((current) => {

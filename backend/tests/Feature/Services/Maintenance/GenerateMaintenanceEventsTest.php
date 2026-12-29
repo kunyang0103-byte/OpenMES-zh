@@ -108,6 +108,7 @@ class GenerateMaintenanceEventsTest extends TestCase
 
         $this->assertSame(1, $first);
         $this->assertSame(0, $second);
+        $this->assertSame('2026-05-22 08:00:00', $schedule->fresh()->next_due_at->toDateTimeString());
         $this->assertDatabaseCount('maintenance_events', 1);
         Carbon::setTestNow();
     }
@@ -231,6 +232,19 @@ class GenerateMaintenanceEventsTest extends TestCase
         $this->assertSame(0, $count);
         $this->assertDatabaseCount('maintenance_events', 1);
         Carbon::setTestNow();
+    }
+
+    public function test_long_lead_and_hourly_interval_never_reset_to_an_earlier_preferred_time(): void
+    {
+        $this->travelTo(Carbon::parse('2026-05-10 15:00:00'));
+        $schedule = $this->makeSchedule([
+            'frequency' => MaintenanceSchedule::FREQ_BY_HOURS, 'interval_value' => 3,
+            'next_due_at' => now()->addDays(12), 'lead_time_days' => 12, 'preferred_time' => '06:00',
+        ]);
+
+        $this->assertSame(1, $this->service->run());
+        $this->assertSame('2026-05-22 18:00:00', $schedule->fresh()->next_due_at->toDateTimeString());
+        $this->assertSame(0, $this->service->run());
     }
 
     public function test_preferred_time_resets_clock_after_advance(): void

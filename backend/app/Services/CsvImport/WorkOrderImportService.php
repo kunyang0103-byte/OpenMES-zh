@@ -148,7 +148,7 @@ class WorkOrderImportService
 
                 $results[] = $entry;
             } catch (\Throwable $e) {
-                $errors[] = ['row' => $rowNumber, 'field' => null, 'message' => $e->getMessage()];
+                $errors[] = ['row' => $rowNumber, 'field' => null, 'message' => '该行工单导入失败，请核对数据或联系管理员。'];
 
                 Log::error('ERP work order import row failed', [
                     'row' => $rowNumber,
@@ -255,7 +255,7 @@ class WorkOrderImportService
 
             $data = array_merge($data, $period);
 
-            $existing = WorkOrder::where('order_no', $orderNo)->first();
+            $existing = WorkOrder::where('order_no', $orderNo)->lockForUpdate()->first();
 
             if ($existing) {
                 if ($strategy === 'skip_existing') {
@@ -266,8 +266,16 @@ class WorkOrderImportService
                     return $this->error('order_no', __('Duplicate order number: :order', ['order' => $orderNo]));
                 }
 
-                if (in_array($existing->status, [WorkOrder::STATUS_DONE, WorkOrder::STATUS_CANCELLED], true)) {
+                if (in_array($existing->status, WorkOrder::TERMINAL_STATUSES, true)) {
                     return $this->skipped();
+                }
+
+                if ($existing->execution_release_id || $existing->status !== WorkOrder::STATUS_PENDING) {
+                    foreach (['product_type_id', 'line_id', 'planned_qty'] as $field) {
+                        if (array_key_exists($field, $data) && $data[$field] != $existing->$field) {
+                            return $this->error($field, '工单已下达或进入生产，不能通过导入变更产品、产线或计划数量。');
+                        }
+                    }
                 }
 
                 if ($extra !== []) {

@@ -16,6 +16,7 @@ use App\Services\Execution\UnitLabelService;
 use App\Services\Packaging\LabelGenerator;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Support\DownloadName;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -23,16 +24,18 @@ class LabelPrintController extends Controller
 {
     public function __construct(private LabelGenerator $generator) {}
 
-    public function workOrderPdf(Request $request, WorkOrder $workOrder)
+    public function workOrderPdf(PrintMultipleLabelsRequest $request, WorkOrder $workOrder)
     {
+        $request->ensureVisible($workOrder);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_WORK_ORDER);
         $pdf = $this->generator->pdfForWorkOrders(collect([$workOrder]), $template);
 
         return $pdf->stream('label-wo-'.DownloadName::safe($workOrder->order_no).'.pdf');
     }
 
-    public function workOrderZpl(Request $request, WorkOrder $workOrder)
+    public function workOrderZpl(PrintMultipleLabelsRequest $request, WorkOrder $workOrder)
     {
+        $request->ensureVisible($workOrder);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_WORK_ORDER);
         $zpl = $this->generator->zplForWorkOrders(collect([$workOrder]), $template);
 
@@ -42,8 +45,9 @@ class LabelPrintController extends Controller
         ]);
     }
 
-    public function finishedGoodsPdf(Request $request, Batch $batch)
+    public function finishedGoodsPdf(PrintMultipleLabelsRequest $request, Batch $batch)
     {
+        $request->ensureVisible($batch);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_FINISHED_GOODS);
         $pdf = $this->generator->pdfForFinishedGoods(collect([$batch]), $template);
         $label = DownloadName::safe($batch->lot_number ?: 'batch-'.$batch->id);
@@ -51,8 +55,9 @@ class LabelPrintController extends Controller
         return $pdf->stream("label-fg-{$label}.pdf");
     }
 
-    public function finishedGoodsZpl(Request $request, Batch $batch)
+    public function finishedGoodsZpl(PrintMultipleLabelsRequest $request, Batch $batch)
     {
+        $request->ensureVisible($batch);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_FINISHED_GOODS);
         $zpl = $this->generator->zplForFinishedGoods(collect([$batch]), $template);
         $label = DownloadName::safe($batch->lot_number ?: 'batch-'.$batch->id);
@@ -63,16 +68,18 @@ class LabelPrintController extends Controller
         ]);
     }
 
-    public function batchStepPdf(Request $request, BatchStep $batchStep)
+    public function batchStepPdf(PrintMultipleLabelsRequest $request, BatchStep $batchStep)
     {
+        $request->ensureVisible($batchStep);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_WORKSTATION_STEP);
         $pdf = $this->generator->pdfForBatchSteps(collect([$batchStep]), $template);
 
         return $pdf->stream("label-step-{$batchStep->id}.pdf");
     }
 
-    public function batchStepZpl(Request $request, BatchStep $batchStep)
+    public function batchStepZpl(PrintMultipleLabelsRequest $request, BatchStep $batchStep)
     {
+        $request->ensureVisible($batchStep);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_WORKSTATION_STEP);
         $zpl = $this->generator->zplForBatchSteps(collect([$batchStep]), $template);
 
@@ -82,24 +89,46 @@ class LabelPrintController extends Controller
         ]);
     }
 
-    public function palletPdf(Request $request, Pallet $pallet)
+    public function palletPdf(PrintMultipleLabelsRequest $request, Pallet $pallet)
     {
+        $request->ensureVisible($pallet);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_PALLET);
         $pdf = $this->generator->pdfForPallets(collect([$pallet]), $template);
 
         return $pdf->stream('label-pallet-'.DownloadName::safe($pallet->pallet_no).'.pdf');
     }
 
-    public function cartonPdf(Request $request, UnitCarton $carton)
+    public function cartonPdf(PrintMultipleLabelsRequest $request, UnitCarton $carton)
     {
+        $request->ensureVisible($carton);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_CARTON);
         $pdf = $this->generator->pdfForCartons(collect([$carton]), $template);
 
         return $pdf->stream('label-carton-'.DownloadName::safe($carton->carton_no).'.pdf');
     }
 
-    public function palletZpl(Request $request, Pallet $pallet)
+    /** Render a container label for an already-authorized caller such as the station badge terminal. */
+    public function renderContainerForAuthorized(Request $request, Pallet|UnitCarton $container, string $format)
     {
+        if ($container instanceof Pallet) {
+            $template = $this->resolveTemplate($request, LabelTemplate::TYPE_PALLET);
+
+            return $format === 'pdf'
+                ? $this->generator->pdfForPallets(collect([$container]), $template)->stream('label-pallet-'.DownloadName::safe($container->pallet_no).'.pdf')
+                : response($this->generator->zplForPallets(collect([$container]), $template), 200, [
+                    'Content-Type' => 'application/zpl',
+                    'Content-Disposition' => 'attachment; filename=label-pallet-'.DownloadName::safe($container->pallet_no).'.zpl',
+                ]);
+        }
+
+        $template = $this->resolveTemplate($request, LabelTemplate::TYPE_CARTON);
+
+        return $this->generator->pdfForCartons(collect([$container]), $template)->stream('label-carton-'.DownloadName::safe($container->carton_no).'.pdf');
+    }
+
+    public function palletZpl(PrintMultipleLabelsRequest $request, Pallet $pallet)
+    {
+        $request->ensureVisible($pallet);
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_PALLET);
         $zpl = $this->generator->zplForPallets(collect([$pallet]), $template);
 
@@ -109,8 +138,9 @@ class LabelPrintController extends Controller
         ]);
     }
 
-    public function serialUnitPdf(Request $request, SerialUnit $serialUnit)
+    public function serialUnitPdf(PrintMultipleLabelsRequest $request, SerialUnit $serialUnit)
     {
+        $request->ensureVisible($serialUnit);
         $template = $this->serialUnitTemplate($request, $serialUnit);
         $pdf = $this->generator->pdfForSerialUnits(collect([$serialUnit]), $template);
 
@@ -118,14 +148,14 @@ class LabelPrintController extends Controller
     }
 
     /** A set of unit labels in one file - the batch just issued ahead of production. */
-    public function serialUnitsPdf(Request $request)
+    public function serialUnitsPdf(PrintMultipleLabelsRequest $request)
     {
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_SERIAL_UNIT);
 
         return $this->generator->pdfForSerialUnits($this->unitsFromIds($request), $template)->stream('labels-serial-units-'.date('Ymd-His').'.pdf');
     }
 
-    public function serialUnitsZpl(Request $request)
+    public function serialUnitsZpl(PrintMultipleLabelsRequest $request)
     {
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_SERIAL_UNIT);
 
@@ -136,19 +166,21 @@ class LabelPrintController extends Controller
     }
 
     /** `ids=1,2,3` (or ids[]=…), at most 500, kept in the order given. */
-    private function unitsFromIds(Request $request)
+    private function unitsFromIds(PrintMultipleLabelsRequest $request)
     {
-        $ids = collect(is_array($request->query('ids')) ? $request->query('ids') : explode(',', (string) $request->query('ids', '')))
-            ->map(fn ($v) => (int) trim((string) $v))->filter(fn ($v) => $v > 0)->unique()->take(500)->values();
-        abort_if($ids->isEmpty(), 422, __('No units given.'));
-        $units = SerialUnit::whereIn('id', $ids)->get()->keyBy('id');
+        $input = $request->query('ids', '');
+        $ids = collect(is_array($input) ? $input : explode(',', $input))
+            ->map(fn ($id) => filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]))->uniqueStrict()->values();
+        abort_if($ids->isEmpty() || $ids->containsStrict(false) || $ids->count() > 500, 422, '请选择 1 至 500 台有效整机。');
+        $units = $request->visibleItems(SerialUnit::class, $ids->all())->keyBy('id');
         $this->guardSerialUnitBatch($units->keys()->all());
 
-        return $ids->map(fn ($id) => $units->get($id))->filter()->values();
+        return $ids->map(fn ($id) => $units->get($id));
     }
 
-    public function serialUnitZpl(Request $request, SerialUnit $serialUnit)
+    public function serialUnitZpl(PrintMultipleLabelsRequest $request, SerialUnit $serialUnit)
     {
+        $request->ensureVisible($serialUnit);
         $template = $this->serialUnitTemplate($request, $serialUnit);
         $zpl = $this->generator->zplForSerialUnits(collect([$serialUnit]), $template);
 
@@ -158,15 +190,17 @@ class LabelPrintController extends Controller
         ]);
     }
 
-    public function materialLotPdf(Request $request, MaterialLot $materialLot)
+    public function materialLotPdf(PrintMultipleLabelsRequest $request, MaterialLot $materialLot)
     {
+        $request->ensureVisible($materialLot);
         $template = $this->materialLotTemplate($request);
 
         return $this->generator->pdfForMaterialLots(collect([$materialLot]), $template)->stream('label-iqc-'.DownloadName::safe($materialLot->lot_number).'.pdf');
     }
 
-    public function materialLotZpl(Request $request, MaterialLot $materialLot)
+    public function materialLotZpl(PrintMultipleLabelsRequest $request, MaterialLot $materialLot)
     {
+        $request->ensureVisible($materialLot);
         $template = $this->materialLotTemplate($request);
 
         return response($this->generator->zplForMaterialLots(collect([$materialLot]), $template), 200, [
@@ -201,25 +235,56 @@ class LabelPrintController extends Controller
     {
         $validated = $request->validated();
         $tenantId = $request->user()->tenant_id;
+        $model = match ($validated['type']) {
+            LabelTemplate::TYPE_WORK_ORDER => WorkOrder::class,
+            LabelTemplate::TYPE_FINISHED_GOODS => Batch::class,
+            LabelTemplate::TYPE_WORKSTATION_STEP => BatchStep::class,
+            LabelTemplate::TYPE_PALLET => Pallet::class,
+            LabelTemplate::TYPE_CARTON => UnitCarton::class,
+            LabelTemplate::TYPE_MATERIAL_LOT => MaterialLot::class,
+            LabelTemplate::TYPE_SERIAL_UNIT => SerialUnit::class,
+        };
+        $items = $request->visibleItems($model, $validated['ids']);
 
-        $template = $validated['template_id']
-            ? LabelTemplate::forScope($tenantId)->findOrFail($validated['template_id'])
-            : $this->defaultTemplate($validated['type'], $tenantId);
+        $template = ! empty($validated['template_id'])
+            ? LabelTemplate::forScope($tenantId)->forType($validated['type'])->findOrFail($validated['template_id'])
+            : ($validated['type'] === LabelTemplate::TYPE_MATERIAL_LOT
+                ? $this->materialLotTemplate($request)
+                : $this->defaultTemplate($validated['type'], $tenantId));
 
         abort_unless($template, 404, __('No label template configured for this type.'));
 
         return match ($validated['type']) {
-            LabelTemplate::TYPE_WORK_ORDER => $this->multiWorkOrders($validated['ids'], $template, $validated['format']),
-            LabelTemplate::TYPE_FINISHED_GOODS => $this->multiFinishedGoods($validated['ids'], $template, $validated['format']),
-            LabelTemplate::TYPE_WORKSTATION_STEP => $this->multiBatchSteps($validated['ids'], $template, $validated['format']),
-            LabelTemplate::TYPE_PALLET => $this->multiPallets($validated['ids'], $template, $validated['format']),
-            LabelTemplate::TYPE_SERIAL_UNIT => $this->multiSerialUnits($validated['ids'], $template, $validated['format']),
+            LabelTemplate::TYPE_WORK_ORDER => $this->multiWorkOrders($items, $template, $validated['format']),
+            LabelTemplate::TYPE_FINISHED_GOODS => $this->multiFinishedGoods($items, $template, $validated['format']),
+            LabelTemplate::TYPE_WORKSTATION_STEP => $this->multiBatchSteps($items, $template, $validated['format']),
+            LabelTemplate::TYPE_PALLET => $this->multiPallets($items, $template, $validated['format']),
+            LabelTemplate::TYPE_CARTON, LabelTemplate::TYPE_MATERIAL_LOT => $this->multiCartonsOrLots($items, $template, $validated['format']),
+            LabelTemplate::TYPE_SERIAL_UNIT => $this->multiSerialUnits($items, $template, $validated['format']),
         };
     }
 
-    private function multiPallets(array $ids, LabelTemplate $template, string $format)
+    private function multiCartonsOrLots(Collection $items, LabelTemplate $template, string $format)
     {
-        $pallets = Pallet::whereIn('id', $ids)->get();
+        $cartons = $template->type === LabelTemplate::TYPE_CARTON;
+        $filename = 'labels-'.$template->type.'-'.date('Ymd-His');
+
+        if ($format === 'zpl') {
+            $zpl = $cartons ? $this->generator->zplForCartons($items, $template) : $this->generator->zplForMaterialLots($items, $template);
+
+            return response($zpl, 200, [
+                'Content-Type' => 'application/zpl',
+                'Content-Disposition' => "attachment; filename={$filename}.zpl",
+            ]);
+        }
+
+        $pdf = $cartons ? $this->generator->pdfForCartons($items, $template) : $this->generator->pdfForMaterialLots($items, $template);
+
+        return $pdf->stream("{$filename}.pdf");
+    }
+
+    private function multiPallets(Collection $pallets, LabelTemplate $template, string $format)
+    {
         $filename = 'labels-pallets-'.date('Ymd-His');
 
         if ($format === 'zpl') {
@@ -232,9 +297,8 @@ class LabelPrintController extends Controller
         return $this->generator->pdfForPallets($pallets, $template)->stream("{$filename}.pdf");
     }
 
-    private function multiSerialUnits(array $ids, LabelTemplate $template, string $format)
+    private function multiSerialUnits(Collection $units, LabelTemplate $template, string $format)
     {
-        $units = SerialUnit::whereIn('id', $ids)->get();
         $this->guardSerialUnitBatch($units->modelKeys());
         $filename = 'labels-serial-units-'.date('Ymd-His');
 
@@ -248,9 +312,8 @@ class LabelPrintController extends Controller
         return $this->generator->pdfForSerialUnits($units, $template)->stream("{$filename}.pdf");
     }
 
-    private function multiWorkOrders(array $ids, LabelTemplate $template, string $format)
+    private function multiWorkOrders(Collection $workOrders, LabelTemplate $template, string $format)
     {
-        $workOrders = WorkOrder::whereIn('id', $ids)->get();
         $filename = 'labels-work-orders-'.date('Ymd-His');
 
         if ($format === 'zpl') {
@@ -263,9 +326,8 @@ class LabelPrintController extends Controller
         return $this->generator->pdfForWorkOrders($workOrders, $template)->stream("{$filename}.pdf");
     }
 
-    private function multiFinishedGoods(array $ids, LabelTemplate $template, string $format)
+    private function multiFinishedGoods(Collection $batches, LabelTemplate $template, string $format)
     {
-        $batches = Batch::whereIn('id', $ids)->get();
         $filename = 'labels-finished-goods-'.date('Ymd-His');
 
         if ($format === 'zpl') {
@@ -278,9 +340,8 @@ class LabelPrintController extends Controller
         return $this->generator->pdfForFinishedGoods($batches, $template)->stream("{$filename}.pdf");
     }
 
-    private function multiBatchSteps(array $ids, LabelTemplate $template, string $format)
+    private function multiBatchSteps(Collection $steps, LabelTemplate $template, string $format)
     {
-        $steps = BatchStep::whereIn('id', $ids)->get();
         $filename = 'labels-steps-'.date('Ymd-His');
 
         if ($format === 'zpl') {

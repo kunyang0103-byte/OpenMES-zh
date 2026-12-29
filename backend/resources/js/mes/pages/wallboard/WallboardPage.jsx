@@ -217,7 +217,7 @@ function Wallboard({ user, role, can }) {
     const filtered = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard?${filters}`, { signal, cache: 'no-store' })).data,
         { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), ...polling });
     const snapshot = filtering ? filtered : catalog;
-    useRealtimeNudge(mesRealtime(user, 'wallboard'), snapshot.refresh, { enabled: Boolean(user?.id) && !paused });
+    useRealtimeNudge(mesRealtime(user, 'wallboard'), snapshot.nudge, { enabled: Boolean(user?.id) && !paused });
     function refresh() {
         catalog.refresh();
         if (filtering) filtered.refresh();
@@ -284,7 +284,10 @@ function Wallboard({ user, role, can }) {
             {fullscreenButton}
             {canHandover && <Button variant="secondary" onClick={() => setModal('handovers')}><ClipboardList size={16} />交接班记录</Button>}
             {can('execution.supervise') && <>
-                <Button variant="secondary" disabled={!lineOptions.length || !businessDate} onClick={() => setModal('staffing')}><Users size={16} />班组出勤填报</Button>
+                <Button variant="secondary" disabled={!lineOptions.length || !businessDate} onClick={() => setModal('staffing')}
+                    title={!lineOptions.length ? '暂无可填报的产线，请核对产线配置。' : !businessDate ? '请先选择生产日期。' : undefined}>
+                    <Users size={16} />班组出勤填报
+                </Button>
                 <Button variant="secondary" onClick={() => setModal('import')}><Upload size={16} />导入 JSON 模板</Button>
             </>}
         </div>}

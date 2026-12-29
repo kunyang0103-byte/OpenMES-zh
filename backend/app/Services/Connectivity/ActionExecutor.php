@@ -7,10 +7,12 @@ use App\Models\Issue;
 use App\Models\IssueType;
 use App\Models\Line;
 use App\Models\LineStatus;
+use App\Models\MachineCounter;
 use App\Models\MachineTopic;
 use App\Models\TopicMapping;
 use App\Models\WorkOrder;
 use App\Services\IssueService;
+use App\Services\Machine\LegacyMachineCounting;
 use App\Services\Machine\MachineCounterService;
 use App\Services\Production\StepTimeService;
 use App\Support\MachineTime;
@@ -67,12 +69,12 @@ class ActionExecutor
 
             $params = $mapping->action_params ?? [];
             $outcome = match ($mapping->action_type) {
-                TopicMapping::ACTION_UPDATE_BATCH_STEP => $this->updateBatchStep($params, $parsedData, $fieldValue),
+                TopicMapping::ACTION_UPDATE_BATCH_STEP => $this->updateBatchStep($this->tenant($mapping), $params, $parsedData),
                 TopicMapping::ACTION_UPDATE_WORK_ORDER_QTY => $this->updateWorkOrderQty($mapping, $params, $parsedData, $fieldValue),
                 TopicMapping::ACTION_COUNT_STEP => $this->countStep($mapping, $params, $parsedData, $fieldValue),
                 TopicMapping::ACTION_CREATE_ISSUE => $this->createIssue($params, $parsedData, $fieldValue),
-                TopicMapping::ACTION_UPDATE_LINE_STATUS => $this->updateLineStatus($params, $parsedData, $fieldValue),
-                TopicMapping::ACTION_SET_WORK_ORDER_STATUS => $this->setWorkOrderStatus($params, $parsedData, $fieldValue),
+                TopicMapping::ACTION_UPDATE_LINE_STATUS => DB::transaction(fn () => $this->updateLineStatus($this->tenant($mapping), $params, $parsedData)),
+                TopicMapping::ACTION_SET_WORK_ORDER_STATUS => DB::transaction(fn () => $this->setWorkOrderStatus($this->tenant($mapping), $params, $parsedData)),
                 TopicMapping::ACTION_WEBHOOK_FORWARD => $this->webhookForward($params, $parsedData),
                 TopicMapping::ACTION_LOG_EVENT => ['logged' => true],
                 default => throw new \InvalidArgumentException("Unknown action: {$mapping->action_type}"),
@@ -94,7 +96,18 @@ class ActionExecutor
 
     // ── Action handlers ──────────────────────────────────────────────────────
 
-    private function updateBatchStep(array $params, array $data, mixed $fieldValue): array
+    private function tenant(TopicMapping $mapping): ?int
+    {
+        // The MQTT worker runs without an authenticated user or an ambient tenant.
+        $connection = $mapping->topic?->machineConnection;
+        if (! $connection) {
+            throw new \DomainException('设备连接不存在，无法确认所属组织。');
+        }
+
+        return $connection->tenant_id;
+    }
+
+    private function updateBatchStep(?int $tenant, array $params, array $data): array
     {
         // params: { step_id_path, result_path, result (static), batch_id_path, step_order }
         $stepId = $this->resolveParam($params, 'step_id_path', $data);
@@ -104,21 +117,18 @@ class ActionExecutor
             ?? ($params['step_number'] ?? $params['step_order'] ?? null);
         $result = $this->resolveParam($params, 'result_path', $data) ?? ($params['result'] ?? 'done');
 
+        $steps = BatchStep::whereHas('batch.workOrder', fn ($q) => $q->where('tenant_id', $tenant));
         $step = null;
         if ($stepId) {
-            $step = BatchStep::find($stepId);
+            $step = $steps->find($stepId);
         } elseif ($batchId && $stepOrder !== null) {
-            $step = BatchStep::where('batch_id', $batchId)
+            $step = $steps->where('batch_id', $batchId)
                 ->where('step_number', $stepOrder)
                 ->first();
         }
 
         if (! $step) {
             throw new \RuntimeException("BatchStep not found (step_id={$stepId}, batch_id={$batchId})");
-        }
-
-        if ($step->batch?->workOrder?->usesStepLedger()) {
-            throw new \DomainException('Transfer steps must be completed through the production workflow after quantities are recorded.');
         }
 
         // A step is either done or not; there is no "failed" step status. A
@@ -129,10 +139,18 @@ class ActionExecutor
             default => throw new \RuntimeException("Unsupported step result: {$result} — only a completed step can be reported; use a Create Issue mapping for failures."),
         };
 
-        DB::transaction(function () use ($step, $newStatus) {
+        DB::transaction(function () use ($step, $newStatus, $tenant) {
             // Same lock order as BatchService: the work order, then the step.
-            WorkOrder::whereKey($step->batch?->work_order_id)->lockForUpdate()->first();
-            $step = BatchStep::whereKey($step->id)->lockForUpdate()->firstOrFail();
+            $order = WorkOrder::where('tenant_id', $tenant)->whereKey($step->batch?->work_order_id)->lockForUpdate()->firstOrFail();
+            if ($order->execution_release_id || $order->usesStepLedger()
+                || in_array($order->status, [...WorkOrder::HELD_STATUSES, ...WorkOrder::TERMINAL_STATUSES], true)) {
+                throw new \DomainException('当前工单不允许通过设备消息完成工序。');
+            }
+            $step = BatchStep::whereKey($step->id)->where('batch_id', $step->batch_id)
+                ->whereHas('batch', fn ($q) => $q->where('work_order_id', $order->id))->lockForUpdate()->firstOrFail();
+            if ($step->status === BatchStep::STATUS_DONE) {
+                return;
+            }
 
             $step->update([
                 'status' => $newStatus,
@@ -150,17 +168,17 @@ class ActionExecutor
     {
         return $this->counters->withChannel($mapping, fn ($counter) => $counter->configured_at
             ? $this->countReading($counter, $mapping, $data, $this->resolveParam($params, 'qty_path', $data) ?? $fieldValue)
-            : app(\App\Services\Machine\LegacyMachineCounting::class)->updateWorkOrderQty($params, $data, $fieldValue));
+            : app(LegacyMachineCounting::class)->updateWorkOrderQty($params, $data, $fieldValue));
     }
 
     private function countStep(TopicMapping $mapping, array $params, array $data, mixed $fieldValue): array
     {
         return $this->counters->withChannel($mapping, fn ($counter) => $counter->configured_at
             ? $this->countReading($counter, $mapping, $data, $this->resolveParam($params, 'increment_path', $data) ?? ($params['increment'] ?? 1))
-            : app(\App\Services\Machine\LegacyMachineCounting::class)->countStep($mapping, $params, $data, $fieldValue));
+            : app(LegacyMachineCounting::class)->countStep($mapping, $params, $data, $fieldValue));
     }
 
-    private function countReading(\App\Models\MachineCounter $counter, TopicMapping $mapping, array $data, mixed $value): array
+    private function countReading(MachineCounter $counter, TopicMapping $mapping, array $data, mixed $value): array
     {
         // Payload routing hints never override the supervisor's explicit assignment.
         $params = $mapping->action_params ?? [];
@@ -218,7 +236,7 @@ class ActionExecutor
         return ['issue_id' => $issue->id];
     }
 
-    private function updateLineStatus(array $params, array $data, mixed $fieldValue): array
+    private function updateLineStatus(?int $tenant, array $params, array $data): array
     {
         // params: { line_id (static), line_code_path, status_id (static), status_code_path }
         $lineId = $this->resolveParam($params, 'line_id_path', $data) ?? ($params['line_id'] ?? null);
@@ -230,20 +248,21 @@ class ActionExecutor
             ?? $this->resolveParam($params, 'status_code_path', $data)
             ?? ($params['status_name'] ?? $params['status_code'] ?? null);
 
+        $lines = Line::where('tenant_id', $tenant);
         $line = $lineId
-            ? Line::find($lineId)
-            : Line::where('code', $lineCode)->first();
+            ? $lines->find($lineId)
+            : $lines->where('code', $lineCode)->first();
 
         if (! $line) {
             throw new \RuntimeException("Line not found (id={$lineId}, code={$lineCode})");
         }
 
         // The line's own status wins over a shared one of the same name.
+        $statuses = LineStatus::forLine($line->id);
         $lineStatus = $statusId
-            ? LineStatus::find($statusId)
-            : ($statusName === null ? null : LineStatus::query()
+            ? $statuses->find($statusId)
+            : ($statusName === null ? null : $statuses
                 ->whereRaw('LOWER(name) = ?', [mb_strtolower(trim((string) $statusName))])
-                ->where(fn ($q) => $q->where('line_id', $line->id)->orWhereNull('line_id'))
                 ->orderByRaw('CASE WHEN line_id IS NULL THEN 1 ELSE 0 END')
                 ->first());
 
@@ -252,11 +271,14 @@ class ActionExecutor
         }
 
         // Update most recent in-progress work order on this line
-        $workOrder = WorkOrder::where('line_id', $line->id)
+        $workOrder = WorkOrder::where('tenant_id', $tenant)->where('line_id', $line->id)->lockForUpdate()
             ->where('status', WorkOrder::STATUS_IN_PROGRESS)
             ->latest()
             ->first();
 
+        if ($workOrder?->execution_release_id) {
+            throw new \DomainException('逐台工单不允许通过设备消息修改产线状态。');
+        }
         if ($workOrder) {
             $workOrder->update(['line_status_id' => $lineStatus->id]);
         }
@@ -264,7 +286,7 @@ class ActionExecutor
         return ['line_id' => $line->id, 'line_status_id' => $lineStatus->id];
     }
 
-    private function setWorkOrderStatus(array $params, array $data, mixed $fieldValue): array
+    private function setWorkOrderStatus(?int $tenant, array $params, array $data): array
     {
         // params: { order_no_path, order_id (static), status (static), status_path }
         $orderNo = $this->resolveParam($params, 'order_no_path', $data) ?? ($params['order_no'] ?? null);
@@ -284,14 +306,18 @@ class ActionExecutor
             default => throw new \RuntimeException("Invalid work order status: {$status}"),
         };
 
+        $orders = WorkOrder::where('tenant_id', $tenant)->lockForUpdate();
         $workOrder = $orderNo
-            ? WorkOrder::where('order_no', $orderNo)->first()
-            : WorkOrder::find($orderId);
+            ? $orders->where('order_no', $orderNo)->first()
+            : $orders->find($orderId);
 
         if (! $workOrder) {
             throw new \RuntimeException('WorkOrder not found');
         }
 
+        if ($workOrder->execution_release_id) {
+            throw new \DomainException('逐台工单必须通过生产流程变更状态。');
+        }
         if ($workOrder->usesStepLedger()) {
             throw new \DomainException('Transfer order status must be changed through the production workflow.');
         }

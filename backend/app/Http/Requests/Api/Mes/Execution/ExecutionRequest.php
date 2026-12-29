@@ -16,6 +16,7 @@ use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitLabelService;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Http\UploadedFile;
 
 class ExecutionRequest extends FormRequest
 {
@@ -38,7 +39,7 @@ class ExecutionRequest extends FormRequest
         if ($this->routeIs('mes-inline.bad-part-inline', 'mes-inline.bad-part-options')) {
             return Execution::can($this->user(), Execution::OPERATE);
         }
-        if ($this->command() === 'rework') {
+        if (in_array($this->command(), ['rework', 'preassembly-disposition-prepare', 'preassembly-disposition'], true)) {
             return Execution::can($this->user(), Execution::QUALITY);
         }
         if ($this->command() === 'station-exceptions') {
@@ -115,7 +116,7 @@ class ExecutionRequest extends FormRequest
 
         foreach ($aliases as $key => $value) {
             if ($value !== null && ! $this->exists($key) && ! $this->hasFile($key)) {
-                if ($value instanceof \Illuminate\Http\UploadedFile) {
+                if ($value instanceof UploadedFile) {
                     $this->files->set($key, $value);
                 } else {
                     $this->merge([$key => $value]);
@@ -167,10 +168,10 @@ class ExecutionRequest extends FormRequest
                     if (array_diff(array_keys($value), ['id', 'value', 'unit']) || ! is_string($value['id'] ?? null)
                         || mb_strlen($value['id']) > 100 || ! is_scalar($value['value'] ?? null)
                         || mb_strlen((string) $value['value']) > 200) {
-                        $fail('Enter a valid measurement identifier and value.');
+                        $fail('请输入有效的测试项标识与实测值。');
                     }
                 } elseif (! is_scalar($value) || mb_strlen((string) $value) > 200) {
-                    $fail('Enter a valid measurement value.');
+                    $fail('请输入有效的测试实测值。');
                 }
             }], 'reason' => $reason];
         $interrupt = ['reason' => $reason, 'original' => 'nullable|file|max:10240'];
@@ -308,6 +309,7 @@ class ExecutionRequest extends FormRequest
             'bad-part-close' => ['retest_id' => $optionalId, 'reinspection_id' => $optionalId, 'structured_reinspection_hold_id' => $optionalId, 'verified_pass_id' => $optionalId],
             'bad-part-cancel' => ['reason' => $reason],
             'preassembly', 'batches', 'catalog' => [...$page, 'batch' => $optionalId, 'target_order' => $optionalId, 'work_order' => $optionalId,
+                'q' => $this->command() === 'batches' ? 'sometimes|nullable|'.$identifier : $page['q'],
                 'status' => 'sometimes|string|max:32', 'revision_id' => $optionalId],
             'batch-create' => [...$target, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
                 'location' => $requiredId, 'option' => 'required_without:target_order|nullable|string|size:64'],
@@ -316,6 +318,10 @@ class ExecutionRequest extends FormRequest
             'allocation' => [...$target, 'batch' => $requiredId, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
                 'reason' => $reason, 'from' => 'required_without:target_order|nullable|'.$id],
             'detach' => ['serial' => 'required|'.$identifier, 'code' => 'required|string|max:32', 'station' => $requiredId, 'reason' => 'required|string|max:1000'],
+            'preassembly-disposition-prepare', 'preassembly-disposition' => [
+                'unit_id' => $requiredId, 'code' => 'required|string|max:32', 'decision' => 'required|in:recover,quarantine',
+                'reason' => 'required|string|max:1000', ...($this->command() === 'preassembly-disposition' ? $credentials : []),
+            ],
             'shipments' => [...$page, 'status' => 'sometimes|in:planned,loading,confirmed,cancelled', 'sales_order' => 'sometimes|string|max:80',
                 'transport_mode' => 'sometimes|'.$transportMode],
             'dispatch-scan' => ['barcode' => 'required|'.$identifier, 'sales_order' => 'nullable|string|max:80'],
@@ -353,7 +359,7 @@ class ExecutionRequest extends FormRequest
                 'criteria' => 'present|array|list|max:100', 'criteria.*' => 'array:name,type,required,unit,spec_min,spec_max',
                 'criteria.*.name' => 'required|string|max:150', 'criteria.*.type' => 'required|in:visual,measurement,functional,pass_fail',
                 'criteria.*.required' => 'sometimes|boolean', 'criteria.*.unit' => 'nullable|string|max:30',
-                'criteria.*.spec_min' => 'nullable|numeric', 'criteria.*.spec_max' => 'nullable|numeric|gte:criteria.*.spec_min'],
+                'criteria.*.spec_min' => 'nullable|numeric', 'criteria.*.spec_max' => 'nullable|numeric'],
             'resolution' => ['receipt_id' => $requiredId, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,4|min:0.0001|max:999999999999.999',
                 'deviation' => 'required|boolean', 'reason' => $reason, 'batches' => 'sometimes|array|list|max:100',
                 'batches.*' => 'array:reference,accepted_qty', 'batches.*.reference' => 'required|string|max:100|distinct:strict',
@@ -400,6 +406,15 @@ class ExecutionRequest extends FormRequest
     public function messages(): array
     {
         return match ($this->command()) {
+            'preassembly-disposition-prepare', 'preassembly-disposition' => [
+                'unit_id.*' => '请选择拆件对应的整机。',
+                'code.*' => '请扫描拆下的通用预装件码。',
+                'decision.*' => '请选择回收复用或隔离处置。',
+                'reason.*' => '请填写判定原因，最多 1000 个字符。',
+                'quality_challenge.*' => '请重新发起本人签字核验。',
+                'quality_method.*' => '请选择个人 PIN 或密码。',
+                'quality_credential.*' => '请输入本人的签字凭据。',
+            ],
             'bad-part-register', 'bad-part-inline', 'bad-part-options', 'ng-hold', 'ipqc-record' => [
                 'defect_code_id.*' => '请选择有效的缺陷代码。',
                 'work_order_id.*' => '请选择有效的工单。',
@@ -422,6 +437,11 @@ class ExecutionRequest extends FormRequest
                 'max_rework_override_reason.*' => '超限返工原因最多 1500 个字符。',
             ],
             'trace-search' => ['type.in' => '请选择有效的追溯类型。'],
+            'plan-create', 'plan-update' => [
+                'criteria.*.spec_min.numeric' => '检验项下限须为数字。',
+                'criteria.*.spec_max.numeric' => '检验项上限须为数字。',
+            ],
+            'batches' => ['q.*' => '查询内容最多 '.UnitSerialisation::IDENTIFIER_MAX_LENGTH.' 个字符。'],
             'semi-finished-store' => ['location_code.*' => '请扫描或输入半成品库位码，最多 128 个字符。'],
             'semi-finished' => [
                 'pending_page.*' => '待入库列表页码须为正整数。',
@@ -506,7 +526,16 @@ class ExecutionRequest extends FormRequest
                     $validator->errors()->add('unit_id', '开箱坏件不能同时指定整机或拆回件。');
                 }
                 if ($this->command() === 'iqc-result' && count(array_filter($this->only(['value_numeric', 'value_boolean', 'value_text']), fn ($value) => $value !== null)) !== 1) {
-                    $validator->errors()->add('value_numeric', 'Enter exactly one inspection result.');
+                    $validator->errors()->add('value_numeric', '每次请仅提交一项检验结果。');
+                }
+                if (in_array($this->command(), ['plan-create', 'plan-update'], true) && is_array($this->input('criteria'))) {
+                    foreach ($this->input('criteria') as $index => $criterion) {
+                        $specMin = $criterion['spec_min'] ?? null;
+                        $specMax = $criterion['spec_max'] ?? null;
+                        if (is_numeric($specMin) && is_numeric($specMax) && (float) $specMax < (float) $specMin) {
+                            $validator->errors()->add("criteria.$index.spec_max", '检验项上限不能小于下限。');
+                        }
+                    }
                 }
             },
         ];

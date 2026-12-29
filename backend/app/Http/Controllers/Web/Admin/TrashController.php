@@ -7,7 +7,9 @@ use App\Models\User;
 use App\Models\WorkstationType;
 use App\Support\AccountRights;
 use App\Support\SoftDeleteRegistry;
+use App\Support\TrashOwnership;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 /**
@@ -21,17 +23,20 @@ class TrashController extends Controller
 
     private const MAX_ROWS = 100;
 
+    public function __construct(private readonly TrashOwnership $ownership) {}
+
     public function index(Request $request)
     {
+        $tenantId = $request->user()->tenant_id;
         $selected = $request->query('type');
-        if ($selected !== null && SoftDeleteRegistry::modelFor($selected) === null) {
+        if ($selected !== null && (! is_string($selected) || SoftDeleteRegistry::modelFor($selected) === null)) {
             abort(404);
         }
 
         // Per-type counts feed the filter dropdown; only non-empty types listed.
         $counts = [];
         foreach (SoftDeleteRegistry::all() as $type => $class) {
-            $count = $class::onlyTrashed()->count();
+            $count = $this->ownership->owned($class::onlyTrashed(), $tenantId)->count();
             if ($count > 0) {
                 $counts[$type] = $count;
             }
@@ -45,8 +50,8 @@ class TrashController extends Controller
                 continue; // skip empty types in the all-types view
             }
 
-            $rows = $class::onlyTrashed()
-                ->with('deletedBy:id,name')
+            $rows = $this->ownership->owned($class::onlyTrashed(), $tenantId)
+                ->with(['deletedBy' => fn ($user) => $user->select('id', 'name')->where('tenant_id', $tenantId)])
                 ->orderByDesc('deleted_at')
                 ->limit($selected ? self::MAX_ROWS : self::PER_TYPE_PREVIEW)
                 ->get()
@@ -73,18 +78,19 @@ class TrashController extends Controller
         $class = SoftDeleteRegistry::modelFor($type);
         abort_unless($class, 404);
 
-        $row = $class::onlyTrashed()->findOrFail($id);
+        $actor = request()->user();
 
-        // A restored account signs in again with its old password and rights.
-        if ($row instanceof User && ! AccountRights::mayManage(auth()->user(), $row)) {
-            return back()->with('error', __('This account has rights you do not have. Only an administrator can change it.'));
-        }
-        if ($row instanceof WorkstationType) {
-            abort_unless($row->isOwnedBy(auth()->user()->tenant_id), 403);
-        }
+        return DB::transaction(function () use ($class, $id, $actor) {
+            $row = $this->ownership->owned($class::onlyTrashed(), $actor->tenant_id)
+                ->whereKey($id)->lockForUpdate()->firstOrFail();
+            if ($row instanceof User && ! AccountRights::mayManage($actor, $row)) {
+                return back()->with('error', __('This account has rights you do not have. Only an administrator can change it.'));
+            }
+            abort_if($row instanceof WorkstationType && ! $row->isOwnedBy($actor->tenant_id), 403);
+            $this->ownership->checkCascade($row, $actor->tenant_id);
+            $row->restore();
 
-        $row->restore();
-
-        return back()->with('success', __('Item restored (including related records deleted with it).'));
+            return back()->with('success', __('Item restored (including related records deleted with it).'));
+        }, 3);
     }
 }

@@ -11,6 +11,7 @@ use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
@@ -21,26 +22,46 @@ use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 class TwoFactorChallengeController extends Controller
 {
-    /**
-     * Show the 2FA challenge form.
-     */
+    public static function begin(Request $request, User $user, bool $remember): void
+    {
+        $request->session()->regenerate();
+        $request->session()->put([
+            '2fa_user_id' => $user->id,
+            '2fa_remember' => $remember,
+            '2fa_password_hash' => hash('sha256', $user->password),
+            '2fa_expires_at' => now()->addMinutes(10)->timestamp,
+        ]);
+    }
+
+    public static function clear(Request $request): void
+    {
+        $request->session()->forget(['2fa_user_id', '2fa_remember', '2fa_password_hash', '2fa_expires_at']);
+    }
+
+    private function validChallenge(Request $request, ?User $user): bool
+    {
+        return ! $request->user() && $user?->canLoginWorkbench()
+            && ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null)
+            && $request->session()->get('2fa_expires_at', 0) > now()->timestamp
+            && hash_equals(hash('sha256', $user->password), (string) $request->session()->get('2fa_password_hash'));
+    }
+
     public function show(Request $request)
     {
-        if (! $request->session()->has('2fa_user_id')) {
+        if (! $this->validChallenge($request, User::find($request->session()->get('2fa_user_id')))) {
+            self::clear($request);
+
             return redirect()->route('login');
         }
 
         return Inertia::render('auth/TwoFactorChallenge');
     }
 
-    /**
-     * Verify the 2FA code and complete login.
-     */
     public function verify(Request $request)
     {
         $request->validate([
-            'code' => 'nullable|string',
-            'recovery_code' => 'nullable|string',
+            'code' => 'nullable|string|digits:6',
+            'recovery_code' => 'nullable|string|max:128',
         ]);
 
         $userId = $request->session()->get('2fa_user_id');
@@ -60,51 +81,50 @@ class TwoFactorChallengeController extends Controller
             ]);
         }
 
-        $user = User::find($userId);
-        if (! $user?->canLoginWorkbench() || ! $user->two_factor_enabled) {
-            $request->session()->forget(['2fa_user_id', '2fa_remember']);
-
-            return redirect()->route('login');
-        }
-
-        // Try TOTP code
-        if ($request->filled('code')) {
-            $google2fa = new Google2FA;
-            $secret = Crypt::decryptString($user->two_factor_secret);
-            $valid = $google2fa->verifyKey($secret, $request->input('code'), 1);
-
-            if ($valid) {
-                return $this->completeLogin($request, $user, $remember);
+        RateLimiter::hit($key, 60);
+        $verified = DB::transaction(function () use ($request, $userId) {
+            $user = User::whereKey($userId)->lockForUpdate()->first();
+            if (! $this->validChallenge($request, $user)) {
+                return null;
             }
 
-            RateLimiter::hit($key, 60);
+            if ($request->filled('code')) {
+                return $user->two_factor_secret && (new Google2FA)->verifyKey(
+                    Crypt::decryptString($user->two_factor_secret), $request->input('code'), 1
+                ) ? $user : false;
+            }
 
-            return back()->withErrors(['code' => __('Invalid authentication code.')]);
-        }
+            if ($request->filled('recovery_code') && $user->two_factor_recovery_codes) {
+                $codes = json_decode(Crypt::decryptString($user->two_factor_recovery_codes), true, flags: JSON_THROW_ON_ERROR);
+                foreach ($codes as $index => $hash) {
+                    if (Hash::check($request->input('recovery_code'), $hash)) {
+                        unset($codes[$index]);
+                        $user->update([
+                            'two_factor_recovery_codes' => Crypt::encryptString(json_encode(array_values($codes), JSON_THROW_ON_ERROR)),
+                        ]);
 
-        // Try recovery code
-        if ($request->filled('recovery_code')) {
-            $recoveryCode = $request->input('recovery_code');
-            $storedCodes = json_decode(Crypt::decryptString($user->two_factor_recovery_codes), true);
-
-            foreach ($storedCodes as $index => $hashedCode) {
-                if (Hash::check($recoveryCode, $hashedCode)) {
-                    // Remove used code
-                    unset($storedCodes[$index]);
-                    $user->update([
-                        'two_factor_recovery_codes' => Crypt::encryptString(json_encode(array_values($storedCodes))),
-                    ]);
-
-                    return $this->completeLogin($request, $user, $remember);
+                        return $user;
+                    }
                 }
             }
 
-            RateLimiter::hit($key, 60);
+            return false;
+        }, 3);
 
-            return back()->withErrors(['recovery_code' => __('Invalid recovery code.')]);
+        if ($verified === null) {
+            self::clear($request);
+
+            return redirect()->route('login');
+        }
+        if (! $verified) {
+            return back()->withErrors($request->filled('recovery_code')
+                ? ['recovery_code' => '恢复码无效。']
+                : ['code' => '请输入有效的动态验证码或恢复码。']);
         }
 
-        return back()->withErrors(['code' => __('Please enter an authentication code or recovery code.')]);
+        RateLimiter::clear($key);
+
+        return $this->completeLogin($request, $verified, $remember);
     }
 
     /**
@@ -112,7 +132,7 @@ class TwoFactorChallengeController extends Controller
      */
     protected function completeLogin(Request $request, User $user, bool $remember)
     {
-        $request->session()->forget(['2fa_user_id', '2fa_remember']);
+        self::clear($request);
 
         Auth::login($user, $remember);
         $request->session()->regenerate();

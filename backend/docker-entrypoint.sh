@@ -11,26 +11,23 @@ case "$*" in
     *) IS_PRIMARY=0 ;;
 esac
 
+# New logs created by root (including after daily rotation) must remain
+# writable by PHP-FPM. Correct old files as well as the volume directories.
+if [ "$(id -u)" = "0" ]; then
+    mkdir -p storage/app storage/logs storage/framework/cache/data storage/framework/sessions storage/framework/views bootstrap/cache
+    chown www-data:www-data storage storage/app
+    chmod 2770 storage storage/app
+    chown -R www-data:www-data storage/logs storage/framework bootstrap/cache
+    find storage/logs storage/framework bootstrap/cache -type d -exec chmod 2770 {} +
+    find storage/logs storage/framework bootstrap/cache -type f -exec chmod 0660 {} +
+    umask 0007
+fi
+
 # ── .env ────────────────────────────────────────────────────────────────────
 if [ ! -f .env ]; then
     echo "[OpenMES] Creating .env from .env.example..."
     cp .env.example .env
 fi
-
-# ── Sync Docker Compose env vars into .env ──────────────────────────────────
-# Docker Compose passes the real values via environment variables, but
-# config:cache reads from the .env file.  Sync important vars so the
-# cached config uses the correct credentials.
-for VAR in APP_KEY APP_ENV APP_DEBUG APP_URL QUEUE_CONNECTION DB_CONNECTION DB_HOST DB_PORT DB_DATABASE DB_USERNAME DB_PASSWORD BROADCAST_CONNECTION REVERB_APP_ID REVERB_APP_KEY REVERB_APP_SECRET REVERB_HOST REVERB_PORT REVERB_SCHEME REVERB_SERVER_HOST REVERB_SERVER_PORT; do
-    eval VAL=\$$VAR
-    if [ -n "$VAL" ]; then
-        if grep -q "^${VAR}=" .env; then
-            sed -i "s|^${VAR}=.*|${VAR}=${VAL}|" .env
-        else
-            echo "${VAR}=${VAL}" >> .env
-        fi
-    fi
-done
 
 # No APP_KEY from compose (an install older than the installers writing one, or
 # a hand-made compose file): keep ONE key on the storage volume instead of making
@@ -42,7 +39,7 @@ if [ -z "$APP_KEY" ]; then
     KEY_FILE=storage/app/.app_key
     if [ ! -s "$KEY_FILE" ]; then
         mkdir -p storage/app
-        TMP_KEY="$KEY_FILE.$$"
+        TMP_KEY="$(mktemp "$KEY_FILE.XXXXXX")"
         echo "base64:$(php -r 'echo base64_encode(random_bytes(32));')" > "$TMP_KEY"
         chmod 600 "$TMP_KEY"
         # ln fails when another container got there first — then keep theirs,
@@ -55,12 +52,50 @@ if [ -z "$APP_KEY" ]; then
         echo "[OpenMES] Put the same value as APP_KEY in the .env next to docker-compose.yml to share it with every service."
     fi
     APP_KEY="$(cat "$KEY_FILE")"
-    if grep -q "^APP_KEY=" .env; then
-        sed -i "s|^APP_KEY=.*|APP_KEY=$APP_KEY|" .env
-    else
-        echo "APP_KEY=$APP_KEY" >> .env
-    fi
     export APP_KEY
+fi
+
+# ── Sync Docker Compose env vars into .env ──────────────────────────────────
+# Read values exclusively from the environment. Quote for phpdotenv itself,
+# including literal dollars, quotes and backslashes. Never use a secret as a
+# command argument or as replacement syntax.
+php -r '
+    $names = [
+        "APP_KEY", "APP_ENV", "APP_DEBUG", "APP_URL", "APP_TIMEZONE", "APP_LOCALE", "APP_FALLBACK_LOCALE",
+        "LOG_CHANNEL", "LOG_STACK", "LOG_LEVEL", "SESSION_PATH", "OPENMES_TELEMETRY", "QUEUE_CONNECTION",
+        "DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD",
+        "BROADCAST_CONNECTION", "REVERB_APP_ID", "REVERB_APP_KEY", "REVERB_APP_SECRET", "REVERB_HOST",
+        "REVERB_PORT", "REVERB_SCHEME", "REVERB_SERVER_HOST", "REVERB_SERVER_PORT",
+    ];
+    $lines = file(".env", FILE_IGNORE_NEW_LINES);
+    if ($lines === false) {
+        exit(1);
+    }
+    foreach ($names as $name) {
+        $value = getenv($name);
+        if ($value === false || $value === "") {
+            continue;
+        }
+        $entry = $name."=\"".addcslashes($value, "\\\"\$\n\r\t")."\"";
+        $found = false;
+        foreach ($lines as $index => $line) {
+            if (str_starts_with($line, $name."=")) {
+                $lines[$index] = $entry;
+                $found = true;
+            }
+        }
+        if (!$found) {
+            $lines[] = $entry;
+        }
+    }
+    $contents = implode("\n", $lines)."\n";
+    if (file_put_contents(".env", $contents, LOCK_EX) !== strlen($contents)) {
+        exit(1);
+    }
+'
+if [ "$(id -u)" = "0" ]; then
+    chgrp www-data .env
+    chmod 0640 .env
 fi
 
 # ── Clear stale bootstrap cache ─────────────────────────────────────────────
@@ -143,22 +178,14 @@ if [ "$IS_PRIMARY" = "1" ]; then
     fi
 
     # ── Anonymous usage reports ──────────────────────────────────────────────
-    # On by default for a new installation; OPENMES_TELEMETRY=false switches it
-    # off. The web wizard records the same default (a pre-ticked box), but a
-    # Docker install never reaches that wizard — the next block skips it — so
-    # the choice is recorded here.
-    #
-    # Only while the application is not yet marked installed, so this can never
-    # overwrite a choice an administrator later made in Settings -> System. And
-    # the default is applied only to a database that had no users a moment ago:
-    # an existing installation that lost its storage/installed flag keeps the
-    # answer it already has, instead of being switched back on.
+    # A new install only opts in on an explicit true. Never change an
+    # installed database just because a container was recreated.
     if [ ! -f storage/installed ]; then
         case "$(printf '%s' "${OPENMES_TELEMETRY:-}" | tr '[:upper:]' '[:lower:]')" in
-            1 | true | yes | on) export TELEMETRY_CHOICE=true ;;
+            true) export TELEMETRY_CHOICE=true ;;
             "")
                 if [ "$FRESH_INSTALL" = "1" ]; then
-                    export TELEMETRY_CHOICE=true
+                    export TELEMETRY_CHOICE=false
                 else
                     export TELEMETRY_CHOICE=""
                 fi ;;

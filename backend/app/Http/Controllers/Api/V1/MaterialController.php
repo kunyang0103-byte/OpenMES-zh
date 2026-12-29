@@ -9,11 +9,13 @@ use App\Http\Requests\Api\V1\UpdateMaterialRequest;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\StockMovement;
+use App\Services\Execution\RouteDesignService;
 use App\Services\Material\MaterialService;
 use App\Services\Material\MaterialSyncService;
 use App\Support\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class MaterialController extends Controller
 {
@@ -114,15 +116,18 @@ class MaterialController extends Controller
 
     public function destroy(Material $material): JsonResponse
     {
-        if ($material->bomItems()->exists()) {
-            return response()->json([
-                'message' => 'Cannot delete material used in BOM. Deactivate it instead.',
-            ], 422);
-        }
+        return DB::transaction(function () use ($material) {
+            $material = Material::lockForUpdate()->findOrFail($material->id);
+            if ($material->bomItems()->exists()) {
+                return response()->json(['message' => '该物料仍被 BOM 明细引用，无法删除，请改为停用。'], 422);
+            }
+            if ($reason = RouteDesignService::materialDeletionBlocker($material)) {
+                return response()->json(['message' => $reason], 422);
+            }
+            $this->materialService->delete($material);
 
-        $this->materialService->delete($material);
-
-        return response()->json(['message' => 'Material deleted']);
+            return response()->json(['message' => 'Material deleted']);
+        });
     }
 
     public function import(ImportMaterialsRequest $request): JsonResponse

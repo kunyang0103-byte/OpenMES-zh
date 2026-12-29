@@ -39,7 +39,14 @@ class RejectMalformedModelKeys
                 }
 
                 $value = $parameters[$name];
-                if (! is_string($value) || ctype_digit($value)) {
+                if (! is_string($value)) {
+                    continue;
+                }
+
+                // Compare decimal strings before binding. Casting an overflowing key can silently clamp it.
+                $digits = ltrim($value, '0');
+                if (ctype_digit($value) && (strlen($digits) < 19
+                    || (strlen($digits) === 19 && strcmp($digits, '9223372036854775807') <= 0))) {
                     continue;
                 }
 

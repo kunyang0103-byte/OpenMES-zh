@@ -2,7 +2,6 @@
 
 namespace App\Sync\Shapes;
 
-use App\Import\ImportRegistry;
 use App\Models\User;
 use App\Sync\Shape;
 
@@ -32,20 +31,17 @@ class DataImportsRecentShape extends Shape
 
     public function where(User $user): ?string
     {
-        $recent = "created_at >= '".now()->subDays(self::DAYS)->toDateTimeString()."'";
+        abort_unless($user->hasRole('Admin'), 403);
 
-        // The admin importer loads master data; the supervisor screen only ever
-        // shows work orders. Scoping the page's query alone would still stream
-        // every run over this collection's channel, so the gate has to be here
-        // as well — a filename and its per-entity counters are exactly what a
-        // supervisor should not learn about a materials or BOM import.
-        if ($user->can('tab:import')) {
-            return $recent;
-        }
+        return "created_at >= '".now()->subDays(self::DAYS)->toDateTimeString()."'";
+    }
 
-        $allowed = array_keys(app(ImportRegistry::class)->forSection('supervisor'));
+    // Shape::allows grants supervisors broad access. Channel auth also checks this key.
+    public function tenantChannel(User $user): string
+    {
+        abort_unless($user->hasRole('Admin'), 403);
 
-        return $recent." AND entity IN ('".implode("', '", $allowed)."')";
+        return parent::tenantChannel($user);
     }
 
     public function tabs(): array

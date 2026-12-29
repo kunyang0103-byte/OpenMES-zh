@@ -102,6 +102,37 @@ class MesEngineeringDocumentsBffTest extends TestCase
         $this->get($url)->assertForbidden();
     }
 
+    public function test_proxy_viewer_and_nested_assets_keep_the_mount_and_require_valid_signatures(): void
+    {
+        $origin = 'https://mes.example.test';
+        $meta = $this->upload(Material::factory()->create()->id);
+        $id = $this->actingAs($this->actor())->postJson(self::API, [
+            ...$meta,
+            'file' => $this->archive([
+                'pages/model.html' => '<script src="../assets/model.js"></script>',
+                'assets/model.js' => 'window.model = 2;',
+            ]),
+            'entry_point' => 'pages/model.html',
+        ])->assertCreated()->json('data.id');
+
+        foreach (['/app/mes' => true, '/app-test/mes' => false] as $mount => $forwarded) {
+            config(['session.path' => $mount]);
+            $headers = $forwarded ? ['X-Forwarded-Prefix' => $mount] : [];
+            $toUpstream = static fn (string $url) => str_replace($origin.$mount.'/', $origin.'/', $url);
+            $url = $this->getJson($origin.self::API."/{$id}/viewer-url", $headers)->assertOk()->json('data.url');
+            $this->assertStringStartsWith($origin.$mount."/engineering/viewer/{$id}/pages/model.html?", $url);
+            $html = $this->get($toUpstream($url), $headers)->assertOk()->getContent();
+            $this->assertSame(1, preg_match('/src="([^"]+)"/', $html, $matches));
+            $script = html_entity_decode($matches[1]);
+            $this->assertStringStartsWith($origin.$mount."/engineering/viewer/{$id}/assets/model.js?", $script);
+            $this->get($toUpstream($script), $headers)->assertOk()->assertSee('window.model', false);
+            $this->get($toUpstream($script).'&extra=1', $headers)->assertForbidden();
+            if ($forwarded) {
+                $this->get($toUpstream($url), ['X-Forwarded-Prefix' => '/app-test/mes'])->assertForbidden();
+            }
+        }
+    }
+
     public function test_archive_paths_entry_points_and_size_limits(): void
     {
         $this->actingAs($this->actor());

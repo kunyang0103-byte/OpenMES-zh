@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\Logistics\ShipmentLoadingException;
 use App\Services\Logistics\ShipmentLoadingService;
 use App\Support\Integration\ShipmentPresenter;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 /**
@@ -111,14 +112,22 @@ class ShipmentController extends Controller
     {
         $this->authorize('delete', $shipment);
 
-        if ($shipment->status === ShipmentStatus::Loading) {
-            return back()->with('error', __('A shipment being loaded cannot be deleted. Cancel it first.'));
-        }
+        return DB::transaction(function () use ($shipment) {
+            $locked = Shipment::whereKey($shipment->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status === ShipmentStatus::Confirmed) {
+                return back()->with('error', '已确认发运的发运单不能删除。');
+            }
+            if ($locked->status === ShipmentStatus::Loading) {
+                return back()->with('error', __('A shipment being loaded cannot be deleted. Cancel it first.'));
+            }
+            if ($locked->status === ShipmentStatus::Planned && DB::table('execution_dispatch_units')->where('shipment_id', $locked->id)->exists()) {
+                return back()->with('error', '请先取消发运单，释放关联整机和销售配额后再删除。');
+            }
+            $locked->delete();
 
-        $shipment->delete();
-
-        return redirect()->to($this->sectionRoute('shipments.index'))
-            ->with('success', __('Shipment deleted.'));
+            return redirect()->to($this->sectionRoute('shipments.index'))
+                ->with('success', __('Shipment deleted.'));
+        });
     }
 
     /** id → name of the people who may appear in a scan log. */
