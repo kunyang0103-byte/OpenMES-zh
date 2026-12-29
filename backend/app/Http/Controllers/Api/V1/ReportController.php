@@ -331,7 +331,7 @@ class ReportController extends Controller
         };
 
         if (! $reportData) {
-            return response()->json(['error' => 'Invalid report type'], 400);
+            return response()->json(['error' => '不支持的报表类型。'], 400);
         }
 
         // Convert to CSV format
@@ -348,7 +348,33 @@ class ReportController extends Controller
         $csv = '';
 
         // Add headers based on report type
-        if ($reportType === 'batch_completion' && isset($reportData->batches)) {
+        if ($reportType === 'production_summary') {
+            $headers = [
+                __('Start Date'), __('End Date'), __('Line'), __('Type'), __('Product Type'),
+                __('Total Work Orders'), __('Planned Qty'), __('Produced Qty'), __('Completion Rate').' (%)',
+                __('Completed'), __('In Progress'), __('Pending'), __('Blocked'), __('Cancelled'),
+            ];
+            $scope = [
+                $reportData->period->start, $reportData->period->end,
+                $reportData->line === 'All Lines' ? __('All Lines') : $reportData->line,
+            ];
+            $orders = $reportData->work_orders;
+            $production = $reportData->production;
+            $csv = Csv::row($headers);
+            $csv .= Csv::row([
+                ...$scope, __('Total'), '', $orders->total,
+                $production->total_planned, $production->total_produced, $production->completion_rate,
+                $orders->completed, $orders->in_progress, $orders->pending, $orders->blocked, $orders->cancelled,
+            ]);
+
+            foreach ($reportData->by_product_type as $product) {
+                // Completion rate and status counts are only reported for the whole selection.
+                $csv .= Csv::row(array_pad([
+                    ...$scope, __('Product'), $product->product_type ?? '—',
+                    $product->total_orders, $product->planned_qty, $product->produced_qty,
+                ], count($headers), ''));
+            }
+        } elseif ($reportType === 'batch_completion' && isset($reportData->batches)) {
             $csv .= Csv::row([
                 'Batch ID',
                 'Batch Number',

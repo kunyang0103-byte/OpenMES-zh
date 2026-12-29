@@ -8,6 +8,7 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Reflector;
 use Illuminate\Support\Str;
+use ReflectionNamedType;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -44,9 +45,7 @@ class RejectMalformedModelKeys
                 }
 
                 // Compare decimal strings before binding. Casting an overflowing key can silently clamp it.
-                $digits = ltrim($value, '0');
-                if (ctype_digit($value) && (strlen($digits) < 19
-                    || (strlen($digits) === 19 && strcmp($digits, '9223372036854775807') <= 0))) {
+                if ($this->isSignedInt64($value)) {
                     continue;
                 }
 
@@ -60,9 +59,53 @@ class RejectMalformedModelKeys
                     abort(404);
                 }
             }
+
+            // Also guard scalar int/?int controller route parameters against non-numeric or >64-bit values
+            // that would otherwise throw an uncaught PHP TypeError (HTTP 500) before entering the controller.
+            $remaining = $parameters;
+            foreach ($route->signatureParameters() as $parameter) {
+                $type = $parameter->getType();
+                $matched = $this->parameterName($parameter->getName(), $remaining);
+
+                if ($type instanceof ReflectionNamedType && ! $type->isBuiltin()) {
+                    if ($matched !== null) {
+                        unset($remaining[$matched]);
+                    }
+
+                    continue;
+                }
+
+                if ($matched !== null) {
+                    $value = $remaining[$matched];
+                    unset($remaining[$matched]);
+                } elseif ($remaining !== []) {
+                    $firstKey = array_key_first($remaining);
+                    $value = $remaining[$firstKey];
+                    unset($remaining[$firstKey]);
+                } else {
+                    continue;
+                }
+
+                if ($type instanceof ReflectionNamedType && $type->isBuiltin() && $type->getName() === 'int'
+                    && is_string($value) && ! $this->isSignedInt64($value)) {
+                    abort(404);
+                }
+            }
         }
 
         return $next($request);
+    }
+
+    private function isSignedInt64(string $value): bool
+    {
+        if (! ctype_digit($value)) {
+            return false;
+        }
+
+        $digits = ltrim($value, '0');
+
+        return strlen($digits) < 19
+            || (strlen($digits) === 19 && strcmp($digits, '9223372036854775807') <= 0);
     }
 
     /** Same lookup as Laravel's ImplicitRouteBinding: the name, then its snake_case. */

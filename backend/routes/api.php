@@ -1,7 +1,10 @@
 <?php
 
+use App\Enums\ApiTokenScope;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\V1\AdditionalCostController;
+use App\Http\Controllers\Api\V1\AdminDashboardController;
+use App\Http\Controllers\Api\V1\AlertController;
 use App\Http\Controllers\Api\V1\AnalyticsController;
 use App\Http\Controllers\Api\V1\ApiKeyController;
 use App\Http\Controllers\Api\V1\AttachmentController;
@@ -9,12 +12,15 @@ use App\Http\Controllers\Api\V1\AuditLogController;
 use App\Http\Controllers\Api\V1\BatchController;
 use App\Http\Controllers\Api\V1\BatchStepController;
 use App\Http\Controllers\Api\V1\BatchStepDocumentController;
+use App\Http\Controllers\Api\V1\BatchStepTimeController;
 use App\Http\Controllers\Api\V1\BomItemController;
 use App\Http\Controllers\Api\V1\CompanyController;
 use App\Http\Controllers\Api\V1\ConnectivityController;
 use App\Http\Controllers\Api\V1\CostSourceController;
 use App\Http\Controllers\Api\V1\CsvImportController;
 use App\Http\Controllers\Api\V1\CustomFieldDefinitionController;
+use App\Http\Controllers\Api\V1\EmployeeActivityController;
+use App\Http\Controllers\Api\V1\EngineeringDocumentController;
 use App\Http\Controllers\Api\V1\Erp\ChangeRequestExportController as ErpChangeRequestExportController;
 use App\Http\Controllers\Api\V1\Erp\ErpMaterialDispatchController;
 use App\Http\Controllers\Api\V1\Erp\KeyIntrospectionController as ErpKeyIntrospectionController;
@@ -28,6 +34,7 @@ use App\Http\Controllers\Api\V1\Erp\WebhookController as ErpWebhookController;
 use App\Http\Controllers\Api\V1\Erp\WorkOrderCancelController as ErpWorkOrderCancelController;
 use App\Http\Controllers\Api\V1\Erp\WorkOrderImportController as ErpWorkOrderImportController;
 use App\Http\Controllers\Api\V1\EventLogController;
+use App\Http\Controllers\Api\V1\FiniteScheduleController;
 use App\Http\Controllers\Api\V1\InspectionController;
 use App\Http\Controllers\Api\V1\InspectionPlanController;
 use App\Http\Controllers\Api\V1\IntegrationConfigController;
@@ -37,39 +44,57 @@ use App\Http\Controllers\Api\V1\LabelTemplateController;
 use App\Http\Controllers\Api\V1\LineController;
 use App\Http\Controllers\Api\V1\LineStatusController;
 use App\Http\Controllers\Api\V1\LotSequenceController;
+use App\Http\Controllers\Api\V1\MachineGatewayController;
 use App\Http\Controllers\Api\V1\MachineMonitorController;
 use App\Http\Controllers\Api\V1\MaintenanceEventController;
 use App\Http\Controllers\Api\V1\MaintenanceScheduleController;
+use App\Http\Controllers\Api\V1\MaterialAllocationController;
 use App\Http\Controllers\Api\V1\MaterialController;
 use App\Http\Controllers\Api\V1\MaterialLotController;
+use App\Http\Controllers\Api\V1\MaterialReclassificationController;
 use App\Http\Controllers\Api\V1\MaterialTypeController;
 use App\Http\Controllers\Api\V1\OeeController as ApiOeeController;
 use App\Http\Controllers\Api\V1\PackagingChecklistController;
 use App\Http\Controllers\Api\V1\PalletController;
 use App\Http\Controllers\Api\V1\ProcessConfirmationController;
+use App\Http\Controllers\Api\V1\ProcessSegmentController;
 use App\Http\Controllers\Api\V1\ProcessTemplateController;
+use App\Http\Controllers\Api\V1\ProductionCostReportController;
 use App\Http\Controllers\Api\V1\ProductTypeController;
 use App\Http\Controllers\Api\V1\QualityCheckController;
 use App\Http\Controllers\Api\V1\QualityControlTaskController;
 use App\Http\Controllers\Api\V1\QualityControlTriggerController;
 use App\Http\Controllers\Api\V1\ReportController;
+use App\Http\Controllers\Api\V1\ReworkOperationController;
 use App\Http\Controllers\Api\V1\ScheduleCapacityController;
 use App\Http\Controllers\Api\V1\ScheduleController;
 use App\Http\Controllers\Api\V1\ScrapEntryController;
 use App\Http\Controllers\Api\V1\ScrapReasonController;
+use App\Http\Controllers\Api\V1\SerialUnitController;
 use App\Http\Controllers\Api\V1\ShiftController;
 use App\Http\Controllers\Api\V1\ShiftHandoverController;
+use App\Http\Controllers\Api\V1\ShipmentController;
+use App\Http\Controllers\Api\V1\StepOutputController;
 use App\Http\Controllers\Api\V1\SubassemblyController;
 use App\Http\Controllers\Api\V1\SystemController;
 use App\Http\Controllers\Api\V1\SystemLogController;
+use App\Http\Controllers\Api\V1\TestRunController;
 use App\Http\Controllers\Api\V1\ToolController;
+use App\Http\Controllers\Api\V1\TrashController;
 use App\Http\Controllers\Api\V1\UserController;
+use App\Http\Controllers\Api\V1\ViewTemplateController;
+use App\Http\Controllers\Api\V1\WebhookController;
 use App\Http\Controllers\Api\V1\WorkOrderChangeRequestController;
 use App\Http\Controllers\Api\V1\WorkOrderController;
 use App\Http\Controllers\Api\V1\WorkOrderStopController;
 use App\Http\Controllers\Api\V1\WorkstationController;
+use App\Http\Controllers\Api\V1\WorkstationRegistrationController;
 use App\Http\Controllers\Api\V1\WorkstationTypeController;
 use App\Http\Controllers\Web\Operator\MobileInspectionPhotoController;
+use App\Http\Controllers\Web\Operator\UnitQualitySignatureController;
+use App\Http\Middleware\EditLegacyProcessSteps;
+use App\Services\Execution\UnitQualitySignature;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
 use Spatie\Permission\Models\Role;
@@ -99,9 +124,9 @@ Route::get('/ready', function () {
     ];
 
     try {
-        \Illuminate\Support\Facades\DB::select('SELECT 1');
+        DB::select('SELECT 1');
         $checks['database'] = true;
-    } catch (\Throwable) {
+    } catch (Throwable) {
         $checks['database'] = false;
     }
 
@@ -117,7 +142,7 @@ Route::get('/ready', function () {
                 $checks['storage'] = true;
             }
         }
-    } catch (\Throwable) {
+    } catch (Throwable) {
         $checks['storage'] = false;
     }
 
@@ -137,10 +162,10 @@ Route::post('/v1/inspection-photos', [MobileInspectionPhotoController::class, 'u
 // Workstation client self-registration + heartbeat (no auth: a freshly
 // installed station only knows the MAIN IP; trusted-LAN, rate limited). The
 // MAIN app lists the roster live and derives online status from last_seen_at.
-Route::post('/workstations/register', [\App\Http\Controllers\Api\V1\WorkstationRegistrationController::class, 'register'])
+Route::post('/workstations/register', [WorkstationRegistrationController::class, 'register'])
     ->middleware('throttle:30,1')
     ->name('api.workstations.register');
-Route::post('/workstations/heartbeat', [\App\Http\Controllers\Api\V1\WorkstationRegistrationController::class, 'heartbeat'])
+Route::post('/workstations/heartbeat', [WorkstationRegistrationController::class, 'heartbeat'])
     ->middleware('throttle:120,1')
     ->name('api.workstations.heartbeat');
 
@@ -217,11 +242,11 @@ Route::prefix('v1/erp')->middleware(['module:erp', 'auth.apikey'])->group(functi
 
     // Shipments / scan-to-load verification (#400): loads in, load results out.
     // `module:packaging` first so a disabled Packaging module 404s for every key.
-    Route::post('/shipments', [\App\Http\Controllers\Api\V1\Erp\ShipmentController::class, 'store'])
+    Route::post('/shipments', [App\Http\Controllers\Api\V1\Erp\ShipmentController::class, 'store'])
         ->middleware(['module:packaging', 'scope:erp:shipments:write', 'throttle:erp-import']);
-    Route::get('/shipments', [\App\Http\Controllers\Api\V1\Erp\ShipmentController::class, 'index'])
+    Route::get('/shipments', [App\Http\Controllers\Api\V1\Erp\ShipmentController::class, 'index'])
         ->middleware(['module:packaging', 'scope:erp:shipments:read', 'throttle:erp-read']);
-    Route::get('/shipments/{shipmentNo}', [\App\Http\Controllers\Api\V1\Erp\ShipmentController::class, 'show'])
+    Route::get('/shipments/{shipmentNo}', [App\Http\Controllers\Api\V1\Erp\ShipmentController::class, 'show'])
         ->where('shipmentNo', '.+')
         ->middleware(['module:packaging', 'scope:erp:shipments:read', 'throttle:erp-read']);
 
@@ -261,9 +286,9 @@ Route::prefix('v1/erp')->middleware(['module:erp', 'auth.apikey'])->group(functi
 // else: RejectMachineGatewayToken runs on the whole `api` group and exempts only
 // the `api.machine-gateway.*` names below. Full `*` tokens and sessions pass.
 Route::prefix('v1/machine-connections/{machineConnection}')
-    ->middleware(['auth:sanctum', 'ability:'.\App\Enums\ApiTokenScope::GATEWAY_ABILITY])
+    ->middleware(['auth:sanctum', 'ability:'.ApiTokenScope::GATEWAY_ABILITY])
     ->name('api.machine-gateway.')
-    ->controller(\App\Http\Controllers\Api\V1\MachineGatewayController::class)
+    ->controller(MachineGatewayController::class)
     ->group(function () {
         Route::get('/gateway-config', 'config')->name('config');
         Route::post('/signals', 'ingest')->middleware('throttle:240,1')->name('signals');
@@ -272,9 +297,9 @@ Route::prefix('v1/machine-connections/{machineConnection}')
 
 // Protected API routes (require authentication)
 Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
-    Route::prefix('execution')->controller(\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class)->group(function () {
-        Route::post('/{action}/signature', 'prepare')->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1');
-        Route::post('/{action}', 'store')->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS);
+    Route::prefix('execution')->controller(UnitQualitySignatureController::class)->group(function () {
+        Route::post('/{action}/signature', 'prepare')->whereIn('action', UnitQualitySignature::ACTIONS)->middleware('throttle:30,1');
+        Route::post('/{action}', 'store')->whereIn('action', UnitQualitySignature::ACTIONS);
     });
 
     // Lines (read for any authenticated user; admin-only mutations below)
@@ -294,8 +319,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/process-templates/{process_template}', [ProcessTemplateController::class, 'show']);
 
     // ISA-95 Process Segments — read for any authenticated user
-    Route::get('/process-segments', [\App\Http\Controllers\Api\V1\ProcessSegmentController::class, 'index']);
-    Route::get('/process-segments/{process_segment}', [\App\Http\Controllers\Api\V1\ProcessSegmentController::class, 'show']);
+    Route::get('/process-segments', [ProcessSegmentController::class, 'index']);
+    Route::get('/process-segments/{process_segment}', [ProcessSegmentController::class, 'show']);
 
     // Workstation Types (read for any authenticated user)
     Route::get('/workstation-types', [WorkstationTypeController::class, 'index']);
@@ -304,16 +329,16 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     // HR — read for any authenticated user
 
     // Employee activities — tachograph-style day/team/month timelines
-    Route::get('/employee-activities/types', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'types']);
-    Route::get('/employee-activities/team-day', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'teamDay']);
-    Route::get('/employee-activities', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'index']);
-    Route::get('/employee-activities/{employeeActivity}', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'show']);
-    Route::post('/employee-activities', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'store']);
-    Route::patch('/employee-activities/{employeeActivity}', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'update']);
-    Route::delete('/employee-activities/{employeeActivity}', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'destroy']);
-    Route::post('/employee-activity-custom-types', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'storeCustomType']);
-    Route::patch('/employee-activity-custom-types/{employeeActivityCustomType}', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'updateCustomType']);
-    Route::delete('/employee-activity-custom-types/{employeeActivityCustomType}', [\App\Http\Controllers\Api\V1\EmployeeActivityController::class, 'destroyCustomType']);
+    Route::get('/employee-activities/types', [EmployeeActivityController::class, 'types']);
+    Route::get('/employee-activities/team-day', [EmployeeActivityController::class, 'teamDay']);
+    Route::get('/employee-activities', [EmployeeActivityController::class, 'index']);
+    Route::get('/employee-activities/{employeeActivity}', [EmployeeActivityController::class, 'show']);
+    Route::post('/employee-activities', [EmployeeActivityController::class, 'store']);
+    Route::patch('/employee-activities/{employeeActivity}', [EmployeeActivityController::class, 'update']);
+    Route::delete('/employee-activities/{employeeActivity}', [EmployeeActivityController::class, 'destroy']);
+    Route::post('/employee-activity-custom-types', [EmployeeActivityController::class, 'storeCustomType']);
+    Route::patch('/employee-activity-custom-types/{employeeActivityCustomType}', [EmployeeActivityController::class, 'updateCustomType']);
+    Route::delete('/employee-activity-custom-types/{employeeActivityCustomType}', [EmployeeActivityController::class, 'destroyCustomType']);
 
     // ISA-95 Personnel Classes — read for any authenticated user
 
@@ -339,7 +364,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     // LOT Sequences — read for any authenticated user
     Route::get('/lot-sequences', [LotSequenceController::class, 'index']);
     Route::get('/lot-sequences/{lotSequence}', [LotSequenceController::class, 'show']);
-    Route::get('/lot/preview/{productTypeId?}', [LotSequenceController::class, 'preview']);
+    Route::get('/lot/preview/{productTypeId?}', [LotSequenceController::class, 'preview'])->where('productTypeId', '[0-9]{1,19}');
 
     // Materials & BOM — read for any authenticated user
     Route::get('/material-types', [MaterialTypeController::class, 'index']);
@@ -361,31 +386,31 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     // Engineering CAD documents (#179). View/download for any grantee of
     // `view engineering documents`; mutations gated in the controller by
     // `manage engineering documents`.
-    Route::get('/engineering-documents', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'index']);
-    Route::post('/engineering-documents', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'store'])
+    Route::get('/engineering-documents', [EngineeringDocumentController::class, 'index']);
+    Route::post('/engineering-documents', [EngineeringDocumentController::class, 'store'])
         ->middleware('throttle:30,1'); // 100 MB uploads + checksum + zip extraction — rate-limit like photos/media
-    Route::get('/engineering-documents/{engineeringDocument}', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'show']);
-    Route::get('/engineering-documents/{engineeringDocument}/download', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'download']);
-    Route::get('/engineering-documents/{engineeringDocument}/viewer-url', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'viewerUrl']);
-    Route::post('/engineering-documents/{engineeringDocument}/release', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'release']);
-    Route::post('/engineering-documents/{engineeringDocument}/obsolete', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'obsolete']);
-    Route::delete('/engineering-documents/{engineeringDocument}', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'destroy']);
+    Route::get('/engineering-documents/{engineeringDocument}', [EngineeringDocumentController::class, 'show']);
+    Route::get('/engineering-documents/{engineeringDocument}/download', [EngineeringDocumentController::class, 'download']);
+    Route::get('/engineering-documents/{engineeringDocument}/viewer-url', [EngineeringDocumentController::class, 'viewerUrl']);
+    Route::post('/engineering-documents/{engineeringDocument}/release', [EngineeringDocumentController::class, 'release']);
+    Route::post('/engineering-documents/{engineeringDocument}/obsolete', [EngineeringDocumentController::class, 'obsolete']);
+    Route::delete('/engineering-documents/{engineeringDocument}', [EngineeringDocumentController::class, 'destroy']);
     // Documents frozen onto a work order at release (Phase 2 snapshot).
-    Route::get('/work-orders/{workOrder}/engineering-documents', [\App\Http\Controllers\Api\V1\EngineeringDocumentController::class, 'forWorkOrder']);
+    Route::get('/work-orders/{workOrder}/engineering-documents', [EngineeringDocumentController::class, 'forWorkOrder']);
 
     // Per-unit (serial) genealogy
-    Route::get('/serial-units', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'index']);
-    Route::get('/serial-units/{serialUnit}', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'show']);
-    Route::post('/serial-units', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'store']);
-    Route::post('/serial-units/{serialUnit}/steps', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'recordStep']);
-    Route::post('/serial-units/{serialUnit}/components', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'bindComponent']);
-    Route::post('/serial-units/{serialUnit}/block', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'block']);
-    Route::post('/serial-units/{serialUnit}/unblock', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'unblock']);
-    Route::post('/serial-units/{serialUnit}/unblock/signature', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'prepareUnblockSignature'])
+    Route::get('/serial-units', [SerialUnitController::class, 'index']);
+    Route::get('/serial-units/{serialUnit}', [SerialUnitController::class, 'show']);
+    Route::post('/serial-units', [SerialUnitController::class, 'store']);
+    Route::post('/serial-units/{serialUnit}/steps', [SerialUnitController::class, 'recordStep']);
+    Route::post('/serial-units/{serialUnit}/components', [SerialUnitController::class, 'bindComponent']);
+    Route::post('/serial-units/{serialUnit}/block', [SerialUnitController::class, 'block']);
+    Route::post('/serial-units/{serialUnit}/unblock', [SerialUnitController::class, 'unblock']);
+    Route::post('/serial-units/{serialUnit}/unblock/signature', [SerialUnitController::class, 'prepareUnblockSignature'])
         ->middleware('throttle:30,1');
     // A tester posts the run it just finished (its own JSONL, or the native JSON shape).
-    Route::post('/test-runs', [\App\Http\Controllers\Api\V1\TestRunController::class, 'store'])->middleware('throttle:120,1');
-    Route::post('/test-reports', [\App\Http\Controllers\Api\V1\TestRunController::class, 'storeReport'])->middleware('throttle:120,1');
+    Route::post('/test-runs', [TestRunController::class, 'store'])->middleware('throttle:120,1');
+    Route::post('/test-reports', [TestRunController::class, 'storeReport'])->middleware('throttle:120,1');
 
     // OEE & Downtimes — accessible by all authenticated users (operators need to report)
     Route::get('/downtime-reasons', [ApiOeeController::class, 'reasons']);
@@ -427,8 +452,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/scrap-entries', [ScrapEntryController::class, 'index']);
     Route::get('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'show']);
     // Typed operator outputs recorded on a work order (#B) — read for ERP/reporting.
-    Route::get('/work-orders/{workOrder}/step-outputs', [\App\Http\Controllers\Api\V1\StepOutputController::class, 'forWorkOrder'])->name('api.v1.work-orders.step-outputs');
-    Route::get('/batch-step-outputs/{batchStepOutputValue}/file', [\App\Http\Controllers\Api\V1\StepOutputController::class, 'file'])->name('api.v1.batch-step-outputs.file');
+    Route::get('/work-orders/{workOrder}/step-outputs', [StepOutputController::class, 'forWorkOrder'])->name('api.v1.work-orders.step-outputs');
+    Route::get('/batch-step-outputs/{batchStepOutputValue}/file', [StepOutputController::class, 'file'])->name('api.v1.batch-step-outputs.file');
 
     Route::get('/work-orders/{workOrder}/scrap-entries', [ScrapEntryController::class, 'forWorkOrder']);
     Route::post('/work-orders/{workOrder}/scrap-entries', [ScrapEntryController::class, 'store']);
@@ -521,20 +546,20 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         Route::post('/quality-control-triggers/{qualityControlTrigger}/toggle-active', [QualityControlTriggerController::class, 'toggleActive']);
         Route::delete('/quality-control-triggers/{qualityControlTrigger}', [QualityControlTriggerController::class, 'destroy']);
 
-        Route::get('/webhooks', [\App\Http\Controllers\Api\V1\WebhookController::class, 'index']);
-        Route::get('/webhook-event-types', [\App\Http\Controllers\Api\V1\WebhookController::class, 'eventTypes']);
-        Route::post('/webhooks', [\App\Http\Controllers\Api\V1\WebhookController::class, 'store']);
-        Route::patch('/webhooks/{webhook}', [\App\Http\Controllers\Api\V1\WebhookController::class, 'update']);
-        Route::post('/webhooks/{webhook}/toggle-active', [\App\Http\Controllers\Api\V1\WebhookController::class, 'toggleActive']);
-        Route::delete('/webhooks/{webhook}', [\App\Http\Controllers\Api\V1\WebhookController::class, 'destroy']);
+        Route::get('/webhooks', [WebhookController::class, 'index']);
+        Route::get('/webhook-event-types', [WebhookController::class, 'eventTypes']);
+        Route::post('/webhooks', [WebhookController::class, 'store']);
+        Route::patch('/webhooks/{webhook}', [WebhookController::class, 'update']);
+        Route::post('/webhooks/{webhook}/toggle-active', [WebhookController::class, 'toggleActive']);
+        Route::delete('/webhooks/{webhook}', [WebhookController::class, 'destroy']);
 
-        Route::get('/trash', [\App\Http\Controllers\Api\V1\TrashController::class, 'index']);
-        Route::post('/trash/{type}/{id}/restore', [\App\Http\Controllers\Api\V1\TrashController::class, 'restore']);
+        Route::get('/trash', [TrashController::class, 'index']);
+        Route::post('/trash/{type}/{id}/restore', [TrashController::class, 'restore'])->where('id', '[0-9]{1,19}');
 
-        Route::get('/view-templates', [\App\Http\Controllers\Api\V1\ViewTemplateController::class, 'index']);
-        Route::post('/view-templates', [\App\Http\Controllers\Api\V1\ViewTemplateController::class, 'store']);
-        Route::patch('/view-templates/{viewTemplate}', [\App\Http\Controllers\Api\V1\ViewTemplateController::class, 'update']);
-        Route::delete('/view-templates/{viewTemplate}', [\App\Http\Controllers\Api\V1\ViewTemplateController::class, 'destroy']);
+        Route::get('/view-templates', [ViewTemplateController::class, 'index']);
+        Route::post('/view-templates', [ViewTemplateController::class, 'store']);
+        Route::patch('/view-templates/{viewTemplate}', [ViewTemplateController::class, 'update']);
+        Route::delete('/view-templates/{viewTemplate}', [ViewTemplateController::class, 'destroy']);
 
         Route::post('/lines', [LineController::class, 'store']);
         Route::patch('/lines/{line}', [LineController::class, 'update']);
@@ -562,14 +587,14 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         Route::post('/process-templates/{process_template}/toggle-active', [ProcessTemplateController::class, 'toggleActive']);
 
         // ISA-95 Process Segments — admin mutations
-        Route::post('/process-segments', [\App\Http\Controllers\Api\V1\ProcessSegmentController::class, 'store']);
-        Route::patch('/process-segments/{process_segment}', [\App\Http\Controllers\Api\V1\ProcessSegmentController::class, 'update']);
-        Route::delete('/process-segments/{process_segment}', [\App\Http\Controllers\Api\V1\ProcessSegmentController::class, 'destroy']);
+        Route::post('/process-segments', [ProcessSegmentController::class, 'store']);
+        Route::patch('/process-segments/{process_segment}', [ProcessSegmentController::class, 'update']);
+        Route::delete('/process-segments/{process_segment}', [ProcessSegmentController::class, 'destroy']);
 
         // ISA-95 Personnel Classes — admin mutations
 
         // Template Steps
-        Route::middleware(\App\Http\Middleware\EditLegacyProcessSteps::class)->controller(ProcessTemplateController::class)->group(function () {
+        Route::middleware(EditLegacyProcessSteps::class)->controller(ProcessTemplateController::class)->group(function () {
             Route::post('/process-templates/{process_template}/steps', 'addStep');
             Route::post('/process-templates/{process_template}/steps/reorder', 'reorderSteps');
             Route::patch('/template-steps/{template_step}', 'updateStep');
@@ -633,7 +658,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         Route::delete('/lot-sequences/{lotSequence}', [LotSequenceController::class, 'destroy']);
 
         // QC Templates — admin mutations
-        Route::post('/process-templates/{processTemplate}/qc-templates', [QualityCheckController::class, 'templateStore']);
+        Route::post('/process-templates/{processTemplate}/qc-templates', [QualityCheckController::class, 'templateStore'])->where('processTemplate', '[0-9]{1,19}');
         Route::patch('/qc-templates/{qualityCheckTemplate}', [QualityCheckController::class, 'templateUpdate']);
         Route::delete('/qc-templates/{qualityCheckTemplate}', [QualityCheckController::class, 'templateDestroy']);
 
@@ -687,12 +712,12 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
         // Finite-capacity scheduling: committed operation plan (read
         // contract for forecast/suggestion consumers) and the what-if workflow.
-        Route::get('/schedule/operations', [\App\Http\Controllers\Api\V1\FiniteScheduleController::class, 'operations']);
-        Route::put('/schedule/operations/{operation}', [\App\Http\Controllers\Api\V1\FiniteScheduleController::class, 'override']);
-        Route::post('/schedule/simulations', [\App\Http\Controllers\Api\V1\FiniteScheduleController::class, 'generate']);
-        Route::get('/schedule/simulations/{simulation}', [\App\Http\Controllers\Api\V1\FiniteScheduleController::class, 'show']);
-        Route::post('/schedule/simulations/{simulation}/apply', [\App\Http\Controllers\Api\V1\FiniteScheduleController::class, 'apply']);
-        Route::post('/schedule/simulations/{simulation}/discard', [\App\Http\Controllers\Api\V1\FiniteScheduleController::class, 'discard']);
+        Route::get('/schedule/operations', [FiniteScheduleController::class, 'operations']);
+        Route::put('/schedule/operations/{operation}', [FiniteScheduleController::class, 'override']);
+        Route::post('/schedule/simulations', [FiniteScheduleController::class, 'generate']);
+        Route::get('/schedule/simulations/{simulation}', [FiniteScheduleController::class, 'show']);
+        Route::post('/schedule/simulations/{simulation}/apply', [FiniteScheduleController::class, 'apply']);
+        Route::post('/schedule/simulations/{simulation}/discard', [FiniteScheduleController::class, 'discard']);
 
         // Schedule planner write — minute-level move / resize for work orders.
         // Mirrors web Admin\SchedulePlannerController.updateOrder / resizeOrder.
@@ -719,7 +744,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
     // Shipments / scan-to-load verification (#400). Roles are enforced by
     // ShipmentPolicy through the Form Requests: supervisors plan, the dock scans.
-    Route::middleware('module:packaging')->prefix('shipments')->controller(\App\Http\Controllers\Api\V1\ShipmentController::class)->group(function () {
+    Route::middleware('module:packaging')->prefix('shipments')->controller(ShipmentController::class)->group(function () {
         Route::get('/', 'index');
         Route::post('/', 'store');
         Route::get('/{shipment}', 'show');
@@ -777,7 +802,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
     // Operator (labor) and machine time per step (#400): operators clock on/off
     // and start/stop machine time; supervisors enter or remove time afterwards.
-    Route::controller(\App\Http\Controllers\Api\V1\BatchStepTimeController::class)->group(function () {
+    Route::controller(BatchStepTimeController::class)->group(function () {
         Route::get('/batch-steps/{batchStep}/time-entries', 'index');
         Route::post('/batch-steps/{batchStep}/time-entries/labor/start', 'startLabor');
         Route::post('/batch-steps/{batchStep}/time-entries/labor/stop', 'stopLabor');
@@ -792,7 +817,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
     // Rework routing (#400): pieces of a non-conformance go back to an earlier
     // operation; supervisors send and cancel, anyone on the order runs it.
-    Route::controller(\App\Http\Controllers\Api\V1\ReworkOperationController::class)->group(function () {
+    Route::controller(ReworkOperationController::class)->group(function () {
         Route::get('/rework-operations', 'index');
         Route::get('/rework-operations/{rework}', 'show');
         Route::get('/work-orders/{workOrder}/rework-operations', 'forWorkOrder');
@@ -813,16 +838,16 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         ->post('/batch-steps/{batchStep}/documents', [BatchStepDocumentController::class, 'store']);
     // Pool dispatch (#52): supervisor assigns a specific workstation to a pending step.
     Route::middleware('role:Supervisor|Admin')
-        ->post('/batch-steps/{batchStep}/assign', [\App\Http\Controllers\Api\V1\BatchStepController::class, 'assign']);
+        ->post('/batch-steps/{batchStep}/assign', [BatchStepController::class, 'assign']);
 
     // Material reconciliation (#99): declare partial consumption and return unused
     // material to stock against a work-order allocation (production users).
-    Route::post('/material-allocations/{allocation}/consume', [\App\Http\Controllers\Api\V1\MaterialAllocationController::class, 'consume']);
-    Route::post('/material-allocations/{allocation}/return', [\App\Http\Controllers\Api\V1\MaterialAllocationController::class, 'return']);
+    Route::post('/material-allocations/{allocation}/consume', [MaterialAllocationController::class, 'consume']);
+    Route::post('/material-allocations/{allocation}/return', [MaterialAllocationController::class, 'return']);
     // Reclassification (#99): regrade between material classes / change a lot status.
     Route::middleware('role:Supervisor|Admin')->group(function () {
-        Route::post('/material-reclassifications/class', [\App\Http\Controllers\Api\V1\MaterialReclassificationController::class, 'class']);
-        Route::post('/material-lots/{materialLot}/reclassify-status', [\App\Http\Controllers\Api\V1\MaterialReclassificationController::class, 'status']);
+        Route::post('/material-reclassifications/class', [MaterialReclassificationController::class, 'class']);
+        Route::post('/material-lots/{materialLot}/reclassify-status', [MaterialReclassificationController::class, 'status']);
     });
 
     // Process Confirmations (per batch)
@@ -836,7 +861,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/batches/{batch}/quality-checks/status', [QualityCheckController::class, 'status']);
 
     // QC Templates (per process template)
-    Route::get('/process-templates/{processTemplate}/qc-templates', [QualityCheckController::class, 'templateIndex']);
+    Route::get('/process-templates/{processTemplate}/qc-templates', [QualityCheckController::class, 'templateIndex'])->where('processTemplate', '[0-9]{1,19}');
 
     // Packaging Checklist (per batch)
     Route::get('/batches/{batch}/packaging-checklist', [PackagingChecklistController::class, 'show']);
@@ -922,8 +947,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         Route::post('/quality-control-tasks/{task}/perform', [QualityControlTaskController::class, 'perform']);
         Route::post('/quality-control-tasks', [QualityControlTaskController::class, 'storeRoaming']);
 
-        Route::get('/admin/dashboard', [\App\Http\Controllers\Api\V1\AdminDashboardController::class, 'index']);
-        Route::get('/alerts', [\App\Http\Controllers\Api\V1\AlertController::class, 'index']);
+        Route::get('/admin/dashboard', [AdminDashboardController::class, 'index']);
+        Route::get('/alerts', [AlertController::class, 'index']);
         Route::get('/analytics/overview', [AnalyticsController::class, 'overview']);
         Route::get('/analytics/production-by-line', [AnalyticsController::class, 'productionByLine']);
         Route::get('/analytics/cycle-time', [AnalyticsController::class, 'cycleTime']);
@@ -940,7 +965,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         Route::get('/reports/scrap-rate', [ReportController::class, 'scrapRate']);
         Route::get('/reports/non-conformance-pareto', [ReportController::class, 'nonConformancePareto']);
         Route::get('/reports/net-requirements', [ReportController::class, 'netRequirements']);
-        Route::get('/reports/production-cost', [\App\Http\Controllers\Api\V1\ProductionCostReportController::class, 'index']);
+        Route::get('/reports/production-cost', [ProductionCostReportController::class, 'index']);
         Route::get('/reports/export-csv', [ReportController::class, 'exportCsv']);
 
         // Shift handover — REST twin of web Supervisor\ShiftHandoverController.

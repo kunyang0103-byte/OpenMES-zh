@@ -1,6 +1,6 @@
 <div class="section">
     <h1>{{ __('Production Series Report') }}</h1>
-    <p class="meta">Generated: {{ now()->format('Y-m-d H:i') }}</p>
+    <p class="meta">{{ __('Generated:') }} {{ now()->format('Y-m-d H:i') }}</p>
 
     <h2>{{ __('General Information') }}</h2>
     <table>
@@ -43,14 +43,24 @@
         </thead>
         <tbody>
             @foreach($bom as $item)
+                @php($materialType = $item['material_type'] ?? $item['component_kind'] ?? '—')
                 <tr>
-                    <td>{{ $item['material_name'] }}</td>
-                    <td>{{ $item['material_code'] }}</td>
-                    <td>{{ str_replace('_', ' ', ucfirst($item['material_type'])) }}</td>
-                    <td>{{ $item['quantity_per_unit'] }}</td>
-                    <td><strong>{{ $item['total_qty'] }}</strong>@if($item['scrap_percentage'] > 0) <span class="meta">(+{{ $item['scrap_percentage'] }}%)</span>@endif</td>
-                    <td>{{ $item['unit_of_measure'] }}</td>
-                    <td class="meta">{{ $item['external_code'] ?? '—' }}</td>
+                    <td>{{ $item['material_name'] ?? $item['name'] ?? '—' }}</td>
+                    <td>{{ $item['material_code'] ?? $item['code'] ?? '—' }}</td>
+                    <td>{{ match ($materialType) {
+                        'material' => __('Material'),
+                        'product_type' => __('Product Type'),
+                        default => str_replace('_', ' ', ucfirst($materialType)),
+                    } }}</td>
+                    <td>{{ $item['quantity_per_unit'] ?? '—' }}</td>
+                    <td>
+                        <strong>{{ $item['total_qty'] ?? $item['total_quantity'] ?? '—' }}</strong>
+                        @if(($item['scrap_percentage'] ?? 0) > 0)
+                            <span class="meta">(+{{ $item['scrap_percentage'] }}%)</span>
+                        @endif
+                    </td>
+                    <td>{{ $item['unit_of_measure'] ?? $item['unit'] ?? '—' }}</td>
+                    <td class="meta">{{ $item['external_code'] ?? $item['lot_number'] ?? '—' }}</td>
                 </tr>
             @endforeach
         </tbody>

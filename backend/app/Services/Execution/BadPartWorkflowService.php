@@ -17,6 +17,8 @@ use App\Models\SerialUnitComponent;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Quality\ComponentRecoveryService;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Warehouse\StockDocumentService;
@@ -116,23 +118,42 @@ class BadPartWorkflowService
                 $identifier = $this->unmountedIdentifier($lot, $identifier, $quantity, $captureMode);
             }
 
-            if ($component && ! $component->unbound_at) {
-                $station = $this->installationStation($card, $step, $payload);
-                $this->trace->unbindComponent($component, $actor, $reason, $station,
-                    shiftSupport: true, qualityRegistration: Execution::can($actor, Execution::QUALITY));
-            }
             $rework = Execution::openRework($card);
-            if ($payload['raise_hold'] ?? false) {
+            $raiseHold = $payload['raise_hold'] ?? false;
+            if ($raiseHold) {
                 $retest = (int) ($payload['retest_step_no'] ?? 0);
                 Execution::require($step !== null && $retest > 0, '请选择受影响工序及后续复检工序。');
-                if (! $rework) {
-                    $this->quality->openRework($unit, $step, $retest, $reason, $actor,
-                        maxReworkOverrideReason: $payload['max_rework_override_reason'] ?? null);
-                    $rework = Execution::openRework($card);
+                if ($rework) {
+                    Execution::require($rework->target_step === $step && $rework->test_step === $retest, '已开启返工单的返工或复检工序不一致。');
+                } else {
+                    Execution::authorize($actor, Execution::QUALITY);
                 }
-                Execution::require($rework->target_step === $step && $rework->test_step === $retest, '已开启返工单的返工或复检工序不一致。');
+            }
+            $completedStation = null;
+            if ($component && ! $component->unbound_at) {
+                if ($raiseHold && ! $rework && $step !== null && DB::table('execution_passes')
+                    ->where(['card_id' => $card->id, 'step_no' => $step])->whereNull('invalidated_at')->whereNotNull('finished_at')->exists()) {
+                    // Opening rework invalidates the completed pass and releases its station claim.
+                    Execution::require($matched !== null && $matched['id'] === ($substitute->primary_material_id ?? $component->material_id),
+                        '该组件缺少锁定 BOM 物料记录。');
+                    $completedStation = app(StationAssignments::class)->actual($card, Execution::unitStep($plan, $step));
+                    Execution::require($completedStation && (! isset($payload['station_id']) || (int) $payload['station_id'] === $completedStation),
+                        '请在本台本工序实际认领的工位办理。');
+                } else {
+                    $this->trace->unbindComponent($component, $actor, mb_substr($reason, 0, 500), $this->installationStation($card, $step, $payload),
+                        shiftSupport: true, qualityRegistration: Execution::can($actor, Execution::QUALITY));
+                }
+            }
+            if ($raiseHold && ! $rework) {
+                $this->quality->openRework($unit, $step, $retest, $reason, $actor,
+                    maxReworkOverrideReason: $payload['max_rework_override_reason'] ?? null);
+                $rework = Execution::openRework($card);
+                Execution::require($rework?->target_step === $step && $rework->test_step === $retest, '返工单未按指定工序开启。');
             }
             $card = Execution::card($unit);
+            if ($completedStation !== null) {
+                $this->removeOnNewHold($component, $unit, $card, $plan, $rework, $completedStation, $actor, $reason);
+            }
             $case = BadPartCase::create([
                 ...$base,
                 'work_order_id' => $order->id,
@@ -154,7 +175,35 @@ class BadPartWorkflowService
             Execution::event($unit, $actor, 'bad_part_registered', ['case_id' => $case->id, 'removed_component_id' => $component?->id]);
 
             return $case;
-        });
+        }, 3);
+    }
+
+    /** Quality removes the failed part on the original bench. The new repair remains unclaimed for production. */
+    private function removeOnNewHold(SerialUnitComponent $component, SerialUnit $unit, object $card, array $plan,
+        object $rework, int $station, User $actor, string $reason): void
+    {
+        Execution::require($rework->status === 'open' && $rework->opened_by === $actor->id
+            && Execution::readyStep($card, $plan, $rework->target_step) !== null
+            && Execution::holds($card)->where(['card_id' => $card->id, 'step_no' => $rework->test_step])->exists(),
+            '请先冻结整机并为原装件工序开启返工。');
+        Execution::assertReworkHolds($unit->refresh(), $card, $rework);
+        Execution::require(Workstation::active()->where('tenant_id', $actor->tenant_id)
+            ->where('line_id', $unit->workOrder->line_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
+
+        // The order, parent and binding are already locked by register(). Preserve the child lock,
+        // recovery and genealogy of a normal removal without granting a repair claim to the inspector.
+        if ($component->component_serial_unit_id !== null) {
+            Execution::lockForNoKeyUpdate(SerialUnit::where('tenant_id', $actor->tenant_id))->findOrFail($component->component_serial_unit_id);
+        }
+        // Both trace columns are limited to 500 characters. The case and the ticket retain the full reason.
+        $note = mb_substr($reason, 0, 500);
+        $component->update(['unbound_at' => now(), 'unbound_by_id' => $actor->id, 'unbind_reason' => $note, 'restores_lot_quota' => false]);
+        app(ComponentRecoveryService::class)->recordRemoval($component, $actor);
+        $this->trace->recordStep($unit, $actor, null, [
+            'workstation_id' => $station, 'notes' => $note,
+            'parameters' => ['event' => 'component_unbound', 'binding_id' => $component->id,
+                'identifier' => $component->identifier, 'restore_quota' => false],
+        ]);
     }
 
     private function requireQuantity(mixed $quantity): void

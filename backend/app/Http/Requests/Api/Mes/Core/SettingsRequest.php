@@ -51,6 +51,7 @@ class SettingsRequest extends CoreRequest
         return [
             'default_password' => '统一初始密码',
             'access_mode' => '登录方式',
+            'action' => '审计动作',
             'workbench_login_enabled' => '工作台登录',
             'workbench_permissions' => '工作台权限',
             'workbench_permissions.*' => '工作台权限',
@@ -113,7 +114,7 @@ class SettingsRequest extends CoreRequest
             'mes.core.settings.audit-logs' => [
                 ...$this->pageRules(), 'entity_type' => 'sometimes|string|max:100',
                 'entity_id' => 'sometimes|integer|min:1', 'user_id' => 'sometimes|integer|min:1',
-                'action' => 'sometimes|in:created,updated,deleted',
+                'action' => ['sometimes', 'string', 'max:50', 'regex:/\A[a-zA-Z][a-zA-Z0-9_.-]*\z/'],
                 'start_date' => 'sometimes|date_format:Y-m-d',
                 'end_date' => 'sometimes|date_format:Y-m-d|after_or_equal:start_date',
             ],

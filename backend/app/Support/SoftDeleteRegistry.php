@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Extension\FilterRegistry;
 use App\Models;
 use Illuminate\Database\Eloquent\Model;
 
@@ -16,6 +17,8 @@ use Illuminate\Database\Eloquent\Model;
  */
 class SoftDeleteRegistry
 {
+    public const RESTORE_CONFLICT = '无法恢复：系统中已存在相同编码或账号的启用记录，请先处理冲突后再恢复。';
+
     /** type key (= table name) => model class */
     public const MODELS = [
         // Config / lookup
@@ -149,7 +152,7 @@ class SoftDeleteRegistry
      */
     public static function all(): array
     {
-        return app(\App\Extension\FilterRegistry::class)->filter('softdeletes.models', self::MODELS);
+        return app(FilterRegistry::class)->filter('softdeletes.models', self::MODELS);
     }
 
     public static function tables(): array
@@ -166,6 +169,22 @@ class SoftDeleteRegistry
     public static function isSoftDeletable(string $table): bool
     {
         return array_key_exists($table, self::all());
+    }
+
+    /** Search identifiers hidden by the display label, without exposing them in the response. */
+    public static function matchesIdentifier(Model $model, string $term): bool
+    {
+        $columns = $model instanceof Models\User
+            ? ['username', 'email', 'employee_no']
+            : ['code', 'material_code', 'revision_code', 'sublot_number', 'batch_number'];
+        $attributes = $model->getAttributes();
+        foreach ($columns as $column) {
+            if (isset($attributes[$column]) && mb_stripos((string) $attributes[$column], $term) !== false) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** Human-readable identifier of a trashed row for the Trash listing. */

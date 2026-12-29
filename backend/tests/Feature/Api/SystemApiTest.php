@@ -6,8 +6,11 @@ use App\Models\Issue;
 use App\Models\IssueType;
 use App\Models\MachineConnection;
 use App\Models\MaintenanceEvent;
+use App\Models\Material;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Support\CurrencyRegistry;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
@@ -31,7 +34,7 @@ class SystemApiTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
         $this->adminToken = $this->admin->createToken('test')->plainTextToken;
@@ -92,12 +95,12 @@ class SystemApiTest extends TestCase
             ->assertJsonPath('data.value', 'EUR');
 
         $this->assertSame('"EUR"', DB::table('system_settings')->where('key', 'default_currency')->value('value'));
-        $this->assertSame('EUR', \App\Support\CurrencyRegistry::current());
+        $this->assertSame('EUR', CurrencyRegistry::current());
     }
 
     public function test_setting_the_currency_through_the_api_relabels_the_old_one(): void
     {
-        $material = \App\Models\Material::factory()->create(['price_currency' => 'PLN']);
+        $material = Material::factory()->create(['price_currency' => 'PLN']);
 
         $this->authAdmin()->putJson('/api/v1/system/settings/default_currency', ['value' => 'EUR'])->assertOk();
 
@@ -241,9 +244,14 @@ class SystemApiTest extends TestCase
 
     // ── Update check ──────────────────────────────────────────────────────
 
+    public function test_operator_cannot_check_for_updates(): void
+    {
+        $this->authOperator()->getJson('/api/v1/system/update-check')->assertForbidden();
+    }
+
     public function test_update_check_returns_version(): void
     {
-        $r = $this->authOperator()->getJson('/api/v1/system/update-check');
+        $r = $this->authAdmin()->getJson('/api/v1/system/update-check');
         $r->assertStatus(200)
             ->assertJsonStructure(['data' => ['current_version', 'latest_version', 'update_available']]);
     }

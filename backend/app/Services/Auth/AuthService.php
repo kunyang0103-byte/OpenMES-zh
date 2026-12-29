@@ -3,6 +3,7 @@
 namespace App\Services\Auth;
 
 use App\Models\User;
+use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\TabRegistry;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -28,6 +29,12 @@ class AuthService
             if (! $verified || ! $credentials->stillValid($verified, $user)) {
                 throw ValidationException::withMessages([
                     'username' => [__('The provided credentials are incorrect.')],
+                ]);
+            }
+
+            if ($user->hasRole(ShippedUnitTrace::ROLE)) {
+                throw ValidationException::withMessages([
+                    'username' => ['售后账号仅支持网页登录，请通过售后追溯页面登录。'],
                 ]);
             }
 

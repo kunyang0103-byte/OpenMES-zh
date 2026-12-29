@@ -11,6 +11,8 @@ use Illuminate\Support\Facades\Response;
 
 class AuditLogController extends Controller
 {
+    private const ACTION_RULES = ['nullable', 'string', 'max:64', 'regex:/\A[a-z0-9_.-]+\z/i'];
+
     /**
      * Get audit logs with filters.
      */
@@ -22,7 +24,7 @@ class AuditLogController extends Controller
             'entity_type' => 'nullable|string',
             'entity_id' => 'nullable|integer',
             'user_id' => 'nullable|integer',
-            'action' => 'nullable|string|in:created,updated,deleted',
+            'action' => self::ACTION_RULES,
             'start_date' => 'nullable|date',
             'end_date' => 'nullable|date',
             'per_page' => 'nullable|integer|min:1|max:100',
@@ -101,6 +103,7 @@ class AuditLogController extends Controller
         $request->validate([
             'entity_type' => 'nullable|string',
             'user_id' => 'nullable|integer',
+            'action' => self::ACTION_RULES,
             'start_date' => 'nullable|date',
             'end_date' => 'nullable|date',
         ]);
@@ -118,6 +121,10 @@ class AuditLogController extends Controller
             $query->byUser($request->user_id);
         }
 
+        if ($request->filled('action')) {
+            $query->where('action', $request->action);
+        }
+
         if ($request->filled('start_date') && $request->filled('end_date')) {
             $query->dateRange($request->start_date, $request->end_date);
         }
@@ -133,7 +140,7 @@ class AuditLogController extends Controller
             $csv .= Csv::row([
                 $log->created_at->toIso8601String(),
                 $log->user ? $log->user->username : 'System',
-                $log->entity_name.' #'.$log->entity_id,
+                $log->entity_type ? $log->entity_name.' #'.$log->entity_id : '—',
                 $log->action,
                 $log->ip_address ?? 'N/A',
                 $changes,
@@ -152,7 +159,7 @@ class AuditLogController extends Controller
     protected function formatChanges(AuditLog $log): string
     {
         if ($log->action === 'created') {
-            return 'Created with '.count($log->after_state ?? []).' fields';
+            return 'Created with '.count((array) $log->after_state).' fields';
         }
 
         if ($log->action === 'deleted') {
@@ -160,15 +167,38 @@ class AuditLogController extends Controller
         }
 
         if ($log->action === 'updated') {
+            $before = $this->redactSensitive((array) $log->before_state);
+            $after = $this->redactSensitive((array) $log->after_state);
             $changes = [];
-            foreach ($log->after_state ?? [] as $field => $newValue) {
-                $oldValue = $log->before_state[$field] ?? 'null';
-                $changes[] = "{$field}: {$oldValue} -> {$newValue}";
+            foreach ($after as $field => $newValue) {
+                $changes[] = $field.': '.$this->formatValue($before[$field] ?? null).' -> '.$this->formatValue($newValue);
             }
 
             return implode('; ', $changes);
         }
 
         return '';
+    }
+
+    private function redactSensitive(array $items): array
+    {
+        foreach ($items as $key => $item) {
+            if (preg_match('/password|secret|token|credential|private_key|api_key|ca_cert|badge_code|authorization|passphrase|recovery_code|(^|_)pin($|_)/i', (string) $key)) {
+                $items[$key] = '[REDACTED]';
+            } elseif (is_array($item)) {
+                $items[$key] = $this->redactSensitive($item);
+            }
+        }
+
+        return $items;
+    }
+
+    private function formatValue(mixed $value): string
+    {
+        return match (true) {
+            $value === null => '空',
+            is_string($value) => $value,
+            default => (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
+        };
     }
 }

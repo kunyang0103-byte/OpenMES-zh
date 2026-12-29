@@ -8,6 +8,7 @@ use App\Models\WorkstationType;
 use App\Support\AccountRights;
 use App\Support\SoftDeleteRegistry;
 use App\Support\TrashOwnership;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -84,17 +85,21 @@ class TrashController extends Controller
             abort_if(WorkstationType::onlyTrashed()->whereNull('tenant_key')->whereKey($id)->exists(), 403);
         }
 
-        return DB::transaction(function () use ($class, $id, $actor) {
-            $row = $this->ownership->owned($class::onlyTrashed(), $actor->tenant_id)
-                ->whereKey($id)->lockForUpdate()->firstOrFail();
-            abort_if($row instanceof User && ! AccountRights::mayManage($actor, $row), 403);
-            if ($row instanceof WorkstationType) {
-                $this->authorize('update', $row);
-            }
-            $this->ownership->checkCascade($row, $actor->tenant_id);
-            $row->restore();
+        try {
+            DB::transaction(function () use ($class, $id, $actor) {
+                $row = $this->ownership->owned($class::onlyTrashed(), $actor->tenant_id)
+                    ->whereKey($id)->lockForUpdate()->firstOrFail();
+                abort_if($row instanceof User && ! AccountRights::mayManage($actor, $row), 403);
+                if ($row instanceof WorkstationType) {
+                    $this->authorize('update', $row);
+                }
+                $this->ownership->checkCascade($row, $actor->tenant_id);
+                $row->restore();
+            }, 3);
+        } catch (UniqueConstraintViolationException) {
+            return response()->json(['message' => SoftDeleteRegistry::RESTORE_CONFLICT], 422);
+        }
 
-            return response()->json(['message' => 'Item restored (including related records deleted with it).']);
-        }, 3);
+        return response()->json(['message' => 'Item restored (including related records deleted with it).']);
     }
 }

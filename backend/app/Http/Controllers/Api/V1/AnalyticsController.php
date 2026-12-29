@@ -152,7 +152,7 @@ class AnalyticsController extends Controller
             ];
         });
 
-        $avgCycleTime = $cycleTimeData->avg('cycle_time_minutes');
+        $avgCycleTime = $cycleTimeData->avg('cycle_time_minutes') ?? 0;
 
         return response()->json([
             'data' => [
@@ -189,7 +189,7 @@ class AnalyticsController extends Controller
             ->orderBy('date')
             ->get();
 
-        $avgThroughput = $dailyProduction->avg('total_produced');
+        $avgThroughput = $dailyProduction->avg('total_produced') ?? 0;
 
         return response()->json([
             'data' => [

@@ -50,12 +50,19 @@ class BatchReportController extends Controller
         $bom = $snapshot['bom'] ?? [];
 
         $bomWithTotals = array_map(function ($item) use ($batch) {
-            $baseQty = $item['quantity_per_unit'] * (float) $batch->produced_qty;
-            $scrapQty = $baseQty * ($item['scrap_percentage'] / 100);
+            if (! is_array($item)) {
+                return [];
+            }
 
-            return array_merge($item, [
-                'total_qty' => round($baseQty + $scrapQty, 2),
-            ]);
+            $qtyPerUnit = $item['quantity_per_unit'] ?? $item['quantity'] ?? null;
+            $scrapPct = (float) ($item['scrap_percentage'] ?? 0);
+            if ($qtyPerUnit !== null && is_numeric($qtyPerUnit)) {
+                $baseQty = (float) $qtyPerUnit * (float) $batch->produced_qty;
+                $scrapQty = $baseQty * ($scrapPct / 100);
+                $item['total_qty'] = round($baseQty + $scrapQty, 2);
+            }
+
+            return $item;
         }, $bom);
 
         return [

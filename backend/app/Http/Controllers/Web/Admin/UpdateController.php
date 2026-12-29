@@ -48,11 +48,14 @@ class UpdateController extends Controller implements HasMiddleware
     public function check(): JsonResponse
     {
         $current = config('version.current', 'v0.0.0');
+        if (! config('app.update_check_enabled', true)) {
+            return response()->json(['available' => false, 'current' => $current]);
+        }
 
         $remote = Cache::remember(self::CACHE_KEY, self::CACHE_TTL, function () {
             try {
-                $response = Http::timeout(5)->get(self::CHECK_URL);
-                if ($response->ok()) {
+                $response = Http::connectTimeout(2)->timeout(2)->withoutRedirecting()->get(self::CHECK_URL);
+                if ($response->ok() && is_string($response->json('version')) && filled($response->json('version'))) {
                     return $response->json();
                 }
             } catch (\Throwable $e) {

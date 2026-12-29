@@ -22,6 +22,7 @@ use App\Services\Execution\RouteDesignService;
 use App\Services\Material\ManufacturedMaterialService;
 use App\Services\Material\ProductSubassemblyTreeService;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -50,7 +51,7 @@ class ProductController extends Controller
 
     public function store(ProductRequest $request): JsonResponse
     {
-        return DB::transaction(function () use ($request) {
+        return $this->writeUnique(function () use ($request) {
             $product = ProductType::create([
                 ...$request->validated(), 'unit_of_measure' => $request->validated('unit_of_measure') ?? 'pcs',
                 'tenant_id' => $request->user()->tenant_id,
@@ -58,7 +59,7 @@ class ProductController extends Controller
             $this->manufactured->sync($product, $request->user());
 
             return Api::ok($this->product($this->products($request)->findOrFail($product->id)), 201);
-        }, 3);
+        });
     }
 
     public function quickStart(QuickStartRequest $request, RouteDesignService $routes): JsonResponse
@@ -73,7 +74,7 @@ class ProductController extends Controller
                 throw ValidationException::withMessages(['code' => '请选择本组织内已有且已启用的产品。']);
             }
             if ($product && (! ($data['reuse_existing_product'] ?? false) || ! $product->is_active)) {
-                return Api::error(409, 'STATE_CONFLICT', 'Use a new product code or select an existing active product for reuse.');
+                return Api::error(409, 'STATE_CONFLICT', '请使用新的产品编码，或勾选复用已启用的现有产品。');
             }
             $product ??= ProductType::create([
                 'tenant_id' => $actor->tenant_id, 'code' => $data['code'], 'name' => $data['name'],
@@ -81,7 +82,7 @@ class ProductController extends Controller
                 'unit_of_measure' => $data['unit_of_measure'] ?? 'pcs', 'description' => $data['description'] ?? null, 'is_active' => true,
             ]);
             if ($this->revisions($product)->where('revision_code', $data['revision_code'])->exists()) {
-                return Api::error(409, 'STATE_CONFLICT', 'The product already has this revision code.');
+                return Api::error(409, 'STATE_CONFLICT', '该产品下已存在相同版本号。');
             }
             $template = $product->processTemplates()->create([
                 'tenant_id' => $actor->tenant_id, 'name' => $data['template_name'] ?? $product->name,
@@ -136,14 +137,23 @@ class ProductController extends Controller
             $data['unit_of_measure'] = 'pcs';
         }
 
-        return DB::transaction(function () use ($request, $product, $data) {
+        return $this->writeUnique(function () use ($request, $product, $data) {
             $product = ProductType::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($product->id);
             $previousCode = $product->isSemiFinished() ? $product->code : null;
             $product->update($data);
             $this->manufactured->sync($product, $request->user(), previousCode: $previousCode);
 
             return Api::ok($this->product($this->products($request)->findOrFail($product->id)));
-        }, 3);
+        });
+    }
+
+    private function writeUnique(callable $write): JsonResponse
+    {
+        try {
+            return DB::transaction($write, 3);
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages(['code' => ['该产品编码已存在。']]);
+        }
     }
 
     public function destroy(EmptyRequest $request, ProductType $product): JsonResponse
@@ -298,10 +308,10 @@ class ProductController extends Controller
         return DB::transaction(function () use ($request, $revision) {
             $revision = $this->lockRevision($request, $revision);
             if (! $revision->isDraft()) {
-                return Api::error(409, 'STATE_CONFLICT', 'Only draft revisions can be released.');
+                return Api::error(409, 'STATE_CONFLICT', '仅草稿状态的产品版本可以发布。');
             }
             if (! $revision->productType->is_active || ! $this->revisionTemplate($revision)?->is_active) {
-                throw ValidationException::withMessages(['process_template_id' => 'An active product and a matching active process template are required.']);
+                throw ValidationException::withMessages(['process_template_id' => '需要关联已启用的产品和对应的启用工艺模板。']);
             }
             $revision->update([
                 'lifecycle_status' => RevisionLifecycle::Released, 'released_at' => now(), 'released_by_id' => $request->user()->id,

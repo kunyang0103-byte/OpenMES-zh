@@ -829,8 +829,9 @@ export default function TracePage() {
     const subtitle = term
         ? `${internal ? '追溯标识' : '出厂 SN'} ${term}${internal && type ? ` · ${types.find((item) => item.value === type)?.label ?? type}` : ''}`
         : internal ? '整机 SN · 关键件 SN · 物料批次 · 生产工单 · 托盘 · 预装件' : '扫描整机出厂 SN 查看出厂档案';
-    const live = !term ? undefined : lookup.loading ? { state: 'busy', label: '查询中…' }
-        : lookup.error && lookup.error.status !== 404 ? { state: 'error', label: '查询失败' } : { state: 'ok', label: '已加载' };
+    const live = !term || lookup.error?.status === 404 ? undefined
+        : lookup.loading ? { state: 'busy', label: '查询中…' }
+            : lookup.error ? { state: 'error', label: '查询失败' } : { state: 'ok', label: '已加载' };
 
     const body = <>
         <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />

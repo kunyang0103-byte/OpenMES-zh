@@ -88,6 +88,7 @@ use App\Http\Controllers\Web\Admin\WorkstationDeviceController;
 use App\Http\Controllers\Web\Admin\WorkstationManagementController;
 use App\Http\Controllers\Web\Admin\WorkstationTypeController;
 use App\Http\Controllers\Web\AfterSalesTraceController;
+use App\Http\Controllers\Web\ApiDocsController;
 use App\Http\Controllers\Web\AuthController;
 use App\Http\Controllers\Web\BackupController;
 use App\Http\Controllers\Web\IssueManagementController;
@@ -154,6 +155,7 @@ use App\Services\Execution\StationOperation;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Production\OperatorWorkspace;
 use App\Services\Traceability\ShippedUnitTrace;
+use Dedoc\Scramble\Http\Middleware\RestrictedDocsAccess;
 use Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse;
 use Illuminate\Cookie\Middleware\EncryptCookies;
 use Illuminate\Session\Middleware\AuthenticateSession;
@@ -864,7 +866,7 @@ Route::middleware('auth')->group(function () {
         Route::post('/priority-rules/{priority_rule}/toggle-active', [PriorityRuleController::class, 'toggleActive'])->name('priority-rules.toggle-active');
 
         // Issue Types
-        Route::resource('issue-types', AdminIssueTypeController::class);
+        Route::resource('issue-types', AdminIssueTypeController::class)->except(['show']);
         Route::post('/issue-types/{issueType}/toggle-active', [AdminIssueTypeController::class, 'toggleActive'])->name('issue-types.toggle-active');
 
         // Issues Management
@@ -1255,7 +1257,7 @@ Route::middleware('auth')->group(function () {
         Route::resource('tools', ToolController::class)->except(['show']);
 
         // Maintenance Events
-        Route::resource('maintenance-events', MaintenanceEventController::class);
+        Route::resource('maintenance-events', MaintenanceEventController::class)->except(['show']);
         Route::post('/maintenance-events/{maintenanceEvent}/start', [MaintenanceEventController::class, 'start'])->name('maintenance-events.start');
         Route::post('/maintenance-events/{maintenanceEvent}/complete', [MaintenanceEventController::class, 'complete'])->name('maintenance-events.complete');
         Route::post('/maintenance-events/{maintenanceEvent}/cancel', [MaintenanceEventController::class, 'cancel'])->name('maintenance-events.cancel');
@@ -1383,5 +1385,10 @@ Route::get('/engineering/viewer/{engineeringDocument}/{path}', [EngineeringViewe
         HandleInertiaRequests::class,
     ])
     ->name('engineering.viewer');
+
+Route::middleware([RestrictedDocsAccess::class])->group(function () {
+    Route::get('/docs/api', [ApiDocsController::class, 'ui'])->name('api.docs.ui');
+    Route::get('/docs/api.json', [ApiDocsController::class, 'spec'])->name('api.docs.json');
+});
 
 require __DIR__.'/execution-routing.php';

@@ -20,6 +20,7 @@ final class NativeLdapTransport implements LdapTransportInterface
     public function __construct(
         private readonly ?Closure $streamFactory = null,
         private readonly ?Closure $enableCrypto = null,
+        private readonly ?Closure $resolver = null,
     ) {}
 
     public function snapshot(AdConfigData $config, bool $countsOnly = false): array
@@ -54,6 +55,34 @@ final class NativeLdapTransport implements LdapTransportInterface
         }
     }
 
+    private function socketHost(string $host): string
+    {
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            $addresses = [$host];
+        } elseif ($this->resolver) {
+            $addresses = ($this->resolver)($host);
+        } else {
+            $addresses = @gethostbynamel($host) ?: [];
+            foreach (@dns_get_record($host, DNS_AAAA) ?: [] as $record) {
+                if (isset($record['ipv6'])) {
+                    $addresses[] = $record['ipv6'];
+                }
+            }
+        }
+        if (! $addresses) {
+            throw new AdDirectoryException;
+        }
+        foreach ($addresses as $ip) {
+            // AD permits private networks, but never a mixed answer containing a blocked target.
+            AdConfigData::assertAllowedAddress($ip);
+        }
+
+        // Pin the socket to an inspected address. TLS still verifies the configured peer name.
+        $ip = $addresses[0];
+
+        return str_contains($ip, ':') ? '['.$ip.']' : $ip;
+    }
+
     private function connection(AdConfigData $config, string $dn, #[\SensitiveParameter] string $password, ?Closure $query = null): mixed
     {
         $temp = $stream = null;
@@ -79,7 +108,7 @@ final class NativeLdapTransport implements LdapTransportInterface
                 'cafile' => $ca,
                 'crypto_method' => self::TLS,
             ]]);
-            $address = 'tcp://'.$config->host.':'.$config->port;
+            $address = 'tcp://'.$this->socketHost($config->host).':'.$config->port;
             $stream = $this->streamFactory
                 ? ($this->streamFactory)($address, $context, 5)
                 : @stream_socket_client($address, $errno, $error, 5, STREAM_CLIENT_CONNECT, $context);

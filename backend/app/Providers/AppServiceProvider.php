@@ -54,6 +54,7 @@ use App\Sync\CollectionBroadcaster;
 use App\Sync\OperatorLineBroadcaster;
 use App\Sync\ShiftMonitorBroadcaster;
 use App\Validation\SoftDeleteAwarePresenceVerifier;
+use Dedoc\Scramble\Scramble;
 use Illuminate\Auth\Events\Logout;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Database\Eloquent\Model;
@@ -81,6 +82,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        Scramble::ignoreDefaultRoutes();
+
         $this->app->bind(LdapTransportInterface::class, NativeLdapTransport::class);
 
         $this->app->singleton(ModuleManager::class, fn () => new ModuleManager);

@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token() }}">
+    <meta name="mes-realtime" content="{{ in_array(config('broadcasting.default'), ['reverb', 'pusher'], true) ? 'on' : 'off' }}">
     <title inertia>{{ config('app.name', 'AxisOne Skip') }}</title>
     <link rel="icon" href="/favicon.ico" sizes="any">
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">

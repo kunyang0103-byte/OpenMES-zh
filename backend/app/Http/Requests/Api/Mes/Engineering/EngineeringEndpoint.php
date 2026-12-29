@@ -44,11 +44,11 @@ class EngineeringEndpoint
         try {
             $actor = $request->user('web');
             if (! $actor || WorkbenchSession::invalidateIfLoginDisabled($request, $actor)) {
-                return self::error(401, 'UNAUTHENTICATED', 'Authentication required.');
+                return self::error(401, 'UNAUTHENTICATED', '请先登录后再操作。');
             }
 
             $response = app(AuthenticateSession::class)->handle($request, function (Request $request) use ($actor, $grant, $next) {
-                abort_if($actor->force_password_change, 403, 'Change your password before continuing.');
+                abort_if($actor->force_password_change, 403, '请先修改初始密码后再继续操作。');
                 abort_if($actor->isWorkstationAccount() || $actor->hasRole(ShippedUnitTrace::ROLE), 403);
                 $engineer = Execution::can($actor, Execution::ENGINEER);
                 $quality = Execution::can($actor, Execution::QUALITY);
@@ -94,7 +94,7 @@ class EngineeringEndpoint
                         default => [Execution::ENGINEER],
                     };
 
-                    return self::error(403, 'FORBIDDEN', 'Permission denied.', ['required_permissions' => $required]);
+                    return self::error(403, 'FORBIDDEN', '您没有执行此操作的权限。', ['required_permissions' => $required]);
                 }
 
                 return app(ValidateCsrfToken::class)->handle($request, function (Request $request) use ($actor, $next, $grant, $engineer) {
@@ -130,31 +130,33 @@ class EngineeringEndpoint
         try {
             throw $exception;
         } catch (AuthenticationException) {
-            return self::error(401, 'UNAUTHENTICATED', 'Authentication required.');
+            return self::error(401, 'UNAUTHENTICATED', '请先登录后再操作。');
         } catch (TokenMismatchException) {
-            return self::error(419, 'CSRF_MISMATCH', 'The session token expired. Refresh it and retry.');
+            return self::error(419, 'CSRF_MISMATCH', '页面会话已过期，请刷新后重试。');
         } catch (RouteSignOffRequired $exception) {
             return self::error(422, 'SIGN_OFF_REQUIRED', $exception->getMessage(), ['errors' => $exception->errors()]);
         } catch (ValidationException $exception) {
             return self::error(422, 'VALIDATION_FAILED', $exception->getMessage(), ['errors' => $exception->errors()]);
         } catch (ModelNotFoundException|RecordNotFoundException) {
-            return self::error(404, 'NOT_FOUND', 'Resource not found.');
+            return self::error(404, 'NOT_FOUND', '未找到请求的记录或资源。');
         } catch (AuthorizationException) {
-            return self::error(403, 'FORBIDDEN', 'Permission denied.', ['required_permissions' => []]);
+            return self::error(403, 'FORBIDDEN', '您没有执行此操作的权限。', ['required_permissions' => []]);
         } catch (UniqueConstraintViolationException) {
-            return self::error(409, 'STATE_CONFLICT', 'A resource with that identifier already exists.');
+            return self::error(409, 'STATE_CONFLICT', '该编号或标识已存在，请核对后重试。');
         } catch (HttpExceptionInterface $exception) {
             return match ($exception->getStatusCode()) {
-                403 => self::error(403, 'FORBIDDEN', $exception->getMessage() ?: 'Permission denied.', ['required_permissions' => []]),
-                404 => self::error(404, 'NOT_FOUND', 'Resource not found.'),
-                default => self::error($exception->getStatusCode(), 'REQUEST_FAILED', 'The request could not be completed.'),
+                403 => self::error(403, 'FORBIDDEN', preg_match('/\p{Han}/u', $exception->getMessage())
+                    ? $exception->getMessage() : '您没有执行此操作的权限。', ['required_permissions' => []]),
+                404 => self::error(404, 'NOT_FOUND', '未找到请求的记录或资源。'),
+                419 => self::error(419, 'CSRF_MISMATCH', '页面会话已过期，请刷新后重试。'),
+                default => self::error($exception->getStatusCode(), 'REQUEST_FAILED', '请求处理失败，请稍后重试。'),
             };
         } catch (Throwable $exception) {
             if ($reportUnexpected) {
                 report($exception);
             }
 
-            return self::error(500, 'SERVER_ERROR', 'The request could not be completed.');
+            return self::error(500, 'SERVER_ERROR', '请求处理失败，请稍后重试。');
         }
     }
 
