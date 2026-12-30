@@ -7,7 +7,6 @@ use App\Services\Import\SpreadsheetReader;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
-use PhpOffice\PhpSpreadsheet\Reader\Exception as SpreadsheetException;
 use RuntimeException;
 
 class BomImportRequest extends EngineeringRequest
@@ -52,18 +51,19 @@ class BomImportRequest extends EngineeringRequest
         $path = $file->getPathname();
         // SpreadsheetReader selects the parser by extension. PHP uploads use
         // generated filenames, so only spreadsheet inputs need a temporary copy.
-        $temporary = $extension === 'csv' ? null : tempnam(sys_get_temp_dir(), 'mes-bom-');
-        $spreadsheet = $temporary ? $temporary.'.'.$extension : null;
+        $temporary = $spreadsheet = null;
         try {
             if ($extension !== 'csv') {
+                $temporary = tempnam(sys_get_temp_dir(), 'mes-bom-');
+                $spreadsheet = $temporary ? $temporary.'.'.$extension : null;
                 if (! $spreadsheet || ! copy($path, $spreadsheet)) {
-                    throw new RuntimeException('Could not stage spreadsheet.');
+                    throw new RuntimeException('无法暂存工作簿。');
                 }
                 $path = $spreadsheet;
             }
             $parsed = $reader->read($path, limit: self::LIMIT);
-        } catch (RuntimeException|SpreadsheetException) {
-            throw ValidationException::withMessages(['file' => '无法读取物料清单导入文件。']);
+        } catch (\Throwable) {
+            throw ValidationException::withMessages(['file' => '无法读取物料清单导入文件，请检查文件格式、编码和公式，重新保存后再试。']);
         } finally {
             if ($spreadsheet && is_file($spreadsheet)) {
                 unlink($spreadsheet);
@@ -90,15 +90,29 @@ class BomImportRequest extends EngineeringRequest
             'supply_mode' => ['nullable', Rule::in(BomItem::SUPPLY_MODES)],
         ];
         foreach ($parsed['headers'] as $header) {
-            $column = str_replace(' ', '_', mb_strtolower($header));
+            // The reader appends " (2)" to a duplicate header. Resolve it to
+            // the same field before rejecting duplicates of a business column.
+            $column = str_replace(' ', '_', mb_strtolower(preg_replace('/ \(\d+\)$/D', '', $header)));
             $column = match ($column) {
-                'qty', 'quantity' => 'quantity_per_unit',
-                'component_code' => 'material_code',
-                'product_code' => 'product_type_code',
+                'qty', 'quantity', '数量', '用量', '单位用量', '单台用量', '单件用量', '单耗' => 'quantity_per_unit',
+                'component_code', '物料编码', '物料代码', '物料编号', '物料号', '料号', '组件编码' => 'material_code',
+                '子产品编码', '子件产品编码' => 'component_product_code',
+                'product_code', '产品编码', '产品代码', '产品型号编码', '父项编码' => 'product_type_code',
+                '工艺模板版本', '模板版本', '版本' => 'process_template_version',
+                '工序编号', '工序号' => 'step_number',
+                '损耗率', '报废率', '损耗率(%)', '报废率(%)', '损耗率（%）', '报废率（%）' => 'scrap_percentage',
+                '排序', '序号', '顺序' => 'sort_order',
+                '备注', '说明' => 'notes',
+                '用量基准' => 'per',
+                '消耗时点' => 'consumed_at',
+                '供料方式' => 'supply_mode',
                 default => $column,
             };
-            if (! array_key_exists($column, $rowRules) || in_array($column, $columns, true)) {
-                throw ValidationException::withMessages(['file' => '存在不支持或重复的列：'.$header]);
+            if (! array_key_exists($column, $rowRules)) {
+                continue;
+            }
+            if (in_array($column, $columns, true)) {
+                throw ValidationException::withMessages(['file' => '存在重复的列：'.$header]);
             }
             $columns[$header] = $column;
         }
@@ -111,7 +125,9 @@ class BomImportRequest extends EngineeringRequest
             $input = [];
             foreach ($columns as $header => $column) {
                 if ($row[$header] !== '') {
-                    $input[$column] = $row[$header];
+                    $input[$column] = in_array($column, ['quantity_per_unit', 'scrap_percentage', 'sort_order', 'step_number', 'template_step_id', 'process_template_version'], true)
+                        ? trim(mb_convert_kana($row[$header], 'as', 'UTF-8'))
+                        : $row[$header];
                 }
             }
             $validator = Validator::make($input, $rowRules, BomItemRequest::MESSAGES, $this->attributes());

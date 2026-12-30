@@ -102,6 +102,8 @@ class MesWorkOrderControlAndHandoverBffTest extends TestCase
         $reader = $this->actor('调度员')->givePermissionTo(Permission::findOrCreate('view work orders', 'web'));
         $order = WorkOrder::factory()->create();
         $reader->lines()->attach($order->line_id);
+        $editor->lines()->attach($order->line_id);
+        $reviewer->lines()->attach($order->line_id);
         $path = self::ORDERS.'/'.$order->id;
         $this->actingAs($reader)->getJson($path.'/control')->assertOk()->assertJsonPath('data.can.edit', false);
         $this->postJson($path.'/change-requests', self::DRAFT)->assertForbidden();
@@ -145,7 +147,10 @@ class MesWorkOrderControlAndHandoverBffTest extends TestCase
         $edit = Permission::findOrCreate('edit work orders', 'web');
         $author = $this->actor('计划员')->givePermissionTo($edit);
         $peer = $this->actor('计划员')->givePermissionTo($edit);
-        $path = self::ORDERS.'/'.$this->order(null)->id.'/change-requests';
+        $order = $this->order(null);
+        $author->lines()->attach($order->line_id);
+        $peer->lines()->attach($order->line_id);
+        $path = self::ORDERS.'/'.$order->id.'/change-requests';
 
         foreach (['Supervisor', 'Admin'] as $role) {
             $id = $this->actingAs($author)->postJson($path, self::DRAFT)->assertCreated()->json('data.id');
@@ -280,11 +285,14 @@ class MesWorkOrderControlAndHandoverBffTest extends TestCase
         $actor = $this->actor('调度员')->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
         $this->actingAs($actor)->postJson(self::HANDOVERS, ['notes' => str_repeat('长', 2001)])->assertUnprocessable();
         $this->getJson(self::HANDOVERS.'/preview?line_id=0')->assertUnprocessable();
-        $start = $this->getJson(self::HANDOVERS.'/preview')->assertOk()->json('data.window.start');
-        $this->postJson(self::HANDOVERS, ['window_start' => $start])->assertCreated();
+        $this->getJson(self::HANDOVERS.'/preview')->assertUnprocessable()->assertJsonValidationErrors('line_id');
+        $line = Line::factory()->create();
+        $actor->lines()->attach($line);
+        $start = $this->getJson(self::HANDOVERS.'/preview?line_id='.$line->id)->assertOk()->json('data.window.start');
+        $this->postJson(self::HANDOVERS, ['line_id' => $line->id, 'window_start' => $start])->assertCreated();
         $this->travelTo(Carbon::create(2026, 6, 10, 19));
-        $this->postJson(self::HANDOVERS, ['window_start' => $start])->assertUnprocessable()->assertJsonValidationErrors('window_start');
-        $this->postJson(self::HANDOVERS)->assertCreated();
+        $this->postJson(self::HANDOVERS, ['line_id' => $line->id, 'window_start' => $start])->assertUnprocessable()->assertJsonValidationErrors('window_start');
+        $this->postJson(self::HANDOVERS, ['line_id' => $line->id])->assertCreated();
         $this->assertSame(2, ShiftHandover::count());
     }
 

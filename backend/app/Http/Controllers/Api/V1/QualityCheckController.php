@@ -4,10 +4,14 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\Batch;
+use App\Models\Pallet;
+use App\Models\ProcessTemplate;
 use App\Models\QualityCheckTemplate;
+use App\Services\Lot\BatchReleaseService;
 use App\Services\Production\QualityCheckService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class QualityCheckController extends Controller
 {
@@ -15,6 +19,8 @@ class QualityCheckController extends Controller
 
     public function index(Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $checks = $batch->qualityChecks()->with(['samples', 'checkedBy'])->get();
 
         return response()->json(['data' => $checks]);
@@ -22,10 +28,14 @@ class QualityCheckController extends Controller
 
     public function store(Request $request, Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $validated = $request->validate([
             'production_quantity' => 'nullable|numeric|min:0',
-            'quality_check_template_id' => 'nullable|exists:quality_check_templates,id',
-            'pallet_id' => 'nullable|integer|exists:pallets,id',
+            'quality_check_template_id' => ['bail', 'nullable', 'integer', Rule::exists('quality_check_templates', 'id')
+                ->where('tenant_id', $request->user()->tenant_id)->withoutTrashed()],
+            'pallet_id' => ['bail', 'nullable', 'integer', Rule::exists('pallets', 'id')
+                ->where('tenant_id', $request->user()->tenant_id)->where('work_order_id', $batch->work_order_id)->withoutTrashed()],
             'notes' => 'nullable|string',
             'samples' => 'required|array|min:1',
             'samples.*.sample_number' => 'required|integer|min:1',
@@ -43,8 +53,8 @@ class QualityCheckController extends Controller
         // Optional pallet link (#106): the pallet must belong to the batch's work order.
         $pallet = null;
         if (! empty($validated['pallet_id'])) {
-            $pallet = \App\Models\Pallet::find($validated['pallet_id']);
-            if ($pallet && $pallet->work_order_id !== $batch->work_order_id) {
+            $pallet = Pallet::find($validated['pallet_id']);
+            if (! $pallet || $pallet->work_order_id !== $batch->work_order_id) {
                 return response()->json(['message' => 'The pallet belongs to a different work order.'], 422);
             }
         }
@@ -67,6 +77,8 @@ class QualityCheckController extends Controller
 
     public function status(Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $template = null;
         $workOrder = $batch->workOrder;
         if ($workOrder->process_snapshot) {
@@ -85,6 +97,8 @@ class QualityCheckController extends Controller
 
     public function templateIndex(int $processTemplateId): JsonResponse
     {
+        ProcessTemplate::findOrFail($processTemplateId);
+
         $templates = QualityCheckTemplate::where('process_template_id', $processTemplateId)->get();
 
         return response()->json(['data' => $templates]);
@@ -92,6 +106,8 @@ class QualityCheckController extends Controller
 
     public function templateStore(Request $request, int $processTemplateId): JsonResponse
     {
+        ProcessTemplate::findOrFail($processTemplateId);
+
         $validated = $request->validate([
             'name' => 'required|string|max:100',
             'min_checks_per_batch' => 'nullable|integer|min:1',

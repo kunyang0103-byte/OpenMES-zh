@@ -67,6 +67,8 @@ class IssueUnitIdentifierTest extends TestCase
     {
         $this->sequence('process_serial', 'G-[seq]', 1);
         $wo = WorkOrder::factory()->create();
+        $this->operator->lines()->attach($wo->line_id);
+        $this->withSession(['selected_line_id' => $wo->line_id]);
         $this->sequence('process_serial', 'P-[seq]', 1, $wo->product_type_id);
 
         $this->issue('process_serial', $wo->id)->assertOk()->assertJsonPath('identifier', 'P-1');

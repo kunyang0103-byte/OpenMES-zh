@@ -55,7 +55,7 @@ class AuditLogController extends Controller
         }
 
         $perPage = $request->input('per_page', 20);
-        $auditLogs = $query->paginate($perPage);
+        $auditLogs = $query->paginate($perPage)->through(fn (AuditLog $log) => $this->presentLog($log));
 
         return response()->json([
             'data' => $auditLogs->items(),
@@ -88,7 +88,7 @@ class AuditLogController extends Controller
             ->get();
 
         return response()->json([
-            'data' => $auditLogs,
+            'data' => $auditLogs->map(fn (AuditLog $log) => $this->presentLog($log)),
         ]);
     }
 
@@ -131,7 +131,7 @@ class AuditLogController extends Controller
         $filename = 'audit_log_'.date('Y-m-d_H-i-s').'.csv';
 
         return response()->streamDownload(function () use ($query) {
-            echo Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
+            echo "\xEF\xBB\xBF".Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
             foreach ($query->orderByDesc('id')->lazy(200)->take(10000) as $log) {
                 echo Csv::row([
                     $log->created_at->toIso8601String(),
@@ -143,7 +143,7 @@ class AuditLogController extends Controller
                 ]);
             }
         }, null, [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
@@ -175,10 +175,23 @@ class AuditLogController extends Controller
         return '';
     }
 
+    private function presentLog(AuditLog $log): array
+    {
+        $row = $log->toArray();
+        if (is_array($row['before_state'] ?? null)) {
+            $row['before_state'] = $this->redactSensitive($row['before_state']);
+        }
+        if (is_array($row['after_state'] ?? null)) {
+            $row['after_state'] = $this->redactSensitive($row['after_state']);
+        }
+
+        return $row;
+    }
+
     private function redactSensitive(array $items): array
     {
         foreach ($items as $key => $item) {
-            if (preg_match('/password|secret|token|credential|private_key|api_key|ca_cert|badge_code|authorization|passphrase|recovery_code|(^|_)pin($|_)/i', (string) $key)) {
+            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|headers|cookie|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
                 $items[$key] = '[REDACTED]';
             } elseif (is_array($item)) {
                 $items[$key] = $this->redactSensitive($item);

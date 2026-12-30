@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Material;
 use App\Models\MaterialAllocation;
+use App\Models\MaterialLot;
 use App\Models\StockMovement;
 use App\Services\Warehouse\MaterialStockReconciler;
 use Illuminate\Console\Command;
@@ -122,8 +123,34 @@ class ReconcileInventoryCommand extends Command
                 ->filter(fn ($row) => round((float) $row->lot_qty - (float) $row->bulk_qty, 4) > 0.0001)
                 ->keyBy('material_id');
 
+            $ids = $materials->pluck('id');
+            $totals = DB::table('lineside_movements')->whereIn('material_id', $ids)
+                ->groupBy('balance_id')->selectRaw('balance_id, sum(quantity_delta) as net_qty');
+            $balances = DB::table('lineside_balances as b')->whereIn('b.material_id', $ids)
+                ->leftJoinSub($totals, 'm', 'm.balance_id', '=', 'b.id')
+                ->get(['b.id', 'b.material_id', 'b.on_hand_qty', 'm.net_qty'])->groupBy('material_id');
+            $invalidLots = DB::table('material_lots')->whereIn('material_id', $ids)->whereNull('deleted_at')
+                ->where(fn ($q) => $q->where('quantity_available', '<', 0)->orWhereColumn('quantity_available', '>', 'quantity_received')
+                    ->orWhere(fn ($q) => $q->where('status', MaterialLot::STATUS_CONSUMED)->where('quantity_available', '>', 0)))
+                ->get(['id', 'material_id', 'quantity_available', 'quantity_received'])->groupBy('material_id');
+
             foreach ($materials as $material) {
-                yield [$material, $this->inspectMaterial($material, $overflow->get($material->id))];
+                $report = $this->inspectMaterial($material, $overflow->get($material->id));
+                foreach ($balances->get($material->id, []) as $balance) {
+                    $qty = round((float) $balance->on_hand_qty, 4);
+                    $net = round((float) $balance->net_qty, 4);
+                    if ($qty < 0) {
+                        $report['issues'][] = "线边仓结余#{$balance->id} 为负数({$qty})";
+                    }
+                    if ($qty !== $net) {
+                        $report['issues'][] = "线边仓结余#{$balance->id} ({$qty})与线边流水汇总({$net})不一致";
+                    }
+                }
+                foreach ($invalidLots->get($material->id, []) as $lot) {
+                    $report['issues'][] = "批次#{$lot->id} 可用量异常({$lot->quantity_available})，收货量({$lot->quantity_received})";
+                }
+
+                yield [$material, $report];
             }
         }
     }

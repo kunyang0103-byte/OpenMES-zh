@@ -5,11 +5,16 @@ namespace App\Http\Requests\Api\Mes\Execution;
 use App\Services\Auth\WorkbenchSession;
 use App\Services\Logistics\ShipmentLoadingException;
 use App\Services\Traceability\BindingException;
+use App\Services\Traceability\ShippedUnitTrace;
 use Closure;
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Session\Middleware\AuthenticateSession;
+use Illuminate\Session\TokenMismatchException;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Response;
 
 class ExecutionJson
@@ -25,7 +30,7 @@ class ExecutionJson
                     return self::error('UNAUTHENTICATED', __('Authentication is required.'), 401)->header('Cache-Control', 'private, no-store');
                 }
                 if ($actor->isWorkstationAccount() || $actor->force_password_change
-                    || ($actor->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) && ! $request->routeIs('after-sales.*'))) {
+                    || ($actor->hasRole(ShippedUnitTrace::ROLE) && ! $request->routeIs('after-sales.*'))) {
                     return self::error('FORBIDDEN', __('You are not authorized to perform this action.'), 403, ['required_permissions' => []])
                         ->header('Cache-Control', 'private, no-store');
                 }
@@ -35,30 +40,37 @@ class ExecutionJson
                 }
             }
             $response = $mode === 'mobile' ? $next($request)
-                : app(\Illuminate\Session\Middleware\AuthenticateSession::class)->handle($request, $next);
-        } catch (\Illuminate\Auth\AuthenticationException) {
+                : app(AuthenticateSession::class)->handle($request, $next);
+        } catch (AuthenticationException) {
             $response = self::error('UNAUTHENTICATED', __('Authentication is required.'), 401);
         } catch (UniqueConstraintViolationException) {
             $response = self::error('STATE_CONFLICT', __('This identifier is already assigned.'), 409);
         } catch (BindingException|ShipmentLoadingException|\DomainException $exception) {
             $response = self::error('STATE_CONFLICT', $exception->getMessage(), 409);
+        } catch (\Throwable $exception) {
+            if (! ExecutionReceipt::isDeadlock($exception)) {
+                throw $exception;
+            }
+            $response = self::error('STATE_CONFLICT', '并发操作冲突，请重试。', 409);
         }
 
         $status = $response->getStatusCode();
         if ($status >= 300) {
             $body = $response instanceof JsonResponse ? $response->getData(true) : [];
             $exception = $response->exception ?? null;
-            $status = $exception instanceof \Illuminate\Session\TokenMismatchException || $response->isRedirection() ? 419 : $status;
-            if ($exception instanceof BindingException || $exception instanceof ShipmentLoadingException || $exception instanceof \DomainException) {
+            $status = $exception instanceof TokenMismatchException || $response->isRedirection() ? 419 : $status;
+            if (ExecutionReceipt::isDeadlock($exception)) {
+                $response = self::error('STATE_CONFLICT', '并发操作冲突，请重试。', 409);
+            } elseif ($exception instanceof BindingException || $exception instanceof ShipmentLoadingException || $exception instanceof \DomainException) {
                 $response = self::error('STATE_CONFLICT', $exception->getMessage(), 409);
             } elseif ($exception instanceof UniqueConstraintViolationException) {
                 $response = self::error('STATE_CONFLICT', __('This identifier is already assigned.'), 409);
             } elseif (($body['ok'] ?? null) !== false) {
                 if ($status === 422 && isset($body['errors']['quality_credential'], $request['quality_credential'])
-                    && $exception instanceof \Illuminate\Validation\ValidationException) {
+                    && $exception instanceof ValidationException) {
                     $status = 401;
                 } elseif ($status === 422 && isset($body['errors']['quality_challenge'], $request['quality_challenge'])
-                    && $exception instanceof \Illuminate\Validation\ValidationException) {
+                    && $exception instanceof ValidationException) {
                     $status = 409;
                 }
                 $code = match ($status) {

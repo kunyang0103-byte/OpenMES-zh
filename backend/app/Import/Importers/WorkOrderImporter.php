@@ -28,16 +28,16 @@ class WorkOrderImporter extends AbstractEntityImporter
     public function fields(): array
     {
         return [
-            'order_no' => ['label' => __('Order number'), 'required' => true, 'type' => 'text', 'aliases' => ['order no', 'orderno', 'order_number', 'wo_no', 'wo no', 'work_order', 'work order', 'nr zlecenia', 'numer zlecenia', 'zlecenie']],
-            'quantity' => ['label' => __('Quantity'), 'required' => true, 'type' => 'number', 'description' => __('Planned quantity, greater than 0.'), 'aliases' => ['qty', 'planned_qty', 'planned qty', 'amount', 'ilość', 'ilosc']],
-            'product_name' => ['label' => __('Product name'), 'required' => false, 'type' => 'text', 'description' => __('Free text, stored on the order.'), 'aliases' => ['product', 'item', 'item name', 'produkt', 'nazwa produktu']],
-            'line_code' => ['label' => __('Line code'), 'required' => false, 'type' => 'text', 'description' => __('Must match an existing production line code.'), 'aliases' => ['line', 'linecode', 'production_line', 'production line', 'linia']],
-            'product_type_code' => ['label' => __('Product type code'), 'required' => false, 'type' => 'text', 'description' => __('Must match an existing product type code.'), 'aliases' => ['product_type', 'product type', 'type code', 'type', 'kod produktu', 'indeks']],
-            'priority' => ['label' => __('Priority'), 'required' => false, 'type' => 'integer', 'aliases' => ['prio', 'priorytet']],
-            'due_date' => ['label' => __('Due date'), 'required' => false, 'type' => 'date', 'aliases' => ['due date', 'duedate', 'deadline', 'target date', 'delivery_date', 'termin']],
-            'description' => ['label' => __('Description'), 'required' => false, 'type' => 'text', 'aliases' => ['desc', 'notes', 'comment', 'remarks', 'opis', 'uwagi']],
-            'customer_order_no' => ['label' => __('Customer order number'), 'required' => false, 'type' => 'text', 'aliases' => ['customer order', 'customer_order', 'po number', 'nr zamówienia', 'zamówienie']],
-            'unit_price' => ['label' => __('Unit price'), 'required' => false, 'type' => 'number', 'aliases' => ['price', 'cena']],
+            'order_no' => ['label' => __('Order number'), 'required' => true, 'type' => 'text', 'aliases' => ['工单号', '工单编号', '工单编码', '生产工单号', '生产订单号', 'order no', 'orderno', 'order_number', 'wo_no', 'wo no', 'work_order', 'work order', 'nr zlecenia', 'numer zlecenia', 'zlecenie']],
+            'quantity' => ['label' => __('Quantity'), 'required' => true, 'type' => 'number', 'description' => __('Planned quantity, greater than 0.'), 'aliases' => ['数量', '计划数量', '计划产量', '工单数量', 'qty', 'planned_qty', 'planned qty', 'amount', 'ilość', 'ilosc']],
+            'product_name' => ['label' => __('Product name'), 'required' => false, 'type' => 'text', 'description' => __('Free text, stored on the order.'), 'aliases' => ['产品名称', '产品名', '品名', 'product', 'item', 'item name', 'produkt', 'nazwa produktu']],
+            'line_code' => ['label' => __('Line code'), 'required' => false, 'type' => 'text', 'description' => __('Must match an existing production line code.'), 'aliases' => ['产线编码', '产线代码', '产线编号', '产线', '生产线编码', 'line', 'linecode', 'production_line', 'production line', 'linia']],
+            'product_type_code' => ['label' => __('Product type code'), 'required' => false, 'type' => 'text', 'description' => __('Must match an existing product type code.'), 'aliases' => ['产品编码', '产品编号', '产品代码', '产品型号编码', '产品类型编码', '成品编码', 'product_type', 'product type', 'type code', 'type', 'kod produktu', 'indeks']],
+            'priority' => ['label' => __('Priority'), 'required' => false, 'type' => 'integer', 'aliases' => ['优先级', '优先顺序', 'prio', 'priorytet']],
+            'due_date' => ['label' => __('Due date'), 'required' => false, 'type' => 'date', 'aliases' => ['交期', '交货日期', '交付日期', '到期日', '截止日期', 'due date', 'duedate', 'deadline', 'target date', 'delivery_date', 'termin']],
+            'description' => ['label' => __('Description'), 'required' => false, 'type' => 'text', 'aliases' => ['备注', '描述', '说明', 'desc', 'notes', 'comment', 'remarks', 'opis', 'uwagi']],
+            'customer_order_no' => ['label' => __('Customer order number'), 'required' => false, 'type' => 'text', 'aliases' => ['客户订单号', '客户单号', 'customer order', 'customer_order', 'po number', 'nr zamówienia', 'zamówienie']],
+            'unit_price' => ['label' => __('Unit price'), 'required' => false, 'type' => 'number', 'aliases' => ['单价', '价格', 'price', 'cena']],
         ];
     }
 

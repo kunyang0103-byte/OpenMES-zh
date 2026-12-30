@@ -11,6 +11,7 @@ use App\Models\Shift;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderShiftEntry;
 use App\Support\ShiftWindow;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Reconciles a shift's flow for the handover screen: produced (shift entries and serial completions)
@@ -44,10 +45,14 @@ class ShiftHandoverCalculator
                 ->orWhere(fn ($unit) => $unit->whereNull('c.completed_at')
                     ->where('serial_units.produced_at', '>=', $start)->where('serial_units.produced_at', '<', $end)))
             ->distinct()->count('serial_units.id');
-        $produced = (int) round((float) $legacy) + $serial;
+        // The serial query counts good completions only. Add decisions to gross output and scrap together.
+        $decisions = DB::table('execution_scrap_decisions as d')->join('execution_cards as c', 'c.id', '=', 'd.original_card_id')
+            ->whereIn('c.work_order_id', clone $orders)
+            ->where('d.created_at', '>=', $start)->where('d.created_at', '<', $end)->count();
+        $produced = (int) round((float) $legacy) + $serial + $decisions;
 
         // Scrap reported during the window.
-        $scrap = (int) round((float) $byLine(
+        $scrap = $decisions + (int) round((float) $byLine(
             ScrapEntry::query()
                 ->where('reported_at', '>=', $start)->where('reported_at', '<', $end)
                 ->when($shiftId, fn ($q) => $q->where('shift_id', $shiftId))
@@ -56,9 +61,13 @@ class ShiftHandoverCalculator
         $good = max(0, $produced - $scrap);
 
         // Packed — pieces scanned at the packing station during the window.
-        $packed = (int) $byLine(
-            PackagingScanLog::query()->where('scanned_at', '>=', $start)->where('scanned_at', '<', $end)
-        )->count();
+        $serialPacked = SerialUnit::where('tenant_id', $tenantId)->where('status', '!=', SerialUnit::STATUS_SCRAPPED)
+            ->whereIn('work_order_id', (clone $orders)->whereNotNull('execution_release_id'))
+            ->where('packed_at', '>=', $start)->where('packed_at', '<', $end);
+        // Older stations logged only EAN scans, even on released orders. Prefer serials per order.
+        $packed = $serialPacked->count() + $byLine(PackagingScanLog::query())
+            ->whereNotIn('work_order_id', (clone $serialPacked)->select('work_order_id'))
+            ->where('scanned_at', '>=', $start)->where('scanned_at', '<', $end)->count();
 
         // WIP — open pallets (their accumulated qty) + still-unpacked good output.
         $openPalletsQuery = $byLine(Pallet::where('tenant_id', $tenantId)->where('status', PalletStatus::Open->value));

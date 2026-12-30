@@ -8,6 +8,7 @@ use App\Models\Line;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Support\ProductionFlow;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Inertia\Testing\AssertableInertia;
@@ -43,6 +44,7 @@ class WorkstationViewSelectionTest extends TestCase
         $this->operator->assignRole('Operator');
 
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
         $this->stationB = Workstation::factory()->create(['line_id' => $this->line->id, 'name' => 'Station B']);
         $this->stationA = Workstation::factory()->create(['line_id' => $this->line->id, 'name' => 'Station A']);
 
@@ -84,7 +86,7 @@ class WorkstationViewSelectionTest extends TestCase
 
     public function test_quick_count_targets_require_available_manual_work_at_the_selected_station(): void
     {
-        \App\Support\ProductionFlow::set(\App\Support\ProductionFlow::TRANSFER);
+        ProductionFlow::set(ProductionFlow::TRANSFER);
         $this->atStationB->update(['counting_source' => 'operator']);
         $batch = $this->atStationB->batches()->first();
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
@@ -109,7 +111,7 @@ class WorkstationViewSelectionTest extends TestCase
 
     public function test_each_ledger_order_carries_its_current_batch_routing_for_the_graph(): void
     {
-        \App\Support\ProductionFlow::set(\App\Support\ProductionFlow::TRANSFER);
+        ProductionFlow::set(ProductionFlow::TRANSFER);
         $batch = $this->atStationB->batches()->first();
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
         $second = $batch->steps()->where('step_number', 2)->first();
@@ -123,7 +125,7 @@ class WorkstationViewSelectionTest extends TestCase
             ->where('workOrders.0.routing.1.workstation.name', $this->stationB->name));
 
         // Whole-batch flow has no step ledger: no routing to draw.
-        \App\Support\ProductionFlow::set(\App\Support\ProductionFlow::WHOLE_BATCH);
+        ProductionFlow::set(ProductionFlow::WHOLE_BATCH);
         $this->workstationView('?workstation='.$this->stationB->id)
             ->assertInertia(fn (AssertableInertia $page) => $page->has('workOrders.0.routing', 0));
     }
@@ -318,6 +320,7 @@ class WorkstationViewSelectionTest extends TestCase
     {
         // A shared station on another line, with an order on that line waiting there.
         $packing = Workstation::factory()->create(['line_id' => Line::factory()->create()->id]);
+        $this->operator->lines()->attach($packing->line_id);
         $this->workOrderAt($packing)->update(['line_id' => $packing->line_id]);
 
         DB::table('system_settings')->updateOrInsert(

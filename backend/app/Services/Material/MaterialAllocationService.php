@@ -385,9 +385,9 @@ class MaterialAllocationService
         DB::transaction(function () use ($batch) {
             $allocations = MaterialAllocation::where('batch_id', $batch->id)
                 ->where('status', MaterialAllocation::STATUS_ALLOCATED)
-                ->lockForUpdate()
-                ->with(['material', 'lotPicks'])
-                ->get();
+                ->orderBy('id')->lockForUpdate()->get();
+            $this->lockMaterials($batch->workOrder?->process_snapshot['bom'] ?? [], $allocations->pluck('material_id')->all());
+            $allocations->load(['material', 'lotPicks']);
 
             foreach ($allocations as $allocation) {
                 // Bridge the picked lots into the ISA-95 genealogy table so
@@ -450,7 +450,7 @@ class MaterialAllocationService
                     'price_currency_snapshot' => $actualConsumed > 0 ? $allocation->material?->price_currency : null,
                 ]);
             }
-        });
+        }, attempts: 3);
     }
 
     public function returnForBatch(Batch $batch): void
@@ -578,10 +578,13 @@ class MaterialAllocationService
                 throw new \InvalidArgumentException('调整后分配量不能低于已消耗及报废数量。');
             }
             $chargeDelta = round(max($newAllocated, $used) - $this->chargedQuantity($allocation), 4);
-            $material = $allocation->material;
-
+            $material = Material::whereKey($allocation->material_id)->lockForUpdate()->first();
             if (! $material) {
-                throw new \DomainException('Allocation has no associated material.');
+                throw new \DomainException('分配记录缺少关联物料。');
+            }
+            $available = (float) $material->getRawOriginal('stock_quantity');
+            if ($chargeDelta > 0 && $this->blockNegativeStockEnabled() && round($available - $chargeDelta, 4) < 0) {
+                throw new InsufficientStockException($material, $chargeDelta, max(0.0, $available));
             }
 
             $this->stockMovements->record(
@@ -607,7 +610,7 @@ class MaterialAllocationService
             ]);
 
             return $allocation->fresh();
-        });
+        }, attempts: 3);
     }
 
     /**
@@ -735,6 +738,7 @@ class MaterialAllocationService
                 }
             }
 
+            $this->lockMaterials($bom);
             $allocations = collect();
 
             foreach ($bom as $bomItem) {
@@ -742,17 +746,17 @@ class MaterialAllocationService
                     continue;
                 }
 
+                $material = $this->resolveMaterial($bomItem);
+                if (! $material) {
+                    continue;
+                }
+
                 $existing = MaterialAllocation::where('batch_id', $batch->id)
-                    ->where('material_id', $bomItem['material_id'] ?? null)
+                    ->where('material_id', $material->id)
                     ->first();
                 if ($existing) {
                     $allocations->push($existing);
 
-                    continue;
-                }
-
-                $material = $this->resolveMaterial($bomItem);
-                if (! $material) {
                     continue;
                 }
 
@@ -810,7 +814,16 @@ class MaterialAllocationService
             }
 
             return $allocations;
-        });
+        }, attempts: 3);
+    }
+
+    private function lockMaterials(array $bom, array $extraIds = []): void
+    {
+        // Older snapshots may identify materials only by code.
+        $ids = array_filter([...array_column($bom, 'material_id'), ...$extraIds]);
+        $codes = array_filter(array_column($bom, 'material_code'));
+        Material::where(fn ($query) => $query->whereIn('id', $ids)->orWhereIn('code', $codes))
+            ->orderBy('id')->lockForUpdate()->get(['id']);
     }
 
     /**

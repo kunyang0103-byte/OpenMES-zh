@@ -10,6 +10,7 @@ use App\Models\MachineTag;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Machine\MachineCounterService;
 use App\Services\Machine\MachineSignalIngestor;
 use App\Services\WorkOrder\MachineProductionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -65,7 +66,7 @@ class MachineCountToProducedQtyTest extends TestCase
         ]);
 
         if ($countingSource === WorkOrder::COUNTING_MACHINE) {
-            $service = app(\App\Services\Machine\MachineCounterService::class);
+            $service = app(MachineCounterService::class);
             $service->configure($service->forSource($tag), ['workstation_id' => $workstation->id, 'batch_step_id' => $step->id,
                 'mode' => 'cumulative', 'kind' => 'good', 'note' => 'Test assignment'], User::factory()->create()->id);
         }
@@ -135,6 +136,7 @@ class MachineCountToProducedQtyTest extends TestCase
         $operator->assignRole('Operator');
 
         [$workOrder] = $this->scenario(WorkOrder::COUNTING_MACHINE, planned: 100);
+        $operator->lines()->attach($workOrder->line_id);
 
         $response = $this->actingAs($operator)
             ->withSession(['selected_line_id' => $workOrder->line_id])
@@ -151,6 +153,7 @@ class MachineCountToProducedQtyTest extends TestCase
         $operator->assignRole('Operator');
 
         [$workOrder] = $this->scenario(WorkOrder::COUNTING_OPERATOR, planned: 100);
+        $operator->lines()->attach($workOrder->line_id);
 
         $this->actingAs($operator)
             ->withSession(['selected_line_id' => $workOrder->line_id])

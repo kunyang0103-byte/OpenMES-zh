@@ -3,6 +3,7 @@
 namespace Tests\Feature\Web;
 
 use App\Models\CustomFieldDefinition;
+use App\Models\Issue;
 use App\Models\IssueType;
 use App\Models\Line;
 use App\Models\Material;
@@ -15,6 +16,7 @@ use App\Models\User;
 use App\Models\Worker;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -39,7 +41,7 @@ class CustomFieldEntityFormsTest extends TestCase
     {
         parent::setUp();
         Storage::fake();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
     }
@@ -222,14 +224,15 @@ class CustomFieldEntityFormsTest extends TestCase
 
         $this->actingAs($this->admin)->post('/admin/issues', $base)->assertSessionHasErrors('custom_fields.f_req');
         $this->post('/admin/issues', array_merge($base, ['custom_fields' => $this->values()]))->assertSessionHasNoErrors();
-        $this->assertSame(['x', 'y'], \App\Models\Issue::latest('id')->first()->custom_fields['f_multi'] ?? null);
+        $this->assertSame(['x', 'y'], Issue::latest('id')->first()->custom_fields['f_multi'] ?? null);
 
         $op = User::factory()->create();
         $op->assignRole('Operator');
+        $op->lines()->attach($wo->line_id);
         $this->actingAs($op)->withSession(['selected_line_id' => $wo->line_id])
             ->post('/operator/issue', array_merge($base, ['custom_fields' => $this->values()]))->assertSessionHasNoErrors();
-        $this->assertSame(2, \App\Models\Issue::count());
-        $this->assertSame('hello', \App\Models\Issue::latest('id')->first()->custom_fields['f_text'] ?? null);
+        $this->assertSame(2, Issue::count());
+        $this->assertSame('hello', Issue::latest('id')->first()->custom_fields['f_text'] ?? null);
     }
 
     public function test_definition_key_reusable_after_soft_delete(): void

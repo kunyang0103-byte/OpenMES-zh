@@ -6,6 +6,7 @@ use App\Models\EngineeringDocument;
 use App\Models\Material;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\WorkOrder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -110,10 +111,10 @@ class EngineeringDocumentTest extends TestCase
     {
         EngineeringDocument::factory()->create(['entity_type' => 'material', 'entity_id' => $this->material->id]);
 
-        // View allowed.
+        // The operator list only contains documents frozen on an authorized order.
         $this->actingAs($this->operator)
             ->getJson('/api/v1/engineering-documents?entity_type=material&entity_id='.$this->material->id)
-            ->assertOk();
+            ->assertOk()->assertJsonCount(0, 'data.data');
 
         // Upload forbidden (no manage permission).
         $this->actingAs($this->operator)
@@ -148,8 +149,11 @@ class EngineeringDocumentTest extends TestCase
             ->assertCreated();
         $id = $res->json('data.id');
 
-        $this->actingAs($this->operator)
-            ->get("/api/v1/engineering-documents/{$id}/download")
+        $this->postJson("/api/v1/engineering-documents/{$id}/release")->assertOk();
+        $order = WorkOrder::factory()->create(['process_snapshot' => ['engineering_documents' => [['document_id' => $id]]]]);
+        $this->operator->lines()->attach($order->line_id);
+        $this->actingAs($this->operator)->get("/api/v1/engineering-documents/{$id}/download")->assertNotFound();
+        $this->get("/api/v1/engineering-documents/{$id}/download?work_order_id={$order->id}")
             ->assertOk()
             ->assertHeader('X-Content-Type-Options', 'nosniff')
             // A CAD blob is a forced download served as an inert octet-stream, never

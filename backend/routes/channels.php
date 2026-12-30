@@ -1,12 +1,17 @@
 <?php
 
+use App\Extension\Contracts\ScopeProvider;
+use App\Models\Line;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
+use App\Sync\ShapeRegistry;
+use App\Sync\Shapes\WorkstationTypesShape;
 use Illuminate\Support\Facades\Broadcast;
 
 Broadcast::channel('operator-line.{line}', function ($user, string $line) {
-    if (! ctype_digit($line) || ! \App\Models\Line::whereKey($line)->exists()) {
+    if (! ctype_digit($line) || ! Line::whereKey($line)->exists()) {
         return false;
     }
     if ($user->hasAnyRole(['Admin', 'Supervisor'])) {
@@ -44,12 +49,17 @@ Broadcast::channel('col.{tenant}.{collection}', function ($user, string $tenant,
 
     // Same gate as the snapshot (CollectionController): the collection's own
     // access rule, so a user never gets live rows they can't load, or the reverse.
-    $shape = app(\App\Sync\ShapeRegistry::class)->find($collection);
+    $shape = app(ShapeRegistry::class)->find($collection);
     if ($shape === null || ! $shape->allows($user)) {
         return false;
     }
 
-    $sharedWorkstationTypes = $tenant === 'g' && $shape instanceof \App\Sync\Shapes\WorkstationTypesShape;
+    // A tenant/plant delta contains every line. Only snapshots apply the per-user line filter.
+    if (ShapeRegistry::requiresLineScope($shape, $user)) {
+        return false;
+    }
+
+    $sharedWorkstationTypes = $tenant === 'g' && $shape instanceof WorkstationTypesShape;
     if ($tenant !== $shape->tenantChannel($user) && ! $sharedWorkstationTypes) {
         return false;
     }
@@ -57,7 +67,7 @@ Broadcast::channel('col.{tenant}.{collection}', function ($user, string $tenant,
     // Whether this user may hear this partition — or, with none, the whole
     // collection. A person confined to one plant must not be able to subscribe
     // to the unpartitioned channel and receive every plant's rows.
-    return app(\App\Extension\Contracts\ScopeProvider::class)->allowsPartition($user, $collection, $partition);
+    return app(ScopeProvider::class)->allowsPartition($user, $collection, $partition);
 });
 
 /**
@@ -75,7 +85,7 @@ Broadcast::channel('shift-monitor.{workstation}', function ($user, string $works
     }
 
     return $user->hasAnyRole(['Admin', 'Supervisor'])
-        && \App\Models\Workstation::active()->onActiveLine($user->tenant_id)->whereKey($workstation)->exists();
+        && Workstation::active()->onActiveLine($user->tenant_id)->whereKey($workstation)->exists();
 });
 
 Broadcast::channel('mes.tenant.{tenant}.{topic}', function ($user, string $tenant, string $topic): bool {

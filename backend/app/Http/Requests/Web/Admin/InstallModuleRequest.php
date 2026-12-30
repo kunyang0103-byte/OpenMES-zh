@@ -13,9 +13,7 @@ class InstallModuleRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        // TabAccessMiddleware already restricts /admin/modules to users granted
-        // the Modules tab (Admin by default).
-        return true;
+        return $this->user()?->hasRole('Admin') && $this->user()->tenant_id === null;
     }
 
     public function rules(): array

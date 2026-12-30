@@ -5,8 +5,11 @@ namespace App\Services\Production;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\Line;
+use App\Models\ProcessTemplate;
+use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Scopes\TenantScope;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
@@ -44,9 +47,7 @@ class OperatorWorkstationSelection
         $raw = $request->query('line');
         if (is_numeric($raw)) {
             $id = (int) $raw;
-            $allowed = $user->hasRole('Admin') || $user->hasRole('Supervisor')
-                ? Line::whereKey($id)->exists()
-                : $user->lines()->where('lines.id', $id)->exists();
+            $allowed = $this->assignedLine($request, $id);
             $borrowed = ! $allowed && $allowShiftSupport && app(ShiftSupport::class)->allows($user, $id);
             if ($allowed || $borrowed) {
                 if ((int) $request->session()->get('selected_line_id') !== $id) {
@@ -72,6 +73,10 @@ class OperatorWorkstationSelection
 
                 return null;
             }
+        } elseif ($id && ! $this->assignedLine($request, (int) $id)) {
+            $request->session()->forget(['selected_line_id', 'selected_workstation_id', 'selected_shift_support_line_id']);
+
+            return null;
         }
         if ($id) {
             $request->session()->put('selected_line_id', $id);
@@ -103,6 +108,9 @@ class OperatorWorkstationSelection
      */
     public function servesWorkOrder(Request $request, WorkOrder $workOrder): bool
     {
+        if ($workOrder->tenant_id !== $request->user()?->tenant_id) {
+            return false;
+        }
         if ($this->onSelectedLine($request, $workOrder)) {
             return true;
         }
@@ -130,7 +138,7 @@ class OperatorWorkstationSelection
     {
         $step->loadMissing('batch.workOrder');
         $workOrder = $step->batch?->workOrder;
-        if (! $workOrder) {
+        if (! $workOrder || $workOrder->tenant_id !== $request->user()?->tenant_id) {
             return false;
         }
         if ($this->onSelectedLine($request, $workOrder)) {
@@ -157,6 +165,23 @@ class OperatorWorkstationSelection
         return (int) ($lineId ?? $workOrder->line_id) ?: null;
     }
 
+    private function assignedLine(Request $request, int $lineId): bool
+    {
+        $actor = $request->user();
+        if (! $actor) {
+            return false;
+        }
+
+        if ($actor->isWorkstationAccount()) {
+            return $actor->workstation()->where('line_id', $lineId)
+                ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->exists();
+        }
+
+        return $actor->hasAnyRole(['Admin', 'Supervisor'])
+            ? Line::where('tenant_id', $actor->tenant_id)->whereKey($lineId)->exists()
+            : $actor->lines()->where('lines.tenant_id', $actor->tenant_id)->whereKey($lineId)->exists();
+    }
+
     private function onSelectedLine(Request $request, WorkOrder $workOrder): bool
     {
         $user = $request->user();
@@ -166,7 +191,7 @@ class OperatorWorkstationSelection
             return false;
         }
 
-        return $lineId && (int) $workOrder->line_id === (int) $lineId;
+        return $lineId && (int) $workOrder->line_id === (int) $lineId && $this->assignedLine($request, (int) $lineId);
     }
 
     /**
@@ -187,6 +212,9 @@ class OperatorWorkstationSelection
         $user = $request->user();
         $stationId = $this->storedWorkstationId($request);
         if (! $user || ! $stationId) {
+            return null;
+        }
+        if (! Workstation::whereKey($stationId)->whereHas('line', fn ($q) => $q->where('tenant_id', $user->tenant_id))->exists()) {
             return null;
         }
         if ($user->account_type === 'workstation') {
@@ -219,9 +247,18 @@ class OperatorWorkstationSelection
         }
 
         // A workstation may belong to another line when routing spans lines.
-        return Workstation::whereKey($id)
+        $station = Workstation::whereKey($id)
+            ->whereHas('line', fn ($line) => $line->where('tenant_id', $request->user()->tenant_id))
+            ->when($request->user()->isWorkstationAccount(), fn ($q) => $q->whereKey($request->user()->workstation_id))
             ->when(! $allowOtherLines, fn ($q) => $q->where('line_id', $lineId))
             ->first();
+        if ($station && (int) $station->line_id !== $lineId && ! $this->assignedLine($request, $station->line_id)) {
+            $request->session()->forget('selected_workstation_id');
+
+            return null;
+        }
+
+        return $station;
     }
 
     /**
@@ -366,5 +403,18 @@ class OperatorWorkstationSelection
             : $steps->where('variant_group', $group);
 
         return $firstSteps->contains(fn ($s) => (int) ($s['workstation_id'] ?? 0) === (int) $workstation->id);
+    }
+
+    public static function mayViewTemplate(User $user, ProcessTemplate $template): bool
+    {
+        if ($user->isWorkstationAccount() || $template->tenant_id !== $user->tenant_id
+            || ! $template->productType()->where('tenant_id', $user->tenant_id)->exists()) {
+            return false;
+        }
+
+        return $user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('manage process templates')
+            || $template->productType->lines()->whereIn('lines.id', TenantScope::linesFor($user->tenant_id, $user)->select('id'))->exists()
+            || WorkOrder::forUser($user)->where('tenant_id', $user->tenant_id)
+                ->where('product_type_id', $template->product_type_id)->where('process_snapshot->template_id', $template->id)->exists();
     }
 }

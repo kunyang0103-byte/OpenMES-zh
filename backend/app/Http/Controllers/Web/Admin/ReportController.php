@@ -99,7 +99,7 @@ class ReportController extends Controller
         $filename = 'work-order-history_'.date('Y-m-d_H-i-s').'.csv';
 
         return response()->streamDownload(function () use ($orders) {
-            echo Csv::row([
+            echo "\xEF\xBB\xBF".Csv::row([
                 'Order', 'Product', 'Line', 'Status', 'Planned qty', 'Produced qty',
                 'Completed at', 'Execution (min)', 'LOTs', 'Issues',
             ]);
@@ -112,7 +112,7 @@ class ReportController extends Controller
                 ]);
             }
         }, null, [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }

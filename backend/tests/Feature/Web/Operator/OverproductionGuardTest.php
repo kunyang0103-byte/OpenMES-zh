@@ -4,11 +4,13 @@ namespace Tests\Feature\Web\Operator;
 
 use App\Models\Batch;
 use App\Models\Line;
+use App\Models\LineStatus;
 use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderShiftEntry;
 use App\Support\ProductionRules;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
@@ -34,6 +36,7 @@ class OverproductionGuardTest extends TestCase
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
     }
 
     private function allowOverproduction(bool $allow): void
@@ -127,7 +130,7 @@ class OverproductionGuardTest extends TestCase
 
     public function test_api_cannot_raise_a_batch_above_the_plan_when_overproduction_is_off(): void
     {
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->allowOverproduction(false);
         $admin = User::factory()->create();
         $admin->assignRole('Admin');
@@ -184,7 +187,7 @@ class OverproductionGuardTest extends TestCase
     {
         $this->allowOverproduction(false);
         DB::table('system_settings')->updateOrInsert(['key' => 'workflow_mode'], ['value' => json_encode('board_status')]);
-        $done = \App\Models\LineStatus::create(['name' => 'Done', 'color' => '#22c55e', 'sort_order' => 9, 'line_id' => $this->line->id, 'is_done_status' => true]);
+        $done = LineStatus::create(['name' => 'Done', 'color' => '#22c55e', 'sort_order' => 9, 'line_id' => $this->line->id, 'is_done_status' => true]);
         $order = $this->plainOrder(10);
         $move = fn (float $qty) => $this->actingAsOperator()->post("/operator/work-order/{$order->id}/line-status", ['line_status_id' => $done->id, 'produced_qty' => $qty]);
 

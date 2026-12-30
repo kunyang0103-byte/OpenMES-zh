@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\BatchStepDocument\StoreBatchStepDocumentRequest;
 use App\Models\BatchStep;
 use App\Models\BatchStepDocument;
+use App\Services\Lot\BatchReleaseService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -22,6 +23,9 @@ class BatchStepDocumentController extends Controller
      */
     public function store(StoreBatchStepDocumentRequest $request, BatchStep $batchStep): JsonResponse
     {
+        abort_unless($batchStep->batch, 404);
+        $this->authorize('view', BatchReleaseService::workOrderFor($batchStep->batch, $request->user()));
+
         $data = [
             'batch_step_id' => $batchStep->id,
             'name' => $request->validated('name'),
@@ -36,7 +40,7 @@ class BatchStepDocumentController extends Controller
             $file = $request->file('file');
             $data['file_path'] = $file->store('batch-step-documents');
             $data['original_name'] = $file->getClientOriginalName();
-            $data['mime_type'] = $file->getClientMimeType();
+            $data['mime_type'] = $file->getMimeType();
             $data['file_size'] = $file->getSize();
         }
 
@@ -57,7 +61,9 @@ class BatchStepDocumentController extends Controller
         // Authorize against the owning work order (same gate as the other
         // batch-step API actions) so a document can't be validated by id alone.
         $batchStepDocument->loadMissing('batchStep.batch.workOrder');
-        $this->authorize('view', $batchStepDocument->batchStep->batch->workOrder);
+        $batch = $batchStepDocument->batchStep?->batch;
+        abort_unless($batch, 404);
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, $request->user()));
 
         $batchStepDocument->markValidated($request->user());
 

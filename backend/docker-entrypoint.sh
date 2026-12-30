@@ -63,9 +63,10 @@ php -r '
     $names = [
         "APP_KEY", "APP_ENV", "APP_DEBUG", "APP_URL", "APP_TIMEZONE", "APP_LOCALE", "APP_FALLBACK_LOCALE",
         "LOG_CHANNEL", "LOG_STACK", "LOG_DAILY_DAYS", "LOG_LEVEL", "SESSION_PATH", "OPENMES_TELEMETRY", "QUEUE_CONNECTION",
+        "SESSION_SECURE_COOKIE", "OCTANE_HTTPS", "OCTANE_MAX_EXECUTION_TIME", "TRUSTED_PROXIES", "APP_UPDATE_CHECK_ENABLED", "ZPL_CJK_FONT",
         "DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD",
         "BROADCAST_CONNECTION", "REVERB_APP_ID", "REVERB_APP_KEY", "REVERB_APP_SECRET", "REVERB_HOST",
-        "REVERB_PORT", "REVERB_SCHEME", "REVERB_SERVER_HOST", "REVERB_SERVER_PORT",
+        "REVERB_PORT", "REVERB_SCHEME", "REVERB_SERVER_HOST", "REVERB_SERVER_PORT", "REVERB_ALLOWED_ORIGINS",
     ];
     $lines = file(".env", FILE_IGNORE_NEW_LINES);
     if ($lines === false) {
@@ -73,7 +74,7 @@ php -r '
     }
     foreach ($names as $name) {
         $value = getenv($name);
-        if ($value === false || $value === "") {
+        if ($value === false || ($value === "" && !in_array($name, ["TRUSTED_PROXIES", "REVERB_ALLOWED_ORIGINS"], true))) {
             continue;
         }
         $entry = $name."=\"".addcslashes($value, "\\\"\$\n\r\t")."\"";
@@ -220,8 +221,6 @@ php artisan config:cache
 php artisan route:cache
 php artisan view:cache
 
-echo "[OpenMES] Ready at http://localhost:8080"
-
 # ── Background workers (primary only) ───────────────────────────────────────
 # Check existing files before each start. Keep rotating while schedule:work
 # stays alive, without leaving a writer attached to the renamed file.
@@ -251,23 +250,57 @@ write_worker_log() {
     done
 }
 
-if [ "$IS_PRIMARY" = "1" ]; then
-    (
-        set +e
-        while true; do
-            prepare_worker_log storage/logs/scheduler.log || true
-            php artisan schedule:work 2>&1 | write_worker_log storage/logs/scheduler.log || true
-            sleep 2
-        done
-    ) &
-    (
-        set +e
-        while true; do
-            prepare_worker_log storage/logs/queue-worker.log || true
-            php artisan queue:work --sleep=1 --tries=5 --max-time=3600 2>&1 | write_worker_log storage/logs/queue-worker.log || true
-            sleep 2
-        done
-    ) &
+# Keep the PHP PID separate from the log reader. In a pipeline $! would
+# identify the reader, so queue:work would never see the shutdown signal.
+supervise_worker() {
+    stopping=0
+    child=
+    trap 'stopping=1; if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi' TERM INT QUIT
+    while [ "$stopping" = 0 ]; do
+        "$@" &
+        child=$!
+        if [ "$stopping" = 1 ]; then kill -TERM "$child" 2>/dev/null || true; fi
+        wait "$child" || true
+        if [ "$stopping" = 1 ]; then
+            # A trapped signal interrupts wait before the worker finishes its job.
+            wait "$child" 2>/dev/null || true
+            break
+        fi
+        child=
+        sleep 2
+    done
+}
+
+if [ "$IS_PRIMARY" != "1" ]; then
+    exec "$@"
 fi
 
-exec "$@"
+shutdown() {
+    trap '' TERM INT QUIT
+    for pid in "$server" "$scheduler" "$queue"; do
+        if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; fi
+    done
+    # Both readers exit on EOF after the last worker closes its pipe.
+    wait || true
+    rm -f "$pipes/scheduler" "$pipes/queue"
+    rmdir "$pipes"
+}
+
+pipes=$(mktemp -d)
+mkfifo "$pipes/scheduler" "$pipes/queue"
+prepare_worker_log storage/logs/scheduler.log
+prepare_worker_log storage/logs/queue-worker.log
+write_worker_log storage/logs/scheduler.log < "$pipes/scheduler" &
+supervise_worker php artisan schedule:work > "$pipes/scheduler" 2>&1 &
+scheduler=$!
+write_worker_log storage/logs/queue-worker.log < "$pipes/queue" &
+supervise_worker php artisan queue:work --sleep=1 --tries=5 --memory=220 --max-time=3600 > "$pipes/queue" 2>&1 &
+queue=$!
+trap 'shutdown; exit 0' TERM INT QUIT
+"$@" &
+server=$!
+status=0
+wait "$server" || status=$?
+server=
+shutdown
+exit "$status"

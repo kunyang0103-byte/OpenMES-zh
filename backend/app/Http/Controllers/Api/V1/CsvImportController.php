@@ -59,11 +59,14 @@ class CsvImportController extends Controller
                     'preview' => $parseResult['preview'],
                     'total_rows' => $parseResult['total_rows'],
                 ],
-                'message' => 'CSV uploaded successfully',
+                'message' => 'CSV 文件上传成功。',
             ]);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            if (isset($filePath)) {
+                $this->csvParser->cleanupTemporary($filePath);
+            }
             Log::error('CSV upload failed', [
-                'error' => $e->getMessage(),
+                'exception' => $e::class,
             ]);
 
             return response()->json([
@@ -96,11 +99,19 @@ class CsvImportController extends Controller
             || ($uploadData['tenant_id'] ?? null) !== $request->user()->tenant_id
         ) {
             return response()->json([
-                'message' => 'Upload session expired. Please re-upload the CSV file.',
+                'message' => '上传记录已过期，请重新上传 CSV 文件。',
             ], 404);
         }
 
         try {
+            // Claim before parsing the mapping so an exception can safely
+            // discard this file without racing a second submit or a running job.
+            $claimKey = 'csv_import_started_'.$validated['upload_id'];
+            $claimed = cache()->add($claimKey, true, now()->addHours(2));
+            if (! $claimed) {
+                return response()->json(['message' => '该文件已提交导入，请查看导入记录。'], 409);
+            }
+
             // Validate mapping (line_code becomes optional when a target line is set)
             $errors = $this->csvParser->validateMapping(
                 $uploadData['headers'],
@@ -109,17 +120,12 @@ class CsvImportController extends Controller
             );
 
             if (! empty($errors)) {
+                cache()->forget($claimKey);
+
                 return response()->json([
-                    'message' => 'Invalid column mapping',
+                    'message' => '列映射无效。',
                     'errors' => $errors,
                 ], 422);
-            }
-
-            // Concurrent execution requests for the same upload must share one job.
-            $claimKey = 'csv_import_started_'.$validated['upload_id'];
-            $claimed = cache()->add($claimKey, true, now()->addHours(2));
-            if (! $claimed) {
-                return response()->json(['message' => '该文件已提交导入，请查看导入记录。'], 409);
             }
 
             // Save mapping template if requested
@@ -158,12 +164,11 @@ class CsvImportController extends Controller
                     'status' => 'PENDING',
                     'total_rows' => $uploadData['total_rows'],
                 ],
-                'message' => 'CSV import started. You will be notified when it completes.',
+                'message' => 'CSV 导入已开始，完成后将通知您。',
             ], 202);
         } catch (\Throwable $e) {
             Log::error('CSV import execution failed', [
-                'upload_id' => $validated['upload_id'],
-                'exception' => $e,
+                'exception' => $e::class,
             ]);
             // Only release the upload if we never created the job or atomically cancelled it
             // before a worker started. A sync worker may already have processed the file.
@@ -173,7 +178,12 @@ class CsvImportController extends Controller
                     'completed_at' => now(),
                     'error_log' => json_encode([['error' => '导入启动失败，请联系管理员查看日志。']]),
                 ]) === 1)) {
-                cache()->forget($claimKey);
+                // No running job owns this file. End the upload as well so
+                // a retry cannot be queued with a stale file path.
+                cache()->forget("csv_upload_{$validated['upload_id']}");
+                $this->csvParser->cleanupTemporary($uploadData['file_path']);
+                // Keep the claim until expiry. Another request may have read
+                // the upload metadata just before it was invalidated.
             }
 
             return response()->json([
@@ -191,7 +201,7 @@ class CsvImportController extends Controller
             $csvImport->tenant_id === $request->user()->tenant_id
             && (int) $csvImport->user_id === (int) $request->user()->id,
             403,
-            'Forbidden'
+            '无权查看此导入记录。'
         );
 
         return response()->json([
@@ -285,7 +295,7 @@ class CsvImportController extends Controller
 
         return response()->json([
             'data' => $mapping,
-            'message' => 'Mapping template saved successfully',
+            'message' => '映射模板保存成功。',
         ]);
     }
 }

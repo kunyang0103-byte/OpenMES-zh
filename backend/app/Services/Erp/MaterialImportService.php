@@ -92,6 +92,25 @@ class MaterialImportService
                 return $this->skipped();
             }
 
+            // Validate before resolving a material type, which may create a record.
+            foreach (['stock_quantity' => '库存', 'min_stock_level' => '安全库存', 'unit_price' => '单价', 'default_scrap_percentage' => '默认报废率'] as $field => $label) {
+                if (! isset($row[$field])) {
+                    continue;
+                }
+                $value = $row[$field];
+                if (! is_numeric($value) || ! is_finite((float) $value) || $value < 0) {
+                    return $this->error($field, $label.'必须为有效的非负数。');
+                }
+                if ($field === 'default_scrap_percentage' && $value > 100) {
+                    return $this->error($field, '默认报废率必须在 0 到 100 之间。');
+                }
+                $rounded = round((float) $value, $field === 'default_scrap_percentage' ? 2 : 4);
+                if (($value > 0 && $rounded <= 0) || $rounded >= ($field === 'unit_price' ? 100_000_000 : 100_000_000_000_000)) {
+                    return $this->error($field, $label.'超出可保存的范围或精度。');
+                }
+                $row[$field] = $rounded;
+            }
+
             // Only what the row says: an update must not overwrite the ERP
             // identity or the name with derived defaults just because a column
             // was not mapped. Create fills the defaults in below.

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\StoreLotSequenceRequest;
 use App\Http\Requests\Api\V1\UpdateLotSequenceRequest;
 use App\Models\LotSequence;
+use App\Models\ProductType;
 use App\Services\Lot\LotService;
 use Illuminate\Http\JsonResponse;
 
@@ -31,11 +32,7 @@ class LotSequenceController extends Controller
         $data['year_prefix'] = $data['year_prefix'] ?? true;
         $data['pad_size'] = $data['pad_size'] ?? 4;
 
-        $data['prefix'] ??= '';
-        $data['reset_period'] ??= 'none';
-        $sequence = new LotSequence($data);
-        $sequence->assertResetConfiguration();
-        $sequence->save();
+        $sequence = $request->persist($data);
 
         return response()->json([
             'message' => 'LOT sequence created',
@@ -45,12 +42,7 @@ class LotSequenceController extends Controller
 
     public function update(UpdateLotSequenceRequest $request, LotSequence $lotSequence): JsonResponse
     {
-        $data = $request->validated();
-        if (array_key_exists('reset_period', $data)) {
-            $data['reset_period'] ??= 'none';
-        }
-        $lotSequence->fill($data)->assertResetConfiguration();
-        $lotSequence->save();
+        $lotSequence = $request->persist($request->validated(), $lotSequence);
 
         return response()->json([
             'message' => 'LOT sequence updated',
@@ -67,7 +59,7 @@ class LotSequenceController extends Controller
 
     public function preview(LotService $lotService, ?int $productTypeId = null): JsonResponse
     {
-        $productType = $productTypeId ? \App\Models\ProductType::find($productTypeId) : null;
+        $productType = $productTypeId ? ProductType::findOrFail($productTypeId) : null;
         $preview = $lotService->previewNext($productType);
 
         return response()->json([

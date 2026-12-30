@@ -236,6 +236,28 @@ class QualityAnalyticsController
             $this->addScrap($lines, $line?->id ?? 0, $qty, ['line_id' => $line?->id, 'line_name' => $line?->name ?? '未指定产线']);
         }
 
+        $decisions = DB::table('execution_scrap_decisions as d')
+            ->join('execution_cards as c', 'c.id', '=', 'd.original_card_id')
+            ->join('work_orders as w', 'w.id', '=', 'c.work_order_id')
+            ->leftJoin('lines as l', fn ($join) => $join->on('l.id', '=', 'w.line_id')->where('l.tenant_id', $tenantId))
+            ->whereIn('c.work_order_id', $orders(WorkOrder::query())->select('id'))
+            ->where('d.created_at', '>=', $from)->where('d.created_at', '<', $until)
+            ->select(['d.id', 'd.created_at', 'd.reason', 'l.id as line_id', 'l.name as line_name']);
+        foreach ($decisions->lazyById(500, 'd.id', 'id') as $decision) {
+            $date = substr($decision->created_at, 0, 10);
+            $daily[$date] ??= $this->emptyDay($date);
+            $daily[$date]['scrap_qty']++;
+            $count++;
+            $total++;
+            $this->addScrap($reasons, 'execution:'.$decision->reason, 1, [
+                'scrap_reason_id' => null, 'code' => 'EXECUTION_SCRAP', 'name' => $decision->reason, 'category' => 'execution',
+            ]);
+            $this->addScrap($categories, 'execution', 1, ['category' => 'execution']);
+            $this->addScrap($lines, $decision->line_id ?? 0, 1, [
+                'line_id' => $decision->line_id, 'line_name' => $decision->line_name ?? '未指定产线',
+            ]);
+        }
+
         return [
             'total_qty' => round($total, 2), 'total_entries' => $count,
             'by_reason' => $this->pareto(collect($reasons), 'qty'),

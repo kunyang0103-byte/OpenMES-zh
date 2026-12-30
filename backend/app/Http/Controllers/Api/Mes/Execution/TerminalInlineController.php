@@ -692,14 +692,8 @@ class TerminalInlineController
         $order = Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: true);
         abort_unless((int) $order->line_id === (int) $station->line_id && $this->container($row)['status'] === 'closed', 404);
         $request->query->remove('template');
-        $labels = app(LabelPrintController::class);
-        if ($type === 'pallet' || $format === 'pdf') {
-            return $labels->renderContainerForAuthorized($request, $row, $format);
-        }
 
-        $code = str_replace(['^', '~', "\r", "\n"], '', $row->carton_no);
-
-        return response("^XA^FO30,30^BCN,90,Y,N,N^FD{$code}^FS^XZ", 200, ['Content-Type' => 'application/zpl']);
+        return app(LabelPrintController::class)->renderContainerForAuthorized($request, $row, $format);
     }
 
     public function badPart(ExecutionRequest $request, BadPartController $cases)

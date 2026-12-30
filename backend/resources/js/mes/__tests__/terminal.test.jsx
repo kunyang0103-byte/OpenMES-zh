@@ -405,6 +405,41 @@ describe('半成品原码流转', () => {
 });
 
 describe('fixed station terminal', () => {
+    it('工牌预检断网时不回显扫码值，手动重试先核对会话再继续作业', async () => {
+        let attempts = 0;
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) {
+                if (++attempts === 1) throw new TypeError('网络异常');
+                return Response.json({ status: 'not_badge' });
+            }
+            if (path.endsWith('/scan')) return Response.json({ status: 'started', message: '已开工' });
+        });
+        const code = crypto.randomUUID();
+        await scan(code);
+        expect(container.textContent).toContain('重试本次扫码');
+        expect(container.textContent).not.toContain(code);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        fetcher.mockClear();
+        await click('重试本次扫码');
+        expect(fetcher.mock.calls[0][0]).toBe('/station-terminal/session');
+        expect(JSON.parse(calls('/station-terminal/badge')[0][1].body)).toMatchObject({ code, revision: session.revision });
+        expect(calls('/station-terminal/scan')).toHaveLength(1);
+        expect(JSON.parse(calls('/station-terminal/scan')[0][1].body).code).toBe(code);
+        expect(container.textContent).not.toContain('重试本次扫码');
+    });
+
+    it('预检超时后工位会话变更时不再重发旧工牌', async () => {
+        const assigned = { ...session };
+        await mountTerminal({ job: null }, () => { throw new TypeError('网络异常'); }, assigned);
+        await scan(crypto.randomUUID());
+        assigned.revision++;
+        await click('重试本次扫码');
+        expect(calls('/station-terminal/badge')).toHaveLength(1);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        expect(container.textContent).not.toContain('重试本次扫码');
+        expect(container.textContent).toContain('工位或操作员已变化');
+    });
+
     it('识别为非工牌后直接提交作业扫码，完成后只刷新一次会话和工位作业', async () => {
         await mountTerminal({ job: null }, (path) => {
             if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });

@@ -3,11 +3,17 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\IssueType;
+use App\Models\Line;
+use App\Models\LineStatus;
 use App\Models\MachineConnection;
 use App\Models\MachineMessage;
 use App\Models\MachineTopic;
 use App\Models\MqttConnection;
 use App\Models\TopicMapping;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Rules\VisibleToCaller;
 use App\Support\WebhookUrlGuard;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -165,7 +171,7 @@ class ConnectivityController extends Controller
     public function listTopics(Request $request): JsonResponse
     {
         $this->authorize('viewAny', MachineConnection::class);
-        $query = MachineTopic::query()->with('machineConnection')->withCount('mappings');
+        $query = MachineTopic::whereHas('machineConnection')->with('machineConnection')->withCount('mappings');
         if ($connId = $request->query('machine_connection_id')) {
             $query->where('machine_connection_id', $connId);
         }
@@ -178,6 +184,7 @@ class ConnectivityController extends Controller
 
     public function showTopic(MachineTopic $machineTopic): JsonResponse
     {
+        abort_unless(MachineTopic::whereKey($machineTopic->id)->whereHas('machineConnection')->exists(), 404);
         $this->authorize('viewAny', MachineConnection::class);
         $machineTopic->load(['machineConnection', 'mappings']);
 
@@ -188,7 +195,7 @@ class ConnectivityController extends Controller
     {
         $this->authorize('create', MachineConnection::class); // admin only
         $validated = $request->validate([
-            'machine_connection_id' => ['required', 'integer', 'exists:machine_connections,id'],
+            'machine_connection_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => MachineConnection::query())],
             'topic_pattern' => ['required', 'string', 'max:500'],
             'payload_format' => ['required', 'in:json,plain,csv,hex'],
             'description' => ['nullable', 'string', 'max:500'],
@@ -205,6 +212,7 @@ class ConnectivityController extends Controller
 
     public function updateTopic(Request $request, MachineTopic $machineTopic): JsonResponse
     {
+        abort_unless(MachineTopic::whereKey($machineTopic->id)->whereHas('machineConnection')->exists(), 404);
         $this->authorize('create', MachineConnection::class);
         $validated = $request->validate([
             'topic_pattern' => ['required', 'string', 'max:500'],
@@ -223,6 +231,7 @@ class ConnectivityController extends Controller
 
     public function deleteTopic(MachineTopic $machineTopic): JsonResponse
     {
+        abort_unless(MachineTopic::whereKey($machineTopic->id)->whereHas('machineConnection')->exists(), 404);
         $this->authorize('create', MachineConnection::class); // admin only
         $machineTopic->delete();
 
@@ -231,6 +240,7 @@ class ConnectivityController extends Controller
 
     public function toggleTopicActive(MachineTopic $machineTopic): JsonResponse
     {
+        abort_unless(MachineTopic::whereKey($machineTopic->id)->whereHas('machineConnection')->exists(), 404);
         $this->authorize('create', MachineConnection::class);
         $machineTopic->update(['is_active' => ! $machineTopic->is_active]);
 
@@ -242,7 +252,7 @@ class ConnectivityController extends Controller
     public function listMappings(Request $request): JsonResponse
     {
         $this->authorize('viewAny', MachineConnection::class);
-        $query = TopicMapping::query()->with('topic');
+        $query = TopicMapping::whereHas('topic.machineConnection')->with('topic');
         if ($topicId = $request->query('machine_topic_id')) {
             $query->where('machine_topic_id', $topicId);
         }
@@ -255,6 +265,7 @@ class ConnectivityController extends Controller
 
     public function showMapping(TopicMapping $topicMapping): JsonResponse
     {
+        abort_unless(TopicMapping::whereKey($topicMapping->id)->whereHas('topic.machineConnection')->exists(), 404);
         $this->authorize('viewAny', MachineConnection::class);
         $topicMapping->load('topic');
 
@@ -276,6 +287,7 @@ class ConnectivityController extends Controller
 
     public function updateMapping(Request $request, TopicMapping $topicMapping): JsonResponse
     {
+        abort_unless(TopicMapping::whereKey($topicMapping->id)->whereHas('topic.machineConnection')->exists(), 404);
         $this->authorize('create', MachineConnection::class);
         $validated = $this->validateMappingPayload($request, false);
 
@@ -302,7 +314,7 @@ class ConnectivityController extends Controller
             'priority' => ['required', 'integer', 'min:1', 'max:9999'],
         ];
         if ($includeTopicId) {
-            $rules['machine_topic_id'] = ['required', 'integer', 'exists:machine_topics,id'];
+            $rules['machine_topic_id'] = ['bail', 'required', 'integer', new VisibleToCaller(fn () => MachineTopic::whereHas('machineConnection'))];
         }
         $validated = $request->validate($rules);
 
@@ -329,6 +341,21 @@ class ConnectivityController extends Controller
             throw ValidationException::withMessages([
                 'action_params' => [__('Action parameters must be a JSON object.')],
             ]);
+        }
+
+        $params = $validated['action_params'] ?? [];
+        foreach ([
+            'line_id' => Line::query(),
+            'workstation_id' => Workstation::whereHas('line'),
+            'order_id' => WorkOrder::query(),
+            'work_order_id' => WorkOrder::query(),
+            'issue_type_id' => IssueType::query(),
+            'status_id' => LineStatus::where(fn ($q) => $q->whereNull('line_id')->orWhereHas('line')),
+        ] as $key => $targets) {
+            if (isset($params[$key]) && (! is_scalar($params[$key]) || ! ctype_digit((string) $params[$key])
+                || ! $targets->whereKey((int) $params[$key])->exists())) {
+                throw ValidationException::withMessages(['action_params' => '动作参数包含无效或无权限的目标。']);
+            }
         }
 
         if ($validated['action_type'] === TopicMapping::ACTION_WEBHOOK_FORWARD) {
@@ -362,6 +389,7 @@ class ConnectivityController extends Controller
 
     public function deleteMapping(TopicMapping $topicMapping): JsonResponse
     {
+        abort_unless(TopicMapping::whereKey($topicMapping->id)->whereHas('topic.machineConnection')->exists(), 404);
         $this->authorize('create', MachineConnection::class);
         $topicMapping->delete();
 
@@ -374,7 +402,7 @@ class ConnectivityController extends Controller
     {
         $this->authorize('viewAny', MachineConnection::class);
 
-        $query = MachineMessage::query()->with('connection');
+        $query = MachineMessage::whereHas('connection')->with('connection');
         if ($connId = $request->query('machine_connection_id')) {
             $query->where('machine_connection_id', $connId);
         }
@@ -404,6 +432,7 @@ class ConnectivityController extends Controller
 
     public function showMessage(MachineMessage $machineMessage): JsonResponse
     {
+        abort_unless(MachineMessage::whereKey($machineMessage->id)->whereHas('connection')->exists(), 404);
         $this->authorize('viewAny', MachineConnection::class);
         $machineMessage->load('connection');
 

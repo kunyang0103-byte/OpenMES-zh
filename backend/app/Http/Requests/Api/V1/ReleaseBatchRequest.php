@@ -3,13 +3,17 @@
 namespace App\Http\Requests\Api\V1;
 
 use App\Models\Batch;
+use App\Services\Lot\BatchReleaseService;
 use Illuminate\Foundation\Http\FormRequest;
 
 class ReleaseBatchRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return true;
+        $user = $this->user();
+
+        return $user && BatchReleaseService::mayRelease($user)
+            && $user->can('view', BatchReleaseService::workOrderFor($this->route('batch'), $user));
     }
 
     public function rules(): array

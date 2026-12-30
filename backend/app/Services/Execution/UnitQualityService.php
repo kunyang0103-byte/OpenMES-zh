@@ -116,10 +116,44 @@ class UnitQualityService
         }
     }
 
+    public function lockBatchUnits(SerialUnit $unit, User $actor): SerialUnit
+    {
+        $batchId = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->value('batch_id') ?? $unit->batch_id;
+        $orderIds = [$unit->work_order_id];
+        $unitIds = [$unit->id];
+        if ($batchId !== null) {
+            $cards = DB::table('execution_cards')->where('batch_id', $batchId)->get(['work_order_id', 'serial_unit_id']);
+            $orderIds = [...$orderIds, ...$cards->pluck('work_order_id')->all()];
+            $unitIds = [...$unitIds, ...$cards->pluck('serial_unit_id')->all()];
+        }
+        $orderIds = array_values(array_unique(array_filter($orderIds)));
+        $unitIds = array_values(array_unique(array_filter($unitIds)));
+        if ($orderIds !== []) {
+            Execution::lockForNoKeyUpdate(
+                WorkOrder::where('tenant_id', $actor->tenant_id)->whereIn('id', $orderIds)->orderBy('id')
+            )->get(['id']);
+        }
+        $locked = Execution::lockForNoKeyUpdate(
+            SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('id', $unitIds)->orderBy('id')
+        )->get()->keyBy('id');
+        abort_unless($locked->has($unit->id), 404);
+
+        return $locked->get($unit->id);
+    }
+
     public function ipqc(SerialUnit $unit, int $number, bool $passed, bool $batchScope, string $notes, User $actor, ?int $station = null, bool $shiftSupport = false, ?int $defectCodeId = null): void
+    {
+        DB::transaction(fn () => $this->recordIpqc($unit, $number, $passed, $batchScope, $notes, $actor, $station, $shiftSupport, $defectCodeId), attempts: 3);
+    }
+
+    private function recordIpqc(SerialUnit $unit, int $number, bool $passed, bool $batchScope, string $notes, User $actor, ?int $station, bool $shiftSupport, ?int $defectCodeId): void
     {
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
+        if ($batchScope && ! $passed) {
+            // Serialise batch orders and units in ascending ID order before testing for an existing batch hold.
+            $unit = $this->lockBatchUnits($unit, $actor);
+        }
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::unitStep($plan, $number);
@@ -200,6 +234,12 @@ class UnitQualityService
     private function applyHold(object $card, bool $batchScope, User $actor): void
     {
         $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)->when(! $batchScope, fn ($q) => $q->where('id', $card->id));
+        if ($batchScope) {
+            $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->whereIn('id', (clone $cards)->select('work_order_id'));
+            Execution::lockForNoKeyUpdate($orders->orderBy('id'))->get(['id']);
+            $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('id', (clone $cards)->select('serial_unit_id'));
+            Execution::lockForNoKeyUpdate($units->orderBy('id'))->get(['id']);
+        }
         app(ProductionTimeService::class)->interruptCards(clone $cards, $actor);
         StationAssignments::releaseTerminalWork((clone $cards)->pluck('id')->all());
         (clone $cards)->update(['fqc_at' => null, 'fqc_by' => null, 'fqc_results' => null, 'updated_at' => now()]);

@@ -16,7 +16,7 @@ class UpdateWebhookAllowlistRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return (bool) $this->user()?->hasRole('Admin');
+        return $this->user()?->hasRole('Admin') && $this->user()->tenant_id === null;
     }
 
     protected function prepareForValidation(): void

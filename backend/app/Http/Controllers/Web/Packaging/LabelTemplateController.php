@@ -6,7 +6,9 @@ use App\Http\Controllers\Concerns\StaysOnList;
 use App\Http\Controllers\Controller;
 use App\Models\LabelTemplate;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 /** Label templates: a list that creates and edits in a drawer, like the other admin lists. */
@@ -80,10 +82,28 @@ class LabelTemplateController extends Controller
 
     public function destroy(LabelTemplate $labelTemplate)
     {
-        $labelTemplate->delete();
+        self::deleteForScope($labelTemplate, request()->user()->tenant_id);
 
         return redirect()->route('packaging.label-templates.index')
             ->with('success', __('Label template deleted.'));
+    }
+
+    /** Both legacy endpoints must lock the same tenant/type before counting. */
+    public static function deleteForScope(LabelTemplate $labelTemplate, ?int $tenantId): void
+    {
+        DB::transaction(function () use ($labelTemplate, $tenantId) {
+            $templates = LabelTemplate::forScope($tenantId)->forType($labelTemplate->type)
+                ->orderBy('id')->lockForUpdate()->get();
+            $template = $templates->findOrFail($labelTemplate->id);
+            if ($templates->count() === 1 || $template->is_default) {
+                $only = $templates->count() === 1;
+                $message = $only ? '每种标签类型至少需保留一个模板。' : '请先将其他模板设为默认后再删除。';
+                throw ValidationException::withMessages([
+                    ($only ? 'type' : 'is_default') => [$message],
+                ]);
+            }
+            $template->delete();
+        }, 3);
     }
 
     public function setDefault(LabelTemplate $labelTemplate)
@@ -98,7 +118,7 @@ class LabelTemplateController extends Controller
     private function validateRequest(Request $request): array
     {
         $request->validate([
-            'name' => 'required|string|max:255',
+            'name' => 'required|string|max:255|not_regex:/\x00/',
             'type' => ['required', Rule::in(array_keys(LabelTemplate::TYPES))],
             'size' => ['required', Rule::in(array_keys(LabelTemplate::SIZES))],
             'barcode_format' => ['required', Rule::in(array_keys(LabelTemplate::BARCODE_FORMATS))],

@@ -12,6 +12,7 @@ use App\Import\ImportRegistry;
 use App\Jobs\ProcessDataImport;
 use App\Models\CsvImport;
 use App\Models\CsvImportMapping;
+use App\Models\Line;
 use App\Models\User;
 use App\Services\Import\ParseHealth;
 use App\Services\Import\RowMapper;
@@ -20,6 +21,7 @@ use App\Support\Csv;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response as InertiaResponse;
 
@@ -70,7 +72,7 @@ class DataImportController extends Controller
             'entities' => $this->entityList(),
             'entity' => $importer->describe(),
             'profiles' => $this->profilesFor($importer),
-            'lines' => \App\Models\Line::where('is_active', true)->orderBy('name')->get(['id', 'name']),
+            'lines' => Line::where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'limits' => [
                 'maxSizeMb' => (int) (UploadImportFileRequest::MAX_KB / 1024),
                 'delimiters' => SpreadsheetReader::DELIMITERS,
@@ -102,7 +104,7 @@ class DataImportController extends Controller
         } catch (\Throwable $e) {
             Storage::disk('local')->delete($path);
 
-            throw \Illuminate\Validation\ValidationException::withMessages([
+            throw ValidationException::withMessages([
                 'file' => __('The file could not be read. Check the format, separator and encoding.'),
             ]);
         }
@@ -110,7 +112,7 @@ class DataImportController extends Controller
         if ($parsed['headers'] === []) {
             Storage::disk('local')->delete($path);
 
-            throw \Illuminate\Validation\ValidationException::withMessages([
+            throw ValidationException::withMessages([
                 'file' => __('The file has no header row.'),
             ]);
         }
@@ -213,7 +215,11 @@ class DataImportController extends Controller
 
         $fileOptions = $request->fileOptions();
         $path = Storage::disk('local')->path($upload['file_path']);
-        $parsed = $this->reader->read($path, $fileOptions, self::PREVIEW_ROWS);
+        try {
+            $parsed = $this->reader->read($path, $fileOptions, self::PREVIEW_ROWS);
+        } catch (\Throwable) {
+            return response()->json(['message' => '无法读取导入文件，请检查文件格式、分隔符和编码后重试。'], 422);
+        }
 
         // The settings the user just previewed are the ones process() must run
         // with, so remember them alongside the upload. The run options travel
@@ -385,7 +391,7 @@ class DataImportController extends Controller
         // this needs the same gate as the page it is downloaded from.
         $this->authorizeRun($import);
 
-        $csv = Csv::row([__('Row'), __('Field'), __('Message')]);
+        $csv = "\xEF\xBB\xBF".Csv::row([__('Row'), __('Field'), __('Message')]);
 
         foreach ($import->error_log ?? [] as $error) {
             $csv .= is_array($error)
@@ -415,7 +421,7 @@ class DataImportController extends Controller
         $importer = $this->resolve($entity);
         $sample = $importer->sample();
 
-        $csv = Csv::row($sample['headers']);
+        $csv = "\xEF\xBB\xBF".Csv::row($sample['headers']);
 
         foreach ($sample['rows'] as $row) {
             $csv .= Csv::row(array_map('strval', $row));

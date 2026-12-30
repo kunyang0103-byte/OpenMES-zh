@@ -28,22 +28,22 @@ class MaterialImporter extends AbstractEntityImporter
     public function fields(): array
     {
         return [
-            'code' => ['label' => __('Code'), 'required' => false, 'type' => 'text', 'description' => __('Internal code (max 50). Generated from the external code or name when empty.'), 'aliases' => ['material code', 'material_code', 'sku', 'item code', 'kod', 'kod materiału', 'indeks']],
-            'name' => ['label' => __('Name'), 'required' => true, 'type' => 'text', 'aliases' => ['material name', 'material', 'nazwa', 'nazwa materiału']],
-            'description' => ['label' => __('Description'), 'required' => false, 'type' => 'text', 'aliases' => ['desc', 'opis']],
-            'external_code' => ['label' => __('External code'), 'required' => false, 'type' => 'text', 'description' => __('The source system\'s symbol, e.g. a Subiekt index.'), 'aliases' => ['erp code', 'external id', 'symbol', 'kod zewnętrzny']],
-            'ean' => ['label' => __('EAN / barcode'), 'required' => false, 'type' => 'text', 'aliases' => ['barcode', 'kod kreskowy', 'ean13']],
-            'material_type' => ['label' => __('Material type'), 'required' => false, 'type' => 'text', 'description' => __('Code or name; created when unknown.'), 'aliases' => ['material_type_code', 'material type', 'type', 'category', 'group', 'typ materiału', 'rodzaj materiału', 'rodzaj', 'typ', 'grupa', 'grupa materiałowa', 'kategoria']],
-            'unit_of_measure' => ['label' => __('Unit of measure'), 'required' => false, 'type' => 'text', 'description' => __('Defaults to pcs.'), 'aliases' => ['unit', 'uom', 'jm', 'jednostka']],
-            'unit_price' => ['label' => __('Unit price'), 'required' => false, 'type' => 'number', 'aliases' => ['price', 'cena', 'cena jednostkowa']],
-            'price_currency' => ['label' => __('Price currency'), 'required' => false, 'type' => 'text', 'aliases' => ['currency', 'waluta']],
-            'min_stock_level' => ['label' => __('Minimum stock level'), 'required' => false, 'type' => 'number', 'aliases' => ['min stock', 'minimum', 'stan minimalny']],
-            'stock_quantity' => ['label' => __('Stock quantity'), 'required' => false, 'type' => 'number', 'description' => __('The material\'s total, including what running batches have taken; their share is left out of the available stock. Per-warehouse balances come from warehouse stock.'), 'aliases' => ['stock', 'quantity', 'qty', 'stan', 'ilość', 'stan magazynowy']],
-            'supplier_name' => ['label' => __('Supplier name'), 'required' => false, 'type' => 'text', 'aliases' => ['supplier', 'dostawca']],
-            'supplier_code' => ['label' => __('Supplier code'), 'required' => false, 'type' => 'text', 'aliases' => ['kod dostawcy']],
-            'tracking_type' => ['label' => __('Tracking type'), 'required' => false, 'type' => 'text', 'description' => __('none, batch or serial.'), 'aliases' => ['tracking', 'śledzenie']],
-            'default_scrap_percentage' => ['label' => __('Default scrap %'), 'required' => false, 'type' => 'number', 'aliases' => ['scrap', 'scrap %', 'odpad']],
-            'is_active' => ['label' => __('Active'), 'required' => false, 'type' => 'bool', 'description' => __('yes/no; left unchanged when empty.'), 'aliases' => ['active', 'aktywny']],
+            'code' => ['label' => __('Code'), 'required' => false, 'type' => 'text', 'description' => __('Internal code (max 50). Generated from the external code or name when empty.'), 'aliases' => ['物料编码', '物料编号', '物料代码', '物料号', '料号', '编码', 'material code', 'material_code', 'sku', 'item code', 'kod', 'kod materiału', 'indeks']],
+            'name' => ['label' => __('Name'), 'required' => true, 'type' => 'text', 'aliases' => ['物料名称', '物料名', '名称', '品名', 'material name', 'material', 'nazwa', 'nazwa materiału']],
+            'description' => ['label' => __('Description'), 'required' => false, 'type' => 'text', 'aliases' => ['描述', '说明', 'desc', 'opis']],
+            'external_code' => ['label' => __('External code'), 'required' => false, 'type' => 'text', 'description' => __('The source system\'s symbol, e.g. a Subiekt index.'), 'aliases' => ['外部编码', '外部代码', 'ERP编码', 'erp code', 'external id', 'symbol', 'kod zewnętrzny']],
+            'ean' => ['label' => __('EAN / barcode'), 'required' => false, 'type' => 'text', 'aliases' => ['条码', '条形码', 'barcode', 'kod kreskowy', 'ean13']],
+            'material_type' => ['label' => __('Material type'), 'required' => false, 'type' => 'text', 'description' => __('Code or name; created when unknown.'), 'aliases' => ['物料类型', '物料分类', '类别', 'material_type_code', 'material type', 'type', 'category', 'group', 'typ materiału', 'rodzaj materiału', 'rodzaj', 'typ', 'grupa', 'grupa materiałowa', 'kategoria']],
+            'unit_of_measure' => ['label' => __('Unit of measure'), 'required' => false, 'type' => 'text', 'description' => __('Defaults to pcs.'), 'aliases' => ['单位', '计量单位', '基础单位', 'unit', 'uom', 'jm', 'jednostka']],
+            'unit_price' => ['label' => __('Unit price'), 'required' => false, 'type' => 'number', 'aliases' => ['单价', '价格', 'price', 'cena', 'cena jednostkowa']],
+            'price_currency' => ['label' => __('Price currency'), 'required' => false, 'type' => 'text', 'aliases' => ['币种', '货币', 'currency', 'waluta']],
+            'min_stock_level' => ['label' => __('Minimum stock level'), 'required' => false, 'type' => 'number', 'aliases' => ['安全库存', '最低库存', '最小库存', 'min stock', 'minimum', 'stan minimalny']],
+            'stock_quantity' => ['label' => __('Stock quantity'), 'required' => false, 'type' => 'number', 'description' => __('The material\'s total, including what running batches have taken; their share is left out of the available stock. Per-warehouse balances come from warehouse stock.'), 'aliases' => ['库存', '库存数量', '现有库存', '当前库存', '数量', 'stock', 'quantity', 'qty', 'stan', 'ilość', 'stan magazynowy']],
+            'supplier_name' => ['label' => __('Supplier name'), 'required' => false, 'type' => 'text', 'aliases' => ['供应商', '供应商名称', 'supplier', 'dostawca']],
+            'supplier_code' => ['label' => __('Supplier code'), 'required' => false, 'type' => 'text', 'aliases' => ['供应商代码', '供应商编码', 'kod dostawcy']],
+            'tracking_type' => ['label' => __('Tracking type'), 'required' => false, 'type' => 'text', 'description' => __('none, batch or serial.'), 'aliases' => ['跟踪方式', '追溯类型', '追踪类型', 'tracking', 'śledzenie']],
+            'default_scrap_percentage' => ['label' => __('Default scrap %'), 'required' => false, 'type' => 'number', 'aliases' => ['默认损耗率', '默认报废率', '损耗率', '报废率', '损耗率(%)', '报废率(%)', 'scrap', 'scrap %', 'odpad']],
+            'is_active' => ['label' => __('Active'), 'required' => false, 'type' => 'bool', 'description' => __('yes/no; left unchanged when empty.'), 'aliases' => ['启用', '是否启用', '是否有效', '有效', 'active', 'aktywny']],
         ];
     }
 

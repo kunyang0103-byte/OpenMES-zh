@@ -10,7 +10,9 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderShiftEntry;
 use App\Support\ProductionFlow;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 /**
@@ -31,10 +33,11 @@ class WorkstationOutputStopTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         ProductionFlow::set(ProductionFlow::WHOLE_BATCH);
         $this->line = Line::factory()->create();
         $this->operator = User::factory()->create()->assignRole('Operator');
+        $this->operator->lines()->attach($this->line);
         $this->shift = Shift::create(['line_id' => $this->line->id, 'name' => 'Morning', 'start_time' => '00:00', 'end_time' => '23:59', 'is_active' => true]);
     }
 
@@ -112,7 +115,7 @@ class WorkstationOutputStopTest extends TestCase
         $entry = WorkOrderShiftEntry::where('work_order_id', $order->id)->firstOrFail();
 
         $order->update(['status' => WorkOrder::STATUS_BLOCKED]);
-        \Illuminate\Support\Facades\DB::table('system_settings')->updateOrInsert(['key' => 'production_qty_edit_policy'], ['value' => json_encode('full')]);
+        DB::table('system_settings')->updateOrInsert(['key' => 'production_qty_edit_policy'], ['value' => json_encode('full')]);
 
         $this->asOperator()->put("/operator/shift-entry/{$entry->id}/correct", ['quantity' => 1])
             ->assertSessionHas('success');

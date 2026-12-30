@@ -5,9 +5,12 @@ namespace Tests\Feature\Production;
 use App\Enums\ChangeRequestStatus;
 use App\Enums\ChangeRequestType;
 use App\Models\Batch;
+use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase as BadPartCase;
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\ExecutionMaterialVoucherLine as VoucherLine;
+use App\Models\LinesideMovement;
+use App\Models\LinesideWarehouse;
 use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
@@ -19,6 +22,7 @@ use App\Models\WorkOrderChangeRequest;
 use App\Models\WorkOrderStop;
 use App\Services\Execution\BadPartWorkflowService;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LinesideLedger;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
 use App\Services\Execution\MaterialVoucherService;
@@ -747,7 +751,9 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
             ->assertJsonCount(1, 'data.lines.0.available_lots')->assertJsonPath('data.lines.0.available_lots.0.quantity_available', 1.2345);
     }
 
-    public function test_consumable_receipts_do_not_cover_binding_demand_for_the_same_lot(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_consumable_receipts_do_not_cover_binding_demand_for_the_same_lot(bool $backflush): void
     {
         [$order, $voucher] = $this->release();
         $lot = $this->stockLot('BOTH');
@@ -766,7 +772,22 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->assertSame(1.0, $this->handoff->netSigned($order->id, $lot->id));
         $unit = $this->launch($order);
         $this->bind($unit, $lot);
-        $this->handoff->returnMaterial($order, $id, $lot->lot_number, 1, 'CONSUMABLE', '未用辅料退回', $this->fixture['users']['receiving']);
+        if ($backflush) {
+            $receipt = LinesideMovement::where('idempotency_key', "transfer_sign:$id")->sole();
+            app(LinesideLedger::class)->post(LinesideWarehouse::findOrFail($receipt->lineside_warehouse_id), [[
+                ...$receipt->only('material_id', 'material_revision', 'uom', 'category', 'work_order_id'),
+                'serial_unit_id' => $unit->id, 'quantity_delta' => -1,
+                'movement_type' => 'consumable_backflush', 'idempotency_key' => "consumable_backflush:{$unit->id}",
+            ]]);
+            $before = $lot->fresh()->quantity_available;
+            $this->invalid(fn () => $this->handoff->returnMaterial($order, $id, $lot->lot_number, 1,
+                'CONSUMABLE', '辅料退回', $this->fixture['users']['receiving']), '当前可退 0');
+            $this->assertDatabaseMissing('execution_returns', ['transfer_id' => $id]);
+            $this->assertSame($before, $lot->fresh()->quantity_available);
+            $this->assertDatabaseHas('lineside_balances', ['id' => $receipt->balance_id, 'on_hand_qty' => 0]);
+        } else {
+            $this->handoff->returnMaterial($order, $id, $lot->lot_number, 1, 'CONSUMABLE', '未用辅料退回', $this->fixture['users']['receiving']);
+        }
         $this->assertSame(1.0, $this->handoff->netSigned($order->id, $lot->id));
     }
 
@@ -854,6 +875,46 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->assertSame(BadPartCase::CANCELLED, $case->fresh()->status);
         $this->assertSame(Voucher::CANCELLED, $voucher->fresh()->status);
         $this->assertSame(SerialUnit::STATUS_SCRAPPED, $unit->fresh()->status);
+    }
+
+    #[TestWith([null])]
+    #[TestWith(['scrapped'])]
+    #[TestWith(['returned_to_supplier'])]
+    #[TestWith(['reinspected_ok'])]
+    public function test_unit_scrap_settles_steps_and_never_frees_a_disposed_quarantine_debit(?string $disposition): void
+    {
+        [$order, $voucher] = $this->release();
+        $lot = $this->stockLot('UNIT-SCRAP');
+        $transfer = $this->supply($voucher, $lot, 1);
+        $unit = $this->launch($order);
+        $case = $this->register($unit, lot: $lot);
+        $this->workflow->scanToQuarantine($case, 'QUAR-01', $this->fixture['users']['operator']);
+        $quality = $this->fixture['users']['quality'];
+        if ($disposition) {
+            $this->workflow->disposeQuarantined($case, $disposition, $quality, '隔离处置', 'QA-DISPOSITION');
+        }
+        $before = $lot->fresh()->quantity_available;
+        $input = ['approval_reference' => 'QA-UNIT-SCRAP', 'approved_by_name' => '质量主管',
+            'approved_on' => today()->toDateString(), 'reason' => '整机无法修复'];
+        $planning = app(WorkOrderPlanService::class);
+        $planning->recordScrap($order, $unit, $input, $quality);
+        $planning->recordScrap($order, $unit, $input, $quality);
+        $this->assertSame(Batch::STATUS_DONE, $unit->batch->fresh()->status);
+        $this->assertTrue($unit->batch->steps()->exists());
+        $this->assertFalse($unit->batch->steps()->whereNotIn('status', [BatchStep::STATUS_DONE, BatchStep::STATUS_SKIPPED])->exists());
+        $reversals = DB::table('lineside_movements')->where('idempotency_key', 'bad_part_cancel:'.$case->id);
+        if ($disposition) {
+            $this->assertNotSame(BadPartCase::CANCELLED, $case->fresh()->status);
+            $this->assertSame($disposition, $case->fresh()->quarantine_disposition);
+            $this->assertFalse($reversals->exists());
+            $this->assertSame(1.0, $this->handoff->used($order->id, $lot->id));
+            $this->invalid(fn () => $this->handoff->returnMaterial($order, $transfer, $lot->lot_number, 1,
+                'SECOND-RETURN', '重复退料', $this->fixture['users']['receiving']), '当前可退 0');
+        } else {
+            $this->assertSame(BadPartCase::CANCELLED, $case->fresh()->status);
+            $this->assertEquals(1, $reversals->sole()->quantity_delta);
+        }
+        $this->assertSame($before, $lot->fresh()->quantity_available);
     }
 
     public function test_full_cancellation_rejects_signed_stock_before_changing_plan_or_voucher(): void

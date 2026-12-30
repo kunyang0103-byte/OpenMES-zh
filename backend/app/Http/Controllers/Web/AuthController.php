@@ -13,11 +13,13 @@ use App\Services\Execution\OperatorHandoff;
 use App\Services\Production\OperatorScreens;
 use App\Services\Production\OperatorWorkspace;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\LoginPin;
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
@@ -67,36 +69,17 @@ class AuthController extends Controller
         ]);
         $remember = ! app(OperatorHandoff::class)->pending($request) && $request->filled('remember');
 
+        $keys = $this->loginKeys($request, 'password', 10);
         $user = app(CredentialAuthenticator::class)->authenticate($request->input('username'), $request->input('password'));
         if (! $user) {
+            $this->recordFailure($keys);
             event(new Failed('web', null, ['username' => (string) $request->input('username')]));
             throw ValidationException::withMessages([
                 'username' => [__('The provided credentials are incorrect.')],
             ]);
         }
 
-        if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
-            TwoFactorChallengeController::begin($request, $user, $remember);
-
-            return redirect()->route('two-factor.challenge');
-        }
-
-        Auth::login($user, $remember);
-
-        // Regenerate session to prevent session fixation
-        $request->session()->regenerate();
-
-        // Update last login
-        $user->update(['last_login_at' => now()]);
-
-        // Check if user needs to change password
-        if ($user->force_password_change) {
-            return redirect()->route('change-password')
-                ->with('error', __('You must change your password before continuing.'));
-        }
-
-        // Redirect to appropriate dashboard based on role
-        return $this->redirectToDashboard();
+        return $this->startLogin($request, $user, $remember, $keys);
     }
 
     /**
@@ -105,43 +88,68 @@ class AuthController extends Controller
     public function loginWithPin(PinLoginRequest $request)
     {
         TwoFactorChallengeController::clear($request);
-        $pinEnabled = json_decode(
-            DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false',
-            true
-        );
-
-        if (! $pinEnabled) {
-            throw ValidationException::withMessages([
-                'pin' => [__('PIN login is not enabled.')],
-            ]);
+        $keys = $this->loginKeys($request, 'pin', 5);
+        if (! LoginPin::enabled()) {
+            throw ValidationException::withMessages(['pin' => [__('PIN login is not enabled.')]]);
         }
 
         $user = User::where('username', $request->input('username'))->first();
-
-        if ($user && ! $user->canLoginWorkbench()) {
-            Auth::logout();
-            throw ValidationException::withMessages(['username' => __('Invalid username or PIN.')]);
+        if (! $user?->canLoginWorkbench() || ! $user->pin || ! Hash::check($request->input('pin'), $user->pin)) {
+            $this->recordFailure($keys);
+            throw ValidationException::withMessages(['username' => [__('Invalid username or PIN.')]]);
         }
 
-        if (! $user || empty($user->pin) || ! Hash::check($request->input('pin'), $user->pin)) {
-            throw ValidationException::withMessages([
-                'username' => [__('Invalid username or PIN.')],
-            ]);
+        return $this->startLogin($request, $user, false, $keys);
+    }
+
+    private function loginKeys(Request $request, string $method, int $limit): array
+    {
+        $account = sha1(mb_strtolower(trim($request->input('username'))));
+        $keys = ["mes-{$method}:".$request->ip().':'.$account, "mes-{$method}-acct:".$account];
+        foreach ($keys as $key) {
+            if (RateLimiter::tooManyAttempts($key, $limit)) {
+                abort(429, '尝试次数过多，请稍后重试。', ['Retry-After' => max(1, RateLimiter::availableIn($key))]);
+            }
         }
 
-        // If 2FA is enabled, hand off to the challenge before establishing the
-        // session (mirrors login()). PIN login has no "remember me".
-        if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
-            TwoFactorChallengeController::begin($request, $user, false);
+        return $keys;
+    }
 
+    private function recordFailure(array $keys): void
+    {
+        foreach ($keys as $key) {
+            RateLimiter::hit($key, 60);
+        }
+    }
+
+    private function startLogin(Request $request, User $verified, bool $remember, array $keys)
+    {
+        $user = DB::transaction(function () use ($request, $verified, $remember) {
+            $user = User::whereKey($verified->id)->lockForUpdate()->first();
+            if (! app(CredentialAuthenticator::class)->stillValid($verified, $user)
+                || ($request instanceof PinLoginRequest && ($verified->pin !== $user->pin || ! LoginPin::enabled()))) {
+                throw ValidationException::withMessages(['username' => ['账号或凭据已失效，请重新登录。']]);
+            }
+
+            if ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null) {
+                TwoFactorChallengeController::begin($request, $user, $remember);
+
+                return null;
+            }
+
+            Auth::login($user, $remember);
+            $request->session()->regenerate();
+            $user->update(['last_login_at' => now()]);
+
+            return $user;
+        });
+
+        foreach ($keys as $key) {
+            RateLimiter::clear($key);
+        }
+        if (! $user) {
             return redirect()->route('two-factor.challenge');
         }
-
-        Auth::login($user, false);
-
-        $request->session()->regenerate();
-
-        $user->update(['last_login_at' => now()]);
 
         if ($user->force_password_change) {
             return redirect()->route('change-password')

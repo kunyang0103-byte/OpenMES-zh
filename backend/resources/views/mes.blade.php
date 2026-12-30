@@ -10,6 +10,7 @@
     @endphp
     <meta charset="utf-8">
     <meta name="mes-prefix" content="{{ $mount }}">
+    <meta name="reverb-key" content="{{ config('reverb.apps.apps.0.key') }}">
     <meta name="mes-realtime" content="{{ in_array(config('broadcasting.default'), ['reverb', 'pusher'], true) ? 'on' : 'off' }}">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token() }}">

@@ -29,6 +29,7 @@ class ScrapReportingTest extends TestCase
         $wo = WorkOrder::factory()->create();
         $reason = ScrapReason::factory()->create(['is_active' => true]);
 
+        $this->operator->lines()->attach($wo->line_id);
         $response = $this->actingAs($this->operator)
             ->withSession(['selected_line_id' => $wo->line_id])
             ->post(route('operator.scrap.store'), [
@@ -70,6 +71,7 @@ class ScrapReportingTest extends TestCase
         $wo = WorkOrder::factory()->create();
         $reason = ScrapReason::factory()->inactive()->create();
 
+        $this->operator->lines()->attach($wo->line_id);
         $response = $this->actingAs($this->operator)
             ->withSession(['selected_line_id' => $wo->line_id])
             ->post(route('operator.scrap.store'), [

@@ -41,6 +41,8 @@ class OperatorProcessPhotosTest extends TestCase
     /** The detail page requires the order's line selected in session. */
     private function showOrder(WorkOrder $wo)
     {
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
+
         return $this->actingAs($this->operator)
             ->withSession(['selected_line_id' => $wo->line_id])
             ->get("/operator/work-order/{$wo->id}");

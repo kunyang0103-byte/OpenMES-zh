@@ -36,13 +36,13 @@ class BomImporter extends AbstractEntityImporter
     public function fields(): array
     {
         return [
-            'product_type_code' => ['label' => __('Product type code'), 'required' => true, 'type' => 'text', 'description' => __('The finished product the recipe belongs to.'), 'aliases' => ['product', 'product code', 'product_code', 'parent', 'produkt', 'kod produktu', 'wyrób']],
-            'material_code' => ['label' => __('Material code'), 'required' => true, 'type' => 'text', 'description' => __('An existing material code.'), 'aliases' => ['material', 'component', 'component_code', 'component code', 'materiał', 'składnik', 'kod materiału']],
-            'quantity_per_unit' => ['label' => __('Quantity per unit'), 'required' => true, 'type' => 'number', 'description' => __('Consumption per one unit of the product.'), 'aliases' => ['quantity', 'qty', 'qty per unit', 'ilość', 'ilość na sztukę', 'norma']],
-            'process_template_version' => ['label' => __('Process template version'), 'required' => false, 'type' => 'integer', 'description' => __('Defaults to the active template.'), 'aliases' => ['version', 'template version', 'wersja']],
-            'scrap_percentage' => ['label' => __('Scrap %'), 'required' => false, 'type' => 'number', 'aliases' => ['scrap', 'odpad']],
-            'notes' => ['label' => __('Notes'), 'required' => false, 'type' => 'text', 'aliases' => ['note', 'comment', 'uwagi']],
-            'sort_order' => ['label' => __('Sort order'), 'required' => false, 'type' => 'integer', 'aliases' => ['position', 'order', 'lp', 'kolejność']],
+            'product_type_code' => ['label' => __('Product type code'), 'required' => true, 'type' => 'text', 'description' => __('The finished product the recipe belongs to.'), 'aliases' => ['产品编码', '产品代码', '产品型号编码', '成品编码', '父项编码', 'product', 'product code', 'product_code', 'parent', 'produkt', 'kod produktu', 'wyrób']],
+            'material_code' => ['label' => __('Material code'), 'required' => true, 'type' => 'text', 'description' => __('An existing material code.'), 'aliases' => ['物料编码', '物料编号', '物料代码', '物料号', '料号', '组件编码', 'material', 'component', 'component_code', 'component code', 'materiał', 'składnik', 'kod materiału']],
+            'quantity_per_unit' => ['label' => __('Quantity per unit'), 'required' => true, 'type' => 'number', 'description' => __('Consumption per one unit of the product.'), 'aliases' => ['数量', '用量', '单台用量', '单件用量', '单位用量', '单耗', 'quantity', 'qty', 'qty per unit', 'ilość', 'ilość na sztukę', 'norma']],
+            'process_template_version' => ['label' => __('Process template version'), 'required' => false, 'type' => 'integer', 'description' => __('Defaults to the active template.'), 'aliases' => ['工艺模板版本', '模板版本', '版本', 'version', 'template version', 'wersja']],
+            'scrap_percentage' => ['label' => __('Scrap %'), 'required' => false, 'type' => 'number', 'aliases' => ['损耗率', '报废率', '损耗率(%)', '报废率(%)', '损耗率（%）', '报废率（%）', 'scrap', 'odpad']],
+            'notes' => ['label' => __('Notes'), 'required' => false, 'type' => 'text', 'aliases' => ['备注', '说明', 'note', 'comment', 'uwagi']],
+            'sort_order' => ['label' => __('Sort order'), 'required' => false, 'type' => 'integer', 'aliases' => ['排序', '序号', '顺序', 'position', 'order', 'lp', 'kolejność']],
         ];
     }
 

@@ -81,11 +81,14 @@ class CollectionAccessTest extends TestCase
     {
         // /logistics/pallets is open to Operators by role, and its table is
         // fed by the `pallets` collection.
+        $mine = Pallet::factory()->create();
         Pallet::factory()->create();
+        $user = $this->userWithRole('Operator');
+        $user->lines()->attach($mine->workOrder->line_id);
 
-        $this->actingAs($this->userWithRole('Operator'))
+        $this->actingAs($user)
             ->getJson('/api/collections/pallets')
-            ->assertOk()
+            ->assertOk()->assertJsonPath('rows.0.id', $mine->id)
             ->assertJsonCount(1, 'rows');
     }
 
@@ -137,7 +140,8 @@ class CollectionAccessTest extends TestCase
 
         $operator = $this->userWithRole('Operator');
         $auth($operator, 'customers')->assertForbidden();
-        $auth($operator, 'pallets')->assertOk();
+        $auth($operator, 'pallets')->assertForbidden();
+        $auth($this->userWithRole('Supervisor'), 'pallets')->assertOk();
         $auth($operator, 'not_a_collection')->assertForbidden();
 
         $this->grantTab('Operator', 'order_data');

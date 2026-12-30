@@ -8,6 +8,7 @@ use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
@@ -31,6 +32,7 @@ class IssueUnitBatchTest extends TestCase
         $product = ProductType::factory()->create();
         $this->wo = WorkOrder::factory()->create(['product_type_id' => $product->id, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
         // The station works on the order's line (unit actions are line-scoped).
+        $this->operator->lines()->attach($this->wo->line_id);
         $this->withSession(['selected_line_id' => $this->wo->line_id]);
         LabelTemplate::create(['name' => 'SN', 'type' => LabelTemplate::TYPE_SERIAL_UNIT, 'size' => '80x40', 'barcode_format' => 'code128', 'fields_config' => ['serial_no' => true, 'psn' => true, 'qr' => true, 'barcode' => true], 'is_default' => true, 'is_active' => true]);
     }
@@ -107,7 +109,7 @@ class IssueUnitBatchTest extends TestCase
             ->assertCreated()->assertJsonPath('units.0.psn', null);
 
         DB::table('system_settings')->updateOrInsert(['key' => 'unit_psn_required'], ['value' => json_encode(true)]);
-        app(\App\Support\UnitSerialisation::class)->forget(); // the settings are cached per request
+        app(UnitSerialisation::class)->forget(); // the settings are cached per request
         $this->actingAs($this->operator)->postJson(route('operator.unit-labels.issue-batch'), ['work_order_id' => $this->wo->id, 'quantity' => 2])
             ->assertStatus(422);
 

@@ -1,3 +1,4 @@
+@php($unit = $workOrder?->productType?->unit_of_measure ?? '件')
 <div class="section">
     <h1>{{ __('Production Series Report') }}</h1>
     <p class="meta">{{ __('Generated:') }} {{ now()->format('Y-m-d H:i') }}</p>
@@ -8,16 +9,16 @@
         <tr><td><strong>{{ __('Product') }}</strong></td><td>{{ $workOrder?->productType?->name ?? '-' }}</td></tr>
         <tr><td><strong>{{ __('Line') }}</strong></td><td>{{ $workOrder?->line?->name ?? '-' }}</td></tr>
         <tr><td><strong>{{ __('Workstation') }}</strong></td><td>{{ $batch->workstation?->name ?? '-' }}</td></tr>
-        <tr><td><strong>{{ __('LOT Number') }}</strong></td><td><strong>{{ $batch->lot_number ?? 'Not assigned' }}</strong></td></tr>
-        <tr><td><strong>{{ __('Planned Quantity') }}</strong></td><td>{{ number_format($batch->target_qty, 2) }} pcs</td></tr>
-        <tr><td><strong>{{ __('Produced Quantity') }}</strong></td><td>{{ number_format($batch->produced_qty, 2) }} pcs</td></tr>
+        <tr><td><strong>{{ __('LOT Number') }}</strong></td><td><strong>{{ $batch->lot_number ?? '未分配' }}</strong></td></tr>
+        <tr><td><strong>{{ __('Planned Quantity') }}</strong></td><td>{{ number_format($batch->target_qty, 2) }} {{ $unit }}</td></tr>
+        <tr><td><strong>{{ __('Produced Quantity') }}</strong></td><td>{{ number_format($batch->produced_qty, 2) }} {{ $unit }}</td></tr>
         @if($batch->scrap_qty)
-            <tr><td><strong>{{ __('Scrap') }}</strong></td><td>{{ number_format($batch->scrap_qty, 2) }} pcs</td></tr>
+            <tr><td><strong>{{ __('Scrap') }}</strong></td><td>{{ number_format($batch->scrap_qty, 2) }} {{ $unit }}</td></tr>
         @endif
         <tr><td><strong>{{ __('Started') }}</strong></td><td>{{ $batch->started_at?->format('Y-m-d H:i') ?? '-' }}</td></tr>
         <tr><td><strong>{{ __('Completed') }}</strong></td><td>{{ $batch->completed_at?->format('Y-m-d H:i') ?? '-' }}</td></tr>
         @if($batch->released_at)
-            <tr><td><strong>{{ __('Released') }}</strong></td><td>{{ $batch->released_at->format('Y-m-d H:i') }} ({{ $batch->release_type === 'for_sale' ? 'For Sale' : 'For Production' }})</td></tr>
+            <tr><td><strong>{{ __('Released') }}</strong></td><td>{{ $batch->released_at->format('Y-m-d H:i') }}（{{ $batch->release_type === 'for_sale' ? '销售放行' : '生产放行' }}）</td></tr>
             <tr><td><strong>{{ __('Released By') }}</strong></td><td>{{ $batch->releasedBy?->name ?? '-' }}</td></tr>
         @endif
         @if($batch->expiry_date)
@@ -50,7 +51,7 @@
                     <td>{{ match ($materialType) {
                         'material' => __('Material'),
                         'product_type' => __('Product Type'),
-                        default => str_replace('_', ' ', ucfirst($materialType)),
+                        default => __(str_replace('_', ' ', ucfirst($materialType))),
                     } }}</td>
                     <td>{{ $item['quantity_per_unit'] ?? '—' }}</td>
                     <td>
@@ -92,11 +93,11 @@
                     <td>{{ $step->startedBy?->name ?? '-' }}</td>
                     <td>{{ $step->completed_at?->format('Y-m-d H:i') ?? '-' }}</td>
                     <td>{{ $step->completedBy?->name ?? '-' }}</td>
-                    <td>{{ $step->duration_minutes ? $step->duration_minutes . ' min' : '-' }}</td>
+                    <td>{{ $step->duration_minutes ? $step->duration_minutes . ' 分钟' : '-' }}</td>
                     <td>
                         @if($step->status === 'DONE') <span class="pass">{{ __('DONE') }}</span>
                         @elseif($step->status === 'IN_PROGRESS') <span class="badge badge-blue">{{ __('IN PROGRESS') }}</span>
-                        @else {{ $step->status }}
+                        @else {{ __($step->status) }}
                         @endif
                     </td>
                 </tr>
@@ -116,7 +117,10 @@
             @foreach($confirmations as $c)
                 <tr>
                     <td>{{ $c->confirmed_at->format('Y-m-d H:i') }}</td>
-                    <td>{{ ucfirst($c->confirmation_type) }}</td>
+                    <td>{{ match ($c->confirmation_type) {
+                        'parameters' => '参数确认', 'drying' => '干燥确认', 'custom' => '自定义确认',
+                        default => $c->confirmation_type,
+                    } }}</td>
                     <td>{{ $c->value ?? '-' }}</td>
                     <td>{{ $c->confirmedBy?->name ?? '-' }}</td>
                     <td>{{ $c->notes ?? '-' }}</td>
@@ -129,15 +133,15 @@
 
 @if($qualityChecks->isNotEmpty())
 <div class="section">
-    <h2>Quality Checks ({{ $qualityChecks->count() }})</h2>
+    <h2>质量检查（{{ $qualityChecks->count() }}）</h2>
     @foreach($qualityChecks as $qc)
         <table style="margin-bottom: 8px;">
             <tr class="header-row">
                 <td colspan="4">
-                    <strong>Check #{{ $loop->iteration }}</strong> — {{ $qc->checked_at->format('Y-m-d H:i') }}
-                    | By: {{ $qc->checkedBy?->name ?? '-' }}
-                    | Production: {{ $qc->production_quantity ? number_format($qc->production_quantity, 0) . ' pcs' : '-' }}
-                    | Result: @if($qc->all_passed) <span class="pass">{{ __('PASS') }}</span> @else <span class="fail">{{ __('FAIL') }}</span> @endif
+                    <strong>第 {{ $loop->iteration }} 次检查</strong> — {{ $qc->checked_at->format('Y-m-d H:i') }}
+                    | 检查人 {{ $qc->checkedBy?->name ?? '-' }}
+                    | 生产数量 {{ $qc->production_quantity !== null ? number_format($qc->production_quantity, 2) . ' ' . $unit : '-' }}
+                    | 结果 @if($qc->all_passed) <span class="pass">{{ __('PASS') }}</span> @else <span class="fail">{{ __('FAIL') }}</span> @endif
                 </td>
             </tr>
             <tr>
@@ -150,7 +154,7 @@
                 <tr>
                     <td>{{ $s->sample_number }}</td>
                     <td>{{ $s->parameter_name }}</td>
-                    <td>{{ $s->parameter_type === 'measurement' ? $s->value_numeric : ($s->value_boolean ? 'Yes' : 'No') }}</td>
+                    <td>{{ $s->parameter_type === 'measurement' ? $s->value_numeric : ($s->value_boolean ? '是' : '否') }}</td>
                     <td>@if($s->is_passed) <span class="pass">{{ __('PASS') }}</span> @else <span class="fail">{{ __('FAIL') }}</span> @endif</td>
                 </tr>
             @endforeach
@@ -169,6 +173,6 @@
         <tr><td>{{ __('Label matches product') }}</td><td>@if($checklist->label_matches_product) <span class="pass">{{ __('PASS') }}</span> @else <span class="fail">{{ __('FAIL') }}</span> @endif</td></tr>
         <tr><td><strong>{{ __('Overall') }}</strong></td><td>@if($checklist->all_passed) <span class="pass">{{ __('ALL PASS') }}</span> @else <span class="fail">{{ __('FAILED') }}</span> @endif</td></tr>
     </table>
-    <p class="meta">Checked by: {{ $checklist->checkedBy?->name ?? '-' }} | {{ $checklist->checked_at?->format('Y-m-d H:i') }}</p>
+    <p class="meta">检查人 {{ $checklist->checkedBy?->name ?? '-' }} | {{ $checklist->checked_at?->format('Y-m-d H:i') }}</p>
 </div>
 @endif

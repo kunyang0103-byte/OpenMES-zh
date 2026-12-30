@@ -82,7 +82,7 @@ class TwoFactorChallengeController extends Controller
         }
 
         RateLimiter::hit($key, 60);
-        $verified = DB::transaction(function () use ($request, $userId) {
+        $verified = DB::transaction(function () use ($request, $userId, $remember) {
             $user = User::whereKey($userId)->lockForUpdate()->first();
             if (! $this->validChallenge($request, $user)) {
                 return null;
@@ -91,7 +91,7 @@ class TwoFactorChallengeController extends Controller
             if ($request->filled('code')) {
                 return $user->two_factor_secret && (new Google2FA)->verifyKey(
                     Crypt::decryptString($user->two_factor_secret), $request->input('code'), 1
-                ) ? $user : false;
+                ) ? $this->completeLogin($request, $user, $remember) : false;
             }
 
             if ($request->filled('recovery_code') && $user->two_factor_recovery_codes) {
@@ -103,13 +103,13 @@ class TwoFactorChallengeController extends Controller
                             'two_factor_recovery_codes' => Crypt::encryptString(json_encode(array_values($codes), JSON_THROW_ON_ERROR)),
                         ]);
 
-                        return $user;
+                        return $this->completeLogin($request, $user, $remember);
                     }
                 }
             }
 
             return false;
-        }, 3);
+        });
 
         if ($verified === null) {
             self::clear($request);
@@ -124,7 +124,7 @@ class TwoFactorChallengeController extends Controller
 
         RateLimiter::clear($key);
 
-        return $this->completeLogin($request, $verified, $remember);
+        return $verified;
     }
 
     /**

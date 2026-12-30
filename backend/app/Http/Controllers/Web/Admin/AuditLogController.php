@@ -103,7 +103,7 @@ class AuditLogController extends Controller
         $filename = 'audit_log_'.date('Y-m-d_H-i-s').'.csv';
 
         return response()->streamDownload(function () use ($query) {
-            echo Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
+            echo "\xEF\xBB\xBF".Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
             foreach ($query->orderByDesc('id')->lazy(200)->take(10000) as $log) {
                 echo Csv::row([
                     $log->created_at->toIso8601String(),
@@ -115,7 +115,7 @@ class AuditLogController extends Controller
                 ]);
             }
         }, null, [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
@@ -147,7 +147,7 @@ class AuditLogController extends Controller
     private function redactSensitive(array $items): array
     {
         foreach ($items as $key => $item) {
-            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
+            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|headers|cookie|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
                 $items[$key] = '[REDACTED]';
             } elseif (is_array($item)) {
                 $items[$key] = $this->redactSensitive($item);

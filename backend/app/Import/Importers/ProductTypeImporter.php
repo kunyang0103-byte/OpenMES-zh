@@ -27,14 +27,14 @@ class ProductTypeImporter extends AbstractEntityImporter
     public function fields(): array
     {
         return [
-            'code' => ['label' => __('Code'), 'required' => true, 'type' => 'text', 'description' => __('Unique product code (max 50 characters).'), 'aliases' => ['product code', 'product_code', 'sku', 'item code', 'symbol', 'kod', 'kod produktu', 'indeks']],
-            'name' => ['label' => __('Name'), 'required' => false, 'type' => 'text', 'description' => __('Defaults to the code when empty.'), 'aliases' => ['product name', 'product', 'nazwa', 'nazwa produktu']],
-            'description' => ['label' => __('Description'), 'required' => false, 'type' => 'text', 'aliases' => ['desc', 'opis']],
-            'category' => ['label' => __('Category'), 'required' => false, 'type' => 'text', 'description' => __('ERP classification; used by the "only categories" filter.'), 'aliases' => ['classification', 'group', 'grupa', 'kategoria']],
-            'unit_of_measure' => ['label' => __('Unit of measure'), 'required' => false, 'type' => 'text', 'description' => __('Defaults to pcs.'), 'aliases' => ['unit', 'uom', 'jm', 'jednostka']],
-            'external_code' => ['label' => __('External code'), 'required' => false, 'type' => 'text', 'description' => __('The code the source system uses; defaults to the code.'), 'aliases' => ['erp code', 'external id', 'kod zewnętrzny']],
-            'external_system' => ['label' => __('External system'), 'required' => false, 'type' => 'text', 'aliases' => ['source system', 'system']],
-            'is_active' => ['label' => __('Active'), 'required' => false, 'type' => 'bool', 'description' => __('yes/no; left unchanged when empty.'), 'aliases' => ['active', 'aktywny']],
+            'code' => ['label' => __('Code'), 'required' => true, 'type' => 'text', 'description' => __('Unique product code (max 50 characters).'), 'aliases' => ['产品编码', '产品编号', '产品代码', '产品型号编码', '成品编码', '编码', 'product code', 'product_code', 'sku', 'item code', 'symbol', 'kod', 'kod produktu', 'indeks']],
+            'name' => ['label' => __('Name'), 'required' => false, 'type' => 'text', 'description' => __('Defaults to the code when empty.'), 'aliases' => ['产品名称', '产品名', '名称', '品名', 'product name', 'product', 'nazwa', 'nazwa produktu']],
+            'description' => ['label' => __('Description'), 'required' => false, 'type' => 'text', 'aliases' => ['描述', '说明', 'desc', 'opis']],
+            'category' => ['label' => __('Category'), 'required' => false, 'type' => 'text', 'description' => __('ERP classification; used by the "only categories" filter.'), 'aliases' => ['产品类别', '产品分类', '类别', '分类', 'classification', 'group', 'grupa', 'kategoria']],
+            'unit_of_measure' => ['label' => __('Unit of measure'), 'required' => false, 'type' => 'text', 'description' => __('Defaults to pcs.'), 'aliases' => ['单位', '计量单位', '基础单位', 'unit', 'uom', 'jm', 'jednostka']],
+            'external_code' => ['label' => __('External code'), 'required' => false, 'type' => 'text', 'description' => __('The code the source system uses; defaults to the code.'), 'aliases' => ['外部编码', '外部代码', 'ERP编码', 'erp code', 'external id', 'kod zewnętrzny']],
+            'external_system' => ['label' => __('External system'), 'required' => false, 'type' => 'text', 'aliases' => ['来源系统', '外部系统', 'source system', 'system']],
+            'is_active' => ['label' => __('Active'), 'required' => false, 'type' => 'bool', 'description' => __('yes/no; left unchanged when empty.'), 'aliases' => ['启用', '是否启用', '是否有效', '有效', 'active', 'aktywny']],
         ];
     }
 

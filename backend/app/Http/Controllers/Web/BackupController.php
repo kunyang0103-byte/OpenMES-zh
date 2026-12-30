@@ -13,8 +13,11 @@ use App\Support\SafeZipExtractor;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controllers\HasMiddleware;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Schema;
+use Spatie\Permission\PermissionRegistrar;
 
 class BackupController extends Controller implements HasMiddleware
 {
@@ -202,8 +205,10 @@ class BackupController extends Controller implements HasMiddleware
             return redirect()->route('settings.system', ['tab' => 'data'])->with('error', __('Backup file not found.'));
         }
 
-        $tempDir = storage_path('app/temp_restore_'.uniqid());
-        mkdir($tempDir, 0755, true);
+        $tempDir = storage_path('app/temp_restore_'.bin2hex(random_bytes(12)));
+        $archive = $tempDir.'/archive';
+        $staging = $tempDir.'/staging';
+        mkdir($tempDir, 0700, true);
 
         // Capture request details before logout/restore
         $userId = $request->user()?->id;
@@ -211,179 +216,71 @@ class BackupController extends Controller implements HasMiddleware
         $ipAddress = $request->ip();
         $userAgent = $request->userAgent();
 
-        // Session will be invalidated after restore succeeds
+        $restored = false;
 
         try {
             // Safely extract the Zip with streaming quotas, Zip-Slip, and symlink checks
             try {
-                app(SafeZipExtractor::class)->extract($filePath, $tempDir, self::RESTORE_LIMITS);
+                app(SafeZipExtractor::class)->extract($filePath, $archive, self::RESTORE_LIMITS);
             } catch (\RuntimeException $e) {
                 if (str_contains($e->getMessage(), 'exceeds maximum')) {
                     throw new \RuntimeException(self::SIZE_ERROR, previous: $e);
                 }
 
-                throw $e;
+                throw new \RuntimeException('备份压缩包无效或无法解压，请核对文件和存储空间。', previous: $e);
             }
 
-            $jsonPath = $tempDir.'/db_backup.json';
+            $jsonPath = $archive.'/db_backup.json';
             if (! file_exists($jsonPath)) {
                 throw new \Exception(__('Backup file does not contain database data (missing db_backup.json).'));
             }
 
-            $syncWatermark = $this->validateBackupManifest($tempDir, $jsonPath);
+            $syncWatermark = $this->validateBackupManifest($archive, $jsonPath, $staging);
 
-            // Get tables list in database (excluding migrations and sessions)
-            $tables = collect(DB::select("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"))
-                ->pluck('table_name')
-                ->reject(fn ($name) => in_array($name, ['migrations', 'sessions'], true))
-                ->filter(fn ($name) => is_string($name) && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name) === 1)
-                ->values()
-                ->toArray();
-
-            // Columns the database computes itself (GENERATED ALWAYS AS … STORED,
-            // e.g. packaging_checklists.all_passed). The backup holds their
-            // values like any other column, but PostgreSQL rejects any value for
-            // them on insert — which failed, and so rolled back, every restore
-            // of a database with such a row. Left out, they are recomputed from
-            // the restored columns, exactly as they were when backed up.
-            $generatedColumns = collect(DB::select("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND is_generated = 'ALWAYS'"))
-                ->groupBy('table_name')
-                ->map(fn ($columns) => $columns->pluck('column_name')->all())
-                ->all();
-
-            // Perform DB Restore in a Transaction
-            DB::transaction(function () use ($jsonPath, $tables, $generatedColumns, $syncWatermark) {
-                // 1. Truncate all tables in a single statement to acquire locks instantly and avoid deadlocks/disk sync overhead
-                if (! empty($tables)) {
-                    $quotedTables = array_map(fn ($t) => $this->quoteIdentifier($t), $tables);
-                    $tablesList = implode(', ', $quotedTables);
-                    DB::statement("TRUNCATE TABLE {$tablesList} RESTART IDENTITY CASCADE;");
-                }
-
-                // 2. Disable triggers to skip foreign key validation during data restoration
-                foreach ($tables as $table) {
-                    $quotedTable = $this->quoteIdentifier($table);
-                    DB::statement("ALTER TABLE {$quotedTable} DISABLE TRIGGER ALL;");
-                }
-
-                // 3. Streaming read and restore of table data
-                $handle = fopen($jsonPath, 'r');
-                if (! $handle) {
-                    throw new \Exception(__('Could not open db_backup.json.'));
-                }
-
-                $currentTable = null;
-                $buffer = [];
-                // Set when the backup predates issues.blocks_work_order (see below).
-                $legacyIssueRows = false;
-
-                $bufferBytes = 0;
-                while (($line = stream_get_line($handle, self::MAX_JSON_BYTES + 1, "\n")) !== false) {
-                    if (strlen($line) > self::MAX_JSON_BYTES) {
-                        throw new \RuntimeException('数据库备份单行超过 16 MiB，无法安全还原。');
+            $handle = fopen($jsonPath, 'rb');
+            if (! $handle) {
+                throw new \RuntimeException('无法读取备份中的数据库文件。');
+            }
+            $swapped = [];
+            try {
+                $sections = $this->indexBackup($handle);
+                $this->restoreDatabase($handle, $sections, $syncWatermark, function () use ($staging, &$swapped) {
+                    $this->publishStorage($staging, $swapped);
+                });
+                $restored = true;
+            } catch (\Throwable $error) {
+                // Keep any unrecovered original outside the temporary tree.
+                foreach (array_reverse($swapped, true) as $destination => $previous) {
+                    if (is_dir($destination)) {
+                        rename($destination, $staging.'/'.basename($destination));
                     }
-                    $line = trim($line);
-                    if (empty($line)) {
-                        continue;
-                    }
-
-                    // Check for table start: "table_name": [
-                    if (preg_match('/^"([^"]+)"\s*:\s*\[$/', $line, $matches)) {
-                        if ($currentTable && ! empty($buffer)) {
-                            $this->bulkInsertSafe($currentTable, $buffer, $generatedColumns[$currentTable] ?? []);
-                            $buffer = [];
-                        }
-                        $tableName = $matches[1];
-                        // Clear stale runtime state, but never replay it from older archives.
-                        $currentTable = in_array($tableName, $tables, true) && ! in_array($tableName, self::TRANSIENT_TABLES, true)
-                            ? $tableName : null;
-                        $bufferBytes = 0;
-
-                        continue;
-                    }
-
-                    // Check for table end: ] or ],
-                    if ($line === ']' || $line === '],') {
-                        if ($currentTable && ! empty($buffer)) {
-                            $this->bulkInsertSafe($currentTable, $buffer, $generatedColumns[$currentTable] ?? []);
-                            $buffer = [];
-                        }
-                        $currentTable = null;
-
-                        continue;
-                    }
-
-                    // If we are reading rows for a table
-                    if ($currentTable) {
-                        if (str_ends_with($line, ',')) {
-                            $line = substr($line, 0, -1);
-                        }
-
-                        $row = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
-                        if (is_array($row)) {
-                            if ($currentTable === 'issues' && ! array_key_exists('blocks_work_order', $row)) {
-                                $legacyIssueRows = true;
-                            }
-                            $buffer[] = $row;
-                            $bufferBytes += strlen($line);
-                            if (count($buffer) >= 500 || $bufferBytes >= 4 * 1024 ** 2) {
-                                $this->bulkInsertSafe($currentTable, $buffer, $generatedColumns[$currentTable] ?? []);
-                                $buffer = [];
-                                $bufferBytes = 0;
-                            }
-                        }
+                    if ($previous !== null) {
+                        rename($previous, $destination);
                     }
                 }
 
-                $complete = feof($handle) && $currentTable === null;
+                throw $error;
+            } finally {
                 fclose($handle);
-                if (! $complete) {
-                    throw new \RuntimeException('数据库备份读取不完整，已取消还原。');
-                }
-
-                // A backup taken before issues carried their own blocking flag
-                // restores every row with the column's default (false); derive
-                // it from the type, exactly as the migration that added it did.
-                if ($legacyIssueRows) {
-                    DB::table('issues')
-                        ->whereIn('issue_type_id', DB::table('issue_types')->where('is_blocking', true)->select('id'))
-                        ->update(['blocks_work_order' => true]);
-                }
-
-                // 4. Re-enable triggers
-                foreach ($tables as $table) {
-                    $quotedTable = $this->quoteIdentifier($table);
-                    DB::statement("ALTER TABLE {$quotedTable} ENABLE TRIGGER ALL;");
-                }
-
-                // 5. Align auto-increment sequences (PostgreSQL setval)
-                foreach ($tables as $table) {
-                    if (! Schema::hasColumn($table, 'id')) {
-                        continue;
-                    }
-                    $quotedTable = $this->quoteIdentifier($table);
-                    $sequence = DB::scalar("SELECT pg_get_serial_sequence(?, 'id')", [$quotedTable]);
-                    if ($sequence) {
-                        DB::statement("SELECT setval(?, GREATEST(MAX(id), 1), COALESCE(MAX(id), 0) > 0) FROM {$quotedTable}", [$sequence]);
-                    }
-                }
-                $this->alignStandaloneSequences($syncWatermark);
-            });
-
-            // 6. Restore uploaded files if they exist in zip
-            $sourceStorageApp = $tempDir.'/storage_app';
-            if (is_dir($sourceStorageApp)) {
-                $this->clearDirectorySafe(storage_path('app/private'));
-                $this->clearDirectorySafe(storage_path('app/public'));
-
-                $this->copyDirectorySafe($sourceStorageApp.'/private', storage_path('app/private'));
-                $this->copyDirectorySafe($sourceStorageApp.'/public', storage_path('app/public'));
             }
 
-            // Log out the user and invalidate session after restore succeeds
-            auth()->logout();
+            // No identity from the old database should survive a successful restore.
+            auth()->logoutCurrentDevice();
             $request->session()->invalidate();
             $request->session()->regenerateToken();
+            Cache::flush();
+            // Spatie registers its console command only when running in console.
+            if (isset(Artisan::all()['permission:cache-reset'])) {
+                Artisan::call('permission:cache-reset');
+            } else {
+                app(PermissionRegistrar::class)->forgetCachedPermissions();
+            }
+
+            foreach ($swapped as $previous) {
+                if ($previous !== null) {
+                    File::deleteDirectory($previous);
+                }
+            }
 
             // Log activity. The restored data may not contain the user who ran
             // the restore (a backup from another install, or one taken before
@@ -409,17 +306,287 @@ class BackupController extends Controller implements HasMiddleware
 
             return redirect('/')->with('success', __('System restored successfully.'));
         } catch (\Throwable $e) {
+            // A failed INSERT exception contains bindings, possibly entire
+            // account records. Do not echo SQL or local file paths to the UI.
+            $message = match (true) {
+                $restored => '备份数据已还原，后续会话、缓存清理或审计记录失败。请联系管理员检查，勿重复还原。',
+                $e instanceof \PDOException => '数据库还原失败，请核对备份与目标数据库的表结构、约束和权限。',
+                $e instanceof \ErrorException => '还原文件操作失败，请检查存储空间及目录权限。',
+                $e instanceof \JsonException => '数据库备份中的记录格式错误，已取消还原。',
+                default => __('Restore error: ').$e->getMessage(),
+            };
             if ($request->wantsJson() || $request->ajax()) {
                 return response()->json([
                     'success' => false,
-                    'message' => __('Restore error: ').$e->getMessage(),
+                    'message' => $message,
                 ], 500);
             }
 
-            return redirect()->route('settings.system', ['tab' => 'data'])->with('error', __('Restore error: ').$e->getMessage());
+            return redirect()->route('settings.system', ['tab' => 'data'])->with('error', $message);
         } finally {
             // Clean up tempDir
-            $this->removeDirectoryRecursive($tempDir);
+            File::deleteDirectory($tempDir);
+        }
+    }
+
+    /**
+     * Version 1 has one object per line. Index the offsets only, so old archives
+     * can be replayed in a different order without materializing whole tables.
+     *
+     * @return array<string, int> offsets of non-empty tables
+     */
+    private function indexBackup($handle): array
+    {
+        $sections = [];
+        $table = null;
+        $opened = $closed = false;
+        while (($line = $this->backupLine($handle)) !== null) {
+            if ($line === '') {
+                continue;
+            }
+            if (! $opened && $line === '{') {
+                $opened = true;
+            } elseif ($opened && ! $closed && $table === null && $line === '}') {
+                $closed = true;
+            } elseif ($opened && ! $closed && $table === null && preg_match('/^"([^"]+)"\s*:\s*\[$/', $line, $matches)
+                && ! array_key_exists($matches[1], $sections)) {
+                $table = $matches[1];
+                $sections[$table] = null;
+                $offset = ftell($handle);
+            } elseif ($table !== null && ($line === ']' || $line === '],')) {
+                $table = null;
+            } elseif ($table !== null && str_starts_with($line, '{')) {
+                $sections[$table] = $offset;
+            } else {
+                throw new \RuntimeException('数据库备份格式错误，已取消还原。');
+            }
+        }
+        if (! $closed || ! isset($sections['users'])) {
+            throw new \RuntimeException('数据库备份不完整或缺少用户记录，已取消还原。');
+        }
+
+        return array_filter($sections, 'is_int');
+    }
+
+    private function backupLine($handle): ?string
+    {
+        $line = stream_get_line($handle, self::MAX_JSON_BYTES + 1, "\n");
+        if ($line === false) {
+            if (! feof($handle)) {
+                throw new \RuntimeException('数据库备份读取失败，已取消还原。');
+            }
+
+            return null;
+        }
+        if (strlen($line) > self::MAX_JSON_BYTES) {
+            throw new \RuntimeException('数据库备份单行超过 16 MiB，无法安全还原。');
+        }
+
+        return trim($line);
+    }
+
+    private function restoreBatches($handle, int $offset): iterable
+    {
+        if (fseek($handle, $offset) !== 0) {
+            throw new \RuntimeException('无法定位备份数据，已取消还原。');
+        }
+        $rows = [];
+        $bytes = 0;
+        while (($line = $this->backupLine($handle)) !== null) {
+            if ($line === ']' || $line === '],') {
+                if ($rows) {
+                    yield $rows;
+                }
+
+                return;
+            }
+            if ($line === '') {
+                continue;
+            }
+            $rows[] = json_decode(str_ends_with($line, ',') ? substr($line, 0, -1) : $line, true, flags: JSON_THROW_ON_ERROR);
+            $bytes += strlen($line);
+            if (count($rows) >= 100 || $bytes >= 4 * 1024 ** 2) {
+                yield $rows;
+                $rows = [];
+                $bytes = 0;
+            }
+        }
+
+        throw new \RuntimeException('数据库备份读取不完整，已取消还原。');
+    }
+
+    private function restoreDatabase($handle, array $sections, int $syncWatermark, callable $publishFiles): void
+    {
+        // Include sessions and transient tables in TRUNCATE, never in INSERT.
+        $tables = array_values(array_diff(Schema::getTableListing('public', false), ['migrations']));
+        $restore = array_values(array_diff(array_intersect($tables, array_keys($sections)), self::TRANSIENT_TABLES));
+        if (! in_array('users', $restore, true)) {
+            throw new \RuntimeException('目标数据库缺少用户表，无法还原。');
+        }
+
+        DB::transaction(function () use ($handle, $tables, $restore, $sections, $syncWatermark, $publishFiles) {
+            $quoted = array_map($this->quoteIdentifier(...), $tables);
+            DB::statement('TRUNCATE TABLE '.implode(', ', $quoted).' RESTART IDENTITY');
+            [$order, $deferred, $replica] = $this->restoreOrder($restore);
+            $generated = collect(DB::select("SELECT table_name, column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND is_generated = 'ALWAYS'"))
+                ->groupBy('table_name')->map(fn ($columns) => $columns->pluck('column_name')->all());
+
+            $legacyIssueRows = false;
+            foreach ($order as $table) {
+                $columns = Schema::getColumnListing($table);
+                if (isset($replica[$table])) {
+                    DB::statement("SET LOCAL session_replication_role = 'replica'");
+                }
+                foreach ($this->restoreBatches($handle, $sections[$table]) as $rows) {
+                    if ($table === 'issues' && ! array_key_exists('blocks_work_order', $rows[0])) {
+                        $legacyIssueRows = true;
+                    }
+                    $this->bulkInsertSafe($table, $rows, $generated[$table] ?? [], $columns, $deferred[$table] ?? []);
+                }
+                if (isset($replica[$table])) {
+                    DB::statement("SET LOCAL session_replication_role = 'origin'");
+                }
+            }
+            foreach ($deferred as $table => $columns) {
+                $this->restoreReferences($table, $columns, $this->restoreBatches($handle, $sections[$table]));
+            }
+            foreach ($replica as $table => $keys) {
+                $this->verifyReferences($table, $keys);
+            }
+
+            if ($legacyIssueRows) {
+                DB::table('issues')
+                    ->whereIn('issue_type_id', DB::table('issue_types')->where('is_blocking', true)->select('id'))
+                    ->update(['blocks_work_order' => true]);
+            }
+            DB::table('users')->whereNotNull('remember_token')->update(['remember_token' => null]);
+
+            // Only synchronize owned serials after all data has passed validation.
+            $serials = DB::select("SELECT table_name, pg_get_serial_sequence(quote_ident(table_name), 'id') AS seq
+                FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'id'");
+            foreach ($serials as $serial) {
+                if ($serial->seq && in_array($serial->table_name, $tables, true)) {
+                    $table = $this->quoteIdentifier($serial->table_name);
+                    DB::statement("SELECT setval(?, GREATEST(MAX(id), 1), COALESCE(MAX(id), 0) > 0) FROM {$table}", [$serial->seq]);
+                }
+            }
+            $publishFiles();
+            $this->alignStandaloneSequences($syncWatermark);
+        });
+    }
+
+    /**
+     * Remove parents before children. If no node is ready, follow one chain
+     * until it repeats and break only an edge in that cycle (including self FKs).
+     *
+     * @return array{list<string>, array<string, list<string>>, array<string, list<object>>}
+     */
+    private function restoreOrder(array $tables): array
+    {
+        $keys = DB::select(<<<'SQL'
+            SELECT DISTINCT tc.table_name, kcu.column_name, ccu.table_name AS parent_table,
+                ccu.column_name AS parent_column, col.is_nullable
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+                USING (constraint_catalog, constraint_schema, constraint_name, table_schema, table_name)
+            JOIN information_schema.constraint_column_usage ccu
+                ON ccu.constraint_schema = tc.constraint_schema AND ccu.constraint_name = tc.constraint_name
+            JOIN information_schema.columns col ON col.table_schema = tc.table_schema
+                AND col.table_name = tc.table_name AND col.column_name = kcu.column_name
+            WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public' AND ccu.table_schema = 'public'
+            SQL);
+        $pending = array_fill_keys($tables, []);
+        $references = [];
+        foreach ($keys as $key) {
+            $references[$key->table_name][] = $key;
+            if (isset($pending[$key->table_name], $pending[$key->parent_table])) {
+                $pending[$key->table_name][$key->parent_table][$key->column_name] = $key->is_nullable === 'YES';
+            }
+        }
+
+        $order = $deferred = $replica = [];
+        while ($pending) {
+            foreach ($pending as $table => $parents) {
+                if (! array_intersect_key($parents, $pending)) {
+                    $order[] = $table;
+                    unset($pending[$table]);
+
+                    continue 2;
+                }
+            }
+
+            $chain = [];
+            $node = array_key_first($pending);
+            while (! isset($chain[$node])) {
+                $parent = array_key_first(array_intersect_key($pending[$node], $pending));
+                $chain[$node] = $parent;
+                $node = $parent;
+            }
+            $child = $node;
+            do {
+                $parent = $chain[$child];
+                $columns = $pending[$child][$parent];
+                if (! in_array(false, $columns, true) && Schema::hasColumn($child, 'id')) {
+                    $deferred[$child] = array_merge($deferred[$child] ?? [], array_keys($columns));
+                    unset($pending[$child][$parent]);
+
+                    continue 2;
+                }
+                $child = $parent;
+            } while ($child !== $node);
+
+            // Required circular references cannot be set to NULL. Restrict the
+            // fallback to one table and validate its FKs before committing.
+            if (DB::scalar("SELECT current_setting('is_superuser')") !== 'on') {
+                throw new \RuntimeException('备份中存在无法分步写入的非空循环外键，已回滚还原。');
+            }
+            $replica[$node] = $references[$node];
+            $pending[$node] = [];
+        }
+
+        return [$order, $deferred, $replica];
+    }
+
+    private function restoreReferences(string $table, array $columns, iterable $batches): void
+    {
+        $foreignKeys = array_flip($columns);
+        $fields = array_flip(['id', ...$columns]);
+        $assignments = implode(', ', array_map(function ($column) {
+            $name = $this->quoteIdentifier($column);
+
+            return "{$name} = src.{$name}";
+        }, $columns));
+        $target = $this->quoteIdentifier($table);
+        foreach ($batches as $rows) {
+            $updates = [];
+            foreach ($rows as $row) {
+                if (array_filter(array_intersect_key($row, $foreignKeys), fn ($value) => $value !== null)) {
+                    if (! isset($row['id'])) {
+                        throw new \RuntimeException('循环引用记录缺少主键，已取消还原。');
+                    }
+                    $updates[] = array_intersect_key($row, $fields);
+                }
+            }
+            if ($updates) {
+                DB::update("UPDATE {$target} AS dest SET {$assignments}
+                    FROM json_populate_recordset(NULL::{$target}, ?::json) AS src WHERE dest.id = src.id",
+                    [json_encode($updates, JSON_THROW_ON_ERROR)]);
+            }
+        }
+    }
+
+    private function verifyReferences(string $table, array $keys): void
+    {
+        foreach ($keys as $key) {
+            $child = $this->quoteIdentifier($table);
+            $parent = $this->quoteIdentifier($key->parent_table);
+            $source = $this->quoteIdentifier($key->column_name);
+            $target = $this->quoteIdentifier($key->parent_column);
+            if (DB::scalar("SELECT EXISTS (SELECT 1 FROM {$child} c WHERE c.{$source} IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM {$parent} p WHERE p.{$target} = c.{$source}))")) {
+                throw new \RuntimeException('还原数据中的循环外键校验失败，已回滚还原。');
+            }
         }
     }
 
@@ -442,18 +609,14 @@ class BackupController extends Controller implements HasMiddleware
             }
             $numbers = DB::table($table)->selectRaw("substring({$column} from '^{$prefix}-([0-9]+)$')::numeric as n");
             $max = DB::query()->fromSub($numbers, 'numbers')->whereBetween('n', [1, PHP_INT_MAX - 1])->max('n');
-            if ($max !== null) {
-                DB::statement("SELECT setval('{$sequence}', ?, true) FROM {$sequence} WHERE last_value <= ?", [$max, $max]);
-            }
+            DB::statement("SELECT setval('{$sequence}', ?, ?)", [$max ?? 1, $max !== null]);
         }
 
         if ($this->hasSequence('collection_sync_seq')) {
-            // Collection deltas have no backing PG table. Share the broadcaster's
-            // lock and use a millisecond floor for backups predating the watermark.
+            // Serialize with the broadcaster and leave a gap for pre-restore clients.
             DB::statement("SELECT pg_advisory_xact_lock(hashtext('collection_sync_seq'))");
-            DB::statement("SELECT setval('collection_sync_seq', GREATEST(last_value, ?), true) FROM collection_sync_seq", [
-                max($syncWatermark, now()->getTimestampMs()),
-            ]);
+            DB::statement("SELECT setval('collection_sync_seq', GREATEST(last_value, ?::bigint) + 1000, true)
+                FROM collection_sync_seq", [$syncWatermark]);
         }
     }
 
@@ -553,8 +716,8 @@ class BackupController extends Controller implements HasMiddleware
      */
     private function runBackupInternal(bool $dataOnly): string
     {
-        $tempDir = storage_path('app/temp_backup_'.uniqid());
-        mkdir($tempDir, 0755, true);
+        $tempDir = storage_path('app/temp_backup_'.bin2hex(random_bytes(12)));
+        mkdir($tempDir, 0700, true);
 
         try {
             $jsonPath = $tempDir.'/db_backup.json';
@@ -618,7 +781,7 @@ class BackupController extends Controller implements HasMiddleware
             return $zipName;
         } finally {
             unset($zip);
-            $this->removeDirectoryRecursive($tempDir);
+            File::deleteDirectory($tempDir);
         }
     }
 
@@ -697,29 +860,32 @@ class BackupController extends Controller implements HasMiddleware
         $excludeReal = realpath($excludePath);
         $excludePrefix = $excludeReal ? rtrim($excludeReal, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR : null;
 
-        $files = new \RecursiveIteratorIterator(
+        // Prune hidden directories before descent, including credentials and
+        // temporary key files created by the container entrypoint.
+        $files = new \RecursiveIteratorIterator(new \RecursiveCallbackFilterIterator(
             new \RecursiveDirectoryIterator($sourceReal, \RecursiveDirectoryIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::LEAVES_ONLY
-        );
+            static function (\SplFileInfo $file) use ($excludeReal): bool {
+                $basename = $file->getFilename();
+
+                return ! $file->isLink() && ! str_starts_with($basename, '.')
+                    && $file->getPathname() !== $excludeReal
+                    && ! preg_match('/^temp_(backup|restore)_/', $basename);
+            }
+        ));
 
         $checksums = [];
         foreach ($files as $file) {
-            if ($file->isLink() || $file->isDir()) {
+            if (! $file->isFile()) {
                 continue;
             }
 
             $filePath = $file->getRealPath();
-            if ($filePath === false) {
+            if ($filePath === false || ! str_starts_with($filePath, $sourcePrefix)) {
                 continue;
             }
 
             // Skip the backups folder (strict boundary with DIRECTORY_SEPARATOR)
             if ($excludeReal !== false && ($filePath === $excludeReal || ($excludePrefix !== null && str_starts_with($filePath, $excludePrefix)))) {
-                continue;
-            }
-
-            // Skip temporary folders
-            if (preg_match('/temp_(backup|restore)_/', $filePath)) {
                 continue;
             }
 
@@ -772,7 +938,7 @@ class BackupController extends Controller implements HasMiddleware
         return '"'.str_replace('"', '""', $identifier).'"';
     }
 
-    private function validateBackupManifest(string $tempDir, string $jsonPath): int
+    private function validateBackupManifest(string $tempDir, string $jsonPath, ?string $staging = null): int
     {
         $manifestPath = $tempDir.'/manifest.json';
         if (! is_file($manifestPath)) {
@@ -791,7 +957,7 @@ class BackupController extends Controller implements HasMiddleware
             throw new \Exception(__('Unsupported backup format version.'));
         }
         $watermark = $manifest['collection_sync_seq'] ?? 0;
-        if (! is_int($watermark) || $watermark < 0 || $watermark >= 9007199254740991) {
+        if (! is_int($watermark) || $watermark < 0 || $watermark >= 9007199254740991 - 1000) {
             throw new \RuntimeException('备份中的实时同步序列值无效。');
         }
 
@@ -813,6 +979,12 @@ class BackupController extends Controller implements HasMiddleware
         $actualDbHash = hash_file('sha256', $jsonPath);
         if ($actualDbHash === false || ! hash_equals(strtolower($expectedDbHash), strtolower($actualDbHash))) {
             throw new \Exception(__('Backup db_backup.json checksum verification failed.'));
+        }
+
+        if ($staging && ($manifest['type'] ?? 'full') === 'full') {
+            foreach (['private', 'public', 'modules'] as $directory) {
+                File::ensureDirectoryExists($staging.'/'.$directory);
+            }
         }
 
         if (isset($manifest['files']) && is_array($manifest['files'])) {
@@ -838,6 +1010,18 @@ class BackupController extends Controller implements HasMiddleware
                 if ($actualHash === false || ! hash_equals(strtolower($expectedHash), strtolower($actualHash))) {
                     throw new \Exception(__('Backup file checksum mismatch: :file', ['file' => $relPath]));
                 }
+
+                // Stage only verified files. Old archives may include dotfiles,
+                // and a ZIP can contain entries not mentioned by its manifest.
+                if ($staging && ($manifest['type'] ?? 'full') === 'full'
+                    && preg_match('~^storage_app/(private|public|modules)/~', $normalized)
+                    && ! str_contains($normalized, '/.')) {
+                    $target = $staging.'/'.substr($normalized, strlen('storage_app/'));
+                    File::ensureDirectoryExists(dirname($target));
+                    if (! rename($fullPath, $target)) {
+                        throw new \RuntimeException('准备还原附件失败，请检查存储权限。');
+                    }
+                }
             }
         }
 
@@ -847,19 +1031,26 @@ class BackupController extends Controller implements HasMiddleware
     /**
      * @param  list<string>  $skipColumns  columns the database fills itself (generated)
      */
-    private function bulkInsertSafe(string $table, array $rows, array $skipColumns = [])
+    private function bulkInsertSafe(string $table, array $rows, array $skipColumns = [], ?array $columns = null, array $deferred = []): void
     {
-        if (empty($rows)) {
-            return;
+        $allowed = array_flip(array_diff($columns ?? Schema::getColumnListing($table), $skipColumns));
+        $postponed = array_fill_keys($deferred, null);
+        $batch = [];
+        foreach ($rows as $row) {
+            $row = array_intersect_key($row, $allowed);
+            if (! $row) {
+                throw new \RuntimeException('备份记录与当前表结构不兼容，已取消还原。');
+            }
+            // A multi-row INSERT has one column list. Never shift values between
+            // columns when a legacy record omits a field supplied by other rows.
+            if ($batch && (count($batch) >= 100 || array_keys($batch[0]) !== array_keys($row))) {
+                DB::table($table)->insert($batch);
+                $batch = [];
+            }
+            $batch[] = array_replace($row, array_intersect_key($postponed, $row));
         }
-        if ($skipColumns !== []) {
-            $skip = array_flip($skipColumns);
-            $rows = array_map(fn (array $row) => array_diff_key($row, $skip), $rows);
-        }
-        // In PostgreSQL, some column definitions might require type casting. Standard insert is sufficient.
-        // We run in chunks of 100 to make it extra safe.
-        foreach (array_chunk($rows, 100) as $chunk) {
-            DB::table($table)->insert($chunk);
+        if ($batch) {
+            DB::table($table)->insert($batch);
         }
     }
 
@@ -883,57 +1074,40 @@ class BackupController extends Controller implements HasMiddleware
         }
     }
 
-    private function copyDirectorySafe(string $src, string $dst)
+    /**
+     * All trees live on the same storage volume. Swap them only after the rows
+     * have passed FK validation, retaining originals until the DB commit.
+     *
+     * @param  array<string, string|null>  $swapped
+     */
+    private function publishStorage(string $staging, array &$swapped): void
     {
-        if (! is_dir($src) || is_link($src)) {
-            return;
-        }
-        @mkdir($dst, 0755, true);
-        $dstRealPath = realpath($dst);
-        if ($dstRealPath === false) {
-            return;
-        }
-        $dstPrefix = rtrim($dstRealPath, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
-
-        $files = new \RecursiveDirectoryIterator($src, \RecursiveDirectoryIterator::SKIP_DOTS);
-        foreach ($files as $file) {
-            if ($file->isLink()) {
+        foreach (['private', 'public', 'modules'] as $directory) {
+            $source = $staging.'/'.$directory;
+            if (! is_dir($source)) {
                 continue;
             }
 
-            $name = $file->getFilename();
-            if ($name === '' || $name === '..' || str_contains($name, '/') || str_contains($name, '\\')) {
-                continue;
+            $destination = storage_path('app/'.$directory);
+            if (is_link($destination) || (file_exists($destination) && ! is_dir($destination))) {
+                throw new \RuntimeException('还原目标必须是存储卷内的普通目录。');
             }
 
-            $target = $dstRealPath.DIRECTORY_SEPARATOR.$name;
-            if ($file->isDir()) {
-                $this->copyDirectorySafe($file->getRealPath(), $target);
-            } else {
-                $parentReal = realpath(dirname($target));
-                if ($parentReal !== false && ($parentReal === $dstRealPath || str_starts_with($parentReal.DIRECTORY_SEPARATOR, $dstPrefix))) {
-                    copy($file->getRealPath(), $target);
+            $previous = null;
+            if (is_dir($destination)) {
+                $ignore = $destination.'/.gitignore';
+                if (! is_link($ignore) && is_file($ignore)) {
+                    copy($ignore, $source.'/.gitignore');
+                }
+                $previous = storage_path('app/.restore_'.bin2hex(random_bytes(12)).'_'.$directory);
+                if (! rename($destination, $previous)) {
+                    throw new \RuntimeException('无法保留原附件目录，已取消还原。');
                 }
             }
+            $swapped[$destination] = $previous;
+            if (! rename($source, $destination)) {
+                throw new \RuntimeException('切换附件目录失败，已取消还原。');
+            }
         }
-    }
-
-    private function removeDirectoryRecursive(string $dir)
-    {
-        if (! is_dir($dir)) {
-            return;
-        }
-
-        $files = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST
-        );
-
-        foreach ($files as $fileinfo) {
-            $todo = ($fileinfo->isDir() ? 'rmdir' : 'unlink');
-            @$todo($fileinfo->getRealPath());
-        }
-
-        rmdir($dir);
     }
 }

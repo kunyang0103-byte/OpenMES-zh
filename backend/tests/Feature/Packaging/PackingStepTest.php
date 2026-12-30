@@ -9,8 +9,12 @@ use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\TemplateStep;
+use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Packaging\LabelGenerator;
+use App\Services\Traceability\SerialTraceService;
+use App\Services\WorkOrder\BatchService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Permission\Models\Role;
@@ -78,6 +82,7 @@ class PackingStepTest extends TestCase
         $this->assertSame(2, $snapshot['steps'][1]['config']['carton_capacity']);
 
         $wo = WorkOrder::factory()->create(['product_type_id' => $template->product_type_id, 'process_snapshot' => $snapshot, 'planned_qty' => 4, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
         $batch = app(WorkOrderService::class)->createBatch($wo, 4);
 
         $pack = $batch->steps()->where('step_number', 2)->firstOrFail();
@@ -89,6 +94,7 @@ class PackingStepTest extends TestCase
     {
         $template = $this->templateWithPacking();
         $wo = WorkOrder::factory()->create(['product_type_id' => $template->product_type_id, 'process_snapshot' => $template->toSnapshot(), 'planned_qty' => 4, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
         $batch = app(WorkOrderService::class)->createBatch($wo, 4);
         $assemble = $batch->steps()->where('step_number', 1)->firstOrFail();
         $pack = $batch->steps()->where('step_number', 2)->firstOrFail();
@@ -103,7 +109,7 @@ class PackingStepTest extends TestCase
         $this->assertNull(SerialUnit::where('psn', 'P-1')->value('packed_at'));
 
         // Assembly done -> pack step READY: the next packed unit starts it and counts.
-        $svc = app(\App\Services\WorkOrder\BatchService::class);
+        $svc = app(BatchService::class);
         $svc->startStep($assemble, $this->operator);
         $svc->completeStep($assemble, $this->operator);
         $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => 'P-2'])->assertOk();
@@ -121,6 +127,7 @@ class PackingStepTest extends TestCase
         $template = ProcessTemplate::factory()->create(['product_type_id' => $product->id]);
         TemplateStep::create(['process_template_id' => $template->id, 'step_number' => 1, 'name' => 'Pack', 'kind' => TemplateStep::KIND_PACKING, 'config' => $config]);
         $wo = WorkOrder::factory()->create(['product_type_id' => $product->id, 'process_snapshot' => $template->fresh()->toSnapshot(), 'planned_qty' => 10, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
         app(WorkOrderService::class)->createBatch($wo, 10);
         foreach (range(1, 4) as $i) {
             SerialUnit::create(['serial_no' => "SN-{$wo->id}-{$i}", 'psn' => "P-{$wo->id}-{$i}", 'work_order_id' => $wo->id]);
@@ -147,7 +154,7 @@ class PackingStepTest extends TestCase
         $a2 = $scan("P-{$first->id}-2", $boxB);
         $this->assertNull($a2['carton_opened']);
         $this->assertSame($boxA, $a2['unit']['carton']['id']);
-        $this->assertSame($this->operator->id, \App\Models\UnitCarton::find($boxA)->active_by_id);
+        $this->assertSame($this->operator->id, UnitCarton::find($boxA)->active_by_id);
 
         // A box picked by hand is still checked.
         $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => "P-{$second->id}-2", 'carton_id' => $boxA])->assertUnprocessable();
@@ -163,14 +170,15 @@ class PackingStepTest extends TestCase
         // empty carton nor refuses the unit - it says where the unit already is.
         $other = User::factory()->create();
         $other->assignRole('Operator');
-        $cartons = \App\Models\UnitCarton::count();
+        $other->lines()->attach($wo->line_id);
+        $cartons = UnitCarton::count();
         $this->actingAs($other)->postJson(route('packaging.scan-unit'), ['psn' => "P-{$wo->id}-1", 'auto_carton' => true])
             ->assertOk()
             ->assertJsonPath('already_packed', true)
             ->assertJsonPath('unit.carton.id', $box)
             ->assertJsonPath('unit.carton.qty', 1)
             ->assertJsonPath('carton_opened', null);
-        $this->assertSame($cartons, \App\Models\UnitCarton::count());
+        $this->assertSame($cartons, UnitCarton::count());
     }
 
     public function test_a_carton_holds_the_packing_steps_size_and_the_server_enforces_it(): void
@@ -184,10 +192,10 @@ class PackingStepTest extends TestCase
         $scan("P-{$wo->id}-2", ['auto_carton' => true])->assertOk()->assertJsonPath('unit.carton.id', $box)->assertJsonPath('carton_full', true);
 
         // The station missed the close: a box named by hand is refused, "auto" starts the next one.
-        $scan("P-{$wo->id}-3", ['carton_id' => $box])->assertStatus(422)->assertJsonPath('message', 'Carton '.\App\Models\UnitCarton::find($box)->carton_no.' is full (2 units).');
+        $scan("P-{$wo->id}-3", ['carton_id' => $box])->assertStatus(422)->assertJsonPath('message', 'Carton '.UnitCarton::find($box)->carton_no.' is full (2 units).');
         $next = $scan("P-{$wo->id}-3", ['carton_id' => $box, 'auto_carton' => true])->assertOk()->json('unit.carton.id');
         $this->assertNotSame($box, $next);
-        $this->assertSame(2, \App\Models\UnitCarton::find($box)->qty);
+        $this->assertSame(2, UnitCarton::find($box)->qty);
     }
 
     public function test_a_box_and_the_bench_pallet_stay_together(): void
@@ -199,7 +207,7 @@ class PackingStepTest extends TestCase
 
         // A box with no pallet yet goes onto the bench's pallet with the unit, both counted.
         $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => "P-{$wo->id}-2", 'carton_id' => $box, 'pallet_id' => $palletA->id])->assertOk();
-        $this->assertSame($palletA->id, \App\Models\UnitCarton::find($box)->pallet_id);
+        $this->assertSame($palletA->id, UnitCarton::find($box)->pallet_id);
         $this->assertSame(2, $palletA->fresh()->qty);
         $this->assertSame($palletA->id, SerialUnit::where('psn', "P-{$wo->id}-1")->value('pallet_id'));
 
@@ -214,20 +222,20 @@ class PackingStepTest extends TestCase
         $box = $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => "P-{$wo->id}-1", 'auto_carton' => true])->assertOk()->json('unit.carton.id');
         $other = User::factory()->create();
         $other->assignRole('Operator');
-        \App\Models\UnitCarton::whereKey($box)->update(['active_by_id' => $other->id]);
+        UnitCarton::whereKey($box)->update(['active_by_id' => $other->id]);
 
         $mine = $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => "P-{$wo->id}-2", 'auto_carton' => true])->assertOk()->json('unit.carton.id');
         $this->assertNotSame($box, $mine);
-        $this->assertSame($other->id, \App\Models\UnitCarton::find($box)->active_by_id);
+        $this->assertSame($other->id, UnitCarton::find($box)->active_by_id);
     }
 
     public function test_a_refused_scan_leaves_no_empty_carton_and_closing_twice_books_once(): void
     {
         $wo = $this->packableOrder(['unit' => 'carton', 'carton_capacity' => 5]);
         $closed = Pallet::create(['work_order_id' => $wo->id, 'status' => 'closed', 'qty' => 0]);
-        $cartons = \App\Models\UnitCarton::count();
+        $cartons = UnitCarton::count();
         $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => "P-{$wo->id}-1", 'pallet_id' => $closed->id, 'auto_carton' => true])->assertStatus(422);
-        $this->assertSame($cartons, \App\Models\UnitCarton::count());
+        $this->assertSame($cartons, UnitCarton::count());
         $this->actingAs($this->operator)->postJson(route('packaging.cartons.store'), ['work_order_id' => $wo->id, 'pallet_id' => $closed->id])->assertStatus(422);
 
         $open = Pallet::create(['work_order_id' => $wo->id, 'status' => 'open', 'qty' => 0]);
@@ -440,6 +448,7 @@ class PackingStepTest extends TestCase
     {
         $wo = $this->packableOrder(['unit' => 'carton', 'carton_capacity' => 5]);
         $other = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$other->line_id]);
         $othersPallet = Pallet::create(['work_order_id' => $other->id, 'status' => 'open', 'qty' => 0]);
         $othersCarton = $this->actingAs($this->operator)->postJson('/packaging/cartons', ['work_order_id' => $other->id])->assertCreated()->json('carton');
 
@@ -453,6 +462,7 @@ class PackingStepTest extends TestCase
     {
         $template = $this->templateWithPacking();
         $wo = WorkOrder::factory()->create(['product_type_id' => $template->product_type_id, 'process_snapshot' => $template->toSnapshot(), 'planned_qty' => 4, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
         app(WorkOrderService::class)->createBatch($wo, 4);
 
         $this->actingAs($this->operator)->getJson(route('packaging.packing-steps'))
@@ -490,7 +500,7 @@ class PackingStepTest extends TestCase
         $carton = $unit->carton;
         $this->assertSame([2, 2], [$carton->qty, $pallet->fresh()->qty]);
 
-        app(\App\Services\Traceability\SerialTraceService::class)->scrapUnit($unit, $this->operator, 'Cracked housing');
+        app(SerialTraceService::class)->scrapUnit($unit, $this->operator, 'Cracked housing');
 
         $this->assertSame([1, 1], [$carton->fresh()->qty, $pallet->fresh()->qty]);
         // Still linked, so the packing list and the trace say where it was scrapped from.
@@ -498,7 +508,7 @@ class PackingStepTest extends TestCase
         $this->assertSame(['event' => 'scrapped', 'carton_no' => $carton->carton_no, 'pallet_no' => $pallet->pallet_no], $unit->history()->reorder()->orderByDesc('id')->first()->parameters);
 
         $template = LabelTemplate::create(['name' => 'Box', 'type' => LabelTemplate::TYPE_CARTON, 'size' => '100x150', 'barcode_format' => 'code128', 'fields_config' => [], 'is_default' => true, 'is_active' => true]);
-        $label = (fn ($c, $t) => $this->labelDataForCarton($c, $t))->call(app(\App\Services\Packaging\LabelGenerator::class), $carton->fresh(), $template);
+        $label = (fn ($c, $t) => $this->labelDataForCarton($c, $t))->call(app(LabelGenerator::class), $carton->fresh(), $template);
         $this->assertSame(["SN-{$wo->id}-1"], $label['units']);
     }
 
@@ -506,6 +516,7 @@ class PackingStepTest extends TestCase
     {
         $template = $this->templateWithPacking();
         $wo = WorkOrder::factory()->create(['product_type_id' => $template->product_type_id, 'process_snapshot' => $template->toSnapshot(), 'planned_qty' => 2, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
         SerialUnit::create(['serial_no' => 'SN-NB', 'psn' => 'P-NB', 'work_order_id' => $wo->id]);
 
         $this->actingAs($this->operator)->postJson(route('packaging.scan-unit'), ['psn' => 'P-NB'])

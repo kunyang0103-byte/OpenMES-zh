@@ -122,8 +122,14 @@ class LabelPrintController extends Controller
         }
 
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_CARTON);
+        $name = 'label-carton-'.DownloadName::safe($container->carton_no);
 
-        return $this->generator->pdfForCartons(collect([$container]), $template)->stream('label-carton-'.DownloadName::safe($container->carton_no).'.pdf');
+        return $format === 'pdf'
+            ? $this->generator->pdfForCartons(collect([$container]), $template)->stream($name.'.pdf')
+            : response($this->generator->zplForCartons(collect([$container]), $template), 200, [
+                'Content-Type' => 'application/zpl',
+                'Content-Disposition' => 'attachment; filename='.$name.'.zpl',
+            ]);
     }
 
     public function palletZpl(PrintMultipleLabelsRequest $request, Pallet $pallet)
@@ -215,20 +221,7 @@ class LabelPrintController extends Controller
      */
     private function materialLotTemplate(Request $request): LabelTemplate
     {
-        $tenantId = $request->user()->tenant_id;
-        $chosen = $request->integer('template') ? LabelTemplate::forScope($tenantId)->find($request->integer('template')) : null;
-        if ($chosen && $chosen->type === LabelTemplate::TYPE_MATERIAL_LOT) {
-            return $chosen;
-        }
-
-        return LabelTemplate::defaultFor(LabelTemplate::TYPE_MATERIAL_LOT, $tenantId) ?? new LabelTemplate([
-            'name' => 'Material lot (IQC)',
-            'type' => LabelTemplate::TYPE_MATERIAL_LOT,
-            'size' => '100x50',
-            'fields_config' => LabelTemplate::defaultFieldsFor(LabelTemplate::TYPE_MATERIAL_LOT),
-            'barcode_format' => 'code128',
-            'is_active' => true,
-        ]);
+        return $this->resolveTemplate($request, LabelTemplate::TYPE_MATERIAL_LOT);
     }
 
     public function printMultiple(PrintMultipleLabelsRequest $request)
@@ -251,8 +244,6 @@ class LabelPrintController extends Controller
             : ($validated['type'] === LabelTemplate::TYPE_MATERIAL_LOT
                 ? $this->materialLotTemplate($request)
                 : $this->defaultTemplate($validated['type'], $tenantId));
-
-        abort_unless($template, 404, __('No label template configured for this type.'));
 
         return match ($validated['type']) {
             LabelTemplate::TYPE_WORK_ORDER => $this->multiWorkOrders($items, $template, $validated['format']),
@@ -380,26 +371,17 @@ class LabelPrintController extends Controller
     {
         $tenantId = $request->user()->tenant_id;
         if ($id = $request->integer('template')) {
-            $template = LabelTemplate::forScope($tenantId)->find($id);
+            $template = LabelTemplate::forScope($tenantId)->active()->find($id);
             if ($template && $template->type === $type) {
                 return $template;
             }
         }
 
-        $template = $this->defaultTemplate($type, $tenantId);
-        abort_unless($template, 404, __('No label template configured for type :type. Configure one in Packaging → Label Templates.', ['type' => $type]));
-
-        return $template;
+        return $this->defaultTemplate($type, $tenantId);
     }
 
-    private function defaultTemplate(string $type, ?int $tenantId): ?LabelTemplate
+    private function defaultTemplate(string $type, ?int $tenantId): LabelTemplate
     {
-        $template = LabelTemplate::defaultFor($type, $tenantId);
-        if (! $template && $tenantId === null && ! LabelTemplate::forScope(null)->withTrashed()->forType($type)->exists()) {
-            LabelTemplate::ensureDefaultsForScope(null);
-            $template = LabelTemplate::defaultFor($type);
-        }
-
-        return $template;
+        return LabelGenerator::defaultTemplate($type, $tenantId);
     }
 }

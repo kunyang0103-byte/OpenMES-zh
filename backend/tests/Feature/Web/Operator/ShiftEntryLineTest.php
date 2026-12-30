@@ -7,6 +7,7 @@ use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Support\ProductionFlow;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -28,10 +29,11 @@ class ShiftEntryLineTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         ProductionFlow::set(ProductionFlow::WHOLE_BATCH);
         $this->line = Line::factory()->create();
         $this->operator = User::factory()->create()->assignRole('Operator');
+        $this->operator->lines()->attach($this->line);
         $this->order = WorkOrder::factory()->create([
             'line_id' => $this->line->id, 'planned_qty' => 10, 'produced_qty' => 0,
             'status' => WorkOrder::STATUS_IN_PROGRESS, 'planned_start_at' => null, 'counting_source' => 'operator',

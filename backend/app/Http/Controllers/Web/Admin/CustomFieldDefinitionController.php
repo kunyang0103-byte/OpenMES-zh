@@ -114,9 +114,13 @@ class CustomFieldDefinitionController extends Controller
     {
         $path = self::FILE_DIR.'/'.basename($file);
 
-        abort_unless(Storage::exists($path), 404);
+        abort_if(auth()->user()->isWorkstationAccount(), 403);
+        abort_unless($file === basename($file) && $this->service->canDownloadFile(auth()->user(), $path) && Storage::exists($path), 404);
 
-        return Storage::download($path);
+        return Storage::download($path, null, [
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
+        ]);
     }
 
     /**

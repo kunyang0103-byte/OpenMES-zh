@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Lot\LotService;
+use App\Services\Packaging\LabelGenerator;
 use App\Support\UnitSerialisation;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -43,14 +44,7 @@ class UnitLabelService
 
     public function printTemplate(?int $tenantId): ?LabelTemplate
     {
-        $type = LabelTemplate::TYPE_SERIAL_UNIT;
-        $template = LabelTemplate::defaultFor($type, $tenantId);
-        if (! $template && $tenantId === null && ! LabelTemplate::forScope(null)->forType($type)->withTrashed()->exists()) {
-            LabelTemplate::ensureDefaultsForScope(null);
-            $template = LabelTemplate::defaultFor($type);
-        }
-
-        return $template && ($template->hasField('barcode') || $template->hasField('qr')) ? $template : null;
+        return LabelGenerator::defaultTemplate(LabelTemplate::TYPE_SERIAL_UNIT, $tenantId);
     }
 
     private static function action(array $step): ?array

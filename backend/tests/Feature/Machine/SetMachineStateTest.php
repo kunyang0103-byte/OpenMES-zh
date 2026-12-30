@@ -5,6 +5,7 @@ namespace Tests\Feature\Machine;
 use App\Models\Line;
 use App\Models\User;
 use App\Models\Workstation;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -28,12 +29,13 @@ class SetMachineStateTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
         $this->workstation = Workstation::factory()->create(['line_id' => $this->line->id]);
     }
 

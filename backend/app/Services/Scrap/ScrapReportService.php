@@ -5,7 +5,10 @@ namespace App\Services\Scrap;
 use App\Models\Batch;
 use App\Models\Line;
 use App\Models\ScrapEntry;
+use App\Models\WorkOrder;
+use App\Support\TenantContext;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 
 /**
@@ -23,7 +26,7 @@ class ScrapReportService
      */
     private function entries(Carbon $from, Carbon $to, ?int $lineId): Collection
     {
-        return ScrapEntry::query()
+        return ScrapEntry::whereIn('work_order_id', $this->orderIds())
             ->with(['scrapReason', 'workOrder:id,line_id'])
             ->whereBetween('reported_at', [$from, $to])
             ->when($lineId, fn ($q) => $q->whereHas('workOrder', fn ($w) => $w->where('line_id', $lineId)))
@@ -98,6 +101,7 @@ class ScrapReportService
     {
         $scrapByLine = ScrapEntry::query()
             ->join('work_orders', 'scrap_entries.work_order_id', '=', 'work_orders.id')
+            ->whereIn('work_orders.id', $this->orderIds())
             ->whereBetween('scrap_entries.reported_at', [$from, $to])
             ->whereNotNull('work_orders.line_id')
             ->groupBy('work_orders.line_id')
@@ -106,6 +110,7 @@ class ScrapReportService
 
         $producedByLine = Batch::query()
             ->join('work_orders', 'batches.work_order_id', '=', 'work_orders.id')
+            ->whereIn('work_orders.id', $this->orderIds())
             ->where('batches.status', Batch::STATUS_DONE)
             ->whereBetween('batches.completed_at', [$from, $to])
             ->whereNotNull('work_orders.line_id')
@@ -128,7 +133,7 @@ class ScrapReportService
 
                 return [
                     'line_id' => (int) $lineId,
-                    'line_name' => $lineNames->get($lineId, '#' . $lineId),
+                    'line_name' => $lineNames->get($lineId, '#'.$lineId),
                     'scrap_qty' => $scrap,
                     'produced_qty' => $produced,
                     'scrap_rate_pct' => $produced > 0 ? round(($scrap / $produced) * 100, 2) : null,
@@ -154,5 +159,13 @@ class ScrapReportService
             ->sortKeys()
             ->values()
             ->all();
+    }
+
+    private function orderIds(): Builder
+    {
+        $actor = auth()->user();
+
+        return WorkOrder::where('tenant_id', $actor?->tenant_id ?? app(TenantContext::class)->id())
+            ->when($actor, fn ($q) => $q->forUser($actor))->select('id');
     }
 }

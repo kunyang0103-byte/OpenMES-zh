@@ -162,4 +162,15 @@ return [
     'webhooks' => [
         'progress_throttle_seconds' => (int) env('WEBHOOK_PROGRESS_THROTTLE_SECONDS', 30),
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | ZPL CJK Font
+    |--------------------------------------------------------------------------
+    |
+    | Optional printer-resident font identifier (e.g. E:CJK.TTF) for Zebra ZPL
+    | labels containing Chinese characters. Empty falls back to ^A0N.
+    |
+    */
+    'zpl_cjk_font' => env('ZPL_CJK_FONT'),
 ];

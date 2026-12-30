@@ -12,9 +12,12 @@ use App\Models\TemplateStep;
 use App\Models\TemplateStepOutput;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\WorkOrder\BatchService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
+use Inertia\Testing\AssertableInertia;
+use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -53,6 +56,7 @@ class StepTypedOutputsTest extends TestCase
         $this->operator = tap(User::factory()->create(), fn ($u) => $u->assignRole('Operator'));
 
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
         $this->productType = ProductType::factory()->create();
         $this->template = ProcessTemplate::factory()->create(['product_type_id' => $this->productType->id]);
         $this->templateStep = TemplateStep::factory()->create([
@@ -125,7 +129,7 @@ class StepTypedOutputsTest extends TestCase
     public function test_required_output_blocks_step_completion(): void
     {
         $output = $this->def();
-        $service = app(\App\Services\WorkOrder\BatchService::class);
+        $service = app(BatchService::class);
 
         try {
             $service->completeStep($this->batchStep, $this->operator);
@@ -152,7 +156,7 @@ class StepTypedOutputsTest extends TestCase
         $this->asOperator()
             ->get(route('operator.work-order.detail', $this->workOrder))
             ->assertOk()
-            ->assertInertia(fn (\Inertia\Testing\AssertableInertia $p) => $p
+            ->assertInertia(fn (AssertableInertia $p) => $p
                 ->component('operator/WorkOrderDetail')
                 ->has('stepOutputs.1', 1)
                 ->where('stepOutputs.1.0.label', 'Torque'));
@@ -254,7 +258,7 @@ class StepTypedOutputsTest extends TestCase
         ]);
 
         // The read API is for privileged/ERP callers — grant the view ability.
-        \Spatie\Permission\Models\Permission::findOrCreate('view work orders', 'web');
+        Permission::findOrCreate('view work orders', 'web');
         $this->admin->givePermissionTo('view work orders');
 
         $token = $this->admin->createToken('t')->plainTextToken;

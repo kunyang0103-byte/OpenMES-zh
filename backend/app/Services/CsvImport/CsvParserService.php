@@ -7,9 +7,47 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use League\Csv\Exception as CsvException;
 use League\Csv\Reader;
+use SplFileObject;
 
 class CsvParserService
 {
+    /** Detect the encoding across the whole file, including rows beyond the preview. */
+    private function reader(string $filePath): Reader
+    {
+        $source = new SplFileObject($filePath, 'rb');
+        $gb = false;
+        $hasNull = false;
+        foreach ($source as $line) {
+            $hasNull = $hasNull || str_contains($line, "\0");
+            if (! mb_check_encoding($line, 'UTF-8')) {
+                $gb = true;
+                break;
+            }
+        }
+
+        if (! $gb && ! $hasNull) {
+            $csv = Reader::createFromPath($filePath, 'r');
+        } else {
+            // Decode before CSV tokenization. php://temp spills larger files to
+            // disk and closes automatically when the reader goes out of scope.
+            $stream = fopen('php://temp', 'w+b');
+            foreach ($source as $line) {
+                $text = $gb ? @iconv('GB18030', 'UTF-8', $line) : $line;
+                if ($text === false) {
+                    throw new \InvalidArgumentException('文件编码无效，请另存为 UTF-8 或 GB18030 格式后重试。');
+                }
+                $text = str_replace("\0", '', $text);
+                if (fwrite($stream, $text) !== strlen($text)) {
+                    throw new \RuntimeException('无法暂存转换后的导入文件。');
+                }
+            }
+            rewind($stream);
+            $csv = Reader::createFromStream($stream);
+        }
+
+        return $csv->skipInputBOM()->setEscape('')->setHeaderOffset(0);
+    }
+
     /**
      * Parse a CSV file and return headers + preview rows.
      *
@@ -21,8 +59,7 @@ class CsvParserService
     public function parse(string $filePath, int $previewRows = 5): array
     {
         try {
-            $csv = Reader::createFromPath($filePath, 'r');
-            $csv->skipInputBOM()->setHeaderOffset(0); // First row contains headers
+            $csv = $this->reader($filePath);
 
             $headers = $csv->getHeader();
             $previewData = [];
@@ -42,7 +79,7 @@ class CsvParserService
                 'total_rows' => $totalRows,
             ];
         } catch (CsvException $e) {
-            throw new \Exception('Invalid CSV file: '.$e->getMessage());
+            throw new \InvalidArgumentException('CSV 文件格式无效，请检查表头和数据。', previous: $e);
         }
     }
 
@@ -69,6 +106,9 @@ class CsvParserService
         $safeName = $this->sanitizeFilename((string) $file->getClientOriginalName());
         $filename = 'csv_'.bin2hex(random_bytes(8)).'_'.$safeName;
         $path = $file->storeAs('csv-imports', $filename, 'local');
+        if ($path === false) {
+            throw new \RuntimeException('无法暂存上传的 CSV 文件。');
+        }
 
         return Storage::disk('local')->path($path);
     }
@@ -100,9 +140,9 @@ class CsvParserService
 
         foreach ($requiredFields as $field) {
             if (! isset($mapping[$field]) || empty($mapping[$field]['csv_column'])) {
-                $errors[] = "Required field '{$field}' is not mapped";
+                $errors[] = "请为必填字段 {$field} 指定对应列。";
             } elseif (! in_array($mapping[$field]['csv_column'], $headers)) {
-                $errors[] = "Mapped column '{$mapping[$field]['csv_column']}' for field '{$field}' does not exist in CSV";
+                $errors[] = "CSV 中不存在字段 {$field} 对应的列 {$mapping[$field]['csv_column']}。";
             }
         }
 
@@ -117,8 +157,7 @@ class CsvParserService
      */
     public function streamWithMapping(string $filePath, array $mapping): Generator
     {
-        $csv = Reader::createFromPath($filePath, 'r');
-        $csv->skipInputBOM()->setHeaderOffset(0);
+        $csv = $this->reader($filePath);
 
         foreach ($csv->getRecords() as $index => $row) {
             $mappedRow = [
@@ -174,14 +213,29 @@ class CsvParserService
             case 'lowercase':
                 return strtolower(trim($value));
             case 'integer':
-                return (int) $value;
             case 'float':
-                return (float) $value;
+                $number = trim(mb_convert_kana((string) $value, 'as', 'UTF-8'));
+                if ($number === '') {
+                    return null;
+                }
+                if (! is_numeric($number) || ! is_finite((float) $number)) {
+                    throw new \InvalidArgumentException('数字无效或超出范围，请检查导入文件。');
+                }
+                if ($transform === 'integer') {
+                    if (! preg_match('/^[+-]?\d+$/D', $number) || $number < -2147483648 || $number > 2147483647) {
+                        throw new \InvalidArgumentException('整数无效或超出范围，请检查导入文件。');
+                    }
+
+                    return (int) $number;
+                }
+
+                return (float) $number;
             case 'date':
-                $value = trim((string) $value);
+                $value = trim(mb_convert_kana((string) $value, 'as', 'UTF-8'));
                 if ($value === '') {
                     return null;
                 }
+                $value = preg_replace('/^(\d{4})年(\d{1,2})月(\d{1,2})日$/uD', '$1-$2-$3', $value);
                 $date = date_parse($value);
                 if ($date['error_count'] || $date['warning_count'] || ! $date['year'] || ! $date['month'] || ! $date['day']
                     || ! checkdate($date['month'], $date['day'], $date['year'])) {
@@ -199,7 +253,7 @@ class CsvParserService
      */
     public function cleanupTemporary(string $filePath): void
     {
-        if (file_exists($filePath)) {
+        if (is_file($filePath)) {
             unlink($filePath);
         }
     }

@@ -23,15 +23,16 @@ class WebhookController extends Controller
 
     public function index()
     {
+        $actor = request()->user();
+        $canEdit = $actor->tenant_id === null && $actor->hasRole('Admin');
+
         return Inertia::render('admin/webhooks/Index', [
             'events' => WebhookEventRegistry::forForm(),
             // Option lists for the list page's create/edit drawer. Optional, so the
             // queries only run once someone opens it — most visits never do.
             'generatedSecret' => Inertia::optional(fn () => Str::random(40)),
-            // Private-network allowlist (T2a): visible to whoever holds the tab,
-            // editable by administrators only.
-            'allowlist' => WebhookNetworkAllowlist::entries(),
-            'canEditAllowlist' => (bool) request()->user()?->hasRole('Admin'),
+            'allowlist' => $canEdit ? WebhookNetworkAllowlist::entries() : [],
+            'canEditAllowlist' => $canEdit,
         ]);
     }
 

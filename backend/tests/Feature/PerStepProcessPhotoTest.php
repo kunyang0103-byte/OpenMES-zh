@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProcessTemplatePhoto;
 use App\Models\ProductType;
@@ -132,7 +133,7 @@ class PerStepProcessPhotoTest extends TestCase
 
         // Work order whose snapshot points at this template.
         $wo = WorkOrder::factory()->create([
-            'line_id' => \App\Models\Line::factory()->create()->id,
+            'line_id' => Line::factory()->create()->id,
             'product_type_id' => $this->productType->id,
             'process_snapshot' => [
                 'template_id' => $this->template->id,
@@ -143,6 +144,7 @@ class PerStepProcessPhotoTest extends TestCase
             ],
         ]);
 
+        $this->operator->lines()->attach($wo->line_id);
         $response = $this->actingAs($this->operator)
             ->withSession(['selected_line_id' => $wo->line_id])
             ->get("/operator/work-order/{$wo->id}");

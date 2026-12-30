@@ -26,7 +26,7 @@ class ConnectivityRequest extends CoreRequest
     public function authorize(): bool
     {
         $actor = $this->user();
-        if (! $actor || $actor->isWorkstationAccount() || $actor->force_password_change || $actor->hasRole(ShippedUnitTrace::ROLE)) {
+        if (! $actor || ! $actor->canLoginWorkbench() || $actor->isWorkstationAccount() || $actor->force_password_change || $actor->hasRole(ShippedUnitTrace::ROLE)) {
             return false;
         }
 

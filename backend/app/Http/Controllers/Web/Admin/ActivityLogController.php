@@ -61,6 +61,11 @@ class ActivityLogController extends Controller
                 ->limit(self::SOURCE_LIMIT)
                 ->get()
                 ->map(function (AuditLog $log) {
+                    foreach (['before_state', 'after_state'] as $field) {
+                        if (is_array($log->{$field})) {
+                            $log->setAttribute($field, $this->redactSensitive($log->{$field}));
+                        }
+                    }
                     $log->setAttribute('source', 'audit');
 
                     return $log;
@@ -75,7 +80,7 @@ class ActivityLogController extends Controller
 
             if (! $skipRequests) {
                 $requestQuery = RequestLog::with('user')
-                    ->whereHas('user', fn ($u) => $u->withTrashed())
+                    ->whereHas('user', fn ($u) => $u->withTrashed()->where('tenant_id', $request->user()->tenant_id))
                     ->whereBetween('created_at', [$from, $to]);
 
                 if ($userId) {
@@ -170,7 +175,7 @@ class ActivityLogController extends Controller
         $filename = 'activity_log_'.date('Y-m-d_H-i-s').'.csv';
 
         return response()->streamDownload(function () use ($audit, $log) {
-            echo Csv::row([
+            echo "\xEF\xBB\xBF".Csv::row([
                 'created_at', 'user', 'source', 'entity', 'action',
                 'path', 'method', 'status', 'duration_ms', 'ip',
             ]);
@@ -194,7 +199,7 @@ class ActivityLogController extends Controller
                 }
             }
         }, null, [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
@@ -215,5 +220,18 @@ class ActivityLogController extends Controller
             : Carbon::now()->endOfDay();
 
         return [$from, $to];
+    }
+
+    private function redactSensitive(array $items): array
+    {
+        foreach ($items as $key => $item) {
+            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|headers|cookie|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
+                $items[$key] = '[REDACTED]';
+            } elseif (is_array($item)) {
+                $items[$key] = $this->redactSensitive($item);
+            }
+        }
+
+        return $items;
     }
 }

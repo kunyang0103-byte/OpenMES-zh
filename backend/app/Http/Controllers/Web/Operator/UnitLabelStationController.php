@@ -13,14 +13,17 @@ use App\Http\Requests\ScrapUnitRequest;
 use App\Http\Requests\StartUnitRequest;
 use App\Http\Requests\UnbindUnitComponentRequest;
 use App\Http\Requests\UnblockUnitRequest;
+use App\Models\BatchStep;
 use App\Models\Line;
 use App\Models\LotSequence;
 use App\Models\Material;
+use App\Models\ProcessTemplate;
 use App\Models\ScrapReason;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Scopes\TenantScope;
 use App\Services\Lot\LotService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Traceability\BindingException;
@@ -30,6 +33,7 @@ use App\Support\UnitSerialisation;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -104,22 +108,29 @@ class UnitLabelStationController extends Controller
     {
         $data = $request->validated();
         if ($denied = $this->unlessAllowed($request, UnitLabelActions::LABEL)
-            ?? $this->unlessOnLine($request, isset($data['work_order_id']) ? WorkOrder::find($data['work_order_id']) : null)) {
+            ?? $this->unlessOnLine($request, isset($data['work_order_id']) ? WorkOrder::findOrFail($data['work_order_id']) : null)) {
             return $denied;
         }
         $user = $request->user();
+
+        $this->checkIdentifiers($request, [$data['serial_no'], $data['psn'] ?? null]);
 
         // Re-binding a unit that already carries another process serial is a
         // supervisor's call; an operator's `force` is ignored, not trusted.
         $force = ! empty($data['force']) && $user->hasRole(['Supervisor', 'Admin']);
 
         try {
-            $bound = $this->serials->bindProcessSerial($data['serial_no'], $data['psn'] ?? null, $user, [
-                'work_order_id' => $data['work_order_id'] ?? null,
-                'workstation_id' => $request->session()->get('selected_workstation_id') ?: $user->workstation_id,
-                'force' => $force,
-                'reason' => $data['reason'] ?? null,
-            ]);
+            $bound = DB::transaction(function () use ($request, $data, $user, $force) {
+                $bound = $this->serials->bindProcessSerial($data['serial_no'], $data['psn'] ?? null, $user, [
+                    'work_order_id' => $data['work_order_id'] ?? null,
+                    'workstation_id' => $request->session()->get('selected_workstation_id') ?: $user->workstation_id,
+                    'force' => $force,
+                    'reason' => $data['reason'] ?? null,
+                ]);
+                abort_if($this->unlessUnitVisible($request, $bound['unit']) !== null, 403);
+
+                return $bound;
+            });
         } catch (BindingException $e) {
             return response()->json(['message' => $e->getMessage(), 'rebindable' => $e->rebindable], 422);
         }
@@ -151,8 +162,7 @@ class UnitLabelStationController extends Controller
         }
         $data = $request->validated();
         $workOrder = isset($data['work_order_id']) ? WorkOrder::findOrFail($data['work_order_id']) : null;
-        // A project-based identifier exposes order data that belongs to the selected line.
-        if ($workOrder?->erp_project_no !== null && ($denied = $this->unlessOnLine($request, $workOrder))) {
+        if ($denied = $this->unlessOnLine($request, $workOrder)) {
             return $denied;
         }
         $productType = $workOrder?->productType;
@@ -190,6 +200,7 @@ class UnitLabelStationController extends Controller
             return $denied;
         }
         $psn = $data['psn'] ?? null;
+        $this->checkIdentifiers($request, [$psn]);
         if ($psn === null) {
             try {
                 $psn = $lots->generate($workOrder?->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $workOrder?->erp_project_no);
@@ -251,12 +262,12 @@ class UnitLabelStationController extends Controller
      * active routings). One query for the lot.
      *
      * @param  \Illuminate\Database\Eloquent\Collection<int, WorkOrder>  $orders
-     * @return array<int, \Illuminate\Support\Collection<int, Material>> order id => materials
+     * @return array<int, Collection<int, Material>> order id => materials
      */
     private static function producedSerialMaterials(\Illuminate\Database\Eloquent\Collection $orders): array
     {
         $orders->loadMissing('bomTemplates:id');
-        $fallback = \App\Models\ProcessTemplate::whereIn('product_type_id', $orders->filter(fn ($wo) => $wo->bomTemplates->isEmpty())->pluck('product_type_id')->filter()->unique())
+        $fallback = ProcessTemplate::whereIn('product_type_id', $orders->filter(fn ($wo) => $wo->bomTemplates->isEmpty())->pluck('product_type_id')->filter()->unique())
             ->where('is_active', true)->get(['id', 'product_type_id'])->groupBy('product_type_id');
         $templatesOf = $orders->mapWithKeys(fn (WorkOrder $wo) => [$wo->id => $wo->bomTemplates->isNotEmpty()
             ? $wo->bomTemplates->pluck('id')
@@ -273,7 +284,7 @@ class UnitLabelStationController extends Controller
     /** Hold a non-conforming unit with an error code; a supervisor releases it. */
     public function block(BlockUnitRequest $request, SerialUnit $serialUnit): JsonResponse
     {
-        if ($denied = $this->unlessOnLine($request, $serialUnit->workOrder)) {
+        if ($denied = $this->unlessUnitVisible($request, $serialUnit)) {
             return $denied;
         }
         try {
@@ -294,7 +305,7 @@ class UnitLabelStationController extends Controller
     /** Release a held unit - supervisors and admins, with the reason. */
     public function unblock(UnblockUnitRequest $request, SerialUnit $serialUnit): JsonResponse
     {
-        if ($denied = $this->unlessOnLine($request, $serialUnit->workOrder)) {
+        if ($denied = $this->unlessUnitVisible($request, $serialUnit)) {
             return $denied;
         }
         try {
@@ -314,7 +325,7 @@ class UnitLabelStationController extends Controller
 
     public function prepareUnblockSignature(UnblockUnitRequest $request, SerialUnit $serialUnit): JsonResponse
     {
-        if ($denied = $this->unlessOnLine($request, $serialUnit->workOrder)) {
+        if ($denied = $this->unlessUnitVisible($request, $serialUnit)) {
             return $denied;
         }
 
@@ -330,7 +341,7 @@ class UnitLabelStationController extends Controller
     /** Scrap a unit from the station - with a reason, recorded in its history. */
     public function scrap(ScrapUnitRequest $request, SerialUnit $serialUnit): JsonResponse
     {
-        if ($denied = $this->unlessOnLine($request, $serialUnit->workOrder)) {
+        if ($denied = $this->unlessUnitVisible($request, $serialUnit)) {
             return $denied;
         }
         try {
@@ -363,11 +374,19 @@ class UnitLabelStationController extends Controller
         if (! $unit) {
             return response()->json(['message' => __('Unknown unit :sn - start it or apply its label first.', ['sn' => $data['serial_no']])], 404);
         }
-        if ($denied = $this->unlessOnLine($request, $unit->workOrder)) {
+        if ($denied = $this->unlessUnitVisible($request, $unit)) {
             return $denied;
         }
 
         try {
+            $this->checkIdentifiers($request, [$data['identifier']]);
+            if (isset($data['batch_step_id'])) {
+                abort_unless($unit->work_order_id && BatchStep::whereKey($data['batch_step_id'])
+                    ->whereHas('batch', fn ($q) => $q->where('work_order_id', $unit->work_order_id))->exists(), 404);
+            }
+            if (isset($data['material_id'])) {
+                Material::findOrFail($data['material_id']);
+            }
             $component = $this->serials->bindComponent($unit, $data['identifier'], $request->user(), [
                 'material_id' => $data['material_id'] ?? null,
                 'quantity' => $data['quantity'] ?? 1,
@@ -389,7 +408,8 @@ class UnitLabelStationController extends Controller
     public function unbindComponent(UnbindUnitComponentRequest $request, SerialUnitComponent $component): JsonResponse
     {
         if ($denied = $this->unlessAllowed($request, UnitLabelActions::COMPONENTS)
-            ?? $this->unlessOnLine($request, $component->unit?->workOrder)) {
+            ?? $this->unlessUnitVisible($request, $component->unit)
+            ?? ($component->component_serial_unit_id ? $this->unlessUnitVisible($request, $component->componentUnit) : null)) {
             return $denied;
         }
         try {
@@ -495,7 +515,11 @@ class UnitLabelStationController extends Controller
     /** Components currently in a unit, for the station's list. */
     public function components(Request $request): JsonResponse
     {
-        $unit = SerialUnit::findByIdentifier(app(\App\Support\UnitSerialisation::class)->normalize($request->query('serial_no')));
+        $unit = SerialUnit::findByIdentifier(app(UnitSerialisation::class)->normalize($request->query('serial_no')));
+
+        if ($unit && ($denied = $this->unlessUnitVisible($request, $unit))) {
+            return $denied;
+        }
 
         return response()->json([
             'unit' => $unit ? $this->payload($unit) : null,
@@ -528,6 +552,8 @@ class UnitLabelStationController extends Controller
         // what the station acts on, and unit actions are refused off the line.
         $lineId = $request->user()->hasRole('Admin') ? null : app(OperatorWorkstationSelection::class)->resolveLine($request);
         $units = SerialUnit::query()
+            ->where(fn ($q) => $q->whereNull('batch_id')->orWhereHas('batch.workOrder', fn ($orders) => $orders
+                ->when(! $request->user()->hasRole('Admin'), fn ($w) => $w->where('line_id', $lineId ?? 0))))
             ->when($workOrderId, fn ($q) => $q->where('work_order_id', $workOrderId))
             ->when(! $request->user()->hasRole('Admin'), fn ($q) => $q->where(fn ($q) => $q
                 ->whereNull('work_order_id')
@@ -570,6 +596,7 @@ class UnitLabelStationController extends Controller
      */
     private function unlessOnLine(Request $request, ?WorkOrder $workOrder): ?JsonResponse
     {
+        abort_if($workOrder && $workOrder->tenant_id !== $request->user()->tenant_id, 404);
         if ($workOrder === null || $request->user()->hasRole('Admin')) {
             return null;
         }
@@ -578,16 +605,47 @@ class UnitLabelStationController extends Controller
             return null;
         }
 
-        return response()->json(['message' => __('Unit actions are limited to the line you work on — order :order is on another line.', ['order' => $workOrder->order_no])], 403);
+        return response()->json(['message' => '只能操作当前产线的整机。'], 403);
     }
 
     private function unlessAllowed(Request $request, string $action): ?JsonResponse
     {
         $benchId = $request->session()->get('selected_workstation_id') ?: $request->user()->workstation_id;
-        if (in_array($action, UnitLabelActions::for($request->user(), $benchId ? Workstation::find($benchId) : null), true)) {
+        $bench = $benchId ? $this->bench($request, $benchId) : null;
+        if (in_array($action, UnitLabelActions::for($request->user(), $bench), true)) {
             return null;
         }
 
         return response()->json(['message' => __('This action is not available at this workstation.')], 403);
+    }
+
+    private function bench(Request $request, int $id): Workstation
+    {
+        $user = $request->user();
+
+        return Workstation::whereIn('line_id', TenantScope::linesFor($user->tenant_id, $user)->select('id'))->findOrFail($id);
+    }
+
+    private function unlessUnitVisible(Request $request, ?SerialUnit $unit): ?JsonResponse
+    {
+        abort_unless($unit && $unit->tenant_id === $request->user()->tenant_id, 404);
+        abort_if($unit->work_order_id && ! $unit->workOrder, 404);
+        abort_if($unit->batch_id && ! $unit->batch?->workOrder, 404);
+        $benchId = $request->session()->get('selected_workstation_id') ?: $request->user()->workstation_id;
+        if ($benchId) {
+            $this->bench($request, $benchId);
+        }
+
+        return $this->unlessOnLine($request, $unit->workOrder)
+            ?? $this->unlessOnLine($request, $unit->batch?->workOrder);
+    }
+
+    private function checkIdentifiers(Request $request, array $identifiers): void
+    {
+        $values = collect($identifiers)->map(fn ($value) => app(UnitSerialisation::class)->normalize($value))->filter(fn ($value) => $value !== null)->all();
+        $units = SerialUnit::where(fn ($q) => $q->whereIn('serial_no', $values)->orWhereIn('psn', $values))->get();
+        foreach ($units as $unit) {
+            abort_if($this->unlessUnitVisible($request, $unit) !== null, 403);
+        }
     }
 }

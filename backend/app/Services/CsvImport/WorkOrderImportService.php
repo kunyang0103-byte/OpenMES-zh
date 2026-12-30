@@ -6,6 +6,7 @@ use App\Models\ApiKey;
 use App\Models\Line;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
+use App\Rules\WholePieces;
 use App\Services\Erp\Concerns\ReportsImportRows;
 use App\Services\Erp\ErpWorkOrderControlService;
 use App\Services\ProcessTemplate\SnapshotService;
@@ -38,7 +39,8 @@ class WorkOrderImportService
         $skipped = 0;
         $errorLog = [];
 
-        foreach ($mappedData as $row) {
+        foreach ($mappedData as $index => $row) {
+            $rowNumber = $row['row_number'] ?? $index + 1;
             try {
                 $result = $this->importRow($row, $strategy, $targetLineId);
 
@@ -56,20 +58,20 @@ class WorkOrderImportService
                 } else {
                     $failed++;
                     $errorLog[] = [
-                        'row' => $row['row_number'],
+                        'row' => $rowNumber,
                         'error' => $result['error'],
                     ];
                 }
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $failed++;
                 $errorLog[] = [
-                    'row' => $row['row_number'],
-                    'error' => $e->getMessage(),
+                    'row' => $rowNumber,
+                    'error' => '该行工单导入失败，请核对数据或联系管理员。',
                 ];
 
                 Log::error('CSV import row failed', [
-                    'row' => $row['row_number'],
-                    'error' => $e->getMessage(),
+                    'row' => $rowNumber,
+                    'exception' => $e::class,
                 ]);
             }
         }
@@ -152,7 +154,7 @@ class WorkOrderImportService
 
                 Log::error('ERP work order import row failed', [
                     'row' => $rowNumber,
-                    'error' => $e->getMessage(),
+                    'exception' => $e::class,
                 ]);
             }
         }
@@ -193,23 +195,18 @@ class WorkOrderImportService
         ]);
 
         $lines = Line::pluck('id', 'code');
-        $productTypes = ProductType::get(['id', 'code'])->keyBy('code');
+        $productTypes = ProductType::get(['id', 'code', 'name', 'unit_of_measure'])->keyBy('code');
+        $productsById = $productTypes->keyBy('id');
         $templates = [];   // product type id => active template|null, resolved once
 
-        return $this->processRows($rows, function (array $row) use ($strategy, $targetLineId, $targetLine, $period, $lines, $productTypes, &$templates) {
-            $orderNo = trim((string) ($row['order_no'] ?? ''));
-
-            if ($orderNo === '') {
-                return $this->error('order_no', __('Order number is required'));
+        return $this->processRows($rows, function (array $row) use ($strategy, $targetLineId, $targetLine, $period, $lines, $productTypes, $productsById, &$templates) {
+            $qty = $row['quantity'] ?? $row['planned_qty'] ?? null;
+            if ($error = $this->rowError($row, $qty, 'quantity')) {
+                return $error;
             }
 
-            $qty = (float) ($row['quantity'] ?? $row['planned_qty'] ?? 0);
-
-            if ($qty <= 0) {
-                return $this->error('quantity', __('Planned quantity must be greater than 0'));
-            }
-
-            $data = ['planned_qty' => $qty];
+            $orderNo = trim((string) $row['order_no']);
+            $data = ['planned_qty' => round((float) $qty, 2)];
 
             if ($targetLineId !== null) {
                 if (! $targetLine) {
@@ -242,7 +239,7 @@ class WorkOrderImportService
                 }
                 $data[$field] = match ($cast) {
                     'int' => (int) $row[$field],
-                    'float' => (float) $row[$field],
+                    'float' => round((float) $row[$field], 2),
                     default => $row[$field],
                 };
             }
@@ -256,6 +253,11 @@ class WorkOrderImportService
             $data = array_merge($data, $period);
 
             $existing = WorkOrder::where('order_no', $orderNo)->lockForUpdate()->first();
+            // A blank product column on update retains the order's current unit.
+            $effectiveProduct = $productType ?? ($productsById[$existing?->product_type_id] ?? null);
+            if ($error = $this->wholePiecesError($effectiveProduct, $qty, 'quantity')) {
+                return $error;
+            }
 
             if ($existing) {
                 if ($strategy === 'skip_existing') {
@@ -315,14 +317,52 @@ class WorkOrderImportService
         });
     }
 
-    /**
-     * Import a single row.
-     */
+    private function rowError(array $row, mixed $quantity, string $quantityField): ?array
+    {
+        if (! is_scalar($row['order_no'] ?? null) || trim((string) $row['order_no']) === '') {
+            return $this->error('order_no', '请填写工单号。');
+        }
+        foreach ([
+            'order_no' => 100, 'customer_order_no' => 100, 'line_code' => 100, 'product_type_code' => 100,
+            'product_name' => 255, 'customer_name' => 255, 'description' => 2000,
+            'external_system' => 50, 'external_ref' => 100, 'change_reason' => 1000,
+        ] as $field => $limit) {
+            if (isset($row[$field]) && (! is_scalar($row[$field]) || mb_strlen((string) $row[$field]) > $limit
+                || str_contains((string) $row[$field], "\0"))) {
+                return $this->error($field, "字段内容无效或超过 {$limit} 个字符。");
+            }
+        }
+        if (! is_numeric($quantity) || ! is_finite((float) $quantity)
+            || round((float) $quantity, 2) <= 0 || round((float) $quantity, 2) >= 100_000_000) {
+            return $this->error($quantityField, '计划数量保留两位小数后必须大于 0 且小于 1 亿。');
+        }
+        $price = $row['unit_price'] ?? null;
+        if ($price !== null && $price !== '' && (! is_numeric($price) || ! is_finite((float) $price)
+            || $price < 0 || ($price > 0 && round((float) $price, 2) <= 0) || round((float) $price, 2) >= 10_000_000_000)) {
+            return $this->error('unit_price', '单价必须为有效的非负数，最多保留两位小数。');
+        }
+        $priority = $row['priority'] ?? null;
+        if ($priority !== null && $priority !== '' && (! is_numeric($priority) || ! preg_match('/^\d+$/D', (string) $priority) || $priority > 100)) {
+            return $this->error('priority', '优先级必须是 0 到 100 之间的整数。');
+        }
+
+        return null;
+    }
+
+    private function wholePiecesError(?ProductType $product, mixed $quantity, string $field): ?array
+    {
+        $error = null;
+        (new WholePieces($product))->validate($field, $quantity, function () use (&$error, $field) {
+            $error = $this->error($field, '按件计数的产品必须填写整数计划数量。');
+        });
+
+        return $error;
+    }
+
     protected function importRow(array $row, string $strategy, ?int $targetLineId = null, ?ApiKey $apiKey = null): array
     {
-        // Validate required fields
-        if (empty($row['order_no'])) {
-            return ['status' => 'error', 'field' => 'order_no', 'error' => 'Order number is required'];
+        if ($error = $this->rowError($row, $row['planned_qty'] ?? null, 'planned_qty')) {
+            return $error;
         }
 
         // Find the line: an explicit "assign all rows to this line" override wins
@@ -330,24 +370,32 @@ class WorkOrderImportService
         if ($targetLineId !== null) {
             $line = Line::find($targetLineId);
             if (! $line) {
-                return ['status' => 'error', 'field' => 'line_code', 'error' => "Target line #{$targetLineId} not found"];
+                return $this->error('line_code', '未找到指定的目标产线。');
             }
         } else {
             $line = Line::where('code', $row['line_code'] ?? null)->first();
             if (! $line) {
-                return ['status' => 'error', 'field' => 'line_code', 'error' => "Line '".($row['line_code'] ?? '')."' not found"];
+                return $this->error('line_code', '未找到对应的产线，请检查产线编码。');
             }
         }
 
         // Find product type by code
         $productType = ProductType::where('code', $row['product_type_code'] ?? null)->first();
         if (! $productType) {
-            return ['status' => 'error', 'field' => 'product_type_code', 'error' => "Product type '".($row['product_type_code'] ?? '')."' not found"];
+            return $this->error('product_type_code', '未找到对应的产品，请检查产品编码。');
         }
 
-        // Validate planned quantity
-        if (empty($row['planned_qty']) || $row['planned_qty'] <= 0) {
-            return ['status' => 'error', 'field' => 'planned_qty', 'error' => 'Planned quantity must be greater than 0'];
+        if ($error = $this->wholePiecesError($productType, $row['planned_qty'], 'planned_qty')) {
+            return $error;
+        }
+        $row['planned_qty'] = round((float) $row['planned_qty'], 2);
+        if (($row['priority'] ?? null) === '') {
+            unset($row['priority']);
+        }
+        if (isset($row['unit_price']) && $row['unit_price'] !== '') {
+            $row['unit_price'] = round((float) $row['unit_price'], 2);
+        } else {
+            unset($row['unit_price']);
         }
 
         // Check if work order exists
@@ -378,13 +426,13 @@ class WorkOrderImportService
                     : $this->updateExisting($existing, $row, $line, $productType);
 
             case 'skip_existing':
-                return ['status' => 'skipped', 'id' => $existing->id, 'message' => 'Work order already exists'];
+                return ['status' => 'skipped', 'id' => $existing->id, 'message' => '工单已存在。'];
 
             case 'error_on_duplicate':
-                return ['status' => 'error', 'field' => 'order_no', 'error' => "Duplicate order number: {$row['order_no']}"];
+                return $this->error('order_no', '工单号已存在。');
 
             default:
-                return ['status' => 'error', 'error' => 'Invalid import strategy'];
+                return ['status' => 'error', 'error' => '导入策略无效。'];
         }
     }
 
@@ -399,7 +447,7 @@ class WorkOrderImportService
     ): array {
         // Don't update if work order is already done or cancelled
         if (in_array($existing->status, ['DONE', 'CANCELLED'])) {
-            return ['status' => 'skipped', 'id' => $existing->id, 'message' => 'Work order already completed/cancelled'];
+            return ['status' => 'skipped', 'id' => $existing->id, 'message' => '工单已完成或取消。'];
         }
 
         DB::transaction(function () use ($existing, $row, $line, $productType) {
@@ -445,7 +493,7 @@ class WorkOrderImportService
             }
 
             if (! ErpWorkOrderControlService::isControlled($locked)) {
-                return ['status' => 'skipped', 'id' => $locked->id, 'message' => 'Work order already finished'];
+                return ['status' => 'skipped', 'id' => $locked->id, 'message' => '工单已结束。'];
             }
 
             $diff = $this->control->diffForRow($locked, $row, $line, $productType);
@@ -481,7 +529,7 @@ class WorkOrderImportService
             $processTemplate = $productType->activeProcessTemplate();
 
             if (! $processTemplate) {
-                throw new \Exception("No active process template found for product type '{$productType->code}'");
+                throw new \Exception('该产品没有启用的工艺模板。');
             }
 
             // Generate process snapshot

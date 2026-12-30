@@ -10,6 +10,10 @@ class WallboardRequest extends CoreRequest
 {
     public function authorize(): bool
     {
+        if (! $this->user() || $this->user()->isWorkstationAccount()) {
+            return false;
+        }
+
         if (! $this->routeIs('mes.core.staffing.save', 'mes.core.staffing.preview', 'mes.core.staffing.import', 'mes.core.staffing.export')) {
             return true;
         }

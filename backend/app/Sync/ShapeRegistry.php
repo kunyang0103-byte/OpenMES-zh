@@ -3,6 +3,12 @@
 namespace App\Sync;
 
 use App\Extension\FilterRegistry;
+use App\Models\Batch;
+use App\Models\Pallet;
+use App\Models\User;
+use App\Models\Workstation;
+use App\Scopes\TenantScope;
+use App\Services\Quality\NonConformanceReportService;
 use App\Sync\Shapes\DataImportsRecentShape;
 use App\Sync\Shapes\IssuesOpenShape;
 use App\Sync\Shapes\IssueTypesShape;
@@ -376,6 +382,17 @@ class ShapeRegistry
         return app(FilterRegistry::class)->filter('sync.shapes', $this->shapes);
     }
 
+    private const LINE_TABLES = [
+        'lines', 'work_orders', 'work_order_stops', 'work_order_change_requests', 'oee_records', 'shifts',
+        'pallets', 'pallet_movements', 'serial_units', 'stock_documents', 'issues', 'issue_actions',
+        'maintenance_events', 'maintenance_schedules', 'workstation_devices', 'quality_control_tasks', 'quality_control_triggers',
+    ];
+
+    public static function requiresLineScope(Shape $shape, User $user): bool
+    {
+        return in_array($shape->table(), self::LINE_TABLES, true) && ! $user->hasAnyRole(['Admin', 'Supervisor']);
+    }
+
     public function find(string $name): ?Shape
     {
         $def = $this->shapes()[$name] ?? null;
@@ -384,16 +401,63 @@ class ShapeRegistry
             return null;
         }
 
-        if (is_array($def)) {
-            return new GenericShape(
+        $shape = is_array($def)
+            ? new GenericShape(
                 $def['table'],
                 $def['columns'],
                 $def['where'] ?? null,
                 $def['tabs'] ?? [],
                 $def['roles'] ?? [],
-            );
+            )
+            : new $def;
+
+        if (! in_array($shape->table(), self::LINE_TABLES, true)) {
+            return $shape;
         }
 
-        return new $def;
+        return new GenericShape(
+            $shape->table(),
+            $shape->columns(),
+            function (User $user) use ($shape): ?string {
+                $where = $shape->where($user);
+                if (! self::requiresLineScope($shape, $user)) {
+                    return $where;
+                }
+                $scope = self::lineFilter($shape->table(), $user);
+
+                return $where ? "({$where}) AND ({$scope})" : "({$scope})";
+            },
+            $shape->tabs(),
+            $shape->roles(),
+        );
+    }
+
+    private static function lineFilter(string $table, User $user): string
+    {
+        $tenant = $user->tenant_id;
+        $lines = TenantScope::linesFor($tenant, $user)->select('id')->toRawSql();
+        $orders = TenantScope::ordersFor($tenant, $user)->select('id')->toRawSql();
+        $stations = Workstation::whereRaw("line_id IN ({$lines})")->select('id')->toRawSql();
+        $batches = Batch::whereRaw("work_order_id IN ({$orders})")->select('id')->toRawSql();
+        $owned = "(work_order_id IS NULL OR work_order_id IN ({$orders})) AND (batch_id IS NULL OR batch_id IN ({$batches}))";
+        $bound = "(work_order_id IS NOT NULL OR batch_id IS NOT NULL) AND {$owned}";
+        $atStation = "(line_id IS NULL OR line_id IN ({$lines})) AND (workstation_id IS NULL OR workstation_id IN ({$stations}))";
+        $pallets = fn () => Pallet::where('tenant_id', $tenant)->whereRaw($bound)->select('id')->toRawSql();
+        $issues = fn () => app(NonConformanceReportService::class)->visibleIssues($user)->select('id')->toRawSql();
+
+        return match ($table) {
+            'lines' => "id IN ({$lines})",
+            'work_orders', 'oee_records' => "line_id IN ({$lines})",
+            'shifts' => "line_id IS NULL OR line_id IN ({$lines})",
+            'work_order_stops', 'work_order_change_requests' => "work_order_id IN ({$orders})",
+            'stock_documents' => $owned,
+            'serial_units', 'pallets' => $bound,
+            'pallet_movements' => 'pallet_id IN ('.$pallets().')',
+            'issues' => 'id IN ('.$issues().')',
+            'issue_actions' => 'issue_id IN ('.$issues().')',
+            'maintenance_events' => 'id IN ('.TenantScope::maintenanceFor($user)->select('id')->toRawSql().')',
+            'maintenance_schedules', 'workstation_devices', 'quality_control_triggers' => $atStation,
+            'quality_control_tasks' => "{$atStation} AND {$owned}",
+        };
     }
 }

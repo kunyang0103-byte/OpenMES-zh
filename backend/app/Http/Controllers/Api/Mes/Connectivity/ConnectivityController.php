@@ -8,7 +8,6 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Connectivity\ConnectivityRequest;
 use App\Models\BatchStep;
 use App\Models\IssueType;
-use App\Models\Line;
 use App\Models\LineStatus;
 use App\Models\MachineConnection;
 use App\Models\MachineCounter;
@@ -24,6 +23,7 @@ use App\Services\Machine\WorkstationStateMachine;
 use App\Support\MachineTime;
 use App\Support\WebhookUrlGuard;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Crypt;
@@ -46,7 +46,7 @@ class ConnectivityController extends Controller
 
     private function lines(?int $tenant): Builder
     {
-        return Line::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenant)->where('is_active', true);
+        return TenantScope::linesFor($tenant, request()->user())->where('is_active', true);
     }
 
     private function stations(?int $tenant): Builder
@@ -63,7 +63,10 @@ class ConnectivityController extends Controller
 
     private function devices(?int $tenant, array $protocols = self::PROTOCOLS): Builder
     {
-        return MachineConnection::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenant)->whereIn('protocol', $protocols);
+        $query = MachineConnection::where('tenant_id', $tenant)->whereIn('protocol', $protocols);
+
+        return $query->where(fn ($q) => $q->whereIn('line_id', TenantScope::linesFor($tenant, request()->user())->select('id'))
+            ->when(TenantScope::unrestrictedLines(request()->user()), fn ($q) => $q->orWhereNull('line_id')));
     }
 
     private function steps(?int $tenant): Builder
@@ -78,6 +81,7 @@ class ConnectivityController extends Controller
     private function tagSources(?int $tenant): Builder
     {
         return MachineTag::whereIn('machine_connection_id', $this->devices($tenant, ['modbus', 'opcua'])->select('id'))
+            ->where(fn ($q) => $q->whereNull('workstation_id')->orWhereIn('workstation_id', $this->stations($tenant)->select('id')))
             ->whereIn('signal_type', ['good_count', 'reject_count', 'cycle_complete']);
     }
 
@@ -149,6 +153,9 @@ class ConnectivityController extends Controller
                 throw ValidationException::withMessages(['protocol' => '配置与设备协议不匹配，不能更换协议。']);
             }
             $device->fill(Arr::only($data, ['name', 'description', 'line_id', 'is_active']));
+            if ($device->line_id === null && ! TenantScope::unrestrictedLines(request()->user())) {
+                throw ValidationException::withMessages(['line_id' => '请选择有权限的设备产线。']);
+            }
             if ($device->line_id !== null) {
                 $this->lines($tenant)->findOrFail($device->line_id);
                 if ($connection && $device->isDirty('line_id')) {
@@ -311,14 +318,17 @@ class ConnectivityController extends Controller
         return $this->ok(null);
     }
 
-    private function tagged(ConnectivityRequest $request, int $connection): MachineConnection
+    private function visibleTags(MachineConnection $device): HasMany
     {
-        return $this->devices($request->user()->tenant_id, ['modbus', 'opcua'])->findOrFail($connection);
+        return $device->tags()
+            ->where(fn ($q) => $q->whereNull('workstation_id')->orWhereIn('workstation_id', $this->stations($device->tenant_id)->select('id')));
     }
 
     public function tags(ConnectivityRequest $request, int $connection): JsonResponse
     {
-        return $this->ok($this->tagged($request, $connection)->tags()->get(self::TAG_FIELDS));
+        $device = $this->devices($request->user()->tenant_id, ['modbus', 'opcua'])->findOrFail($connection);
+
+        return $this->ok($this->visibleTags($device)->get(self::TAG_FIELDS));
     }
 
     public function saveTag(ConnectivityRequest $request, int $connection, ?int $tag = null): JsonResponse
@@ -327,7 +337,7 @@ class ConnectivityController extends Controller
 
         return DB::transaction(function () use ($request, $tenant, $connection, $tag) {
             $device = $this->devices($tenant, ['modbus', 'opcua'])->lockForUpdate()->findOrFail($connection);
-            $row = $tag ? $device->tags()->lockForUpdate()->findOrFail($tag) : $device->tags()->make();
+            $row = $tag ? $this->visibleTags($device)->lockForUpdate()->findOrFail($tag) : $device->tags()->make();
             $row->fill($request->validated());
             if ($row->workstation_id !== null) {
                 $station = $this->stations($tenant)->findOrFail($row->workstation_id);
@@ -351,14 +361,23 @@ class ConnectivityController extends Controller
 
     public function destroyTag(ConnectivityRequest $request, int $connection, int $tag): JsonResponse
     {
-        $this->tagged($request, $connection)->tags()->findOrFail($tag)->delete();
+        $device = $this->devices($request->user()->tenant_id, ['modbus', 'opcua'])->findOrFail($connection);
+        $this->visibleTags($device)->findOrFail($tag)->delete();
 
         return $this->ok(null);
     }
 
     private function channels(?int $tenant): Builder
     {
-        return MachineCounter::whereIn('machine_connection_id', $this->devices($tenant)->select('id'));
+        return MachineCounter::whereIn('machine_connection_id', $this->devices($tenant)->select('id'))
+            ->where(fn ($q) => $q->whereNull('workstation_id')->orWhereIn('workstation_id', $this->stations($tenant)->select('id')))
+            ->where(fn ($q) => $q->whereNull('batch_step_id')->orWhereHas('step.batch',
+                fn ($batch) => $batch->whereIn('work_order_id', $this->orders($tenant)->select('id'))))
+            ->where(fn ($q) => $q->whereNull('machine_tag_id')->orWhereHas('tag', fn ($tag) => $tag
+                ->whereColumn('machine_tags.machine_connection_id', 'machine_counters.machine_connection_id')
+                ->where(fn ($q) => $q->whereNull('workstation_id')->orWhereIn('workstation_id', $this->stations($tenant)->select('id')))))
+            ->where(fn ($q) => $q->whereNull('topic_mapping_id')->orWhereHas('mapping.topic',
+                fn ($topic) => $topic->whereColumn('machine_topics.machine_connection_id', 'machine_counters.machine_connection_id')));
     }
 
     private function channelData(MachineCounter $counter): array

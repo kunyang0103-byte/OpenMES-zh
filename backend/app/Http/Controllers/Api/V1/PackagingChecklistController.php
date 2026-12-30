@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\Batch;
+use App\Services\Lot\BatchReleaseService;
 use App\Services\Production\PackagingChecklistService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -14,6 +15,8 @@ class PackagingChecklistController extends Controller
 
     public function show(Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $checklist = $batch->packagingChecklist;
 
         return response()->json([
@@ -24,6 +27,8 @@ class PackagingChecklistController extends Controller
 
     public function store(Request $request, Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $validated = $request->validate([
             'udi_readable' => 'required|boolean',
             'packaging_condition' => 'required|boolean',

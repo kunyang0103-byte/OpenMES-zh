@@ -9,6 +9,7 @@ use App\Models\Batch;
 use App\Models\Issue;
 use App\Models\Line;
 use App\Models\WorkOrder;
+use App\Rules\VisibleToCaller;
 use App\Services\Material\NetRequirementsService;
 use App\Services\Quality\NonConformanceReportService;
 use App\Services\Scrap\ScrapReportService;
@@ -29,19 +30,21 @@ class ReportController extends Controller
         $request->validate([
             'start_date' => 'required|date',
             'end_date' => 'required|date|after_or_equal:start_date',
-            'line_id' => 'nullable|exists:lines,id',
+            'line_id' => ['bail', 'nullable', 'integer', VisibleToCaller::line()],
         ]);
 
         $startDate = Carbon::parse($request->start_date)->startOfDay();
         $endDate = Carbon::parse($request->end_date)->endOfDay();
         $lineId = $request->line_id;
+        $user = $request->user();
         $query = match ($type) {
-            'production_summary' => WorkOrder::whereBetween('created_at', [$startDate, $endDate]),
+            'production_summary' => WorkOrder::where('tenant_id', $user->tenant_id)->forUser($user)
+                ->whereBetween('created_at', [$startDate, $endDate]),
             'batch_completion' => Batch::whereBetween('completed_at', [$startDate, $endDate])->where('status', 'DONE')
-                ->whereHas('workOrder', fn ($q) => $q->withTrashed()),
-            'downtime' => Issue::whereBetween('reported_at', [$startDate, $endDate])
-                ->whereHas('issueType', fn ($q) => $q->withTrashed())
-                ->where(fn ($q) => $q->whereNull('work_order_id')->orWhereHas('workOrder', fn ($order) => $order->withTrashed())),
+                ->whereHas('workOrder', fn ($q) => $q->withTrashed()->where('tenant_id', $user->tenant_id)->forUser($user)),
+            'downtime' => app(NonConformanceReportService::class)->visibleIssues()
+                ->whereBetween('reported_at', [$startDate, $endDate])
+                ->with(['issueType' => fn ($q) => $q->withTrashed(), 'workOrder' => fn ($q) => $q->withTrashed()]),
         };
         if ($lineId) {
             if ($type === 'production_summary') {
@@ -297,7 +300,7 @@ class ReportController extends Controller
     private function scrapReportRange(Request $request): array
     {
         $validated = $request->validate([
-            'line_id' => ['nullable', 'integer', 'exists:lines,id'],
+            'line_id' => ['bail', 'nullable', 'integer', VisibleToCaller::line()],
             'start_date' => ['nullable', 'date'],
             'end_date' => ['nullable', 'date', 'after_or_equal:start_date'],
         ]);
@@ -338,7 +341,7 @@ class ReportController extends Controller
                 $totals = $this->productionTotals($query);
                 $orders = $totals['work_orders'];
                 $production = $totals['production'];
-                echo Csv::row($headers);
+                echo "\xEF\xBB\xBF".Csv::row($headers);
                 echo Csv::row([
                     ...$scope, __('Total'), '', $orders['total'],
                     $production['total_planned'], $production['total_produced'], $production['completion_rate'],
@@ -351,7 +354,7 @@ class ReportController extends Controller
                     ], count($headers), ''));
                 }
             } elseif ($type === 'batch_completion') {
-                echo Csv::row([
+                echo "\xEF\xBB\xBF".Csv::row([
                     'Batch ID', 'Batch Number', 'Work Order', 'Product Type', 'Line', 'Target Qty',
                     'Produced Qty', 'Started At', 'Completed At', 'Cycle Time (hours)',
                 ]);
@@ -361,7 +364,7 @@ class ReportController extends Controller
                     echo Csv::row($row);
                 }
             } else {
-                echo Csv::row(['Issue ID', 'Title', 'Type', 'Status', 'Work Order', 'Reported At', 'Resolved At', 'Downtime (minutes)']);
+                echo "\xEF\xBB\xBF".Csv::row(['Issue ID', 'Title', 'Type', 'Status', 'Work Order', 'Reported At', 'Resolved At', 'Downtime (minutes)']);
                 foreach ($this->issueRows($query)->lazyById(200) as $issue) {
                     $row = $this->issueRow($issue);
                     $row['resolved_at'] ??= 'N/A';
@@ -370,7 +373,7 @@ class ReportController extends Controller
                 }
             }
         }, null, [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }

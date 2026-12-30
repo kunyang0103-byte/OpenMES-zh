@@ -608,7 +608,22 @@ class OrderTravelerController
                     : SerialUnit::where('tenant_id', $actor->tenant_id)->find((int) ($data['unit_id'] ?? 0));
                 $lockOrder = $peek !== null && $this->production->shouldLockOrderForFinish($peek, isset($data['step']) ? (int) $data['step'] : null);
             }
-            $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions, lockOrder: $lockOrder);
+            if (in_array($command, ['bind', 'remove'], true)) {
+                // resolveUnit locks the parent immediately, which reverses the order for an older child.
+                $parent = isset($data['serial']) ? Execution::lookup($data['serial'], $actor)
+                    : SerialUnit::where('tenant_id', $actor->tenant_id)->find($data['unit_id']);
+                abort_unless($parent && (! isset($data['unit_id']) || (int) $data['unit_id'] === $parent->id), 404);
+                Execution::order((int) $parent->work_order_id, $actor, lock: false);
+                $traceLocker = app(SerialTraceService::class);
+                $locked = $command === 'bind'
+                    ? $traceLocker->lockBindingUnits($parent, $data['lot'], $actor)
+                    : $traceLocker->lockUnbindingUnits($parent, (int) $data['component_id'], $actor);
+                $unit = $locked->get($parent->id);
+                abort_unless($unit->work_order_id === $parent->work_order_id
+                    && (! isset($data['serial']) || Execution::lookup($data['serial'], $actor)?->id === $unit->id), 409, '整机已发生变化，请重新扫描。');
+            } else {
+                $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions, lockOrder: $lockOrder);
+            }
             self::checkFocus(Execution::card($unit), $data);
             if (($data['time_mode'] ?? null) === 'scan') {
                 abort_unless(app(UnitSerialisation::class)->normalize($data['serial']) === ($unit->serial_no ?? $unit->psn),

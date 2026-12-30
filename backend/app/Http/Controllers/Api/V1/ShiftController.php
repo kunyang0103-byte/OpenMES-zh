@@ -6,9 +6,11 @@ use App\Extension\HookRegistry;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\ShiftRequest;
 use App\Models\Shift;
+use App\Scopes\TenantScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class ShiftController extends Controller
 {
@@ -16,7 +18,8 @@ class ShiftController extends Controller
     {
         $this->authorize('viewAny', Shift::class);
 
-        $query = Shift::query()->with('line');
+        $lines = TenantScope::linesFor($request->user()->tenant_id, $request->user())->select('id');
+        $query = Shift::where(fn ($q) => $q->whereNull('line_id')->orWhereIn('line_id', $lines))->with('line');
         if (! $request->boolean('include_inactive')) {
             $query->where('is_active', true);
         }
@@ -24,6 +27,7 @@ class ShiftController extends Controller
         // The shifts set for this line — its own, or its group's
         // (Shift::coverage) — not those that run on every line.
         if ($lineId = $request->query('line_id')) {
+            $this->checkLine((int) $lineId, false);
             $shifts = $shifts->filter(fn (Shift $s) => $s->runsOnLine((int) $lineId, plantWide: false))->values();
         }
 
@@ -32,6 +36,7 @@ class ShiftController extends Controller
 
     public function show(Shift $shift): JsonResponse
     {
+        $this->checkLine($shift->line_id, false);
         $this->authorize('view', $shift);
         $shift->load('line');
 
@@ -42,6 +47,7 @@ class ShiftController extends Controller
     {
         $this->authorize('create', Shift::class);
         $data = $request->validated();
+        $this->checkLine($data['line_id'] ?? null, true);
         $data['is_active'] ??= true;
         $data['sort_order'] ??= (int) Shift::max('sort_order') + 1;
 
@@ -55,9 +61,11 @@ class ShiftController extends Controller
 
     public function update(ShiftRequest $request, Shift $shift): JsonResponse
     {
+        $this->checkLine($shift->line_id, true);
         $this->authorize('update', $shift);
 
         $data = $request->validated();
+        $this->checkLine(array_key_exists('line_id', $data) ? $data['line_id'] : ($shift->line_id ?? null), true);
         // sort_order is NOT NULL; clearing it keeps the stored value, as in the admin form.
         $data['sort_order'] ??= $shift->sort_order;
 
@@ -113,9 +121,24 @@ class ShiftController extends Controller
 
     public function destroy(Shift $shift): JsonResponse
     {
+        $this->checkLine($shift->line_id, true);
         $this->authorize('delete', $shift);
         $shift->delete();
 
         return response()->json(['message' => 'Shift deleted']);
+    }
+
+    private function checkLine(?int $line, bool $writing): void
+    {
+        $actor = request()->user();
+        if ($line === null) {
+            abort_if($writing && $actor->tenant_id !== null, 403);
+
+            return;
+        }
+
+        if (! TenantScope::linesFor($actor->tenant_id, $actor)->whereKey($line)->exists()) {
+            throw ValidationException::withMessages(['line_id' => '请选择有权限的产线。']);
+        }
     }
 }

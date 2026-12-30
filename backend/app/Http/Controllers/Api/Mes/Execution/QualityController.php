@@ -203,7 +203,18 @@ class QualityController
 
         return DB::transaction(function () use ($actor, $data) {
             $batchScope = (bool) ($data['batch_scope'] ?? false);
-            $unit = OrderTravelerController::resolveUnit($actor, $data, lockOrder: $batchScope);
+            if ($batchScope) {
+                // Lock batch work orders and serial units in ascending ID order before locking the scanned unit.
+                $peek = isset($data['serial']) ? Execution::lookup($data['serial'], $actor)
+                    : SerialUnit::where('tenant_id', $actor->tenant_id)->find((int) ($data['unit_id'] ?? 0));
+                abort_unless($peek && (! isset($data['unit_id']) || (int) $data['unit_id'] === $peek->id), 404);
+                Execution::order((int) $peek->work_order_id, $actor, lock: false);
+                $unit = $this->quality->lockBatchUnits($peek, $actor);
+                abort_unless($unit->work_order_id === $peek->work_order_id && $unit->batch_id === $peek->batch_id
+                    && (! isset($data['serial']) || Execution::lookup($data['serial'], $actor)?->id === $unit->id), 409, '整机已发生变化，请重新扫描。');
+            } else {
+                $unit = OrderTravelerController::resolveUnit($actor, $data, lockOrder: false);
+            }
             $this->quality->ipqc($unit, $data['step'], $data['passed'], $batchScope,
                 $data['notes'], $actor, $data['station_id'] ?? null, defectCodeId: $data['defect_code_id'] ?? null);
             $record = DB::table('execution_ipqc')->where(['card_id' => Execution::card($unit)->id, 'step_no' => $data['step']])

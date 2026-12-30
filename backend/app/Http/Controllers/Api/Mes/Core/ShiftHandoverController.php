@@ -6,10 +6,10 @@ use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Requests\Api\Mes\Core\ShiftHandoverRequest;
 use App\Models\ExecutionBadPartCase;
 use App\Models\Issue;
-use App\Models\Line;
 use App\Models\SerialUnit;
 use App\Models\ShiftHandover;
 use App\Models\WorkOrder;
+use App\Scopes\TenantScope;
 use App\Services\Packaging\ShiftHandoverCalculator;
 use App\Support\ShiftHandoverPresenter;
 use App\Sync\MesRealtimeBroadcaster;
@@ -32,12 +32,15 @@ class ShiftHandoverController
     {
         $tenant = $request->user()->tenant_id;
         $line = $request->lineId();
-        $page = ShiftHandover::where('tenant_id', $tenant)->when($line, fn ($q) => $q->where('line_id', $line))
+        $lines = TenantScope::linesFor($tenant, $request->user());
+        $page = ShiftHandover::where('tenant_id', $tenant)
+            ->when(! TenantScope::unrestrictedLines($request->user()), fn ($q) => $q->whereIn('line_id', (clone $lines)->select('id')))
+            ->when($line, fn ($q) => $q->where('line_id', $line))
             ->with(ShiftHandoverPresenter::relations())->latest('confirmed_at')->latest('id')
             ->paginate($request->integer('per_page', 25));
 
         return $this->ok($page->getCollection()->map(ShiftHandoverPresenter::summary(...)), meta: [
-            'lines' => Line::where('tenant_id', $tenant)->active()->orderBy('name')->get(['id', 'name', 'code']),
+            'lines' => $lines->active()->orderBy('name')->get(['id', 'name', 'code']),
             'page' => $page->currentPage(),
             'last_page' => $page->lastPage(),
             'per_page' => $page->perPage(),

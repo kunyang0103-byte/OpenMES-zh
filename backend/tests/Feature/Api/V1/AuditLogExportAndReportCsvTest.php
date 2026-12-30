@@ -147,7 +147,8 @@ class AuditLogExportAndReportCsvTest extends TestCase
         $csv = $response->streamedContent();
         $this->assertTrue(mb_check_encoding($csv, 'UTF-8'));
         $stream = fopen('php://memory', 'r+');
-        fwrite($stream, $csv);
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $csv);
+        fwrite($stream, substr($csv, 3));
         rewind($stream);
         $rows = [];
         while (($row = fgetcsv($stream, escape: '')) !== false) {

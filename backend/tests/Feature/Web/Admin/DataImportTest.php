@@ -12,7 +12,9 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Testing\TestResponse;
 use Inertia\Testing\AssertableInertia as Assert;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
 
 /**
@@ -40,6 +42,12 @@ class DataImportTest extends TestCase
         $this->supervisor->assignRole('Supervisor');
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
+    }
+
+    private function csvBody(TestResponse $response): string
+    {
+        return $response->baseResponse instanceof StreamedResponse
+            ? $response->streamedContent() : $response->getContent();
     }
 
     private function csv(string $content = "code,name\nP-1,Widget\nP-2,Gadget\n", string $name = 'items.csv'): UploadedFile
@@ -108,12 +116,15 @@ class DataImportTest extends TestCase
 
         $response->assertOk()
             ->assertHeader('Content-Disposition', 'attachment; filename="boms-sample.csv"');
-        $this->assertStringStartsWith('product_type_code,material_code,quantity_per_unit', $response->getContent());
+        $response->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+        $this->assertStringStartsWith("\xEF\xBB\xBFproduct_type_code,material_code,quantity_per_unit", $this->csvBody($response));
 
         // The legacy example route serves the same registry samples.
-        $this->actingAs($this->admin)->get('/admin/import-example/product-types')
+        $example = $this->actingAs($this->admin)->get('/admin/import-example/product-types')
             ->assertOk()
+            ->assertHeader('Content-Type', 'text/csv; charset=UTF-8')
             ->assertHeader('Content-Disposition', 'attachment; filename="product_types_example.csv"');
+        $this->assertStringStartsWith("\xEF\xBB\xBFcode,name", $this->csvBody($example));
         $this->actingAs($this->admin)->get('/admin/import-example/lines')->assertOk();
         $this->actingAs($this->admin)->get('/admin/import-example/nope')->assertNotFound();
     }
@@ -357,8 +368,10 @@ class DataImportTest extends TestCase
 
         $csv = $this->actingAs($this->admin)->get("/admin/import/runs/{$import->id}/errors.csv");
         $csv->assertOk()->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
-        $this->assertStringContainsString('Material code is required', $csv->getContent());
-        $this->assertStringContainsString('legacy string', $csv->getContent());
+        $body = $this->csvBody($csv);
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $body);
+        $this->assertStringContainsString('Material code is required', $body);
+        $this->assertStringContainsString('legacy string', $body);
 
         // A supervisor sees work-order runs only.
         $this->actingAs($this->supervisor)->get("/supervisor/import/runs/{$import->id}")->assertNotFound();

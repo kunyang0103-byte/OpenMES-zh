@@ -2,10 +2,13 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\Line;
 use App\Models\Pallet;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Traceability\SerialTraceService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
@@ -46,6 +49,7 @@ class TestRunApiTest extends TestCase
     public function test_the_native_json_shape_runs_the_fail_policy_and_updates_the_pallet(): void
     {
         $wo = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->tester->lines()->attach($wo->line_id);
         $pallet = Pallet::create(['work_order_id' => $wo->id, 'status' => 'open', 'qty' => 1]);
         $unit = SerialUnit::create(['serial_no' => 'SN-9', 'psn' => 'P-9', 'work_order_id' => $wo->id, 'pallet_id' => $pallet->id]);
 
@@ -70,7 +74,7 @@ class TestRunApiTest extends TestCase
         Role::findOrCreate('Admin', 'web');
         $admin = User::factory()->create(['username' => 'boss']);
         $admin->assignRole('Admin');
-        $bench = \App\Models\Workstation::factory()->create(['line_id' => \App\Models\Line::factory()->create()->id]);
+        $bench = Workstation::factory()->create(['line_id' => Line::factory()->create()->id]);
         $this->tester->update(['workstation_id' => $bench->id]);
 
         // The log names the admin and a station nobody registered.
@@ -98,7 +102,7 @@ class TestRunApiTest extends TestCase
             ->assertJsonPath('data.unit.status', 'blocked');
 
         // A step recorded as "pass" elsewhere (an inspection) is not a retest.
-        app(\App\Services\Traceability\SerialTraceService::class)->recordStep($unit->fresh(), $this->tester, null, ['result' => 'pass', 'parameters' => ['event' => 'inspection']]);
+        app(SerialTraceService::class)->recordStep($unit->fresh(), $this->tester, null, ['result' => 'pass', 'parameters' => ['event' => 'inspection']]);
         $this->assertSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
 
         // An older pass arriving late does not undo the newer hold either.

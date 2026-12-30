@@ -3,9 +3,11 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Web\Packaging\LabelTemplateController as WebLabelTemplates;
 use App\Http\Requests\LabelTemplateRequest;
 use App\Models\LabelTemplate;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Label templates (print layouts for WO / finished-goods / step / pallet labels),
@@ -57,7 +59,7 @@ class LabelTemplateController extends Controller
     public function store(LabelTemplateRequest $request): JsonResponse
     {
         $template = LabelTemplate::create([
-            'name' => $request->input('name'),
+            'name' => $this->templateName($request),
             'type' => $request->input('type'),
             'size' => $request->input('size'),
             'barcode_format' => $request->input('barcode_format'),
@@ -74,7 +76,7 @@ class LabelTemplateController extends Controller
     public function update(LabelTemplateRequest $request, LabelTemplate $labelTemplate): JsonResponse
     {
         $labelTemplate->update([
-            'name' => $request->input('name'),
+            'name' => $this->templateName($request),
             'type' => $request->input('type'),
             'size' => $request->input('size'),
             'barcode_format' => $request->input('barcode_format'),
@@ -98,9 +100,19 @@ class LabelTemplateController extends Controller
 
     public function destroy(LabelTemplate $labelTemplate): JsonResponse
     {
-        $labelTemplate->delete();
+        WebLabelTemplates::deleteForScope($labelTemplate, request()->user()->tenant_id);
 
         return response()->json(null, 204);
+    }
+
+    private function templateName(LabelTemplateRequest $request): string
+    {
+        $name = $request->validated('name');
+        if (str_contains($name, "\0")) {
+            throw ValidationException::withMessages(['name' => '标签模板名称不能包含空字符。']);
+        }
+
+        return $name;
     }
 
     /** Keep at most one default template per type. */

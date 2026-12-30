@@ -937,15 +937,45 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'INCOMPLETE', 'rows' => [$parts[0]]], false);
         $this->assertDatabaseMissing('shipments', ['shipment_no' => 'INCOMPLETE']);
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-OTHER', 'shipment_no' => 'WRONG', 'rows' => $parts], false);
-        $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'LOAD', 'rows' => $parts]);
+        $this->assertDispatchLockOrder(fn () => $this->act('shipping', 'shipment', [
+            'sales_order' => 'CDU-SO', 'shipment_no' => 'LOAD', 'rows' => array_reverse($parts),
+        ]));
         $ship = Shipment::where('shipment_no', 'LOAD')->sole();
         $dock = '/logistics/loading/'.$ship->id;
         $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk()->assertJsonPath('data.scan.result', 'loaded');
         $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk()->assertJsonPath('data.scan.result', 'duplicate');
-        $this->postJson($dock.'/confirm')->assertOk();
+        $this->assertDispatchLockOrder(fn () => $this->postJson($dock.'/confirm')->assertOk());
         $this->assertSame('confirmed', $ship->fresh()->getRawOriginal('status'));
         $this->assertSame(4, SerialUnit::where('work_order_id', $this->order->id)->where('status', 'shipped')->count());
         $this->assertSame(4, DB::table('execution_dispatch_units')->whereNotNull('issue_document_id')->count());
+    }
+
+    private function assertDispatchLockOrder(callable $operation): void
+    {
+        if (DB::getDriverName() !== 'pgsql') {
+            $operation();
+
+            return;
+        }
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $operation();
+            $tables = [];
+            foreach (DB::getQueryLog() as $entry) {
+                if (preg_match('/from "(work_orders|execution_sales_lines|pallets|serial_units)" .*for (?:no key )?update/i', $entry['query'], $match)) {
+                    $tables[$match[1]] ??= $entry['query'];
+                }
+            }
+            $this->assertSame(['work_orders', 'execution_sales_lines', 'pallets', 'serial_units'], array_keys($tables));
+            foreach ($tables as $sql) {
+                $this->assertStringContainsString('order by "id" asc', $sql);
+            }
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
     }
 
     public function test_qualified_workers_bom_revision_native_entrypoints_and_unstarted_change_boundary(): void

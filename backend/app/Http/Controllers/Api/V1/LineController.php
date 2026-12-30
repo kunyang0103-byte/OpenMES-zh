@@ -9,6 +9,7 @@ use App\Models\Line;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class LineController extends Controller
 {
@@ -137,7 +138,7 @@ class LineController extends Controller
 
         $validated = $request->validate([
             'user_ids' => ['required', 'array'],
-            'user_ids.*' => ['integer', 'exists:users,id'],
+            'user_ids.*' => ['bail', 'integer', 'distinct', Rule::exists('users', 'id')->where('tenant_id', $line->tenant_id)->withoutTrashed()],
         ]);
 
         $line->users()->sync($validated['user_ids']);
@@ -150,6 +151,7 @@ class LineController extends Controller
 
     public function unassignUser(Line $line, User $user): JsonResponse
     {
+        abort_unless($user->tenant_id === $line->tenant_id, 404);
         $this->authorize('manageAssignments', $line);
 
         $line->users()->detach($user->id);
@@ -174,7 +176,7 @@ class LineController extends Controller
 
         $validated = $request->validate([
             'product_type_ids' => ['nullable', 'array'],
-            'product_type_ids.*' => ['integer', 'exists:product_types,id'],
+            'product_type_ids.*' => ['bail', 'integer', 'distinct', Rule::exists('product_types', 'id')->where('tenant_id', $line->tenant_id)->withoutTrashed()],
         ]);
 
         $line->productTypes()->sync($validated['product_type_ids'] ?? []);

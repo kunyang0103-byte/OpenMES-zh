@@ -13,6 +13,7 @@ use App\Support\CurrencyRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia as Assert;
 use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
 
 class ProductionCostReportControllerTest extends TestCase
@@ -96,8 +97,11 @@ class ProductionCostReportControllerTest extends TestCase
         $response = $this->actingAs($this->admin)->get(route('admin.cost-reports.export'));
 
         $response->assertOk();
-        $this->assertStringContainsString('text/csv', $response->headers->get('Content-Type'));
-        $this->assertStringContainsString('Total cost', $response->streamedContent());
+        $response->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+        $body = $response->baseResponse instanceof StreamedResponse
+            ? $response->streamedContent() : $response->getContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBFOrder,", $body);
+        $this->assertStringContainsString('Total cost', $body);
     }
 
     private function useEuro(): void

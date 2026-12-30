@@ -115,8 +115,23 @@ class DeliverWebhookJob implements ShouldBeUnique, ShouldQueue
         $timestamp = time();
         $signature = self::sign($body, $timestamp, $webhook->secret, (bool) $webhook->legacy_signature);
 
+        $customHeaders = [];
+        if (is_array($webhook->headers)) {
+            $blocked = ['host', 'content-length', 'content-type', 'transfer-encoding', 'connection',
+                'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate', 'proxy-connection'];
+            foreach ($webhook->headers as $name => $value) {
+                $lower = strtolower(str_replace('_', '-', (string) $name));
+                if (! is_string($name) || ! preg_match('/\A[A-Za-z0-9!#$%&\'*+.^_`|~-]+\z/', $name)
+                    || in_array($lower, $blocked, true) || str_starts_with($lower, 'x-openmes-')
+                    || (is_string($value) && preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', $value))) {
+                    continue;
+                }
+                $customHeaders[$name] = $value;
+            }
+        }
+
         $headers = array_merge(
-            is_array($webhook->headers) ? $webhook->headers : [],
+            $customHeaders,
             [
                 'Content-Type' => 'application/json',
                 'X-OpenMES-Event' => $delivery->event_type,

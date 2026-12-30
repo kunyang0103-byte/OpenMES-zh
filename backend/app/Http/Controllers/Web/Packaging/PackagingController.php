@@ -3,12 +3,14 @@
 namespace App\Http\Controllers\Web\Packaging;
 
 use App\Enums\PalletStatus;
+use App\Exceptions\InsufficientStockException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\CreatePalletStationRequest;
 use App\Http\Requests\PackagingScanRequest;
 use App\Http\Requests\ScanUnitRequest;
 use App\Http\Requests\StartPackingStepRequest;
 use App\Models\BatchStep;
+use App\Models\LabelTemplate;
 use App\Models\Line;
 use App\Models\PackagingScanLog;
 use App\Models\Pallet;
@@ -17,18 +19,25 @@ use App\Models\TemplateStep;
 use App\Models\UnitCarton;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderEan;
+use App\Scopes\TenantScope;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\StationAssignments;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Packaging\UnitPackingService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\PalletBackflushService;
 use App\Services\Traceability\BindingException;
+use App\Services\Traceability\SerialTraceService;
 use App\Support\ShiftWindow;
+use App\Support\UnitSerialisation;
+use App\Sync\CollectionBroadcaster;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class PackagingController extends Controller
@@ -64,8 +73,8 @@ class PackagingController extends Controller
             true
         ) ?? 'hid';
 
-        $labelTemplates = \App\Models\LabelTemplate::where('is_active', true)
-            ->where('type', \App\Models\LabelTemplate::TYPE_PALLET)
+        $labelTemplates = LabelTemplate::where('is_active', true)
+            ->where('type', LabelTemplate::TYPE_PALLET)
             ->get(['id', 'name', 'type', 'size', 'barcode_format', 'is_default']);
 
         $currentShift = $this->currentShiftPayload();
@@ -94,8 +103,8 @@ class PackagingController extends Controller
                     'workOrder' => $order, 'unit' => $unit->id, 'node' => 'm-'.$step['number'],
                 ]);
             try {
-                app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $step, $request->user(), $selectedWorkstation['id'] ?? null);
-            } catch (\Illuminate\Validation\ValidationException $exception) {
+                app(StationAssignments::class)->at($unit, $card, $step, $request->user(), $selectedWorkstation['id'] ?? null);
+            } catch (ValidationException $exception) {
                 return redirect($fallbackUrl)->withErrors($exception->errors());
             }
             $packingUnit = ['id' => $unit->id, 'serial' => $unit->serial_no, 'order_no' => $order->order_no,
@@ -191,12 +200,12 @@ class PackagingController extends Controller
         }
 
         $workOrder->increment('packed_qty');
-        \App\Sync\CollectionBroadcaster::flush($workOrder); // increment() bypasses model events
+        CollectionBroadcaster::flush($workOrder); // increment() bypasses model events
         $workOrder->refresh();
 
         if ($pallet) {
             $pallet->increment('qty');
-            \App\Sync\CollectionBroadcaster::flush($pallet); // increment() bypasses model events
+            CollectionBroadcaster::flush($pallet); // increment() bypasses model events
             $pallet->refresh()->loadMissing(['workOrder.line', 'batch']);
         }
 
@@ -234,7 +243,7 @@ class PackagingController extends Controller
         // its serial number. Newest first: with unique process serials there is
         // one; without, the most recently bound unit is the one on the bench.
         $scanned = $request->validated('psn');
-        $identifier = app(\App\Support\UnitSerialisation::class)->normalize($scanned) ?? $scanned;
+        $identifier = app(UnitSerialisation::class)->normalize($scanned) ?? $scanned;
         $unit = SerialUnit::where(fn ($q) => $q->whereIn('psn', [$scanned, $identifier])->orWhereIn('serial_no', [$scanned, $identifier]))
             ->orderByDesc('id')->first();
 
@@ -281,7 +290,7 @@ class PackagingController extends Controller
             }
             $weight = round((float) $weight, 2);
             if (abs($weight - $expected) > $tolerance + 1e-9) {
-                app(\App\Services\Traceability\SerialTraceService::class)->recordStep($unit, $request->user(), null, [
+                app(SerialTraceService::class)->recordStep($unit, $request->user(), null, [
                     'workstation_id' => self::benchId($request),
                     'parameters' => ['event' => 'weight_check', 'verdict' => 'fail', 'weight_g' => $weight, 'expected_g' => $expected, 'tolerance_g' => $tolerance],
                 ]);
@@ -303,10 +312,13 @@ class PackagingController extends Controller
         $otherOrder = fn ($container) => $container && $unit->work_order_id && $container->work_order_id && $container->work_order_id !== $unit->work_order_id;
         // A full box is set aside the same way: the next unit starts a new one.
         $capacity = $packing->cartonCapacityFor($unit->work_order_id);
+        if ($auto && $unit->batch_id && $carton?->units()->whereNotNull('batch_id')->where('batch_id', '!=', $unit->batch_id)->exists()) {
+            $carton = null;
+        }
         if ($auto && ($otherOrder($carton) || ($carton && $capacity && $carton->qty >= $capacity && $unit->carton_id !== $carton->id))) {
             $carton = null;
         }
-        if ($auto && $otherOrder($pallet)) {
+        if ($auto && ($otherOrder($pallet) || ($unit->batch_id && $pallet?->batch_id && $pallet->batch_id !== $unit->batch_id))) {
             $pallet = null;
         }
         // On "auto" a unit that is already packed stays where it is: the bench's
@@ -331,13 +343,16 @@ class PackagingController extends Controller
             [$unit, $carton, $palletClosed] = DB::transaction(function () use ($request, $packing, $unit, $carton, $pallet, $auto, $alreadyPlaced, $config, $capacity, $measured) {
                 if ($unit->workOrder?->execution_release_id) {
                     Execution::order($unit->work_order_id, $request->user());
-                    $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+                    // The order serialises packing. Leave the unit lock to packUnit, after the containers.
+                    $unit = SerialUnit::where('work_order_id', $unit->work_order_id)->findOrFail($unit->id);
                     if (! $carton && ! $pallet && ($unit->carton_id || $unit->pallet_id)) {
                         $packed = $packing->packUnit($unit, $request->user(), workstationId: self::benchId($request));
                         $closed = $packed->pallet ? ($packing->closePalletIfFull($packed->pallet) ? $packed->pallet->fresh() : null) : null;
 
                         return [$packed, null, $closed];
                     }
+                } elseif ($unit->work_order_id) {
+                    Execution::lockForNoKeyUpdate(WorkOrder::whereKey($unit->work_order_id))->firstOrFail();
                 }
                 // The bench had no box open (or only one for another order): when the
                 // order packs into cartons, the scan takes the operator's open carton of
@@ -349,6 +364,8 @@ class PackagingController extends Controller
                     // box another packer has taken over, and never a full one.
                     $carton = UnitCarton::where('status', UnitCarton::STATUS_OPEN)->where('work_order_id', $unit->work_order_id)
                         ->where(fn ($q) => $q->where('active_by_id', $user->id)->orWhere(fn ($q2) => $q2->where('created_by_id', $user->id)->whereNull('active_by_id')))
+                        ->when($unit->batch_id, fn ($q) => $q->whereDoesntHave('units',
+                            fn ($u) => $u->whereNotNull('batch_id')->where('batch_id', '!=', $unit->batch_id)))
                         ->when($capacity, fn ($q) => $q->where('qty', '<', $capacity))
                         ->latest('id')->first();
                     if ($carton && (int) $carton->active_by_id !== (int) $user->id) {
@@ -363,7 +380,7 @@ class PackagingController extends Controller
                 $closed = $packed->pallet ? ($packing->closePalletIfFull($packed->pallet) ? $packed->pallet->fresh() : null) : null;
 
                 return [$packed, $carton, $closed];
-            });
+            }, attempts: 3);
         } catch (BindingException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
@@ -448,26 +465,40 @@ class PackagingController extends Controller
             }
         }
 
-        Pallet::where('active_by_id', $request->user()->id)->update(['active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
-        $pallet = Pallet::create([
-            'work_order_id' => $workOrder->id,
-            'batch_id' => $batchId,
-            'status' => PalletStatus::Open->value,
-            'location' => $request->input('location'),
-            'qty' => 0,
-            'active_by_id' => $request->user()->id,
-            'active_workstation_id' => $request->session()->get('selected_workstation_id') ?: $request->user()->workstation_id,
-            'activated_at' => now(),
-        ]);
+        $pallet = DB::transaction(function () use ($workOrder, $batchId, $request, $backflush) {
+            WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail();
+            if ($batchId) {
+                $workOrder->batches()->whereKey($batchId)->lockForUpdate()->firstOrFail();
+            }
+            Pallet::where('active_by_id', $request->user()->id)->update(['active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
+            $pallet = Pallet::create([
+                'work_order_id' => $workOrder->id,
+                'batch_id' => $batchId,
+                'status' => PalletStatus::Open->value,
+                'location' => $request->input('location'),
+                'qty' => 0,
+                'active_by_id' => $request->user()->id,
+                'active_workstation_id' => $request->session()->get('selected_workstation_id') ?: $request->user()->workstation_id,
+                'activated_at' => now(),
+            ]);
 
-        // Milestone backflush: when enabled, declare the BOM consumption implied
-        // by the produced quantity and deduct it from stock, linked to the pallet.
-        // Without an explicit produced_qty the batch is backflushed once (at its
-        // first pallet), so splitting a batch across pallets doesn't double-book.
-        if ($backflush->isEnabled()) {
-            $explicitQty = $request->filled('produced_qty') ? (float) $request->input('produced_qty') : null;
-            $backflush->backflushForPallet($pallet, $explicitQty, $request->user());
-        }
+            // Milestone backflush: when enabled, declare the BOM consumption implied
+            // by the produced quantity and deduct it from stock, linked to the pallet.
+            // Without an explicit produced_qty the batch is backflushed once (at its
+            // first pallet), so splitting a batch across pallets doesn't double-book.
+            if ($backflush->isEnabled()) {
+                $explicitQty = $request->filled('produced_qty') ? (float) $request->input('produced_qty') : null;
+                try {
+                    $backflush->backflushForPallet($pallet, $explicitQty, $request->user());
+                } catch (InsufficientStockException $e) {
+                    throw ValidationException::withMessages([
+                        'produced_qty' => "物料 {$e->material->code} 库存不足，无法完成托盘倒冲。",
+                    ]);
+                }
+            }
+
+            return $pallet;
+        }, attempts: 3);
 
         return response()->json([
             'pallet' => $this->palletPayload($pallet->fresh(['workOrder.line', 'batch', 'activeBy', 'activeWorkstation'])),
@@ -496,7 +527,7 @@ class PackagingController extends Controller
             }
             Pallet::whereKey($pallet->id)->update(['status' => PalletStatus::Closed->value, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
             $pallet->refresh();
-            \App\Sync\CollectionBroadcaster::flush($pallet);
+            CollectionBroadcaster::flush($pallet);
             $this->packing()->palletClosed($pallet);
 
             return response()->json([
@@ -537,10 +568,17 @@ class PackagingController extends Controller
         return response()->json(['pallet' => $this->palletPayload($pallet->fresh(['workOrder.line', 'batch']))]);
     }
 
+    private function guardPackingStep(BatchStep $step): void
+    {
+        $actor = request()->user();
+        abort_unless($step->kind === TemplateStep::KIND_PACKING && $step->batch?->work_order_id
+            && TenantScope::ordersFor($actor->tenant_id, $actor)->whereKey($step->batch->work_order_id)->exists(), 404);
+    }
+
     /** The packaging a packing step takes from the BOM, with the lots to pick from when lot tracking is on. */
     public function packingStepMaterials(BatchStep $batchStep, UnitPackingService $packing, MaterialAllocationService $allocations)
     {
-        abort_unless($batchStep->kind === TemplateStep::KIND_PACKING, 404);
+        $this->guardPackingStep($batchStep);
 
         return response()->json([
             'materials' => $packing->packingMaterials($batchStep),
@@ -551,7 +589,7 @@ class PackagingController extends Controller
     /** Start the packing step from the station with the picked packaging lots. */
     public function startPackingStep(StartPackingStepRequest $request, BatchStep $batchStep, UnitPackingService $packing)
     {
-        abort_unless($batchStep->kind === TemplateStep::KIND_PACKING, 404);
+        $this->guardPackingStep($batchStep);
         try {
             $step = $packing->startPackingStep($batchStep, $request->user(), $request->validated('picks') ?? []);
         } catch (BindingException $e) {
@@ -605,11 +643,16 @@ class PackagingController extends Controller
         ];
     }
 
+    private function tenantScans(): Builder
+    {
+        return PackagingScanLog::whereHas('workOrder', fn ($q) => $q->where('tenant_id', request()->user()->tenant_id));
+    }
+
     public function history()
     {
         $shiftStart = $this->currentShiftStart();
 
-        $logs = PackagingScanLog::where('scanned_at', '>=', $shiftStart)
+        $logs = $this->tenantScans()->where('scanned_at', '>=', $shiftStart)
             ->orderByDesc('scanned_at')
             ->limit(50)
             ->get()
@@ -628,7 +671,7 @@ class PackagingController extends Controller
     {
         $afterId = (int) $request->query('after_id', 0);
 
-        $logs = PackagingScanLog::where('id', '>', $afterId)
+        $logs = $this->tenantScans()->where('id', '>', $afterId)
             ->orderByDesc('id')
             ->limit(20)
             ->get()
@@ -690,7 +733,7 @@ class PackagingController extends Controller
     {
         $shiftStart = $this->currentShiftStart();
         // Pieces packed this shift: EAN scans plus serialised units packed by process serial.
-        $todayPacked = PackagingScanLog::where('scanned_at', '>=', $shiftStart)->count()
+        $todayPacked = $this->tenantScans()->where('scanned_at', '>=', $shiftStart)->count()
             + SerialUnit::where('packed_at', '>=', $shiftStart)->count();
 
         // Orders on this station: the EAN-scanned ones and the serialised ones.

@@ -29,6 +29,15 @@ class LinesideLedger
     /** Resolve all new identities in deterministic order before acquiring any balance lock. */
     public function post(LinesideWarehouse $warehouse, array $entries, bool $manual = false): Collection
     {
+        if ($entries === []) {
+            return collect();
+        }
+
+        return DB::transaction(fn () => $this->postLocked($warehouse, $entries, $manual), attempts: 3);
+    }
+
+    private function postLocked(LinesideWarehouse $warehouse, array $entries, bool $manual): Collection
+    {
         $tenant = $warehouse->tenant_id;
         $identity = [
             'tenant_id' => $tenant, 'tenant_key' => $tenant ?? 0,
@@ -88,6 +97,9 @@ class LinesideLedger
 
         $delta = self::quantity($entry['quantity_delta']);
         $after = self::quantity($balance->on_hand_qty)->plus($delta);
+        if ($entry['movement_type'] === 'return_to_warehouse') {
+            Execution::require(! $after->isNegative(), '退料数量超过线边仓现存量，请核对已消耗数量。');
+        }
         if (($manual && $delta->isNegative()) || $entry['movement_type'] === 'bad_part_quarantine') {
             Execution::require(! $after->isNegative(), '扣减数量不能超过线边仓现存量。');
         }

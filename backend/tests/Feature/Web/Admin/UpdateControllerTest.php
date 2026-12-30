@@ -26,6 +26,7 @@ class UpdateControllerTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        config(['app.update_check_enabled' => true]);
         $this->seed(RolesAndPermissionsSeeder::class);
 
         $this->admin = User::factory()->create();

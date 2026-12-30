@@ -74,7 +74,7 @@ class BatchReportPdfTest extends TestCase
             'confirmations' => collect(),
             'qualityChecks' => collect(),
             'checklist' => null,
-        ])->assertSeeInOrder(['旧物料', 'Raw material', '<strong>0</strong>', '(+2%)',
+        ])->assertSeeInOrder(['旧物料', '原材料', '<strong>0</strong>', '(+2%)',
             '新物料', 'M-01', '产品型号', '<strong>12</strong>', '件', 'LOT-01', '执行物料', '<td>物料</td>', '—'], false);
     }
 

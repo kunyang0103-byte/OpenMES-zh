@@ -125,6 +125,8 @@ EXPOSE 8000
 
 # Set entrypoint
 ENTRYPOINT ["docker-entrypoint.sh"]
+# Override php-fpm's stop signal. The entrypoint forwards TERM to Octane and the workers.
+STOPSIGNAL SIGTERM
 
 # Serve with Laravel Octane on RoadRunner — a concurrent, in-memory app server
 # (keeps the framework booted between requests; handles many simultaneous

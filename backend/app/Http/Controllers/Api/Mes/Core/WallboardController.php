@@ -215,7 +215,7 @@ class WallboardController extends Controller
             $preview = Cache::get(self::PREVIEW_KEY.$input['token']);
             if (! $preview || $preview['actor'] !== $actor->id
                 || $preview['tenant'] !== $actor->tenant_id || $preview['expires'] <= now()->timestamp) {
-                $this->conflict('STALE_PREVIEW', 'The staffing preview expired. Preview the import again.');
+                $this->conflict('STALE_PREVIEW', '人员排班预览已过期，请重新预览导入内容。');
             }
             $rows = collect($preview['rows']);
             $lines = $this->visibleLines($actor)->whereIn('id', $rows->pluck('line_id'))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
@@ -223,7 +223,7 @@ class WallboardController extends Controller
             $payload = ['template' => 'execution_shift_staffing', 'version' => 1, 'rows' => $entries];
             $resolved = $this->wallboard->previewJsonImport($actor->tenant_id, $payload);
             if ($resolved['error_count']) {
-                $this->conflict('STALE_PREVIEW', 'A line or shift changed. Preview the import again.');
+                $this->conflict('STALE_PREVIEW', '产线或班次已变更，请重新预览导入内容。');
             }
 
             $writes = [];
@@ -236,7 +236,7 @@ class WallboardController extends Controller
                 if (! $line || $line->code !== $row['entry']['line_code'] || $current['line']['id'] !== $line->id
                     || $current['data']['shift_id'] !== $occurrence['shift_id'] || $current['data']['shift_name'] !== $occurrence['shift_name']
                     || ($record ? self::version($record) : null) !== $row['version']) {
-                    $this->conflict('STALE_PREVIEW', 'A staffing row changed. Preview the import again.');
+                    $this->conflict('STALE_PREVIEW', '人员排班记录已变更，请重新预览导入内容。');
                 }
                 if ($row['action'] === 'unchanged') {
                     $staffing[$index] = $this->present($record, $line->code, $current['data']['shift_code']);

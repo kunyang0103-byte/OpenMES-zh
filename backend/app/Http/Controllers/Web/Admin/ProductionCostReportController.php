@@ -104,7 +104,7 @@ class ProductionCostReportController extends Controller
             }
             fclose($output);
         }, null, [
-            'Content-Type' => 'text/csv',
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }

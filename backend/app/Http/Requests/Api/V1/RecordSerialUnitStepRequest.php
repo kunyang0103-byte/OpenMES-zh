@@ -2,6 +2,10 @@
 
 namespace App\Http\Requests\Api\V1;
 
+use App\Models\BatchStep;
+use App\Models\Workstation;
+use App\Rules\VisibleToCaller;
+use App\Scopes\TenantScope;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -16,8 +20,11 @@ class RecordSerialUnitStepRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'batch_step_id' => ['nullable', 'integer', 'exists:batch_steps,id'],
-            'workstation_id' => ['nullable', 'integer', 'exists:workstations,id'],
+            'batch_step_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => BatchStep::whereHas('batch',
+                fn ($q) => $q->where('work_order_id', $this->route('serialUnit')->work_order_id)
+                    ->whereHas('workOrder', fn ($order) => $order->forUser($this->user()))))],
+            'workstation_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => Workstation::whereIn('line_id',
+                TenantScope::linesFor($this->user()->tenant_id, $this->user())->select('id')))],
             'parameters' => ['nullable', 'array'],
             'result' => ['nullable', Rule::in(['pass', 'fail', 'rework'])],
             'notes' => ['nullable', 'string', 'max:500'],

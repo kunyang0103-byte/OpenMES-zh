@@ -2,9 +2,15 @@
 
 namespace App\Services\Quality;
 
+use App\Enums\IssueDisposition;
 use App\Models\Issue;
 use App\Models\IssueAction;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Scopes\TenantScope;
+use App\Support\TenantContext;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 
 /**
@@ -22,7 +28,7 @@ class NonConformanceReportService
      */
     public function pareto(Carbon $from, Carbon $to): array
     {
-        $issues = Issue::with('issueType:id,name')
+        $issues = $this->visibleIssues()->with('issueType:id,name')
             ->whereBetween('reported_at', [$from, $to])
             ->get(['id', 'issue_type_id', 'non_conforming_qty', 'reported_at']);
 
@@ -65,7 +71,7 @@ class NonConformanceReportService
      */
     public function dispositionSummary(?Carbon $from = null, ?Carbon $to = null): array
     {
-        $query = Issue::query();
+        $query = $this->visibleIssues();
         if ($from && $to) {
             $query->whereBetween('reported_at', [$from, $to]);
         }
@@ -75,7 +81,7 @@ class NonConformanceReportService
             ->pluck('total', 'disposition');
 
         $summary = [];
-        foreach (\App\Enums\IssueDisposition::values() as $value) {
+        foreach (IssueDisposition::values() as $value) {
             $summary[$value] = (int) ($counts[$value] ?? 0);
         }
 
@@ -90,7 +96,7 @@ class NonConformanceReportService
      */
     public function openByType(): array
     {
-        return Issue::with('issueType:id,name')
+        return $this->visibleIssues()->with('issueType:id,name')
             ->open()
             ->get(['id', 'issue_type_id'])
             ->groupBy('issue_type_id')
@@ -108,6 +114,28 @@ class NonConformanceReportService
      */
     public function overdueActionsCount(): int
     {
-        return IssueAction::overdue()->count();
+        return IssueAction::overdue()->whereIn('issue_id', $this->visibleIssues()->select('id'))->count();
+    }
+
+    /** Issues have no tenant column. Every populated ownership link must be visible. */
+    public function visibleIssues(?User $actor = null): Builder
+    {
+        $actor ??= auth()->user();
+        $tenant = $actor?->tenant_id ?? app(TenantContext::class)->id();
+        $orders = WorkOrder::where('tenant_id', $tenant)->when($actor, fn ($q) => $q->forUser($actor))->select('id');
+        $lines = TenantScope::linesFor($tenant, $actor)->select('id');
+
+        return Issue::query()
+            ->where(fn ($q) => $q->whereNull('work_order_id')->orWhereIn('work_order_id', $orders))
+            ->where(fn ($q) => $q->whereNull('batch_step_id')->orWhereHas('batchStep.batch',
+                fn ($batch) => $batch->whereIn('work_order_id', $orders)))
+            ->where(fn ($q) => $q->whereNull('production_downtime_id')->orWhereHas('productionDowntime',
+                fn ($stop) => $stop->where('tenant_id', $tenant)->whereIn('line_id', $lines)))
+            ->where(fn ($q) => $q->whereNull('material_id')->orWhereHas('material', fn ($m) => $m->where('tenant_id', $tenant)))
+            ->where(fn ($q) => $q->whereNull('issue_type_id')->orWhereHas('issueType', fn ($type) => $type->where('tenant_id', $tenant)))
+            ->where(fn ($q) => $q->whereNotNull('work_order_id')->orWhereNotNull('batch_step_id')->orWhereNotNull('production_downtime_id')
+                ->orWhereNotNull('material_id')->orWhereHas('reportedBy', fn ($reporter) => $reporter->withTrashed()->where('tenant_id', $tenant))
+                ->orWhere(fn ($fallback) => $fallback->whereNull('reported_by_id')
+                    ->when($tenant !== null, fn ($linked) => $linked->whereNotNull('issue_type_id'))));
     }
 }

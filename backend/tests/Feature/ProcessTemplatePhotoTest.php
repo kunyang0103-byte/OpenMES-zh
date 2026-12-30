@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Http\Requests\StoreProcessTemplatePhotoRequest;
+use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProcessTemplatePhoto;
 use App\Models\ProductType;
@@ -81,6 +82,9 @@ class ProcessTemplatePhotoTest extends TestCase
 
     public function test_authenticated_user_can_view_photo_with_safe_headers(): void
     {
+        $line = Line::factory()->create();
+        $this->operator->lines()->attach($line);
+        $this->productType->lines()->attach($line);
         $this->actingAs($this->admin)->post($this->uploadUrl(), [
             'photo' => UploadedFile::fake()->image('a.png', 100, 100),
         ]);

@@ -60,34 +60,28 @@ class PalletBackflushService
      * first pallet milestone for the batch - so a batch split across several
      * pallets is not consumed multiple times.
      *
-     * @return \Illuminate\Support\Collection<int, StockMovement>
+     * @return Collection<int, StockMovement>
      */
     public function backflushForPallet(Pallet $pallet, ?float $explicitQty = null, ?User $user = null): Collection
     {
-        if ($explicitQty !== null && $explicitQty > 0) {
-            return $this->backflush($pallet, $explicitQty, $user);
-        }
-
-        $pallet->loadMissing('batch');
-        $batch = $pallet->batch;
-        if (! $batch) {
-            return collect();
-        }
-
-        // Lock the work order (if present) then batch row so two concurrent pallet creates
-        // can't both pass the once-per-batch guard and double-deduct stock.
-        return DB::transaction(function () use ($pallet, $batch, $user) {
+        return DB::transaction(function () use ($pallet, $explicitQty, $user) {
             if ($pallet->work_order_id) {
-                WorkOrder::query()->whereKey($pallet->work_order_id)->lockForUpdate()->first();
+                WorkOrder::whereKey($pallet->work_order_id)->lockForUpdate()->first();
             }
-            Batch::withTrashed()->whereKey($batch->id)->lockForUpdate()->first();
-
-            if ($this->batchAlreadyBackflushed($batch, $pallet)) {
+            $batch = $pallet->batch_id ? Batch::whereKey($pallet->batch_id)->lockForUpdate()->first() : null;
+            $pallet = Pallet::whereKey($pallet->id)->lockForUpdate()->firstOrFail();
+            if (StockMovement::where('source_type', StockMovement::SOURCE_PALLET)->where('source_id', $pallet->id)->exists()) {
                 return collect();
             }
+            if ($explicitQty === null || $explicitQty <= 0) {
+                if (! $batch || $batch->id !== $pallet->batch_id || $this->batchAlreadyBackflushed($batch, $pallet)) {
+                    return collect();
+                }
+                $pallet->setRelation('batch', $batch);
+            }
 
-            return $this->backflush($pallet, $this->resolveQuantity($pallet, null), $user);
-        });
+            return $this->backflush($pallet, $this->resolveQuantity($pallet, $explicitQty), $user);
+        }, attempts: 3);
     }
 
     /**
@@ -123,7 +117,7 @@ class PalletBackflushService
      * case). The per-unit/scrap explosion is delegated to BomService so the
      * formula stays single-sourced.
      *
-     * @return \Illuminate\Support\Collection<int, StockMovement>
+     * @return Collection<int, StockMovement>
      */
     public function backflush(Pallet $pallet, float $quantity, ?User $user = null): Collection
     {

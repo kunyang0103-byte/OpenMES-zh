@@ -5,7 +5,11 @@ import { __, loadLocale, setTimezone } from './lib/i18n';
 import { setCurrency } from './lib/money';
 import { loadModules } from './lib/moduleLoader';
 import { resolvePage } from './lib/pageResolver';
+import ErrorBoundary, { handlePreloadError, recoverChunk, RecoveryCard } from './mes/components/MesErrorBoundary.jsx';
 import './lib/echo'; // opens the single Reverb WebSocket
+
+window.addEventListener('vite:preloadError', handlePreloadError);
+const home = (document.querySelector('meta[name="mes-prefix"]')?.content || '') + '/';
 
 // Pages come from two places: this app, and any module installed under the
 // repository's modules/ directory. Both globs are resolved by Vite at build
@@ -90,7 +94,14 @@ createInertiaApp({
     async setup({ el, App, props }) {
         // Load the active locale's translation chunk before the first render so
         // __() is ready and there's no flash of untranslated/wrong-language text.
-        await loadLocale(props.initialPage.props.locale ?? 'en');
+        const dictionary = await loadLocale(props.initialPage.props.locale ?? 'en', recoverChunk).catch((error) => {
+            recoverChunk(error);
+            return null;
+        });
+        if (dictionary === null) {
+            createRoot(el).render(<RecoveryCard home={home} />);
+            return;
+        }
         // Set the active timezone from the Inertia prop.
         setTimezone(props.initialPage.props.timezone);
         // Installation currency for every pay/cost amount (lib/money).
@@ -102,7 +113,16 @@ createInertiaApp({
         // controls need (a search box placeholder, an empty-result note) come
         // from here, translated, once for the whole app.
         const uiLabels = { searchPlaceholder: __('Search…'), noResultsLabel: __('No matches'), clearLabel: __('Clear') };
-        createRoot(el).render(<UILabelsProvider labels={uiLabels}><App {...props} /></UILabelsProvider>);
+        createRoot(el).render(
+            <ErrorBoundary home={home}>
+                <UILabelsProvider labels={uiLabels}><App {...props} /></UILabelsProvider>
+            </ErrorBoundary>,
+        );
     },
     progress: { color: '#1e40af' },
+}).catch((error) => {
+    // Initial page resolution can fail before React mounts its boundary.
+    recoverChunk(error);
+    const el = document.getElementById('app');
+    if (el) createRoot(el).render(<RecoveryCard home={home} />);
 });

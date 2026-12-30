@@ -5,10 +5,14 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\ReleaseBatchRequest;
 use App\Models\Batch;
+use App\Models\BatchStep;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Rules\VisibleToCaller;
 use App\Services\Lot\BatchReleaseService;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\WorkOrder\WorkOrderService;
+use App\Support\ProductionRules;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -43,7 +47,7 @@ class BatchController extends Controller
      */
     public function show(Batch $batch): JsonResponse
     {
-        $this->authorize('view', $batch->workOrder);
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
 
         $batch->load([
             'workOrder.line',
@@ -62,11 +66,13 @@ class BatchController extends Controller
      */
     public function store(Request $request, WorkOrder $workOrder): JsonResponse
     {
+        $this->authorize('view', $workOrder);
         $this->authorize('create', WorkOrder::class);
 
         $validated = $request->validate([
             'target_qty' => 'required|numeric|min:0.01',
-            'workstation_id' => 'nullable|exists:workstations,id',
+            'workstation_id' => ['bail', 'nullable', 'integer',
+                new VisibleToCaller(fn () => Workstation::where('line_id', $workOrder->line_id)->whereHas('line'))],
             'lot_number' => 'nullable|string|max:50',
         ]);
 
@@ -116,7 +122,7 @@ class BatchController extends Controller
      */
     public function update(Request $request, Batch $batch): JsonResponse
     {
-        $this->authorize('update', $batch->workOrder);
+        $this->authorize('update', BatchReleaseService::workOrderFor($batch, request()->user()));
 
         if ($batch->status !== Batch::STATUS_PENDING) {
             return response()->json([
@@ -138,8 +144,8 @@ class BatchController extends Controller
                 return 'Only PENDING batches can be updated.';
             }
 
-            $total = \App\Support\ProductionRules::batchedQty($workOrder, except: $batch) + (float) $validated['target_qty'];
-            if (\App\Support\ProductionRules::exceedsPlan($workOrder, $total)) {
+            $total = ProductionRules::batchedQty($workOrder, except: $batch) + (float) $validated['target_qty'];
+            if (ProductionRules::exceedsPlan($workOrder, $total)) {
                 return 'Total batch quantity would exceed planned quantity';
             }
 
@@ -163,7 +169,7 @@ class BatchController extends Controller
      */
     public function cancel(Batch $batch): JsonResponse
     {
-        $this->authorize('update', $batch->workOrder);
+        $this->authorize('update', BatchReleaseService::workOrderFor($batch, request()->user()));
 
         $cancelled = DB::transaction(function () use ($batch) {
             if ($batch->work_order_id !== null) {
@@ -200,7 +206,7 @@ class BatchController extends Controller
      */
     public function destroy(Batch $batch): JsonResponse
     {
-        $this->authorize('delete', $batch->workOrder);
+        $this->authorize('delete', BatchReleaseService::workOrderFor($batch, request()->user()));
 
         if ($batch->status !== Batch::STATUS_PENDING) {
             return response()->json([
@@ -209,7 +215,7 @@ class BatchController extends Controller
         }
 
         $hasStarted = $batch->steps()
-            ->whereNotIn('status', [\App\Models\BatchStep::STATUS_PENDING])
+            ->whereNotIn('status', [BatchStep::STATUS_PENDING])
             ->exists();
         if ($hasStarted) {
             return response()->json([
@@ -227,7 +233,7 @@ class BatchController extends Controller
      */
     public function allocationPreview(Batch $batch): JsonResponse
     {
-        $this->authorize('view', $batch->workOrder);
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
 
         $preview = $this->allocationService->previewForBatch($batch);
 
@@ -245,6 +251,8 @@ class BatchController extends Controller
      */
     public function release(ReleaseBatchRequest $request, Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         try {
             $batch = $this->releaseService->release(
                 $batch,

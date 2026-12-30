@@ -7,6 +7,10 @@ use App\Models\AllocationLotPick;
 use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
+use App\Services\Quality\MaterialLotStopService;
+use App\Sync\CollectionBroadcaster;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -40,6 +44,15 @@ class LotPickingService
         $strategy = $strategy ?? $this->defaultStrategy();
 
         return DB::transaction(function () use ($allocation, $material, $requiredQty, $strategy) {
+            $allocation = $this->lockAllocation($allocation, $material);
+            $prior = $allocation->lotPicks()->orderBy('id')->get();
+            if ($prior->isNotEmpty()) {
+                if (round($prior->sum('picked_qty'), 4) !== round($requiredQty, 4) || $prior->contains(fn ($pick) => $pick->picking_strategy !== $strategy)) {
+                    throw new \DomainException('该分配已按其他数量或策略完成拣料。');
+                }
+
+                return $prior->all();
+            }
             $candidates = $this->orderedAvailableLots($material->id, $strategy);
 
             $totalAvailable = (float) $candidates->sum(fn ($l) => $l->quantity_available);
@@ -68,13 +81,18 @@ class LotPickingService
 
                 $lot->decrement('quantity_available', $take);
                 $lot->refresh()->markConsumedIfEmpty();
-                \App\Sync\CollectionBroadcaster::flush($lot); // decrement bypasses model events
+                CollectionBroadcaster::flush($lot); // decrement bypasses model events
 
                 $remaining -= $take;
             }
 
             return $picks;
-        });
+        }, attempts: 3);
+    }
+
+    private function lockAllocation(MaterialAllocation $allocation, Material $material): MaterialAllocation
+    {
+        return MaterialAllocation::where('material_id', $material->id)->lockForUpdate()->findOrFail($allocation->id);
     }
 
     /**
@@ -97,6 +115,10 @@ class LotPickingService
         array $chosen,
     ): array {
         return DB::transaction(function () use ($allocation, $material, $requiredQty, $chosen) {
+            $allocation = $this->lockAllocation($allocation, $material);
+            if ($allocation->lotPicks()->exists()) {
+                throw new \DomainException('该分配已完成拣料。');
+            }
             // Normalise + collapse duplicate lot lines (the unique index on
             // (allocation, lot) forbids two rows for the same lot anyway).
             $lines = [];
@@ -146,7 +168,7 @@ class LotPickingService
 
                 $lot->decrement('quantity_available', $qty);
                 $lot->refresh()->markConsumedIfEmpty();
-                \App\Sync\CollectionBroadcaster::flush($lot); // decrement bypasses model events
+                CollectionBroadcaster::flush($lot); // decrement bypasses model events
             }
 
             return $picks;
@@ -220,7 +242,7 @@ class LotPickingService
                         'status' => $freshLot->isExpired() ? MaterialLot::STATUS_EXPIRED : MaterialLot::STATUS_RELEASED,
                     ]);
                 }
-                \App\Sync\CollectionBroadcaster::flush($pick->lot); // increment bypasses model events
+                CollectionBroadcaster::flush($pick->lot); // increment bypasses model events
             }
 
             $allocation->lotPicks()->delete();
@@ -261,7 +283,7 @@ class LotPickingService
                             'status' => $freshLot->isExpired() ? MaterialLot::STATUS_EXPIRED : MaterialLot::STATUS_RELEASED,
                         ]);
                     }
-                    \App\Sync\CollectionBroadcaster::flush($pick->lot); // increment bypasses model events
+                    CollectionBroadcaster::flush($pick->lot); // increment bypasses model events
                 }
 
                 $newPicked = (float) $pick->picked_qty - $take;
@@ -303,42 +325,49 @@ class LotPickingService
      * Locked, strategy-ordered available lots for the auto-pick path.
      * 'manual' returns empty - the caller supplies lots via pickManualForAllocation().
      *
-     * @return \Illuminate\Support\Collection<int, MaterialLot>
+     * @return Collection<int, MaterialLot>
      */
-    private function orderedAvailableLots(int $materialId, string $strategy): \Illuminate\Support\Collection
+    private function orderedAvailableLots(int $materialId, string $strategy): Collection
     {
         if ($strategy === 'manual') {
             return collect(); // caller chooses
         }
 
-        return $this->applyStrategyOrder(
-            $this->availableLotsQuery($materialId)->lockForUpdate(),
-            $strategy,
-        )->get()->reject(fn (MaterialLot $lot) => $lot->isExpired())->values();
+        // Lock in the same order as stock documents, then rank the fresh rows for picking.
+        $ids = $this->availableLotsQuery($materialId)->pluck('id');
+        $lots = $this->availableLotsQuery($materialId)->whereIn('id', $ids)
+            ->orderBy('id')->lockForUpdate()->get()->reject(fn (MaterialLot $lot) => $lot->isExpired());
+        $fifo = [['received_at', 'asc'], ['id', 'asc']];
+
+        return $lots->sortBy(match ($strategy) {
+            'fifo' => $fifo,
+            'lifo' => [['received_at', 'desc'], ['id', 'desc']],
+            default => [fn ($a, $b) => ($a->expiry_date === null) <=> ($b->expiry_date === null), ['expiry_date', 'asc'], ...$fifo],
+        })->values();
     }
 
     /** Base query for released, non-expired, non-stopped lots with stock on hand (no lock, no ordering). */
-    private function availableLotsQuery(int $materialId): \Illuminate\Database\Eloquent\Builder
+    private function availableLotsQuery(int $materialId): Builder
     {
         return MaterialLot::where('material_id', $materialId)
             ->available()
             ->where(fn ($q) => $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', today()->toDateString()))
-            ->whereNotIn('id', \App\Services\Quality\MaterialLotStopService::stoppedLots());
+            ->whereNotIn('id', MaterialLotStopService::stoppedLots());
     }
 
     /**
      * Apply the picking-strategy ordering to a lot query.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder<MaterialLot>  $q
-     * @return \Illuminate\Database\Eloquent\Builder<MaterialLot>
+     * @param  Builder<MaterialLot>  $q
+     * @return Builder<MaterialLot>
      */
-    private function applyStrategyOrder(\Illuminate\Database\Eloquent\Builder $q, string $strategy): \Illuminate\Database\Eloquent\Builder
+    private function applyStrategyOrder(Builder $q, string $strategy): Builder
     {
         return match ($strategy) {
             'fifo' => $q->orderBy('received_at')->orderBy('id'),
             'lifo' => $q->orderByDesc('received_at')->orderByDesc('id'),
             // default FEFO: nulls last (no expiry → use later)
-            default => $q->orderByRaw('expiry_date IS NULL, expiry_date ASC')->orderBy('received_at'),
+            default => $q->orderByRaw('expiry_date IS NULL, expiry_date ASC')->orderBy('received_at')->orderBy('id'),
         };
     }
 }

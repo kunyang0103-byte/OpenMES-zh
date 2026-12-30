@@ -10,6 +10,7 @@ use App\Models\ProductType;
 use App\Models\TemplateStep;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Material\MaterialAllocationService;
 use App\Services\Production\StepTimeService;
 use App\Services\WorkOrder\BatchService;
 use App\Services\WorkOrder\WorkOrderService;
@@ -53,6 +54,8 @@ class OptionalVariantStepExecutionTest extends TestCase
 
     private function actingOperator(Batch $batch)
     {
+        $this->operator->lines()->syncWithoutDetaching([$batch->workOrder->line_id]);
+
         return $this->actingAs($this->operator)
             ->withSession(['selected_line_id' => $batch->workOrder->line_id]);
     }
@@ -229,7 +232,7 @@ class OptionalVariantStepExecutionTest extends TestCase
         $svc->startStep($this->step($batch, 1), $this->operator);
         $svc->completeStep($this->step($batch, 1), $this->operator);
 
-        $this->mock(\App\Services\Material\MaterialAllocationService::class, function ($mock) {
+        $this->mock(MaterialAllocationService::class, function ($mock) {
             $mock->shouldReceive('allocateForBatchEnd')->once();
             $mock->shouldReceive('consumeForBatch')->once();
         });

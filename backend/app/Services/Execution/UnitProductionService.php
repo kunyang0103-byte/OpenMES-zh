@@ -14,6 +14,7 @@ use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Lot\LotService;
 use App\Services\Quality\MaterialLotStopService;
+use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\UnitSerialisation;
 use Illuminate\Database\Query\Builder;
@@ -106,6 +107,11 @@ class UnitProductionService
 
     public function launch(WorkOrder $order, string $psn, User $actor, ?int $station = null, ?string $sn = null, ?string $requestKey = null, bool $shiftSupport = false): SerialUnit
     {
+        return DB::transaction(fn () => $this->launchLocked($order, $psn, $actor, $station, $sn, $requestKey, $shiftSupport), attempts: 3);
+    }
+
+    private function launchLocked(WorkOrder $order, string $psn, User $actor, ?int $station, ?string $sn, ?string $requestKey, bool $shiftSupport): SerialUnit
+    {
         Execution::authorize($actor, Execution::OPERATE);
         $order = Execution::order($order->id, $actor, shiftSupport: $shiftSupport);
         Execution::require((bool) $order->execution_release_id, '请先下达并接收有效的逐台工单。');
@@ -142,6 +148,7 @@ class UnitProductionService
             $psn = $psn === '' ? app(LotService::class)->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL, $order->erp_project_no)
                 : app(UnitSerialisation::class)->normalize($psn);
             Execution::require(filled($psn), '请扫描过程码或配置产品过程码发号规则。');
+            SerialTraceService::lockProcessSerial($actor->tenant_id, $psn, force: true);
             if ($existing = Execution::lookup($psn, $actor)) {
                 Execution::require($existing->work_order_id === $order->id && $existing->psn === $psn, '该编号已用于其他整机。');
                 Execution::card($existing);
@@ -294,6 +301,10 @@ class UnitProductionService
 
     private function createUnit(WorkOrder $order, Batch $batch, string $psn, ?string $sn, int $ordinal, array $plan, bool $preLaunched = false): array
     {
+        if ($sn !== null || $preLaunched) {
+            SerialTraceService::lockProcessSerial($order->tenant_id, $psn, force: true);
+            Execution::require(! SerialUnit::where('tenant_id', $order->tenant_id)->where('psn', $psn)->exists(), '该编号已用于其他整机。');
+        }
         try {
             $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn,
                 'serial_no' => $sn, 'status' => SerialUnit::STATUS_IN_PRODUCTION, 'tenant_id' => $order->tenant_id]);

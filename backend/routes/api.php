@@ -93,6 +93,7 @@ use App\Http\Controllers\Api\V1\WorkstationTypeController;
 use App\Http\Controllers\Web\Operator\MobileInspectionPhotoController;
 use App\Http\Controllers\Web\Operator\UnitQualitySignatureController;
 use App\Http\Middleware\EditLegacyProcessSteps;
+use App\Http\Middleware\EnsureStandaloneAdmin;
 use App\Services\Execution\UnitQualitySignature;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
@@ -343,8 +344,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     // ISA-95 Personnel Classes — read for any authenticated user
 
     // Org structure — read for any authenticated user
-    Route::get('/line-statuses', [LineStatusController::class, 'globalIndex']);
-    Route::get('/lines/{line}/statuses', [LineStatusController::class, 'index']);
+    Route::get('/line-statuses', [LineStatusController::class, 'globalIndex'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/lines/{line}/statuses', [LineStatusController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // ISA-95 equipment hierarchy — sites & areas. Read for any authenticated
     // user; mutations gated by Site/Area policies (admin in practice).
@@ -356,10 +357,10 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/cost-sources/{cost_source}', [CostSourceController::class, 'show']);
     Route::get('/scrap-reasons', [ScrapReasonController::class, 'index']);
     Route::get('/scrap-reasons/{scrapReason}', [ScrapReasonController::class, 'show']);
-    Route::get('/subassemblies', [SubassemblyController::class, 'index']);
-    Route::get('/subassemblies/{subassembly}', [SubassemblyController::class, 'show']);
-    Route::get('/shifts', [ShiftController::class, 'index']);
-    Route::get('/shifts/{shift}', [ShiftController::class, 'show']);
+    Route::get('/subassemblies', [SubassemblyController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/subassemblies/{subassembly}', [SubassemblyController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/shifts', [ShiftController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/shifts/{shift}', [ShiftController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // LOT Sequences — read for any authenticated user
     Route::get('/lot-sequences', [LotSequenceController::class, 'index']);
@@ -371,8 +372,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/material-types/{materialType}', [MaterialTypeController::class, 'show']);
     Route::get('/materials', [MaterialController::class, 'index']);
     Route::get('/materials/{material}', [MaterialController::class, 'show']);
-    Route::get('/process-templates/{processTemplate}/bom-items', [BomItemController::class, 'index']);
-    Route::get('/process-templates/{processTemplate}/bom-items/requirements', [BomItemController::class, 'requirements']);
+    Route::get('/process-templates/{processTemplate}/bom-items', [BomItemController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/process-templates/{processTemplate}/bom-items/requirements', [BomItemController::class, 'requirements'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // ISA-95 Material Lots — read access for any authenticated user; consumption
     // recording for operators / supervisors (no admin role required by design).
@@ -399,26 +400,26 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/work-orders/{workOrder}/engineering-documents', [EngineeringDocumentController::class, 'forWorkOrder']);
 
     // Per-unit (serial) genealogy
-    Route::get('/serial-units', [SerialUnitController::class, 'index']);
-    Route::get('/serial-units/{serialUnit}', [SerialUnitController::class, 'show']);
-    Route::post('/serial-units', [SerialUnitController::class, 'store']);
-    Route::post('/serial-units/{serialUnit}/steps', [SerialUnitController::class, 'recordStep']);
-    Route::post('/serial-units/{serialUnit}/components', [SerialUnitController::class, 'bindComponent']);
-    Route::post('/serial-units/{serialUnit}/block', [SerialUnitController::class, 'block']);
-    Route::post('/serial-units/{serialUnit}/unblock', [SerialUnitController::class, 'unblock']);
-    Route::post('/serial-units/{serialUnit}/unblock/signature', [SerialUnitController::class, 'prepareUnblockSignature'])
+    Route::get('/serial-units', [SerialUnitController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/serial-units/{serialUnit}', [SerialUnitController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/serial-units', [SerialUnitController::class, 'store'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/serial-units/{serialUnit}/steps', [SerialUnitController::class, 'recordStep'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/serial-units/{serialUnit}/components', [SerialUnitController::class, 'bindComponent'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/serial-units/{serialUnit}/block', [SerialUnitController::class, 'block'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/serial-units/{serialUnit}/unblock', [SerialUnitController::class, 'unblock'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/serial-units/{serialUnit}/unblock/signature', [SerialUnitController::class, 'prepareUnblockSignature'])->middleware('role:Admin|Supervisor|Operator|Tester')
         ->middleware('throttle:30,1');
     // A tester posts the run it just finished (its own JSONL, or the native JSON shape).
     Route::post('/test-runs', [TestRunController::class, 'store'])->middleware('throttle:120,1');
     Route::post('/test-reports', [TestRunController::class, 'storeReport'])->middleware('throttle:120,1');
 
     // OEE & Downtimes — accessible by all authenticated users (operators need to report)
-    Route::get('/downtime-reasons', [ApiOeeController::class, 'reasons']);
-    Route::get('/downtimes', [ApiOeeController::class, 'downtimes']);
-    Route::post('/downtimes', [ApiOeeController::class, 'startDowntime']);
-    Route::patch('/downtimes/{downtime}', [ApiOeeController::class, 'stopDowntime']);
-    Route::get('/oee', [ApiOeeController::class, 'index']);
-    Route::get('/oee/{line}', [ApiOeeController::class, 'show']);
+    Route::get('/downtime-reasons', [ApiOeeController::class, 'reasons'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/downtimes', [ApiOeeController::class, 'downtimes'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/downtimes', [ApiOeeController::class, 'startDowntime'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::patch('/downtimes/{downtime}', [ApiOeeController::class, 'stopDowntime'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/oee', [ApiOeeController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/oee/{line}', [ApiOeeController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Inspections (inbound quality) — inspectors + admins
     Route::get('/inspection-plans', [InspectionPlanController::class, 'index']);
@@ -432,39 +433,39 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::post('/inspections/{inspection}/disposition', [InspectionController::class, 'disposition']);
 
     // Tools — read for any authenticated user
-    Route::get('/tools', [ToolController::class, 'index']);
-    Route::get('/tools/{tool}', [ToolController::class, 'show']);
+    Route::get('/tools', [ToolController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/tools/{tool}', [ToolController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Maintenance Events — read for any authenticated user; transitions for
     // assigned operators or supervisors+
-    Route::get('/maintenance-events', [MaintenanceEventController::class, 'index']);
-    Route::get('/maintenance-events/{maintenance_event}', [MaintenanceEventController::class, 'show']);
-    Route::post('/maintenance-events/{maintenance_event}/start', [MaintenanceEventController::class, 'start']);
-    Route::post('/maintenance-events/{maintenance_event}/complete', [MaintenanceEventController::class, 'complete']);
-    Route::post('/maintenance-events/{maintenance_event}/cancel', [MaintenanceEventController::class, 'cancel']);
+    Route::get('/maintenance-events', [MaintenanceEventController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/maintenance-events/{maintenance_event}', [MaintenanceEventController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/maintenance-events/{maintenance_event}/start', [MaintenanceEventController::class, 'start'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/maintenance-events/{maintenance_event}/complete', [MaintenanceEventController::class, 'complete'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/maintenance-events/{maintenance_event}/cancel', [MaintenanceEventController::class, 'cancel'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Maintenance Schedules (recurring) — read for any auth user; admin gate
     // applied below for store/update/destroy/generate-now.
-    Route::get('/maintenance-schedules', [MaintenanceScheduleController::class, 'index']);
-    Route::get('/maintenance-schedules/{maintenanceSchedule}', [MaintenanceScheduleController::class, 'show']);
+    Route::get('/maintenance-schedules', [MaintenanceScheduleController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/maintenance-schedules/{maintenanceSchedule}', [MaintenanceScheduleController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Scrap entries (operators can record against a work order; admins/supers manage)
-    Route::get('/scrap-entries', [ScrapEntryController::class, 'index']);
-    Route::get('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'show']);
+    Route::get('/scrap-entries', [ScrapEntryController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
     // Typed operator outputs recorded on a work order (#B) — read for ERP/reporting.
     Route::get('/work-orders/{workOrder}/step-outputs', [StepOutputController::class, 'forWorkOrder'])->name('api.v1.work-orders.step-outputs');
     Route::get('/batch-step-outputs/{batchStepOutputValue}/file', [StepOutputController::class, 'file'])->name('api.v1.batch-step-outputs.file');
 
-    Route::get('/work-orders/{workOrder}/scrap-entries', [ScrapEntryController::class, 'forWorkOrder']);
-    Route::post('/work-orders/{workOrder}/scrap-entries', [ScrapEntryController::class, 'store']);
-    Route::patch('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'update']);
-    Route::delete('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'destroy']);
+    Route::get('/work-orders/{workOrder}/scrap-entries', [ScrapEntryController::class, 'forWorkOrder'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/work-orders/{workOrder}/scrap-entries', [ScrapEntryController::class, 'store'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::patch('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'update'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::delete('/scrap-entries/{scrapEntry}', [ScrapEntryController::class, 'destroy'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Additional Costs (admin/supervisor only — policy enforced)
-    Route::get('/work-orders/{workOrder}/additional-costs', [AdditionalCostController::class, 'index']);
-    Route::post('/work-orders/{workOrder}/additional-costs', [AdditionalCostController::class, 'store']);
-    Route::patch('/additional-costs/{additionalCost}', [AdditionalCostController::class, 'update']);
-    Route::delete('/additional-costs/{additionalCost}', [AdditionalCostController::class, 'destroy']);
+    Route::get('/work-orders/{workOrder}/additional-costs', [AdditionalCostController::class, 'index'])->middleware('role:Admin|Supervisor');
+    Route::post('/work-orders/{workOrder}/additional-costs', [AdditionalCostController::class, 'store'])->middleware('role:Admin|Supervisor');
+    Route::patch('/additional-costs/{additionalCost}', [AdditionalCostController::class, 'update'])->middleware('role:Admin|Supervisor');
+    Route::delete('/additional-costs/{additionalCost}', [AdditionalCostController::class, 'destroy'])->middleware('role:Admin|Supervisor');
 
     // Attachments (polymorphic — entity_type + entity_id)
     Route::get('/attachments', [AttachmentController::class, 'index']);
@@ -504,9 +505,9 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/system/settings/{key}', [SystemController::class, 'showSetting']);
     Route::put('/system/settings/{key}', [SystemController::class, 'updateSetting']);
 
-    Route::get('/system/modules', [SystemController::class, 'listModules']);
-    Route::post('/system/modules/{name}/enable', [SystemController::class, 'enableModule']);
-    Route::post('/system/modules/{name}/disable', [SystemController::class, 'disableModule']);
+    Route::get('/system/modules', [SystemController::class, 'listModules'])->middleware(EnsureStandaloneAdmin::class);
+    Route::post('/system/modules/{name}/enable', [SystemController::class, 'enableModule'])->middleware(EnsureStandaloneAdmin::class);
+    Route::post('/system/modules/{name}/disable', [SystemController::class, 'disableModule'])->middleware(EnsureStandaloneAdmin::class);
 
     Route::get('/system/schedule', [SystemController::class, 'schedule']);
     Route::get('/system/dashboard-widgets', [SystemController::class, 'dashboardWidgets']);
@@ -685,8 +686,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     });
 
     // Tool updates allowed for Admin OR Supervisor (policy enforced in controller)
-    Route::patch('/tools/{tool}', [ToolController::class, 'update']);
-    Route::post('/tools/{tool}/status', [ToolController::class, 'transitionStatus']);
+    Route::patch('/tools/{tool}', [ToolController::class, 'update'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/tools/{tool}/status', [ToolController::class, 'transitionStatus'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Maintenance Events — Admin/Supervisor for create/update/delete
     Route::middleware('role:Admin|Supervisor')->group(function () {
@@ -851,21 +852,21 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     });
 
     // Process Confirmations (per batch)
-    Route::get('/batches/{batch}/confirmations', [ProcessConfirmationController::class, 'index']);
-    Route::post('/batches/{batch}/confirmations', [ProcessConfirmationController::class, 'store']);
-    Route::get('/batches/{batch}/confirmations/status', [ProcessConfirmationController::class, 'status']);
+    Route::get('/batches/{batch}/confirmations', [ProcessConfirmationController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/batches/{batch}/confirmations', [ProcessConfirmationController::class, 'store'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/batches/{batch}/confirmations/status', [ProcessConfirmationController::class, 'status'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Quality Checks (per batch)
-    Route::get('/batches/{batch}/quality-checks', [QualityCheckController::class, 'index']);
-    Route::post('/batches/{batch}/quality-checks', [QualityCheckController::class, 'store']);
-    Route::get('/batches/{batch}/quality-checks/status', [QualityCheckController::class, 'status']);
+    Route::get('/batches/{batch}/quality-checks', [QualityCheckController::class, 'index'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/batches/{batch}/quality-checks', [QualityCheckController::class, 'store'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::get('/batches/{batch}/quality-checks/status', [QualityCheckController::class, 'status'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // QC Templates (per process template)
     Route::get('/process-templates/{processTemplate}/qc-templates', [QualityCheckController::class, 'templateIndex'])->where('processTemplate', '[0-9]{1,19}');
 
     // Packaging Checklist (per batch)
-    Route::get('/batches/{batch}/packaging-checklist', [PackagingChecklistController::class, 'show']);
-    Route::post('/batches/{batch}/packaging-checklist', [PackagingChecklistController::class, 'store']);
+    Route::get('/batches/{batch}/packaging-checklist', [PackagingChecklistController::class, 'show'])->middleware('role:Admin|Supervisor|Operator|Tester');
+    Route::post('/batches/{batch}/packaging-checklist', [PackagingChecklistController::class, 'store'])->middleware('role:Admin|Supervisor|Operator|Tester');
 
     // Issues (Andon System)
     Route::get('/issues', [IssueController::class, 'index']);
@@ -914,10 +915,10 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
         // System logs — app log tail, failed jobs (retry), deployments.
         // Mirrors web Admin\SystemLogController.
-        Route::get('/system/logs/tail', [SystemLogController::class, 'tail']);
-        Route::get('/system/logs/failed-jobs', [SystemLogController::class, 'failedJobs']);
-        Route::post('/system/logs/failed-jobs/{uuid}/retry', [SystemLogController::class, 'retryFailedJob']);
-        Route::get('/system/logs/deployments', [SystemLogController::class, 'deployments']);
+        Route::get('/system/logs/tail', [SystemLogController::class, 'tail'])->middleware(EnsureStandaloneAdmin::class);
+        Route::get('/system/logs/failed-jobs', [SystemLogController::class, 'failedJobs'])->middleware(EnsureStandaloneAdmin::class);
+        Route::post('/system/logs/failed-jobs/{uuid}/retry', [SystemLogController::class, 'retryFailedJob'])->middleware(EnsureStandaloneAdmin::class);
+        Route::get('/system/logs/deployments', [SystemLogController::class, 'deployments'])->middleware(EnsureStandaloneAdmin::class);
 
         // Users
         Route::get('/users', [UserController::class, 'index']);

@@ -83,7 +83,7 @@ class WebhookSettingsRequest extends CoreRequest
             'events.*' => [Rule::in(WebhookEventRegistry::keys())],
             'secret' => ['nullable', 'string', 'min:16', 'max:255'],
             'headers' => ['nullable', 'array', 'max:20'],
-            'headers.*' => ['nullable', 'string', 'max:1024', 'not_regex:/[\r\n]/'],
+            'headers.*' => ['nullable', 'string', 'max:1024', 'not_regex:/[\x00-\x08\x0a-\x1f\x7f]/'],
             'is_active' => ['nullable', 'boolean'],
             'legacy_signature' => ['sometimes', 'boolean'],
         ];
@@ -103,9 +103,26 @@ class WebhookSettingsRequest extends CoreRequest
             if (! is_array($headers)) {
                 return;
             }
-            foreach (array_keys($headers) as $name) {
+            if ($this->isJson()) {
+                $original = json_decode($this->getContent(), true)['headers'] ?? [];
+                foreach ((array) $original as $rawValue) {
+                    if (is_string($rawValue) && preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', $rawValue)) {
+                        $validator->errors()->add('headers', '请求头值不能包含换行符或其他控制字符。');
+
+                        return;
+                    }
+                }
+            }
+            foreach ($headers as $name => $value) {
+                $lower = strtolower(str_replace('_', '-', (string) $name));
                 if (! preg_match('/^[A-Za-z0-9-]{1,100}$/D', (string) $name)) {
                     $validator->errors()->add('headers', '请求头名称只能包含英文字母、数字和短横线，长度为 1 至 100 个字符。');
+                    break;
+                }
+                if (in_array($lower, ['host', 'content-length', 'content-type', 'transfer-encoding', 'connection',
+                    'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate', 'proxy-connection'], true)
+                    || str_starts_with($lower, 'x-openmes-')) {
+                    $validator->errors()->add('headers', '请求头名称或值无效，不能覆盖传输或签名请求头。');
                     break;
                 }
             }

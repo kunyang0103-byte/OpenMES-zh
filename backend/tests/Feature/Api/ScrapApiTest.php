@@ -3,11 +3,13 @@
 namespace Tests\Feature\Api;
 
 use App\Models\Batch;
+use App\Models\Line;
 use App\Models\ScrapEntry;
 use App\Models\ScrapReason;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -16,14 +18,17 @@ class ScrapApiTest extends TestCase
     use RefreshDatabase;
 
     private User $admin;
+
     private User $operator;
+
     private string $adminToken;
+
     private string $operatorToken;
 
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
 
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
@@ -87,6 +92,7 @@ class ScrapApiTest extends TestCase
     public function test_operator_can_report_scrap_against_work_order(): void
     {
         $wo = WorkOrder::factory()->create();
+        $this->operator->lines()->attach($wo->line_id);
         $reason = ScrapReason::factory()->create();
 
         $response = $this->asOperator()->postJson("/api/v1/work-orders/{$wo->id}/scrap-entries", [
@@ -106,6 +112,7 @@ class ScrapApiTest extends TestCase
     public function test_reporting_against_inactive_reason_fails_validation(): void
     {
         $wo = WorkOrder::factory()->create();
+        $this->operator->lines()->attach($wo->line_id);
         $reason = ScrapReason::factory()->inactive()->create();
 
         $this->asOperator()->postJson("/api/v1/work-orders/{$wo->id}/scrap-entries", [
@@ -117,6 +124,7 @@ class ScrapApiTest extends TestCase
     public function test_work_order_scrap_listing_includes_totals_and_quality(): void
     {
         $wo = WorkOrder::factory()->create(['produced_qty' => 200]);
+        $this->operator->lines()->attach($wo->line_id);
         $reason = ScrapReason::factory()->create();
         ScrapEntry::factory()->create(['work_order_id' => $wo->id, 'scrap_reason_id' => $reason->id, 'quantity' => 50]);
 
@@ -179,7 +187,9 @@ class ScrapApiTest extends TestCase
 
         $reason = ScrapReason::factory()->create();
 
-        $woA = WorkOrder::factory()->create(['tenant_id' => $tenantA->id]);
+        $line = Line::factory()->create(['tenant_id' => $tenantA->id]);
+        $operatorA->lines()->attach($line);
+        $woA = WorkOrder::factory()->create(['tenant_id' => $tenantA->id, 'line_id' => $line->id]);
         $entryA = ScrapEntry::factory()->create(['work_order_id' => $woA->id, 'scrap_reason_id' => $reason->id]);
 
         $woB = WorkOrder::factory()->create(['tenant_id' => $tenantB->id]);

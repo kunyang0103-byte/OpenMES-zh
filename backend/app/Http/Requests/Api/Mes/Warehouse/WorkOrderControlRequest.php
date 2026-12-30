@@ -10,6 +10,7 @@ use App\Enums\WorkOrderStopType;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
+use App\Rules\VisibleToCaller;
 use App\Scopes\TenantScope;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
@@ -64,7 +65,7 @@ class WorkOrderControlRequest extends FormRequest
 
     private function restrictedToAssignedLines(): bool
     {
-        return ! $this->supervises() && ! $this->canEdit() && ! $this->canApprove();
+        return ! $this->user()->hasAnyRole(['Admin', 'Supervisor']);
     }
 
     public function changes(): Builder
@@ -149,8 +150,8 @@ class WorkOrderControlRequest extends FormRequest
             'proposed.due_date' => 'sometimes|nullable|date_format:Y-m-d',
             'proposed.description' => 'sometimes|nullable|string|max:5000',
             'proposed.production_notes' => 'sometimes|nullable|string|max:5000',
-            'proposed.line_id' => ['sometimes', 'nullable', ...$id,
-                Rule::exists('lines', 'id')->where('tenant_id', $tenant)->whereNull('deleted_at')],
+            'proposed.line_id' => ['sometimes', $this->restrictedToAssignedLines() ? 'required' : 'nullable', ...$id,
+                new VisibleToCaller(fn () => TenantScope::linesFor($tenant, $this->user()))],
             'proposed.product_revision_id' => ['sometimes', 'nullable', ...$id,
                 Rule::exists('product_revisions', 'id')->whereNull('deleted_at')->where('product_type_id', $product)
                     ->where('lifecycle_status', RevisionLifecycle::Released->value)

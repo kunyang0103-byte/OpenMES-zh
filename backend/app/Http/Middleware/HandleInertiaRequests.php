@@ -2,9 +2,24 @@
 
 namespace App\Http\Middleware;
 
+use App\Extension\Contracts\ScopeProvider;
+use App\Extension\FilterRegistry;
+use App\Extension\HookRegistry;
+use App\Http\Controllers\Web\Admin\AlertController;
+use App\Models\Inspection;
+use App\Models\WorkOrder;
 use App\Services\Execution\EngineeringWorkspace;
+use App\Services\Execution\Execution;
 use App\Services\Execution\ShiftSupport;
+use App\Services\MenuRegistry;
+use App\Services\ModuleManager;
+use App\Services\Production\OperatorScreens;
 use App\Services\Production\OperatorWorkspace;
+use App\Support\CurrencyRegistry;
+use App\Support\InspectionPermissions;
+use App\Support\ModuleRegistry;
+use App\Support\TabRegistry;
+use App\Support\ViewAs;
 use Closure;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -17,9 +32,7 @@ class HandleInertiaRequests extends Middleware
     public function handle(Request $request, Closure $next)
     {
         $privateScreen = $request->is('operator/*') || $request->routeIs('admin.product-types.process-templates.show');
-        if ($privateScreen) {
-            Inertia::encryptHistory();
-        }
+        Inertia::encryptHistory($privateScreen);
         $response = parent::handle($request, $next);
         $inertiaPage = $response->headers->has('X-Inertia')
             || str_starts_with($response->headers->get('Content-Type', ''), 'text/html');
@@ -59,7 +72,7 @@ class HandleInertiaRequests extends Middleware
                     // Ability flags for UI gating (hide buttons the user can't
                     // use). UX only — controllers and Form Requests enforce.
                     'can' => [
-                        'createWorkOrders' => $user->can('create', \App\Models\WorkOrder::class),
+                        'createWorkOrders' => $user->can('create', WorkOrder::class),
                         'editWorkOrders' => $user->can('edit work orders'),
                     ],
                 ] : null,
@@ -67,13 +80,13 @@ class HandleInertiaRequests extends Middleware
             // The administrator's view switcher (admin | supervisor | operator).
             // Sent only to Admins — null for everyone else, so no other role ever
             // receives the bar. Presentation only; permissions do not change.
-            'viewAs' => \App\Support\ViewAs::current($request),
+            'viewAs' => ViewAs::current($request),
             // Optional feature modules switched on for this installation. The
             // admin nav gets this filtering for free through `accessibleTabs`
             // (TabRegistry consults ModuleRegistry); the supervisor tree is gated
             // by role rather than by tab, so it needs the list directly to hide
             // entries for a module an admin has turned off.
-            'enabledModules' => fn () => \App\Support\ModuleRegistry::enabled(),
+            'enabledModules' => fn () => ModuleRegistry::enabled(),
             // Nav chrome needs the alert badge and a CSRF token for the
             // logout form. Lazy closures so they only run when a page renders.
             'nav' => [
@@ -96,14 +109,14 @@ class HandleInertiaRequests extends Middleware
             //   groups: [{id,label,order,items:[{label,url,order}]}] custom
             //           top-level dropdowns a module declares on its own.
             'moduleNav' => [
-                'items' => fn () => app(\App\Services\MenuRegistry::class)->getAllItems(),
-                'groups' => fn () => app(\App\Services\MenuRegistry::class)->getGroups(),
+                'items' => fn () => app(MenuRegistry::class)->getAllItems(),
+                'groups' => fn () => app(MenuRegistry::class)->getGroups(),
                 //   operator: [{label,url,order,prefix}] extra tabs on the operator
                 //           panel's top bar (OperatorLayout), Inertia links.
-                'operator' => fn () => app(\App\Services\MenuRegistry::class)->getOperatorItems(),
+                'operator' => fn () => app(MenuRegistry::class)->getOperatorItems(),
                 //   supervisor: {orders|production|reports: [{label,url,order,icon}]}
                 //           entries in the supervisor sidebar's groups.
-                'supervisor' => fn () => app(\App\Services\MenuRegistry::class)->getSupervisorItems(),
+                'supervisor' => fn () => app(MenuRegistry::class)->getSupervisorItems(),
             ],
             // Compiled frontends of modules installed after this app was built.
             // Their pages are not in the bundle — nothing rebuilds it on a
@@ -111,7 +124,7 @@ class HandleInertiaRequests extends Middleware
             // the module registers its pages before the first render.
             // Plain closure, not Inertia::lazy: app.jsx reads this off the initial
             // payload on a cold load, which a lazy prop would omit.
-            'moduleAssets' => fn () => app(\App\Services\ModuleManager::class)->frontendAssets(),
+            'moduleAssets' => fn () => app(ModuleManager::class)->frontendAssets(),
             // Operator chrome (OperatorLayout). Each is a seam a module can bend
             // without core knowing which module, or why:
             //   operatorTabs:      the top bar's own tabs, through filter `operator.tabs`
@@ -121,16 +134,16 @@ class HandleInertiaRequests extends Middleware
             //                      top of every operator screen
             // With no module listening these are the defaults, `true` and `{}`.
             'operatorTabs' => fn () => $this->operatorTabs($user, $request),
-            'operatorCanLogout' => fn () => (bool) app(\App\Extension\FilterRegistry::class)
+            'operatorCanLogout' => fn () => (bool) app(FilterRegistry::class)
                 ->filter('operator.can_logout', true, ['user' => $user]),
-            'operatorHooks' => fn () => app(\App\Extension\HookRegistry::class)
+            'operatorHooks' => fn () => app(HookRegistry::class)
                 ->renderMany(['display.operator.layout'], ['user' => $user]),
             // The same seam for the admin chrome (AppLayout): display hook
             // `display.admin.layout`, rendered above the page on every screen
             // that uses it. For something an administrator has to see wherever
             // they are -- a licence about to lapse, a maintenance window -- and
             // `{}` with no module listening.
-            'adminHooks' => fn () => app(\App\Extension\HookRegistry::class)
+            'adminHooks' => fn () => app(HookRegistry::class)
                 ->renderMany(['display.admin.layout'], ['user' => $user]),
             // With a single line, select-line opens it directly, so a "switch
             // line" button would only land back where the operator already is.
@@ -142,7 +155,7 @@ class HandleInertiaRequests extends Middleware
                     return null;
                 }
                 $order = $request->route('workOrder');
-                $lineId = $order instanceof \App\Models\WorkOrder ? $order->line_id : $request->session()->get('selected_shift_support_line_id');
+                $lineId = $order instanceof WorkOrder ? $order->line_id : $request->session()->get('selected_shift_support_line_id');
                 $support = app(ShiftSupport::class);
                 $grant = $lineId ? $support->active($user)->where('line_id', $lineId)->first() : null;
 
@@ -152,7 +165,7 @@ class HandleInertiaRequests extends Middleware
             // module divides it into scopes (plants, …) — the header switcher.
             // Null without such a module, and then the header shows nothing.
             'scopeSwitcher' => fn () => $user
-                ? app(\App\Extension\Contracts\ScopeProvider::class)->switcher($user)
+                ? app(ScopeProvider::class)->switcher($user)
                 : null,
             'csrf_token' => fn () => csrf_token(),
             'appVersion' => fn () => config('version.current'),
@@ -165,7 +178,7 @@ class HandleInertiaRequests extends Middleware
             'timezone' => fn () => config('app.timezone'),
             // Installation currency (ISO 4217) — lib/money.js formats every
             // pay and cost amount with it.
-            'currency' => fn () => \App\Support\CurrencyRegistry::current(),
+            'currency' => fn () => CurrencyRegistry::current(),
             'flash' => [
                 'success' => fn () => $request->session()->get('success'),
                 'error' => fn () => $request->session()->get('error'),
@@ -182,7 +195,7 @@ class HandleInertiaRequests extends Middleware
      */
     private function accessibleTabs($user): array
     {
-        return $this->accessibleTabs ??= \App\Support\TabRegistry::accessibleFor($user);
+        return $this->accessibleTabs ??= TabRegistry::accessibleFor($user);
     }
 
     /** Memoised per request; this middleware instance does not outlive one. */
@@ -196,20 +209,20 @@ class HandleInertiaRequests extends Middleware
      */
     private function accessibleTabLinks($user, Request $request): array
     {
-        $labels = \App\Support\TabRegistry::labels();
+        $labels = TabRegistry::labels();
 
         // An administrator previewing the operator view sees the tabs the
         // Operator role grants, not their own — otherwise the operator screen
         // would list every admin tab, which no operator ever sees.
-        $keys = \App\Support\ViewAs::current($request) === \App\Support\ViewAs::OPERATOR
-            ? \App\Support\TabRegistry::accessibleForRole('Operator')
+        $keys = ViewAs::current($request) === ViewAs::OPERATOR
+            ? TabRegistry::accessibleForRole('Operator')
             : $this->accessibleTabs($user);
 
         return array_map(
             fn (string $key) => [
                 'key' => $key,
                 'label' => $labels[$key] ?? $key,
-                'url' => \App\Support\TabRegistry::url($key),
+                'url' => TabRegistry::url($key),
             ],
             // Resolved once per request — the tab set is not cheap to compute
             // and both this and the `accessibleTabs` prop need it.
@@ -226,8 +239,8 @@ class HandleInertiaRequests extends Middleware
      */
     private function operatorTabs($user, Request $request): array
     {
-        if ($profile = app(\App\Services\Production\OperatorWorkspace::class)->profile($request,$user)) {
-            return array_values(app(\App\Extension\FilterRegistry::class)->filter('operator.tabs',$profile['tabs'],['user'=>$user]));
+        if ($profile = app(OperatorWorkspace::class)->profile($request, $user)) {
+            return array_values(app(FilterRegistry::class)->filter('operator.tabs', $profile['tabs'], ['user' => $user]));
         }
         $tabs = [
             ['key' => 'queue', 'label' => 'Queue', 'url' => '/operator/queue', 'prefixes' => ['/operator/queue', '/operator/work-order']],
@@ -239,27 +252,28 @@ class HandleInertiaRequests extends Middleware
         // only); staff and the whole-line view keep every tab. Worked out on the
         // operator shell only - other pages skip the queries.
         if ($user && $request->routeIs('operator.*')) {
-            $screens = app(\App\Services\Production\OperatorScreens::class)->forRequest($request);
+            $screens = app(OperatorScreens::class)->forRequest($request);
             $tabs = array_values(array_filter($tabs, fn ($tab) => in_array($tab['key'], $screens, true)));
         }
         // Inbound inspections follow the person, not the bench: whoever holds
         // an inspection permission (InspectionPolicy) sees the tab everywhere.
-        if ($user?->can('viewAny', \App\Models\Inspection::class)) {
+        if ($user?->can('viewAny', Inspection::class)) {
             $tabs[] = ['key' => 'inspections', 'label' => 'Inspections', 'url' => '/operator/inspections', 'prefixes' => ['/operator/inspections']];
         }
 
         if ($user && ! $user->isWorkstationAccount()
-            && ($user->checkPermissionTo(\App\Support\InspectionPermissions::RECEIVE)
-                || $user->checkPermissionTo(\App\Support\InspectionPermissions::CLOSE_RECEIVING))) {
+            && ($user->checkPermissionTo(InspectionPermissions::RECEIVE)
+                || $user->checkPermissionTo(InspectionPermissions::CLOSE_RECEIVING))) {
             $tabs[] = ['key' => 'receiving', 'label' => 'Scan receiving', 'url' => '/operator/receiving', 'prefixes' => ['/operator/receiving']];
         }
 
-        if ($user && ! $user->isWorkstationAccount() && collect([...\App\Services\Execution\Execution::GRANTS,
-            \App\Support\InspectionPermissions::RECEIVE,\App\Support\InspectionPermissions::CLOSE_RECEIVING,\App\Support\InspectionPermissions::DISPOSITION,'create work orders'])
-            ->contains(fn($right) => $user->checkPermissionTo($right))) {
-            $tabs[] = ['key'=>'execution','label'=>'逐台生产','url'=>'/operator/execution','prefixes'=>['/operator/execution']];
+        if ($user && ! $user->isWorkstationAccount() && collect([...Execution::GRANTS,
+            InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, 'create work orders'])
+            ->contains(fn ($right) => $user->checkPermissionTo($right))) {
+            $tabs[] = ['key' => 'execution', 'label' => '逐台生产', 'url' => '/operator/execution', 'prefixes' => ['/operator/execution']];
         }
-        return array_values(app(\App\Extension\FilterRegistry::class)->filter('operator.tabs', $tabs, ['user' => $user]));
+
+        return array_values(app(FilterRegistry::class)->filter('operator.tabs', $tabs, ['user' => $user]));
     }
 
     private function alertCount($user): int
@@ -269,7 +283,7 @@ class HandleInertiaRequests extends Middleware
         }
 
         try {
-            return \App\Http\Controllers\Web\Admin\AlertController::totalCount();
+            return AlertController::totalCount();
         } catch (\Throwable $e) {
             return 0;
         }

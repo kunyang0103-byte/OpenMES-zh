@@ -231,6 +231,7 @@ class MesLotSequenceBffTest extends TestCase
         $this->actingAs($actor)->withSession(['selected_line_id' => $order->line_id + 1])->postJson($url, $body)->assertForbidden();
         $this->postJson($url, [...$body, 'work_order_id' => $foreign->id])->assertNotFound();
         $this->assertSame(1, $sequence->fresh()->next_number);
+        $actor->lines()->attach($order->line_id);
         $this->withSession(['selected_line_id' => $order->line_id])->postJson($url, $body)->assertOk()->assertJsonPath('identifier', 'PRJ7-0001');
     }
 

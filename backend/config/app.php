@@ -54,6 +54,8 @@ return [
 
     'url' => env('APP_URL', 'http://localhost'),
 
+    'trusted_proxies' => env('TRUSTED_PROXIES', '127.0.0.1,::1'),
+
     /*
     |--------------------------------------------------------------------------
     | Application Timezone
@@ -147,6 +149,8 @@ return [
     'octane_live_reload' => (bool) env('OCTANE_LIVE_RELOAD', false),
 
     'laravel_octane' => (bool) env('LARAVEL_OCTANE', false),
+
+    'update_check_enabled' => (bool) env('APP_UPDATE_CHECK_ENABLED', false),
 
     'installer_preset' => env('INSTALLER_PRESET'),
 
