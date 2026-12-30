@@ -1688,7 +1688,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame(1, $unit->history()->where('parameters->event', 'unit_label_confirmed')->count());
         $this->asRole('operator')->get($print)->assertForbidden();
         $this->asRole('operator')->get('/packaging/labels/serial-units/zpl?ids='.$unit->id)->assertForbidden();
-        $this->asRole('operator')->postJson('/operator/unit-labels/apply', ['serial_no' => 'OTHER-SN', 'psn' => $unit->serial_no])->assertUnprocessable();
+        $this->asRole('operator')->withSession(['selected_line_id' => $unit->workOrder->line_id])
+            ->postJson('/operator/unit-labels/apply', ['serial_no' => 'OTHER-SN', 'psn' => $unit->serial_no])->assertUnprocessable();
 
         $replacement = [...$atFirst, 'mode' => 'unreadable', 'reason' => '标签受损', 'evidence' => '核对本台装配卡及框架编号',
             'request_key' => (string) Str::uuid()];

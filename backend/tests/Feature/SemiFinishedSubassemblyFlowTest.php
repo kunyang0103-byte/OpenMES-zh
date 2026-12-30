@@ -762,13 +762,19 @@ class SemiFinishedSubassemblyFlowTest extends TestCase
         $binding->update(['unbound_at' => now()]);
         $service = app(ComponentRecoveryService::class);
         $service->recordRemoval($binding, $this->operator);
-        DB::transaction(fn () => $service->decide($binding, true, 'QUARANTINE', '拆回待转库', $this->fixture['users']['quality']));
+        $this->assertThrows(
+            fn () => DB::transaction(fn () => $service->decide($binding, true, 'QUARANTINE', '拆回待转库', $this->fixture['users']['quality'])),
+            ValidationException::class,
+        );
+        DB::transaction(fn () => $service->decide($binding, true, 'RAW-1', '拆回入物料库', $this->fixture['users']['quality']));
 
         $recovery = DB::table('execution_component_recoveries')->where('binding_id', $binding->id)->sole();
         $returned = MaterialLot::findOrFail($recovery->recovered_lot_id);
         $this->assertSame($recovery->location_id, $returned->extra_data['receiving_location_id']);
         $this->assertSame($returned->id, $box->refresh()->extra_data['received_lot_id']);
         $this->assertSame($returned->id, LotSerialRegistry::releasedSemiFinishedLots($box->tenant_id, collect([$box->id]))->get($box->id));
+        $quarantineBin = ReceivingLocation::where('code', 'QUARANTINE')->sole();
+        $returned->update(['extra_data' => [...($returned->extra_data ?? []), 'receiving_location_id' => $quarantineBin->id]]);
         $this->assertTrue(MaterialHandoffService::issueLocations(collect([$returned]), $box->tenant_id)->isEmpty());
         $doc = StockDocument::findOrFail($recovery->stock_document_id);
         $this->assertThrows(fn () => app(StockDocumentService::class)->cancel($doc, $this->admin), ValidationException::class);

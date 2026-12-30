@@ -24,6 +24,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Execution;
 use App\Services\Lot\BatchReleaseService;
 use App\Services\Lot\LotService;
 use App\Services\Material\StockMovementService;
@@ -39,6 +40,7 @@ use App\Services\WorkOrder\WorkOrderSnapshotService;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Spatie\Permission\Models\Permission;
 
 /**
  * LOCAL demo completion for MachineShopDemoSeeder (run it right after that one).
@@ -234,6 +236,8 @@ class MachineShopLifecycleSeeder extends Seeder
         $this->admin = User::where('username', 'admin')->firstOrFail();
         $this->supervisor = User::where('username', 'robert.nowak')->first() ?? $this->admin;
         $this->inspector = User::where('username', 'ewa.baran')->first() ?? $this->supervisor;
+        $this->inspector->givePermissionTo(Permission::findOrCreate(Execution::FINAL, 'web'));
+        $this->inspector->lines()->syncWithoutDetaching(Line::pluck('id')->all());
 
         foreach (['SAW' => 'tomasz.lis', 'TURN' => 'tomasz.lis', 'MILL' => 'marta.kowal', 'HEAT' => 'piotr.zieba', 'GRIND' => 'piotr.zieba', 'QC' => 'ewa.baran'] as $line => $username) {
             $this->operators[$line] = User::where('username', $username)->first() ?? $this->supervisor;
