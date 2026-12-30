@@ -413,6 +413,7 @@ class OperatorWorkstationSelection
         }
 
         return $user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('manage process templates')
+            || ! $template->productType->lines()->exists()
             || $template->productType->lines()->whereIn('lines.id', TenantScope::linesFor($user->tenant_id, $user)->select('id'))->exists()
             || WorkOrder::forUser($user)->where('tenant_id', $user->tenant_id)
                 ->where('product_type_id', $template->product_type_id)->where('process_snapshot->template_id', $template->id)->exists();

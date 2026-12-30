@@ -373,11 +373,12 @@ class ConnectivityController extends Controller
             ->where(fn ($q) => $q->whereNull('workstation_id')->orWhereIn('workstation_id', $this->stations($tenant)->select('id')))
             ->where(fn ($q) => $q->whereNull('batch_step_id')->orWhereHas('step.batch',
                 fn ($batch) => $batch->whereIn('work_order_id', $this->orders($tenant)->select('id'))))
-            ->where(fn ($q) => $q->whereNull('machine_tag_id')->orWhereHas('tag', fn ($tag) => $tag
+            ->where(fn ($q) => $q->whereNull('machine_tag_id')->orWhereHas('tag', fn ($tag) => $tag->withTrashed()
                 ->whereColumn('machine_tags.machine_connection_id', 'machine_counters.machine_connection_id')
                 ->where(fn ($q) => $q->whereNull('workstation_id')->orWhereIn('workstation_id', $this->stations($tenant)->select('id')))))
-            ->where(fn ($q) => $q->whereNull('topic_mapping_id')->orWhereHas('mapping.topic',
-                fn ($topic) => $topic->whereColumn('machine_topics.machine_connection_id', 'machine_counters.machine_connection_id')));
+            ->where(fn ($q) => $q->whereNull('topic_mapping_id')->orWhereHas('mapping', fn ($mapping) => $mapping->withTrashed()
+                ->whereHas('topic', fn ($topic) => $topic->withTrashed()
+                    ->whereColumn('machine_topics.machine_connection_id', 'machine_counters.machine_connection_id'))));
     }
 
     private function channelData(MachineCounter $counter): array

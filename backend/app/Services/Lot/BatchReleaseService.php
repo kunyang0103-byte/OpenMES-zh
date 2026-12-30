@@ -17,8 +17,10 @@ class BatchReleaseService
 {
     public function __construct(private LotService $lotService) {}
 
-    public static function workOrderFor(Batch $batch, User $user): WorkOrder
+    public static function workOrderFor(Batch $batch, ?User $user = null): WorkOrder
     {
+        $user ??= auth()->user();
+        abort_unless($user instanceof User, 401);
         abort_if($user->isWorkstationAccount() || ! $user->canLoginWorkbench(), 403);
         $order = $batch->workOrder;
         abort_unless($order && $order->tenant_id === $user->tenant_id, 404);
