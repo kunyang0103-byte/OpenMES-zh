@@ -207,9 +207,11 @@ class PreProdImportPdfLabelHardeningTest extends TestCase
         $reader = app(XlsxWorkbookReader::class);
         $path = $this->archive($entries + ['xl/worksheets/sheet1.xml' => $sheet('<v>0</v>')]);
         $this->assertSame('0', $reader->read($path)[0]['rows'][2][0]);
-        $emptyStringFormula = '<worksheet><sheetData><row r="2"><c r="A2" t="str"><f>IF(1=1,"","x")</f><v/></c></row></sheetData></worksheet>';
+        $emptyStringFormula = '<worksheet><sheetData><row r="2"><c r="A2" t="str"><f>IF(1=1,"","x")</f><v/></c><c r="B2" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>';
         $path = $this->archive($entries + ['xl/worksheets/sheet1.xml' => $emptyStringFormula]);
-        $this->assertSame('', $reader->read($path)[0]['rows'][2][0]);
+        $row = $reader->read($path)[0]['rows'][2];
+        $this->assertSame('ok', $row[1]);
+        $this->assertSame('', $row[0] ?? '');
         $path = $this->archive($entries + ['xl/worksheets/sheet1.xml' => $sheet('')]);
         $this->assertThrows(fn () => $reader->read($path), InvalidArgumentException::class, 'A2 的公式缺少有效的缓存结果');
     }

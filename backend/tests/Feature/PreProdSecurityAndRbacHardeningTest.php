@@ -135,11 +135,13 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
         foreach (['confirmations', 'quality-checks', 'packaging-checklist'] as $path) {
             $this->postJson("/api/v1/batches/{$other->id}/{$path}")->assertForbidden();
         }
+        $this->actingAs($operator, 'web');
         foreach (['confirm', 'quality-check', 'packaging-checklist', 'release'] as $path) {
             $this->postJson("/operator/batch/{$other->id}/{$path}")->assertForbidden();
         }
         $this->getJson("/api/v1/batches/{$mine->id}/confirmations")->assertOk();
         $this->postJson("/api/v1/batches/{$mine->id}/release", ['release_type' => Batch::RELEASE_FOR_SALE])->assertForbidden();
+        $this->actingAs($operator, 'web');
         $this->postJson("/operator/batch/{$mine->id}/release")->assertForbidden();
         $this->assertDatabaseCount('process_confirmations', 0);
     }
@@ -154,6 +156,7 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
         $this->actingAs($inspector);
         $payload = ['release_type' => Batch::RELEASE_FOR_PRODUCTION];
         $this->postJson("/api/v1/batches/{$other->id}/release", $payload)->assertForbidden();
+        $this->actingAs($inspector, 'web');
         $this->postJson("/operator/batch/{$other->id}/release", $payload)->assertForbidden();
         $this->assertNull($other->fresh()->released_at);
         $this->postJson("/api/v1/batches/{$mine->id}/release", $payload)->assertOk();
@@ -188,15 +191,19 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
         $admin = User::factory()->create(['tenant_id' => Tenant::factory()->create()->id])->assignRole('Admin');
         $this->actingAs($admin);
         foreach (['/admin/modules', '/admin/modules/install', '/admin/logs/system', '/admin/logs/system/tail',
-            '/settings/system', '/settings/export', '/settings/access', '/api/v1/system/modules',
-            '/api/v1/system/logs/tail', '/api/v1/system/logs/failed-jobs', '/api/v1/system/logs/deployments'] as $path) {
-            $this->getJson($path)->assertForbidden();
+            '/settings/system', '/settings/export', '/settings/access'] as $path) {
+            $this->actingAs($admin, 'web')->getJson($path)->assertForbidden();
         }
-        foreach (['/admin/modules/upload', '/settings/system', '/settings/access', '/settings/import', '/settings/sample-data',
-            '/api/v1/system/modules/example/enable', '/api/v1/system/logs/failed-jobs/example/retry'] as $path) {
-            $this->postJson($path)->assertForbidden();
+        foreach (['/api/v1/system/modules', '/api/v1/system/logs/tail', '/api/v1/system/logs/failed-jobs', '/api/v1/system/logs/deployments'] as $path) {
+            $this->actingAs($admin, 'sanctum')->getJson($path)->assertForbidden();
         }
-        $this->putJson('/admin/webhook-allowlist', ['entries' => []])->assertForbidden();
+        foreach (['/admin/modules/upload', '/settings/system', '/settings/access', '/settings/import', '/settings/sample-data'] as $path) {
+            $this->actingAs($admin, 'web')->postJson($path)->assertForbidden();
+        }
+        foreach (['/api/v1/system/modules/example/enable', '/api/v1/system/logs/failed-jobs/example/retry'] as $path) {
+            $this->actingAs($admin, 'sanctum')->postJson($path)->assertForbidden();
+        }
+        $this->actingAs($admin, 'web')->putJson('/admin/webhook-allowlist', ['entries' => []])->assertForbidden();
     }
 
     public function test_sequence_conflict_is_checked_on_create_and_merged_update_in_both_editors(): void
@@ -206,11 +213,11 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
         $this->actingAs($admin);
         $global = ['name' => '全局', 'prefix' => 'LOT', 'product_type_id' => null];
         $this->postJson('/api/v1/lot-sequences', $global)->assertCreated();
-        $this->postJson('/admin/lot-sequences', $global)->assertUnprocessable()->assertJsonValidationErrors('product_type_id');
+        $this->actingAs($admin, 'web')->postJson('/admin/lot-sequences', $global)->assertUnprocessable()->assertJsonValidationErrors('product_type_id');
         $this->postJson('/api/v1/lot-sequences', $global)->assertUnprocessable()->assertJsonValidationErrors('product_type_id');
         $id = $this->postJson('/api/v1/lot-sequences', ['product_type_id' => $product->id] + $global)->assertCreated()->json('data.id');
         $this->patchJson("/api/v1/lot-sequences/{$id}", ['product_type_id' => null])->assertUnprocessable();
-        $this->putJson("/admin/lot-sequences/{$id}", $global)->assertUnprocessable();
+        $this->actingAs($admin, 'web')->putJson("/admin/lot-sequences/{$id}", $global)->assertUnprocessable();
         $this->assertSame($product->id, LotSequence::findOrFail($id)->product_type_id);
         $this->assertSame(1, LotSequence::whereNull('product_type_id')->count());
     }
@@ -225,13 +232,13 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
         $unit = SerialUnit::create(['work_order_id' => $order->id, 'serial_no' => Str::random(16)]);
         $this->actingAs($operator)->withSession(['selected_line_id' => $order->line_id]);
         $this->getJson('/api/collections/pallets')->assertOk()->assertJsonCount(1, 'rows');
-        $this->getJson(route('packaging.cartons.show', $carton))->assertOk();
+        $this->actingAs($operator, 'web')->getJson(route('packaging.cartons.show', $carton))->assertOk();
         $operator->lines()->detach();
         $this->getJson('/api/collections/pallets')->assertOk()->assertJsonCount(0, 'rows');
-        $this->getJson(route('packaging.cartons.show', $carton))->assertNotFound();
+        $this->actingAs($operator, 'web')->getJson(route('packaging.cartons.show', $carton))->assertNotFound();
         $this->postJson(route('packaging.cartons.activate', $carton))->assertNotFound();
         $this->getJson("/api/v1/serial-units/{$unit->id}")->assertNotFound();
-        $this->get(route('operator.unit-labels.station'))->assertRedirect(route('operator.select-line'))->assertSessionMissing('selected_line_id');
+        $this->actingAs($operator, 'web')->get(route('operator.unit-labels.station'))->assertRedirect(route('operator.select-line'))->assertSessionMissing('selected_line_id');
         $this->assertNull($carton->fresh()->active_by_id);
     }
 
@@ -256,8 +263,8 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
             $response = $this->getJson($url)->assertOk()->assertSee('[REDACTED]', false);
             $this->assertStringNotContainsString($marker, $response->getContent());
         }
-        foreach (['/api/v1/audit-logs/export', '/admin/audit-logs/export'] as $url) {
-            $response = $this->get($url)->assertOk()->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+        foreach (['/api/v1/audit-logs/export' => 'sanctum', '/admin/audit-logs/export' => 'web'] as $url => $guard) {
+            $response = $this->actingAs($admin, $guard)->get($url)->assertOk()->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
             $csv = $response->streamedContent();
             $this->assertStringStartsWith("\xEF\xBB\xBF", $csv);
             $this->assertStringNotContainsString($marker, $csv);
