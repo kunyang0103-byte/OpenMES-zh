@@ -18,6 +18,21 @@ use Illuminate\Support\Facades\Schema;
 
 class BackupController extends Controller implements HasMiddleware
 {
+    private const TRANSIENT_TABLES = [
+        'station_operations', 'request_logs', 'cache', 'cache_locks', 'sessions', 'jobs',
+    ];
+
+    // Creation and extraction must accept the same uncompressed archive.
+    private const RESTORE_LIMITS = [
+        'max_files' => 50000,
+        'max_file_bytes' => 4 * 1024 ** 3,
+        'max_total_bytes' => 8 * 1024 ** 3,
+    ];
+
+    private const SIZE_ERROR = '备份超过还原上限（最多 50000 项、单个文件 4 GiB、解压总量 8 GiB）。请归档历史数据或改用数据库原生备份工具。';
+
+    private const MAX_JSON_BYTES = 16 * 1024 ** 2;
+
     public static function middleware(): array
     {
         return [EnsureStandaloneAdmin::class];
@@ -51,7 +66,8 @@ class BackupController extends Controller implements HasMiddleware
                 'user_agent' => $request->userAgent(),
             ]);
 
-            return redirect()->route('settings.system', ['tab' => 'data'])->with('success', __('Full website backup created successfully.'));
+            return redirect()->route('settings.system', ['tab' => 'data'])
+                ->with('success', __('Full website backup created successfully.').$this->uploadSizeNotice($filename));
         } catch (\Exception $e) {
             return redirect()->route('settings.system', ['tab' => 'data'])->with('error', __('Error creating backup: ').$e->getMessage());
         }
@@ -75,7 +91,8 @@ class BackupController extends Controller implements HasMiddleware
                 'user_agent' => $request->userAgent(),
             ]);
 
-            return redirect()->route('settings.system', ['tab' => 'data'])->with('success', __('Data backup created successfully.'));
+            return redirect()->route('settings.system', ['tab' => 'data'])
+                ->with('success', __('Data backup created successfully.').$this->uploadSizeNotice($filename));
         } catch (\Exception $e) {
             return redirect()->route('settings.system', ['tab' => 'data'])->with('error', __('Error creating data backup: ').$e->getMessage());
         }
@@ -198,18 +215,22 @@ class BackupController extends Controller implements HasMiddleware
 
         try {
             // Safely extract the Zip with streaming quotas, Zip-Slip, and symlink checks
-            app(SafeZipExtractor::class)->extract($filePath, $tempDir, [
-                'max_files' => 20000,
-                'max_total_bytes' => 1073741824,
-                'max_file_bytes' => 536870912,
-            ]);
+            try {
+                app(SafeZipExtractor::class)->extract($filePath, $tempDir, self::RESTORE_LIMITS);
+            } catch (\RuntimeException $e) {
+                if (str_contains($e->getMessage(), 'exceeds maximum')) {
+                    throw new \RuntimeException(self::SIZE_ERROR, previous: $e);
+                }
+
+                throw $e;
+            }
 
             $jsonPath = $tempDir.'/db_backup.json';
             if (! file_exists($jsonPath)) {
                 throw new \Exception(__('Backup file does not contain database data (missing db_backup.json).'));
             }
 
-            $this->validateBackupManifest($tempDir, $jsonPath);
+            $syncWatermark = $this->validateBackupManifest($tempDir, $jsonPath);
 
             // Get tables list in database (excluding migrations and sessions)
             $tables = collect(DB::select("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"))
@@ -231,7 +252,7 @@ class BackupController extends Controller implements HasMiddleware
                 ->all();
 
             // Perform DB Restore in a Transaction
-            DB::transaction(function () use ($jsonPath, $tables, $generatedColumns) {
+            DB::transaction(function () use ($jsonPath, $tables, $generatedColumns, $syncWatermark) {
                 // 1. Truncate all tables in a single statement to acquire locks instantly and avoid deadlocks/disk sync overhead
                 if (! empty($tables)) {
                     $quotedTables = array_map(fn ($t) => $this->quoteIdentifier($t), $tables);
@@ -256,7 +277,11 @@ class BackupController extends Controller implements HasMiddleware
                 // Set when the backup predates issues.blocks_work_order (see below).
                 $legacyIssueRows = false;
 
-                while (($line = fgets($handle)) !== false) {
+                $bufferBytes = 0;
+                while (($line = stream_get_line($handle, self::MAX_JSON_BYTES + 1, "\n")) !== false) {
+                    if (strlen($line) > self::MAX_JSON_BYTES) {
+                        throw new \RuntimeException('数据库备份单行超过 16 MiB，无法安全还原。');
+                    }
                     $line = trim($line);
                     if (empty($line)) {
                         continue;
@@ -269,7 +294,10 @@ class BackupController extends Controller implements HasMiddleware
                             $buffer = [];
                         }
                         $tableName = $matches[1];
-                        $currentTable = in_array($tableName, $tables, true) ? $tableName : null;
+                        // Clear stale runtime state, but never replay it from older archives.
+                        $currentTable = in_array($tableName, $tables, true) && ! in_array($tableName, self::TRANSIENT_TABLES, true)
+                            ? $tableName : null;
+                        $bufferBytes = 0;
 
                         continue;
                     }
@@ -291,25 +319,27 @@ class BackupController extends Controller implements HasMiddleware
                             $line = substr($line, 0, -1);
                         }
 
-                        $row = json_decode($line, true);
+                        $row = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
                         if (is_array($row)) {
                             if ($currentTable === 'issues' && ! array_key_exists('blocks_work_order', $row)) {
                                 $legacyIssueRows = true;
                             }
                             $buffer[] = $row;
-                            if (count($buffer) >= 500) {
+                            $bufferBytes += strlen($line);
+                            if (count($buffer) >= 500 || $bufferBytes >= 4 * 1024 ** 2) {
                                 $this->bulkInsertSafe($currentTable, $buffer, $generatedColumns[$currentTable] ?? []);
                                 $buffer = [];
+                                $bufferBytes = 0;
                             }
                         }
                     }
                 }
 
-                if ($currentTable && ! empty($buffer)) {
-                    $this->bulkInsertSafe($currentTable, $buffer, $generatedColumns[$currentTable] ?? []);
-                }
-
+                $complete = feof($handle) && $currentTable === null;
                 fclose($handle);
+                if (! $complete) {
+                    throw new \RuntimeException('数据库备份读取不完整，已取消还原。');
+                }
 
                 // A backup taken before issues carried their own blocking flag
                 // restores every row with the column's default (false); derive
@@ -328,23 +358,16 @@ class BackupController extends Controller implements HasMiddleware
 
                 // 5. Align auto-increment sequences (PostgreSQL setval)
                 foreach ($tables as $table) {
-                    try {
-                        if (Schema::hasColumn($table, 'id')) {
-                            $seqExists = DB::select("
-                                SELECT pg_get_serial_sequence(:table, 'id') as seq
-                            ", ['table' => $table])[0]->seq ?? null;
-
-                            if ($seqExists) {
-                                $quotedTable = $this->quoteIdentifier($table);
-                                DB::statement("SELECT setval(:seq, COALESCE((SELECT MAX(id) FROM {$quotedTable}), 1))", [
-                                    'seq' => $seqExists,
-                                ]);
-                            }
-                        }
-                    } catch (\Exception $e) {
-                        // Skip if sequence alignment fails (e.g. table has no sequence)
+                    if (! Schema::hasColumn($table, 'id')) {
+                        continue;
+                    }
+                    $quotedTable = $this->quoteIdentifier($table);
+                    $sequence = DB::scalar("SELECT pg_get_serial_sequence(?, 'id')", [$quotedTable]);
+                    if ($sequence) {
+                        DB::statement("SELECT setval(?, GREATEST(MAX(id), 1), COALESCE(MAX(id), 0) > 0) FROM {$quotedTable}", [$sequence]);
                     }
                 }
+                $this->alignStandaloneSequences($syncWatermark);
             });
 
             // 6. Restore uploaded files if they exist in zip
@@ -397,6 +420,40 @@ class BackupController extends Controller implements HasMiddleware
         } finally {
             // Clean up tempDir
             $this->removeDirectoryRecursive($tempDir);
+        }
+    }
+
+    private function hasSequence(string $name): bool
+    {
+        return DB::getDriverName() === 'pgsql'
+            && DB::selectOne("SELECT oid FROM pg_class WHERE oid = to_regclass(?) AND relkind = 'S'", [$name]) !== null;
+    }
+
+    private function alignStandaloneSequences(int $syncWatermark): void
+    {
+        // These are not owned by an id column. Include deleted rows and all tenants,
+        // ignoring custom labels and numeric strings outside the sequence's range.
+        foreach ([
+            'pallets_pallet_no_seq' => ['pallets', 'pallet_no', 'PAL'],
+            'unit_cartons_carton_no_seq' => ['unit_cartons', 'carton_no', 'CTN'],
+        ] as $sequence => [$table, $column, $prefix]) {
+            if (! $this->hasSequence($sequence) || ! Schema::hasColumn($table, $column)) {
+                continue;
+            }
+            $numbers = DB::table($table)->selectRaw("substring({$column} from '^{$prefix}-([0-9]+)$')::numeric as n");
+            $max = DB::query()->fromSub($numbers, 'numbers')->whereBetween('n', [1, PHP_INT_MAX - 1])->max('n');
+            if ($max !== null) {
+                DB::statement("SELECT setval('{$sequence}', ?, true) FROM {$sequence} WHERE last_value <= ?", [$max, $max]);
+            }
+        }
+
+        if ($this->hasSequence('collection_sync_seq')) {
+            // Collection deltas have no backing PG table. Share the broadcaster's
+            // lock and use a millisecond floor for backups predating the watermark.
+            DB::statement("SELECT pg_advisory_xact_lock(hashtext('collection_sync_seq'))");
+            DB::statement("SELECT setval('collection_sync_seq', GREATEST(last_value, ?), true) FROM collection_sync_seq", [
+                max($syncWatermark, now()->getTimestampMs()),
+            ]);
         }
     }
 
@@ -506,44 +563,17 @@ class BackupController extends Controller implements HasMiddleware
                 throw new \Exception(__('Could not create db_backup.json.'));
             }
 
-            // Get tables list (excluding migrations and sessions)
-            $tables = collect(DB::select("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"))
-                ->pluck('table_name')
-                ->reject(fn ($name) => in_array($name, ['migrations', 'sessions']))
-                ->values()
-                ->toArray();
-
-            fwrite($handle, "{\n");
-            $firstTable = true;
-
-            foreach ($tables as $table) {
-                if (! $firstTable) {
-                    fwrite($handle, ",\n");
-                }
-                $firstTable = false;
-
-                fwrite($handle, '  '.json_encode($table).": [\n");
-                $firstRow = true;
-
-                // Stream rows using cursor to keep memory usage low and avoid requiring orderBy
-                DB::table($table)->cursor()->each(function ($row) use ($handle, &$firstRow) {
-                    if (! $firstRow) {
-                        fwrite($handle, ",\n");
-                    }
-                    $firstRow = false;
-                    fwrite($handle, '    '.json_encode($row, JSON_UNESCAPED_UNICODE));
-                });
-
-                fwrite($handle, "\n  ]");
+            try {
+                DB::transaction(fn () => $this->writeDatabaseBackup($handle));
+            } finally {
+                fclose($handle);
             }
 
-            fwrite($handle, "\n}\n");
-            fclose($handle);
-
-            // Compress to Zip
+            // Publish only a complete archive. An over-limit backup must never
+            // appear as a successful restore point in the settings page.
             $backupsDir = $this->getBackupsDir();
             $zipName = ($dataOnly ? 'backup_data_' : 'backup_full_').date('Ymd_His').'.zip';
-            $zipPath = $backupsDir.'/'.$zipName;
+            $zipPath = $tempDir.'/'.$zipName;
 
             $zip = new \ZipArchive;
             if ($zip->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
@@ -551,14 +581,16 @@ class BackupController extends Controller implements HasMiddleware
             }
 
             // Add database json
-            $zip->addFile($jsonPath, 'db_backup.json');
+            $bytes = filesize($jsonPath);
+            if (! $zip->addFile($jsonPath, 'db_backup.json')) {
+                throw new \RuntimeException('无法将数据库文件写入备份。');
+            }
 
             $fileChecksums = [];
             // Add storage files recursively if not dataOnly
             if (! $dataOnly) {
                 $storageAppPath = storage_path('app');
-                $excludePath = $this->getBackupsDir();
-                $fileChecksums = $this->addDirectoryToZip($zip, $storageAppPath, 'storage_app', $excludePath);
+                $fileChecksums = $this->addDirectoryToZip($zip, $storageAppPath, 'storage_app', $backupsDir, $bytes);
             }
 
             $manifest = [
@@ -566,24 +598,92 @@ class BackupController extends Controller implements HasMiddleware
                 'app_version' => (string) config('version.current', 'v0.0.0'),
                 'type' => $dataOnly ? 'data' : 'full',
                 'created_at' => now()->toIso8601String(),
+                'collection_sync_seq' => $this->hasSequence('collection_sync_seq')
+                    ? (int) DB::scalar('SELECT last_value FROM collection_sync_seq') : 0,
                 'checksum_algo' => 'sha256',
                 'db_backup_sha256' => hash_file('sha256', $jsonPath),
                 'files' => $fileChecksums,
             ];
-            $zip->addFromString('manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-
-            $zip->close();
+            $json = json_encode($manifest, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            if (strlen($json) > self::MAX_JSON_BYTES) {
+                throw new \RuntimeException('备份清单超过 16 MiB，请先归档历史附件。');
+            }
+            if ($bytes + strlen($json) > self::RESTORE_LIMITS['max_total_bytes']) {
+                throw new \RuntimeException(self::SIZE_ERROR);
+            }
+            if (! $zip->addFromString('manifest.json', $json) || ! $zip->close() || ! rename($zipPath, $backupsDir.'/'.$zipName)) {
+                throw new \RuntimeException('备份写入失败，请检查可用磁盘空间和目录权限。');
+            }
 
             return $zipName;
         } finally {
+            unset($zip);
             $this->removeDirectoryRecursive($tempDir);
         }
+    }
+
+    private function uploadSizeNotice(string $filename): string
+    {
+        return filesize($this->getBackupsDir().'/'.$filename) > 500 * 1024 ** 2
+            ? ' 备份已超过网页上传上限（500 MiB），请保留服务器上的备份并从备份列表还原。' : '';
+    }
+
+    private function writeDatabaseBackup($handle): void
+    {
+        $pgsql = DB::getDriverName() === 'pgsql';
+        if ($pgsql && DB::transactionLevel() === 1) {
+            DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        }
+        $tables = Schema::getTableListing($pgsql ? 'public' : null, false);
+        $tables = array_values(array_diff($tables, ['migrations'], self::TRANSIENT_TABLES));
+        $bytes = 0;
+        $write = static function (string $data) use ($handle, &$bytes): void {
+            $bytes += strlen($data);
+            if ($bytes > self::RESTORE_LIMITS['max_file_bytes']) {
+                throw new \RuntimeException(self::SIZE_ERROR);
+            }
+            if (fwrite($handle, $data) !== strlen($data)) {
+                throw new \RuntimeException('数据库备份写入失败，请检查可用磁盘空间。');
+            }
+        };
+        $write("{\n");
+        foreach ($tables as $index => $table) {
+            $write(($index ? ",\n" : '').'  '.json_encode($table, JSON_THROW_ON_ERROR).": [\n");
+            $first = true;
+            foreach ($this->backupRows($table) as $row) {
+                $json = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+                if (strlen($json) + 6 > self::MAX_JSON_BYTES) {
+                    throw new \RuntimeException('数据库备份单行超过 16 MiB，请改用数据库原生备份工具。');
+                }
+                $write(($first ? '' : ",\n").'    '.$json);
+                $first = false;
+            }
+            $write("\n  ]");
+        }
+        $write("\n}\n");
+    }
+
+    private function backupRows(string $table): iterable
+    {
+        if (DB::getDriverName() !== 'pgsql') {
+            yield from DB::table($table)->cursor();
+
+            return;
+        }
+
+        // PDO_PGSQL buffers a SELECT even when Laravel iterates it via cursor().
+        // Fetch from a server-side cursor so tables without an id also stay bounded.
+        DB::statement('DECLARE backup_rows NO SCROLL CURSOR FOR SELECT * FROM '.$this->quoteIdentifier($table));
+        while ($rows = DB::select('FETCH FORWARD 100 FROM backup_rows')) {
+            yield from $rows;
+        }
+        DB::statement('CLOSE backup_rows');
     }
 
     /**
      * @return array<string, string> relative zip path => sha256
      */
-    private function addDirectoryToZip(\ZipArchive $zip, string $sourcePath, string $zipPathPrefix, string $excludePath): array
+    private function addDirectoryToZip(\ZipArchive $zip, string $sourcePath, string $zipPathPrefix, string $excludePath, int &$bytes): array
     {
         if (! is_dir($sourcePath)) {
             return [];
@@ -626,11 +726,18 @@ class BackupController extends Controller implements HasMiddleware
             $relativePath = substr($filePath, strlen($sourcePrefix));
             $zipPath = $zipPathPrefix.'/'.str_replace('\\', '/', $relativePath);
 
-            $zip->addFile($filePath, $zipPath);
-            $hash = hash_file('sha256', $filePath);
-            if ($hash !== false) {
-                $checksums[$zipPath] = $hash;
+            $size = $file->getSize();
+            $bytes += $size;
+            // Reserve one entry each for db_backup.json and manifest.json.
+            if (count($checksums) + 3 > self::RESTORE_LIMITS['max_files']
+                || $size > self::RESTORE_LIMITS['max_file_bytes'] || $bytes > self::RESTORE_LIMITS['max_total_bytes']) {
+                throw new \RuntimeException(self::SIZE_ERROR);
             }
+            $hash = hash_file('sha256', $filePath);
+            if ($hash === false || ! $zip->addFile($filePath, $zipPath)) {
+                throw new \RuntimeException('附件读取失败，未生成备份。');
+            }
+            $checksums[$zipPath] = $hash;
         }
 
         return $checksums;
@@ -665,11 +772,14 @@ class BackupController extends Controller implements HasMiddleware
         return '"'.str_replace('"', '""', $identifier).'"';
     }
 
-    private function validateBackupManifest(string $tempDir, string $jsonPath): void
+    private function validateBackupManifest(string $tempDir, string $jsonPath): int
     {
         $manifestPath = $tempDir.'/manifest.json';
         if (! is_file($manifestPath)) {
             throw new \Exception(__('Backup archive is missing manifest.json.'));
+        }
+        if (filesize($manifestPath) > self::MAX_JSON_BYTES) {
+            throw new \RuntimeException('备份清单超过 16 MiB，无法安全还原。');
         }
 
         $manifest = json_decode((string) file_get_contents($manifestPath), true);
@@ -679,6 +789,10 @@ class BackupController extends Controller implements HasMiddleware
 
         if ((int) ($manifest['format_version'] ?? 0) !== 1) {
             throw new \Exception(__('Unsupported backup format version.'));
+        }
+        $watermark = $manifest['collection_sync_seq'] ?? 0;
+        if (! is_int($watermark) || $watermark < 0 || $watermark >= 9007199254740991) {
+            throw new \RuntimeException('备份中的实时同步序列值无效。');
         }
 
         $appVersion = $manifest['app_version'] ?? null;
@@ -726,6 +840,8 @@ class BackupController extends Controller implements HasMiddleware
                 }
             }
         }
+
+        return $watermark;
     }
 
     /**

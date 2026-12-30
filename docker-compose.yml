@@ -61,6 +61,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_DEBUG: ${APP_DEBUG:-false}
       # The key every service encrypts with — sessions, webhook secrets, integration
@@ -167,6 +168,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
@@ -226,6 +228,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
@@ -290,6 +293,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
@@ -384,6 +388,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       QUEUE_CONNECTION: ${QUEUE_CONNECTION:-database}

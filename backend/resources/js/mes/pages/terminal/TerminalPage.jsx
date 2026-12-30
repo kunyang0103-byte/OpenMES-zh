@@ -197,7 +197,8 @@ function StationCockpit({ model }) {
     const [pendingPreparation, setPendingPreparation] = useState(null);
     const job = pendingPreparation || desk?.job?.mode === 'preparation_required' ? null : desk?.job;
     const focusKey = contextKey(job);
-    const queue = useLabelQueue(station.id);
+    const queueOwner = [worker?.id, session.revision, session.shift?.id ?? worker?.shift_id].join(':');
+    const queue = useLabelQueue(station.id, queueOwner, worker?.session_id);
     const addLabels = queue.add;
     const packing = usePackaging(job, session, queue.add);
     const [selected, setSelection] = useState(null);
@@ -305,7 +306,7 @@ function StationCockpit({ model }) {
         setSelection(null);
         if (scanner.current) scanner.current.value = '';
         focusScanner();
-    }, [worker?.session_id, focusScanner]);
+    }, [worker?.session_id, queueOwner, focusScanner]);
 
     function write(path, values, method, options) {
         return run(stationWrite(session, path, values, method), { expected: session, ...options });

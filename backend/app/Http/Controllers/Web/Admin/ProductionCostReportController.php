@@ -6,11 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\ProductionCostReportFilterRequest;
 use App\Models\Line;
 use App\Models\ProductType;
+use App\Models\Worker;
 use App\Models\WorkOrder;
 use App\Services\Production\ProductionCostService;
 use App\Support\Csv;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Response;
 use Inertia\Inertia;
 
 /**
@@ -32,8 +32,7 @@ class ProductionCostReportController extends Controller
     {
         $filters = $this->resolveFilters($request);
 
-        $orders = $this->baseQuery($filters)
-            ->with($this->costRelations())
+        $orders = $this->costQuery($filters)
             ->orderByDesc('completed_at')
             ->orderByDesc('id')
             ->paginate(25)
@@ -73,40 +72,51 @@ class ProductionCostReportController extends Controller
     {
         $filters = $this->resolveFilters($request);
 
-        $orders = $this->baseQuery($filters)
-            ->with($this->costRelations())
-            ->orderByDesc('completed_at')
-            ->limit(10000)
-            ->get();
+        $filename = 'production-cost_'.date('Y-m-d_H-i-s').'.csv';
 
-        $csv = Csv::row([
-            'Order', 'Product', 'Line', 'Produced qty', 'Material cost',
-            'Labor cost', 'Additional costs', 'Total cost', 'Cost per unit', 'Currency',
-        ]);
+        return response()->streamDownload(function () use ($filters) {
+            $output = fopen('php://output', 'wb');
+            fwrite($output, "\xEF\xBB\xBF".Csv::row([
+                'Order', 'Product', 'Line', 'Produced qty', 'Material cost',
+                'Labor cost', 'Additional costs', 'Total cost', 'Cost per unit', 'Currency',
+            ]));
 
-        foreach ($orders as $wo) {
-            $row = $this->listRow($wo);
-            $csv .= Csv::row([
-                $row['order_no'],
-                $row['product_name'],
-                $row['line_name'],
-                $row['produced_qty'],
-                $row['material_cost'],
-                $row['labor_cost'],
-                $row['additional_cost'],
-                $row['total_cost'],
-                $row['cost_per_unit'] ?? '',
-                $row['currency'],
-            ]);
-        }
-
-        return Response::make($csv, 200, [
+            // Keep the historical completion-date order. Paginating directly by
+            // id with a second sort column can skip or duplicate orders.
+            $ids = $this->baseQuery($filters)->orderByDesc('completed_at')->orderByDesc('id')
+                ->limit(10000)->pluck('id');
+            foreach ($ids->chunk(200) as $page) {
+                $this->costQuery($filters)->whereIn('id', $page)->limit(200)
+                    ->chunkById(200, function ($orders) use ($output, $page) {
+                        $indexed = $orders->keyBy('id');
+                        foreach ($page as $id) {
+                            if (! $indexed->has($id)) {
+                                continue;
+                            }
+                            $row = $this->listRow($indexed->get($id));
+                            fwrite($output, Csv::row([
+                                $row['order_no'], $row['product_name'], $row['line_name'], $row['produced_qty'],
+                                $row['material_cost'], $row['labor_cost'], $row['additional_cost'],
+                                $row['total_cost'], $row['cost_per_unit'] ?? '', $row['currency'],
+                            ]));
+                        }
+                    });
+            }
+            fclose($output);
+        }, null, [
             'Content-Type' => 'text/csv',
-            'Content-Disposition' => 'attachment; filename="production-cost_'.date('Y-m-d_H-i-s').'.csv"',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
 
     // ── Query building ───────────────────────────────────────────────────
+
+    private function costQuery(array $filters)
+    {
+        return $this->baseQuery($filters)
+            ->select('id', 'order_no', 'product_type_id', 'line_id', 'produced_qty', 'completed_at', 'process_snapshot->bom as frozen_bom')
+            ->with($this->costRelations());
+    }
 
     /** Relations needed to cost a work order without N+1 queries. */
     private function costRelations(): array
@@ -118,9 +128,10 @@ class ProductionCostReportController extends Controller
             // costing a work order without recorded consumption stays N+1-free.
             'productType.processTemplates.bomItems.material',
             'materialAllocations.material:id,code,name,unit_price,price_currency',
+            'employeeActivities.worker',
             // wageGroup is attached by an optional module; eager-loading it
             // unconditionally is a 500 on an installation without it.
-            ...(\App\Models\Worker::hasModuleRelation('wageGroup') ? ['employeeActivities.worker.wageGroup'] : []),
+            ...(Worker::hasModuleRelation('wageGroup') ? ['employeeActivities.worker.wageGroup'] : []),
             'additionalCosts',
         ];
     }
@@ -195,6 +206,8 @@ class ProductionCostReportController extends Controller
 
     private function listRow(WorkOrder $wo): array
     {
+        // ProductionCostService falls back to the frozen BOM when no template exists.
+        $wo->process_snapshot = ['bom' => json_decode($wo->frozen_bom ?? '[]', true)];
         $b = $this->costs->breakdown($wo);
 
         return [
@@ -222,11 +235,6 @@ class ProductionCostReportController extends Controller
         $cap = 10000;
         $totalOrders = $this->baseQuery($filters)->count();
 
-        $orders = $this->baseQuery($filters)
-            ->with($this->costRelations())
-            ->limit($cap)
-            ->get();
-
         $material = 0.0;
         $labor = 0.0;
         $additional = 0.0;
@@ -234,7 +242,7 @@ class ProductionCostReportController extends Controller
         $totalQty = 0.0;
         $mixed = false;
 
-        foreach ($orders as $wo) {
+        foreach ($this->costQuery($filters)->lazyById(200)->take($cap) as $wo) {
             $row = $this->listRow($wo);
             $material += $row['material_cost'];
             $labor += $row['labor_cost'];

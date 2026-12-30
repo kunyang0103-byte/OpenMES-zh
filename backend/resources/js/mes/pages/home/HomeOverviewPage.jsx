@@ -16,6 +16,7 @@ import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { formatDateTime } from '../../lib/format.js';
 import { roleLabel, useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
+import { usePlantDate } from '../../../lib/usePlantDate';
 import { usePolledResource } from '../../lib/realtime.js';
 
 const indicators = [
@@ -136,9 +137,10 @@ export default function HomeOverviewPage() {
     const auth = useAuth();
     const navigate = useNavigate();
     const { user, role, org } = auth;
+    const today = usePlantDate();
     const overview = usePolledResource(async ({ signal }) => (
         (await api(`${MES_API}/home`, { signal, cache: 'no-store' })).data
-    ), { deps: [user?.id, user?.tenant_id], enabled: Boolean(user?.id), intervalMs: 30_000 });
+    ), { deps: [user?.id, user?.tenant_id, today], enabled: Boolean(user?.id), intervalMs: 30_000 });
     const data = overview.data;
     const loading = overview.loading && !data;
     const organization = (typeof org === 'string' ? org : org?.name ?? org?.code) || (user?.tenant_id ? `组织 #${user.tenant_id}` : '默认组织');
@@ -168,7 +170,7 @@ export default function HomeOverviewPage() {
             <span aria-hidden="true">·</span>
             <span className="break-all font-semibold">{organization}</span>
             <span aria-hidden="true">·</span>
-            <time className="tabular-nums">{new Date().toLocaleDateString('zh-CN')}</time>
+            <time className="tabular-nums" dateTime={today}>{today}</time>
         </>}
         live={live}
         actions={<>

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Head, router, usePage, useForm } from '@inertiajs/react';
 import { Button, Checkbox, Dropdown } from '@openmes/ui';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../../lib/useVisiblePoll';
 import AppLayout from '../../../../layouts/AppLayout';
 import { __, formatNumber, formatTime } from '../../../../lib/i18n';
 import useConfirm from '../../../../components/useConfirm';
@@ -685,23 +686,20 @@ function LiveMessageLog({ initialMessages, initialLastId, messagesUrl }) {
     const lastIdRef = useRef(initialLastId);
     const logRef = useRef(null);
 
-    useEffect(() => {
-        const interval = setInterval(async () => {
-            try {
-                const res = await fetch(`${messagesUrl}?after_id=${lastIdRef.current}`);
-                if (!res.ok) return;
-                const data = await res.json();
-                if (data.length === 0) return;
-                const sorted = [...data].reverse();
-                setMessages((prev) => {
-                    const next = [...prev, ...sorted];
-                    return next.length > 500 ? next.slice(next.length - 500) : next;
-                });
-                lastIdRef.current = Math.max(...data.map((m) => m.id ?? 0), lastIdRef.current);
-            } catch (_) {}
-        }, 3000);
-        return () => clearInterval(interval);
-    }, [messagesUrl]);
+    const { expired } = useVisiblePoll(async (signal) => {
+        const data = await pollJson(`${messagesUrl}?after_id=${lastIdRef.current}`, signal);
+        if (!data.length) return;
+        const fresh = [...data].reverse();
+        setMessages((previous) => {
+            const seen = new Set(initialMessages.map((message) => message.id));
+            return [...previous, ...fresh].filter(({ id }) => {
+                if (seen.has(id)) return false;
+                seen.add(id);
+                return true;
+            }).slice(-500);
+        });
+        lastIdRef.current = Math.max(...data.map((m) => m.id ?? 0), lastIdRef.current);
+    }, 3000, { resource: messagesUrl });
 
     useEffect(() => {
         if (autoScroll && logRef.current) {
@@ -724,6 +722,7 @@ function LiveMessageLog({ initialMessages, initialLastId, messagesUrl }) {
 
     return (
         <div>
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             <h2 className="text-lg font-semibold text-om-ink mb-3">{__('Live Message Log')}</h2>
             <div className="bg-om-ink rounded-om border border-gray-700 overflow-hidden">
                 {/* Toolbar */}

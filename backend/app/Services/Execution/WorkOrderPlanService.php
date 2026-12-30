@@ -216,6 +216,7 @@ class WorkOrderPlanService
             return $result;
         }
 
+        $sequence->assertResetConfiguration('order_no');
         for ($offset = 0; $offset < self::NUMBER_ATTEMPTS; $offset++) {
             $candidate = $sequence->previewNext($projectNo, $offset);
             if (! $this->referenceTaken($actor->tenant_id ?? 0, $candidate) && ! $this->numbersTaken([$candidate])) {
@@ -357,6 +358,7 @@ class WorkOrderPlanService
             }
         }
 
+        $sequence?->assertResetConfiguration('order_no');
         for ($attempt = 0; $attempt < self::NUMBER_ATTEMPTS; $attempt++) {
             $candidate = $sequence ? $sequence->generateNext($projectNo) : $reference;
             $numbers = $this->orderNumbers($candidate, $count);

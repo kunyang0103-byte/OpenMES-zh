@@ -1,3 +1,4 @@
+import { useCountdown } from '../../lib/useCountdown.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     CheckCircle2, ChevronDown, ChevronRight, CircleSlash, ClipboardCheck, ClipboardList, Eraser, FileBadge, FileCheck2, History, Lock,
@@ -1377,7 +1378,6 @@ function OpeningStock() {
     const [draft, setDraft] = useState(openingDraft);
     const [review, setReview] = useState(null);
     const [ticket, setTicket] = useState(null);
-    const [now, setNow] = useState(Date.now);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
@@ -1390,13 +1390,7 @@ function OpeningStock() {
     const data = resource.data?.data;
     const tracking = data?.materials?.find((item) => item.code === draft.material_code.trim())?.tracking_type;
     const quarantine = data?.bins?.some((item) => item.code === draft.location_code.trim() && item.is_quarantine);
-    const seconds = ticket ? Math.max(0, Math.ceil((Date.parse(ticket.expires_at) - now) / 1000)) : 0;
-
-    useEffect(() => {
-        if (!ticket) return undefined;
-        const timer = setInterval(() => setNow(Date.now()), 1000);
-        return () => clearInterval(timer);
-    }, [ticket]);
+    const seconds = useCountdown(ticket?.expires_at) ?? 0;
 
     function update(key, value) {
         setDraft({ ...draft, [key]: value });
@@ -1424,7 +1418,6 @@ function OpeningStock() {
                 if (page === 1) resource.refresh();
                 else setPage(1);
             } else {
-                setNow(Date.now());
                 setTicket(result);
             }
         } catch (failure) {

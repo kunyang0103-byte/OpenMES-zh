@@ -260,7 +260,7 @@ class FiniteScheduler
             ->whereNotNull('process_snapshot');
 
         if ($request->workOrderIds !== null) {
-            $query->whereIn('id', $request->workOrderIds);
+            $query->whereIntegerInRaw('id', $request->workOrderIds);
         }
         if ($request->scope === SchedulingRequest::SCOPE_UNPLANNED) {
             $query->whereNull('planned_start_at');
@@ -294,7 +294,7 @@ class FiniteScheduler
 
         $committed = ScheduledOperation::committed()
             ->with(['workOrder.productType', 'workstation:id,line_id'])
-            ->whereNotIn('work_order_id', $runIds)
+            ->whereIntegerNotInRaw('work_order_id', $runIds)
             ->whereIn('status', $placedStatuses)
             ->whereNotNull('planned_start_at')
             ->where('planned_start_at', '<', $end)
@@ -312,7 +312,7 @@ class FiniteScheduler
 
         $minutePlanned = WorkOrder::with('productType')
             ->whereIn('status', WorkOrder::ACTIVE_STATUSES)
-            ->whereNotIn('id', $runIds)
+            ->whereIntegerNotInRaw('id', $runIds)
             ->whereNotIn('id', $withCommittedOps)
             ->whereNotNull('line_id')
             ->whereNotNull('planned_start_at')
@@ -335,7 +335,7 @@ class FiniteScheduler
     {
         return WorkOrderPlacement::query()
             ->with('workOrder.productType')
-            ->when($excludeWorkOrderIds !== [], fn ($q) => $q->whereNotIn('work_order_id', $excludeWorkOrderIds))
+            ->when($excludeWorkOrderIds !== [], fn ($q) => $q->whereIntegerNotInRaw('work_order_id', $excludeWorkOrderIds))
             ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
             ->where('due_date', '<=', $end->copy()->endOfDay())
             ->where(fn ($q) => $q
@@ -406,15 +406,13 @@ class FiniteScheduler
             return ['materials' => [], 'allocations' => []];
         }
 
-        $orders = WorkOrder::whereIn('id', $runIds)
+        $orderIds = $ids = $codes = [];
+        $orders = WorkOrder::whereIntegerInRaw('id', $runIds)
             ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
-            ->orderBy('id')
-            ->get(['id', 'process_snapshot']);
-
-        $ids = [];
-        $codes = [];
+            ->select('id', 'process_snapshot->bom as frozen_bom')->lazyById(500);
         foreach ($orders as $order) {
-            foreach ($order->process_snapshot['bom'] ?? [] as $bomItem) {
+            $orderIds[] = $order->id;
+            foreach (json_decode($order->frozen_bom ?? '[]', true) ?? [] as $bomItem) {
                 if (! empty($bomItem['material_id'])) {
                     $ids[] = (int) $bomItem['material_id'];
                 }
@@ -429,43 +427,44 @@ class FiniteScheduler
         sort($ids);
         sort($codes);
 
-        $materials = ($ids === [] && $codes === [])
-            ? []
-            : Material::query()
-                ->where(function ($q) use ($ids, $codes) {
-                    if ($ids !== []) {
-                        $q->whereIn('id', $ids);
-                    }
-                    if ($codes !== []) {
-                        $ids !== [] ? $q->orWhereIn('code', $codes) : $q->whereIn('code', $codes);
-                    }
-                })
-                ->orderBy('id')
-                ->get(['id', 'code', 'stock_quantity', 'reserved_quantity'])
-                ->map(fn (Material $m) => [
-                    (int) $m->id,
-                    (string) $m->code,
-                    number_format((float) $m->stock_quantity, 4, '.', ''),
-                    number_format((float) $m->reserved_quantity, 4, '.', ''),
-                ])
-                ->all();
+        // Chunking must not change the order of entries in a scheduling fingerprint.
+        $materials = [];
+        foreach (['id' => $ids, 'code' => $codes] as $column => $values) {
+            foreach (array_chunk($values, 500) as $chunk) {
+                $rows = Material::whereIn($column, $chunk)->get(['id', 'code', 'stock_quantity', 'reserved_quantity']);
+                foreach ($rows as $m) {
+                    $materials[$m->id] = [
+                        (int) $m->id,
+                        (string) $m->code,
+                        number_format((float) $m->stock_quantity, 4, '.', ''),
+                        number_format((float) $m->reserved_quantity, 4, '.', ''),
+                    ];
+                }
+            }
+        }
+        ksort($materials);
+        $materials = array_values($materials);
 
-        $allocations = MaterialAllocation::query()
-            ->whereIn('work_order_id', $orders->pluck('id')->all())
-            ->where('status', '!=', MaterialAllocation::STATUS_RETURNED)
-            ->whereHas('batch', fn ($q) => $q->where('status', '!=', Batch::STATUS_CANCELLED))
-            ->orderBy('id')
-            ->get(['id', 'work_order_id', 'batch_id', 'material_id', 'status', 'allocated_qty', 'returned_qty'])
-            ->map(fn (MaterialAllocation $a) => [
-                (int) $a->id,
-                (int) $a->work_order_id,
-                (int) $a->batch_id,
-                (int) $a->material_id,
-                (string) $a->status,
-                number_format((float) $a->allocated_qty, 4, '.', ''),
-                number_format((float) $a->returned_qty, 4, '.', ''),
-            ])
-            ->all();
+        $allocations = [];
+        foreach (array_chunk($orderIds, 500) as $chunk) {
+            $rows = MaterialAllocation::whereIn('work_order_id', $chunk)
+                ->where('status', '!=', MaterialAllocation::STATUS_RETURNED)
+                ->whereHas('batch', fn ($q) => $q->where('status', '!=', Batch::STATUS_CANCELLED))
+                ->get(['id', 'work_order_id', 'batch_id', 'material_id', 'status', 'allocated_qty', 'returned_qty']);
+            foreach ($rows as $a) {
+                $allocations[$a->id] = [
+                    (int) $a->id,
+                    (int) $a->work_order_id,
+                    (int) $a->batch_id,
+                    (int) $a->material_id,
+                    (string) $a->status,
+                    number_format((float) $a->allocated_qty, 4, '.', ''),
+                    number_format((float) $a->returned_qty, 4, '.', ''),
+                ];
+            }
+        }
+        ksort($allocations);
+        $allocations = array_values($allocations);
 
         return ['materials' => $materials, 'allocations' => $allocations];
     }

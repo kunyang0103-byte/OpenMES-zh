@@ -2,6 +2,9 @@ import { Head, router, usePage } from '@inertiajs/react';
 import { Dropdown } from '@openmes/ui';
 import AppLayout from '../../../../layouts/AppLayout';
 import { Tacho, EmployeeTabs } from './Day';
+import { fmtKey, parseDate } from '@openmes/ui/planner';
+import { usePlantDate } from '../../../../lib/usePlantDate';
+import { monthStartAt } from '../calendar';
 import { formatDate, __ } from '../../../../lib/i18n';
 
 function toMin(t) {
@@ -45,15 +48,16 @@ export default function EmployeeMonth() {
     // Build calendar cells from monthStart to monthEnd
     const cells = [];
     if (monthStart && monthEnd) {
-        const cur = new Date(monthStart);
-        const end = new Date(monthEnd);
+        const cur = parseDate(monthStart);
+        const end = parseDate(monthEnd);
         while (cur <= end) {
-            cells.push(cur.toISOString().slice(0, 10));
+            cells.push(fmtKey(cur));
             cur.setDate(cur.getDate() + 1);
         }
     }
 
-    const isToday = date === new Date().toISOString().slice(0, 10);
+    const today = usePlantDate();
+    const isToday = date === today;
 
     // Selected day stats
     const selSums = {};
@@ -63,7 +67,7 @@ export default function EmployeeMonth() {
     const selBreaks = (selSums.break ?? 0) + (selSums.rest ?? 0);
     const nowMin = isToday ? (new Date().getHours() * 60 + new Date().getMinutes()) : null;
 
-    const dateMonth = date ? new Date(date).getMonth() : -1;
+    const dateMonth = date ? parseDate(date).getMonth() : -1;
 
     return (
         <div className="w-full min-w-0 px-4 py-5 sm:px-6 sm:py-6">
@@ -82,16 +86,12 @@ export default function EmployeeMonth() {
 
                 <div className="flex items-center gap-1 ml-auto">
                     <button onClick={() => {
-                        const d = new Date(date);
-                        d.setMonth(d.getMonth() - 1);
-                        navTo({ view: 'month', date: d.toISOString().slice(0, 10), worker_id: selectedWorkerId });
+                        navTo({ view: 'month', date: monthStartAt(date, -1), worker_id: selectedWorkerId });
                     }} className="w-9 h-9 flex items-center justify-center rounded-om-sm bg-om-card border border-om-line hover:bg-om-bg">
                         &larr;
                     </button>
                     <button onClick={() => {
-                        const d = new Date(date);
-                        d.setMonth(d.getMonth() + 1);
-                        navTo({ view: 'month', date: d.toISOString().slice(0, 10), worker_id: selectedWorkerId });
+                        navTo({ view: 'month', date: monthStartAt(date, 1), worker_id: selectedWorkerId });
                     }} className="w-9 h-9 flex items-center justify-center rounded-om-sm bg-om-card border border-om-line hover:bg-om-bg">
                         &rarr;
                     </button>
@@ -110,10 +110,10 @@ export default function EmployeeMonth() {
 
                     <div className="grid grid-cols-7 gap-1.5">
                         {cells.map((cellDate) => {
-                            const cellObj = new Date(cellDate);
+                            const cellObj = parseDate(cellDate);
                             const inMonth = cellObj.getMonth() === dateMonth;
                             const isSelected = cellDate === date;
-                            const isTodayCell = cellDate === new Date().toISOString().slice(0, 10);
+                            const isTodayCell = cellDate === today;
                             const strip = buildStrip(cellDate, monthByWorker);
                             const hasActivity = strip.some(s => s.type !== 'off');
                             const nowFrac = isTodayCell ? ((new Date().getHours() * 60 + new Date().getMinutes()) / 1440) * 100 : null;

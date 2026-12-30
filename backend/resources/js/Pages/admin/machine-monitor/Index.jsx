@@ -1,5 +1,7 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { Head, Link, usePage } from '@inertiajs/react';
+import { apiCall } from '../../../lib/http';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
 import AppLayout from '../../../layouts/AppLayout';
 import { __, formatNumber } from '../../../lib/i18n';
 
@@ -28,11 +30,6 @@ const STATE_LABELS = {
     WAITING: 'Waiting', CLEANING: 'Cleaning', MAINTENANCE: 'Maintenance',
 };
 
-function csrf() {
-    const m = typeof document !== 'undefined' ? document.querySelector('meta[name="csrf-token"]') : null;
-    return m ? m.content : '';
-}
-
 const POLL_MS = 3000;
 
 function timeInState(sinceIso, now) {
@@ -51,51 +48,26 @@ export default function MachineMonitorIndex() {
     const [tiles, setTiles] = useState(initialTiles);
     const [live, setLive] = useState(true);
     const [now, setNow] = useState(() => Date.now());
-    const liveRef = useRef(live);
-    liveRef.current = live;
+    const { expired, expire, cancel } = useVisiblePoll(async (signal) => {
+        const json = await pollJson(checkUrl, signal);
+        if (Array.isArray(json.data)) setTiles(json.data);
+    }, POLL_MS, { enabled: live && Boolean(checkUrl), resource: checkUrl });
 
-    // Manually set a workstation's state (#87). Pauses isn't needed — the POST
-    // returns a fresh fleet snapshot which we apply immediately.
     const setState = async (workstationId, state) => {
         try {
-            const res = await fetch(`/admin/machine-monitor/${workstationId}/state`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'X-CSRF-TOKEN': csrf(),
-                    'X-Requested-With': 'XMLHttpRequest',
-                },
-                credentials: 'same-origin',
-                body: JSON.stringify({ state }),
-            });
+            const res = await apiCall(`/admin/machine-monitor/${workstationId}/state`, 'POST', { state });
+            if (res.status === 401) expire();
             if (res.ok) {
                 const json = await res.json();
+                cancel();
                 if (Array.isArray(json.data)) setTiles(json.data);
             }
         } catch (_) { /* keep last good snapshot */ }
     };
 
-    // Poll the fleet status.
-    useEffect(() => {
-        if (!checkUrl) return undefined;
-        const interval = setInterval(async () => {
-            if (!liveRef.current) return;
-            try {
-                const res = await fetch(checkUrl, {
-                    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                });
-                if (!res.ok) return;
-                const json = await res.json();
-                if (Array.isArray(json.data)) setTiles(json.data);
-            } catch (_) { /* keep last good snapshot */ }
-        }, POLL_MS);
-        return () => clearInterval(interval);
-    }, [checkUrl]);
-
     // Tick once a second so the "time in state" labels stay fresh.
     useEffect(() => {
-        const t = setInterval(() => setNow(Date.now()), 1000);
+        const t = setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000);
         return () => clearInterval(t);
     }, []);
 
@@ -103,6 +75,7 @@ export default function MachineMonitorIndex() {
         <>
             <Head title={__('Machine Monitor')} />
 
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             <div className="p-6 space-y-6">
                 <div className="flex items-center justify-between">
                     <div>

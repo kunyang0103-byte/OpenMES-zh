@@ -4,9 +4,9 @@
 
     <h2>{{ __('General Information') }}</h2>
     <table>
-        <tr><td style="width:35%"><strong>{{ __('Work Order') }}</strong></td><td>{{ $workOrder->order_no }}</td></tr>
-        <tr><td><strong>{{ __('Product') }}</strong></td><td>{{ $workOrder->productType?->name ?? '-' }}</td></tr>
-        <tr><td><strong>{{ __('Line') }}</strong></td><td>{{ $workOrder->line?->name ?? '-' }}</td></tr>
+        <tr><td style="width:35%"><strong>{{ __('Work Order') }}</strong></td><td>{{ $workOrder?->order_no ?? '-' }}</td></tr>
+        <tr><td><strong>{{ __('Product') }}</strong></td><td>{{ $workOrder?->productType?->name ?? '-' }}</td></tr>
+        <tr><td><strong>{{ __('Line') }}</strong></td><td>{{ $workOrder?->line?->name ?? '-' }}</td></tr>
         <tr><td><strong>{{ __('Workstation') }}</strong></td><td>{{ $batch->workstation?->name ?? '-' }}</td></tr>
         <tr><td><strong>{{ __('LOT Number') }}</strong></td><td><strong>{{ $batch->lot_number ?? 'Not assigned' }}</strong></td></tr>
         <tr><td><strong>{{ __('Planned Quantity') }}</strong></td><td>{{ number_format($batch->target_qty, 2) }} pcs</td></tr>

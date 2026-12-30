@@ -1138,11 +1138,15 @@ class ChangeRequestService
         $year = now()->year;
         $prefix = "CR/{$year}/";
 
+        $start = strlen($prefix) + 1;
+        $numeric = DB::getDriverName() === 'pgsql'
+            ? "substr(code, ?) ~ '^[0-9]+$'"
+            : "substr(code, ?) NOT GLOB '*[^0-9]*'";
         $highest = WorkOrderChangeRequest::withoutGlobalScope(TenantScope::class)
             ->where('code', 'like', $prefix.'%')
-            ->pluck('code')
-            ->map(fn (string $code) => (int) substr($code, strlen($prefix)))
-            ->max() ?? 0;
+            ->whereRaw($numeric, [$start])
+            ->selectRaw('MAX(CAST(substr(code, ?) AS NUMERIC)) AS highest', [$start])
+            ->first()->highest ?? 0;
 
         // Four digits is the shape a plant expects; longer sequences simply grow, and
         // stay correctly ordered because the number, not the string, is authoritative.

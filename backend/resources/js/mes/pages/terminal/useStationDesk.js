@@ -12,6 +12,10 @@ export default function useStationDesk({ gateOnly = false } = {}) {
     const displayed = useRef({});
     const read = useRef(null);
     const writing = useRef(false);
+    const timer = useRef(null);
+    const mounted = useRef(false);
+    const failures = useRef(0);
+    const denied = useRef(false);
 
     const update = useCallback((patch) => {
         const previous = displayed.current;
@@ -27,13 +31,15 @@ export default function useStationDesk({ gateOnly = false } = {}) {
         setFeedback(message ? { message, status, code, feedbackId: ++sequence.current,
             outcome: details?.status, shortage_diagnosis: details?.shortage_diagnosis ?? details?.job?.shortage_diagnosis } : null);
     }, []);
-    const refresh = useCallback(async (afterWrite = false) => {
-        if ((writing.current && !afterWrite) || document.hidden) return;
+    const refresh = useCallback(async function load(afterWrite = false, automatic = false) {
+        if (!mounted.current || (writing.current && !afterWrite) || document.hidden || (automatic && denied.current)) return;
         if (read.current && !afterWrite) return;
+        clearTimeout(timer.current);
         read.current?.abort();
         const controller = new AbortController();
         read.current = controller;
         const { signal } = controller;
+        let failed = false;
         try {
             const previous = displayed.current;
             const session = await api(stationRoot + '/session', { cache: 'no-store', signal });
@@ -51,26 +57,61 @@ export default function useStationDesk({ gateOnly = false } = {}) {
             if (gateOnly || !session.worker || session.personal_login || session.worker.can_operate === false) return;
             const prior = sameSession ? previous.desk : null;
             const focus = prior?.status === 'preparation_required' ? { unit: prior.unit, ...prior.focus } : focusOf(prior?.job);
-            const desk = await readDesk(session, focus, signal);
-            if (!signal.aborted) update({ desk, error: null });
+            try {
+                const desk = await readDesk(session, focus, signal);
+                if (!signal.aborted) update({ desk, error: null });
+            } catch (deskError) {
+                if (signal.aborted) return;
+                if (deskError.status === 401) {
+                    // Badge session expired between /session and /work; keep the terminal mounted and poll /session.
+                    clearSessionCache(session?.worker?.session_id);
+                    update({
+                        session: { ...session, worker: null },
+                        desk: null,
+                        error: deskError,
+                    });
+                    return;
+                }
+                throw deskError;
+            }
         } catch (error) {
             if (!signal.aborted) {
                 if ([401, 403, 409].includes(error.status)) clearSessionCache(displayed.current.session?.worker?.session_id);
-                update({ error });
+                failed = true;
+                denied.current = [401, 403].includes(error.status);
+                failures.current = !error.status || error.status >= 500 ? Math.min(4, failures.current + 1) : 0;
+                update(denied.current ? { error, session: null, desk: null } : { error });
             }
         } finally {
-            if (read.current === controller) read.current = null;
+            if (read.current === controller) {
+                read.current = null;
+                if (!signal.aborted && !failed) {
+                    failures.current = 0;
+                    denied.current = false;
+                }
+                if (mounted.current && !document.hidden && !denied.current && !signal.aborted) {
+                    const delay = Math.min(60_000, 5000 * 2 ** failures.current);
+                    timer.current = setTimeout(() => load(false, true), delay);
+                }
+            }
         }
     }, [update, gateOnly]);
 
     useEffect(() => {
-        const poll = () => refresh();
+        mounted.current = true;
+        const poll = () => {
+            if (document.hidden) {
+                clearTimeout(timer.current);
+                read.current?.abort();
+                read.current = null;
+            } else refresh(false, true);
+        };
         poll();
-        const timer = setInterval(poll, 5000);
         document.addEventListener('visibilitychange', poll);
         return () => {
             clearSessionCache(displayed.current.session?.worker?.session_id);
-            clearInterval(timer);
+            mounted.current = false;
+            clearTimeout(timer.current);
             document.removeEventListener('visibilitychange', poll);
             read.current?.abort();
             read.current = null;
@@ -86,6 +127,7 @@ export default function useStationDesk({ gateOnly = false } = {}) {
             return null;
         }
         writing.current = true;
+        clearTimeout(timer.current);
         setBusy(true);
         setRetry(null);
         read.current?.abort();
@@ -129,6 +171,9 @@ export default function useStationDesk({ gateOnly = false } = {}) {
             return null;
         } finally {
             if (shouldRefresh) await refresh(true);
+            else if (mounted.current && !document.hidden && !denied.current) {
+                timer.current = setTimeout(() => refresh(false, true), 5000);
+            }
             writing.current = false;
             setBusy(false);
         }

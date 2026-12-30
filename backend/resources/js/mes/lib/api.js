@@ -1,3 +1,4 @@
+import { syncServerClock } from './serverClock.js';
 import { localizeApiErrorData } from './errorMessages.js';
 import { APP_PREFIX, appPath, localPath } from './appPath.js';
 
@@ -87,9 +88,10 @@ function readProxyXsrf() {
 
 export function setCsrfHeader(headers, token = readCsrfToken()) {
     if (!token) return;
-    if (proxyXsrf && token === readCsrfToken()) {
+    const latest = readProxyXsrf();
+    if (latest && token === readCsrfToken()) {
         headers.delete('X-CSRF-TOKEN');
-        headers.set('X-XSRF-TOKEN', proxyXsrf);
+        headers.set('X-XSRF-TOKEN', latest);
     } else {
         headers.delete('X-XSRF-TOKEN');
         headers.set('X-CSRF-TOKEN', token);
@@ -115,7 +117,9 @@ function jsonHeaders(headers, token, body) {
 
 async function request(path, options) {
     try {
-        return await fetch(path, { credentials: 'same-origin', ...options, redirect: 'manual' });
+        const response = await fetch(path, { credentials: 'same-origin', ...options, redirect: 'manual' });
+        if (!options.signal?.aborted) syncServerClock(response);
+        return response;
     } catch (error) {
         if (options.signal?.aborted || error.name === 'AbortError') throw error;
         throw new ApiError('网络连接失败，请重试。', { code: 'network_error', cause: error });
@@ -192,7 +196,7 @@ function refreshCsrfToken(previousToken) {
     return csrfRefresh;
 }
 
-async function canRetryWrite(path, { actor, station, stationToken }, signal) {
+async function canRetryWrite(path, { actor, station, stationToken, session }, signal, refreshed) {
     const options = { headers: jsonHeaders(), cache: 'no-store', signal };
     if (station || stationToken) {
         const current = stationIdentity(await readJson(await request(stationSessionUrl, options)));
@@ -205,18 +209,26 @@ async function canRetryWrite(path, { actor, station, stationToken }, signal) {
     // Only the initial credential-based entry points can be retried as a guest.
     // A 401 from /me cannot identify the account behind a pending 2FA challenge.
     const guestLogin = actor === null && [`${MES_API}/auth/login`, `${MES_API}/auth/pin`].includes(path);
-    if (localPath(path).startsWith('/station-terminal/') || (!actor && !guestLogin) || !sameActor(actor, currentActor)) return false;
+    if (localPath(path).startsWith('/station-terminal/') || (!actor && !guestLogin && !session) || !sameActor(actor, currentActor)) return false;
     const response = await request(sessionUrl, options);
+    signal?.throwIfAborted();
+    if (response.status === 401 && session && session === personalSession) {
+        updateCsrfToken(refreshed);
+        expireSession(path, session);
+        throw new ApiError('登录已过期，请刷新重新登录。', { status: 401, code: 'session_expired' });
+    }
     const activeActor = response.status === 401 ? null : actorIdentity(await readJson(response));
-    return sameActor(actor, activeActor) && sameActor(actor, currentActor);
+    return Boolean((actor || guestLogin) && session === personalSession
+        && sameActor(actor, activeActor) && sameActor(actor, currentActor));
 }
 
-async function verifyWriteSession(path, session, signal) {
+async function verifyWriteSession(path, session, signal, refreshed) {
     let cause;
     try {
-        if (await canRetryWrite(path, session, signal)) return;
+        if (await canRetryWrite(path, session, signal, refreshed)) return;
     } catch (error) {
         signal?.throwIfAborted();
+        if (error.code === 'session_expired') throw error;
         cause = error;
     }
     throw new ApiError('当前登录人员、组织或工位会话已变化或无法确认，请刷新后重新提交。', {
@@ -245,6 +257,7 @@ export async function api(endpoint, { body, headers, stationSession, skipSession
     const method = (options.method ?? 'GET').toUpperCase();
     const isWrite = !['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method);
     const originalSession = {
+        session: personalSession,
         actor: currentActor,
         station: stationIdentity(stationSession),
         stationToken: originalHeaders.get('X-Station-Session'),
@@ -264,13 +277,21 @@ export async function api(endpoint, { body, headers, stationSession, skipSession
         return response;
     };
     const token = readCsrfToken();
+    // A gateway cookie can rotate in another tab. Before using that cookie
+    // for an authenticated write, verify the same actor or station still owns it.
+    if (isWrite && APP_PREFIX && readProxyXsrf() !== proxyXsrf && path !== `${MES_API}/auth/logout`
+        && (session || originalSession.station || originalSession.stationToken)) {
+        await verifyWriteSession(path, originalSession, options.signal);
+        options.signal?.throwIfAborted();
+        proxyXsrf = readProxyXsrf();
+    }
     const response = await send(token);
     if (response.status !== 419 || response.redirected) return readJson(response, path);
 
     const refreshed = await refreshCsrfToken(token);
     options.signal?.throwIfAborted();
     // Ending an expired session must work even when /me no longer identifies the actor.
-    if (isWrite && path !== `${MES_API}/auth/logout`) await verifyWriteSession(path, originalSession, options.signal);
+    if (isWrite && path !== `${MES_API}/auth/logout`) await verifyWriteSession(path, originalSession, options.signal, refreshed);
     options.signal?.throwIfAborted();
     updateCsrfToken(refreshed);
     return readJson(await send(refreshed), path);

@@ -43,6 +43,7 @@ use App\Services\Traceability\LotWhereUsedService;
 use App\Services\Traceability\SerialTraceService;
 use App\Support\UnitSerialisation;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -77,69 +78,97 @@ class QualityController
             ->whereIn('work_order_id', $this->orders($actor)->select('id'))->select('id'));
     }
 
-    private function pendingFqc(User $actor, ?int $unitId = null)
+    private function fqcBase(User $actor): Builder
     {
-        return $this->fqcCandidates($actor, $unitId);
-    }
+        // Mirror requiresFqc: standard main routes require a signature even
+        // with zero checklist items. A DONE order can still await that signature.
+        $releases = DB::table('execution_releases as fr')->select('fr.id')
+            ->where(fn ($q) => $q->where(fn ($semi) => $semi->where('fr.plan->end_mode', 'semi_finished')
+                ->whereNotNull('fr.plan->fqc[0]'))
+                ->orWhere(fn ($main) => $main->where(fn ($mode) => $mode->whereNull('fr.plan->end_mode')
+                    ->orWhere('fr.plan->end_mode', '!=', 'semi_finished'))
+                    ->where(fn ($type) => $type->whereNull('fr.plan->route_type')->orWhere('fr.plan->route_type', '!=', 'semi_finished'))));
 
-    private function shortageScope($query, User $actor, string $scope)
-    {
-        if ($scope === 'all') {
-            return $query;
-        }
-        $open = fn ($q) => $q->from('execution_unit_shortages as s')
-            ->whereColumn('s.serial_unit_id', 'execution_cards.serial_unit_id')
-            ->where('s.tenant_id', $actor->tenant_id)->where('s.status', ExecutionUnitShortage::STATUS_OPEN);
-
-        return $scope === 'shortage_blocked' ? $query->whereExists($open) : $query->whereNotExists($open);
-    }
-
-    private function fqcCandidates(User $actor, ?int $unitId = null, string $shortageScope = 'ready')
-    {
-        $query = $this->fqcBase($actor, $unitId);
-        $ready = [];
-        $this->eachReadyFqc(clone $query, function (Collection $cards) use (&$ready) {
-            array_push($ready, ...$cards->pluck('id')->all());
-        });
-
-        return $this->shortageScope($query->whereIntegerInRaw('execution_cards.id', $ready), $actor, $shortageScope);
-    }
-
-    private function fqcBase(User $actor, ?int $unitId = null)
-    {
-        return $this->cards($actor)->when($unitId !== null, fn ($q) => $q->where('serial_unit_id', $unitId))
-            ->whereNull('fqc_at')->whereIn('serial_unit_id',
-                SerialUnit::where('tenant_id', $actor->tenant_id)->whereNotNull('serial_no')
-                    ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
-                    ->whereNotIn('id', MaterialLotStopService::heldUnits())->select('id'))
-            ->whereNotExists(fn ($q) => $q->from('work_orders as w')->whereColumn('w.id', 'execution_cards.work_order_id')
-                ->whereIn('w.status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED, ...WorkOrder::HELD_STATUSES]))
-            ->whereNotExists(fn ($q) => $q->from(PreassemblyInventory::BATCHES.' as b')->whereColumn('b.work_order_id', 'execution_cards.work_order_id'))
-            ->whereNotExists(fn ($q) => $q->from('execution_bad_part_cases as d')->whereColumn('d.serial_unit_id', 'execution_cards.serial_unit_id')
+        return DB::table('execution_cards as c')
+            ->whereNull('c.fqc_at')->whereIn('c.release_id', $releases)
+            ->where(fn ($q) => $q->whereNotNull('c.completed_at')->orWhereIn('c.release_id',
+                DB::table('execution_releases')->whereJsonTextContains('plan', 'pack_to_stock')->select('id')))
+            ->joinSub($this->orders($actor)
+                ->whereNotIn('status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED, ...WorkOrder::HELD_STATUSES])
+                ->whereNotExists(fn ($q) => $q->from(PreassemblyInventory::BATCHES.' as b')->whereColumn('b.work_order_id', 'work_orders.id'))
+                ->select(['id', 'status', 'order_no', 'product_type_id']), 'w', 'w.id', '=', 'c.work_order_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->whereColumn('u.work_order_id', 'c.work_order_id')->where('u.tenant_id', $actor->tenant_id)
+            // Finishing the route only sets produced_at. Exclude historical
+            // completions only when both records are closed. A packed unit can
+            // lose its signature after a hold and still require reinspection.
+            ->where(fn ($q) => $q->where('w.status', '!=', WorkOrder::STATUS_DONE)
+                ->orWhere('u.status', '!=', SerialUnit::STATUS_COMPLETED)
+                ->orWhereNotNull('u.packed_at')->orWhereNull('c.completed_at'))
+            ->whereNotNull('u.serial_no')->whereNotIn('u.status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
+            ->whereNotIn('u.id', MaterialLotStopService::heldUnits())
+            ->whereNotExists(fn ($q) => $q->from('execution_bad_part_cases as d')->whereColumn('d.serial_unit_id', 'c.serial_unit_id')
                 ->whereNull('d.deleted_at')->whereNotIn('d.status', ['closed', 'cancelled']))
-            ->whereNotExists(fn ($q) => $q->from('execution_reworks as r')->whereColumn('r.card_id', 'execution_cards.id')->whereNull('r.closed_at'))
-            ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'execution_cards.batch_id')
-                ->where(fn ($q) => $q->whereNull('h.card_id')->orWhereColumn('h.card_id', 'execution_cards.id'))->whereNull('h.cleared_at'))
-            ->whereExists(fn ($q) => $q->from('execution_passes as p')->whereColumn('p.card_id', 'execution_cards.id')
+            ->whereNotExists(fn ($q) => $q->from('execution_reworks as r')->whereColumn('r.card_id', 'c.id')->whereNull('r.closed_at'))
+            ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'c.batch_id')
+                ->where(fn ($q) => $q->whereNull('h.card_id')->orWhereColumn('h.card_id', 'c.id'))->whereNull('h.cleared_at'))
+            ->whereExists(fn ($q) => $q->from('execution_passes as p')->whereColumn('p.card_id', 'c.id')
                 ->whereNull('p.invalidated_at')->whereNotNull('p.finished_at'));
     }
 
-    private function eachReadyFqc($query, callable $consume): void
+    private function focusedFqc(User $actor, int $unitId): ?object
     {
-        $query->select(['id', 'serial_unit_id', 'release_id', 'completed_at', 'fqc_at'])->chunkById(500, function ($cards) use ($consume) {
+        $card = $this->fqcBase($actor)->where('c.serial_unit_id', $unitId)->first(['c.*']);
+
+        return $card && UnitQualityService::routeReadyForFqc($card, Execution::plan($card->release_id)) ? $card : null;
+    }
+
+    /**
+     * Scan eligible cards once in display order. Keep only the requested page,
+     * so summary and queue use the same readiness and shortage semantics.
+     */
+    private function scanFqc(User $actor, Builder $query, string $scope = 'all', int $offset = 0, int $limit = 0): array
+    {
+        $counts = ['ready' => 0, 'shortage_blocked' => 0, 'all' => 0];
+        $page = collect();
+        $query->addSelect(['c.id', 'c.serial_unit_id', 'c.release_id', 'c.completed_at', 'c.fqc_at']);
+        foreach ($query->orderBy('c.id')->cursor()->chunk(500) as $chunk) {
+            $cards = $chunk->collect();
             $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())
                 ->pluck('plan', 'id')->map(fn ($raw) => json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
             $passes = DB::table('execution_passes')->whereIn('card_id', $cards->pluck('id'))
                 ->whereNull('invalidated_at')->whereNotNull('finished_at')->get(['card_id', 'step_no'])->groupBy('card_id');
-            $consume($cards->filter(fn ($card) => UnitQualityService::routeReadyForFqc(
-                $card, $plans[$card->release_id], $passes->get($card->id, collect())->pluck('step_no')->all()
-            )));
-        });
+            $blocked = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('status', ExecutionUnitShortage::STATUS_OPEN)
+                ->whereIn('serial_unit_id', $cards->pluck('serial_unit_id'))->distinct()->pluck('serial_unit_id')->flip();
+            foreach ($cards as $card) {
+                $plan = $plans[$card->release_id];
+                $finished = $passes->get($card->id, collect())->pluck('step_no')->all();
+                if (! UnitQualityService::routeReadyForFqc($card, $plan, $finished)) {
+                    continue;
+                }
+                $status = $blocked->has($card->serial_unit_id) ? 'shortage_blocked' : 'ready';
+                $counts[$status]++;
+                $counts['all']++;
+                if (! $limit || ($scope !== 'all' && $scope !== $status) || $counts[$scope] <= $offset || $page->count() >= $limit) {
+                    continue;
+                }
+                $steps = array_column(Execution::unitSteps($plan), 'number');
+                $page->push([
+                    'card_id' => $card->id, 'unit_id' => $card->serial_unit_id, 'sn' => $card->sn, 'psn' => $card->psn,
+                    'work_order_id' => $card->work_order_id, 'release_id' => $card->release_id, 'order_no' => $card->order_no,
+                    'product_code' => $card->product_code, 'product_name' => $card->product_name,
+                    'revision' => $plan['revision'] ?? null, 'total_steps' => count($steps), 'end_mode' => $plan['end_mode'] ?? 'standard',
+                    'completed_steps' => count(array_intersect($steps, $finished)),
+                ]);
+            }
+        }
+
+        return [$counts, $page];
     }
 
     public function canViewFqcEvidence(User $actor, int $unitId, int $cardId): bool
     {
-        return Execution::can($actor, Execution::FINAL) && $this->fqcCandidates($actor, $unitId, 'all')->where('id', $cardId)->exists();
+        return Execution::can($actor, Execution::FINAL) && $this->focusedFqc($actor, $unitId)?->id === $cardId;
     }
 
     private function routeApprovals(User $actor): int
@@ -152,13 +181,7 @@ class QualityController
         $actor = $request->user();
         abort_unless(Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL), 403);
         $cards = $this->cards($actor)->select('id');
-        $ready = $blocked = 0;
-        $this->eachReadyFqc($this->fqcBase($actor), function (Collection $rows) use ($actor, &$ready, &$blocked) {
-            $short = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('status', ExecutionUnitShortage::STATUS_OPEN)
-                ->whereIn('serial_unit_id', $rows->pluck('serial_unit_id'))->distinct()->count('serial_unit_id');
-            $blocked += $short;
-            $ready += $rows->count() - $short;
-        });
+        [$counts] = $this->scanFqc($actor, $this->fqcBase($actor));
 
         return ExecutionJson::success([
             'pending_iqc' => Inspection::where('tenant_id', $actor->tenant_id)->where('status', Inspection::STATUS_PENDING)->count(),
@@ -166,8 +189,8 @@ class QualityController
             'open_holds' => $this->holdRows($actor)->whereNull('cleared_at')->count(),
             'active_bad_parts' => BadPartController::visible($actor)->whereNotIn('status', ['closed', 'cancelled'])->count(),
             'pending_ipqc' => Execution::can($actor, Execution::QUALITY) ? $this->ipqcQueueService->summaryCount($actor) : 0,
-            'pending_fqc' => $ready,
-            'shortage_blocked_fqc' => $blocked,
+            'pending_fqc' => $counts['ready'],
+            'shortage_blocked_fqc' => $counts['shortage_blocked'],
             'rework_queue' => DB::table('execution_reworks')->whereIn('card_id', $cards)->whereNull('closed_at')->count(),
         ]);
     }
@@ -792,52 +815,42 @@ class QualityController
                 throw ValidationException::withMessages(['unit_id' => '请选择有效的终检整机。']);
             }
 
-            return ExecutionJson::success($this->fqcDetail($actor, $this->fqcCandidates($actor, $id, 'all')->firstOrFail()));
+            $card = $this->focusedFqc($actor, $id);
+            abort_unless($card, 404);
+
+            return ExecutionJson::success($this->fqcDetail($actor, $card));
         }
 
-        $query = $this->fqcCandidates($actor, shortageScope: 'all')->join('serial_units as u', 'u.id', '=', 'execution_cards.serial_unit_id')
-            ->join('work_orders as w', 'w.id', '=', 'execution_cards.work_order_id')
-            ->join('product_types as p', 'p.id', '=', 'w.product_type_id')
-            ->where('p.tenant_id', $actor->tenant_id)->whereColumn('u.work_order_id', 'w.id')
+        $query = $this->fqcBase($actor)
+            ->join('product_types as p', 'p.id', '=', 'w.product_type_id')->where('p.tenant_id', $actor->tenant_id)
+            ->select(['u.serial_no as sn', 'u.psn', 'u.work_order_id', 'w.order_no', 'p.code as product_code', 'p.name as product_name'])
             ->when($request->filled('q'), fn ($q) => $q->where(fn ($match) => $match
                 ->whereLike('u.serial_no', '%'.$request->validated('q').'%')
                 ->orWhereLike('u.psn', '%'.$request->validated('q').'%')
                 ->orWhereLike('w.order_no', '%'.$request->validated('q').'%')));
-        $all = (clone $query)->count();
-        $blocked = $this->shortageScope(clone $query, $actor, 'shortage_blocked')->count();
-        $counts = ['ready' => $all - $blocked, 'shortage_blocked' => $blocked, 'all' => $all];
-        $page = $this->shortageScope($query, $actor, $request->validated('status', 'ready'))
-            ->orderBy('execution_cards.id')->paginate($request->perPage(), [
-                'execution_cards.id as card_id', 'u.id as unit_id', 'u.serial_no as sn', 'u.psn', 'u.work_order_id', 'execution_cards.release_id',
-                'w.order_no', 'p.code as product_code', 'p.name as product_name',
-            ]);
-        $plans = DB::table('execution_releases')->whereIn('id', $page->getCollection()->pluck('release_id'))
-            ->pluck('plan', 'id')->map(fn ($plan) => json_decode($plan, true, flags: JSON_THROW_ON_ERROR));
-        $completed = DB::table('execution_passes')->whereIn('card_id', $page->getCollection()->pluck('card_id'))
-            ->whereNotNull('finished_at')->whereNull('invalidated_at')->get(['card_id', 'step_no'])->groupBy('card_id');
-
-        $shortages = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->whereIn('serial_unit_id', $page->getCollection()->pluck('unit_id'))
+        $scope = $request->validated('status', 'ready');
+        $page = (int) $request->validated('page', 1);
+        $perPage = $request->perPage();
+        $offset = min($page - 1, intdiv(PHP_INT_MAX, $perPage)) * $perPage;
+        [$counts, $rows] = $this->scanFqc($actor, $query, $scope, $offset, $perPage);
+        $shortages = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->whereIn('serial_unit_id', $rows->pluck('unit_id'))
             ->whereIn('status', [ExecutionUnitShortage::STATUS_OPEN, ExecutionUnitShortage::STATUS_RESOLVED])
             ->orderBy('id')->get(['id', 'serial_unit_id', 'step_no', 'material_code', 'kind', 'qty_short', 'qty_resolved', 'status'])->groupBy('serial_unit_id');
-        $page->through(function ($row) use ($plans, $completed, $shortages) {
-            $history = $shortages->get($row->unit_id, collect());
+        $rows = $rows->map(function ($row) use ($shortages) {
+            $history = $shortages->get($row['unit_id'], collect());
             $open = $history->where('status', ExecutionUnitShortage::STATUS_OPEN);
-            $plan = $plans[$row->release_id];
-            $steps = array_column(Execution::unitSteps($plan), 'number');
 
-            return [...(array) $row, 'revision' => $plan['revision'] ?? null, 'total_steps' => count($steps),
-                'end_mode' => $plan['end_mode'] ?? 'standard',
+            return [...$row,
                 'fqc_blocked_by_shortage' => $open->isNotEmpty(), 'open_shortages_count' => $open->count(),
                 'open_shortages_summary' => $open->map(fn ($item) => [
                     ...$item->only('id', 'step_no', 'material_code', 'kind'), 'remaining_qty' => UnitShortageService::remaining($item),
                 ])->values(),
-                'historical_shortages_count' => $history->where('status', ExecutionUnitShortage::STATUS_RESOLVED)->count(),
-                'completed_steps' => count(array_intersect($steps, $completed->get($row->card_id, collect())->pluck('step_no')->all()))];
+                'historical_shortages_count' => $history->where('status', ExecutionUnitShortage::STATUS_RESOLVED)->count()];
         });
 
-        return ExecutionJson::success($page->items(), meta: [
-            'page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(),
-            'last_page' => $page->lastPage(), 'counts' => $counts,
+        return ExecutionJson::success($rows, meta: [
+            'page' => $page, 'per_page' => $perPage, 'total' => $counts[$scope],
+            'last_page' => max(1, (int) ceil($counts[$scope] / $perPage)), 'counts' => $counts,
         ]);
     }
 

@@ -2,6 +2,9 @@
 
 namespace App\Http\Controllers\Web\Admin;
 
+use App\Enums\ChangeEffectivePoint;
+use App\Enums\ChangeRequestStatus;
+use App\Enums\WorkOrderStopType;
 use App\Http\Controllers\Concerns\BuildsWorkOrderFormOptions;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\ReclassifyClassRequest;
@@ -18,13 +21,17 @@ use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderChangeRequest;
 use App\Services\CustomFieldService;
+use App\Services\Execution\ReleaseService;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Material\MaterialReclassificationService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Services\WorkOrder\WorkOrderStopService;
+use App\Sync\ShapeRegistry;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class WorkOrderManagementController extends Controller
@@ -49,8 +56,9 @@ class WorkOrderManagementController extends Controller
         $canCreate = (bool) $request->user()?->can('create', WorkOrder::class);
 
         $serialPlanUrl = $this->serialOnlyPlanUrl($request->user());
-        $counts = WorkOrder::withCount('batches')
-            ->get(['id'])
+        $counts = WorkOrder::select('id')->withCount('batches')
+            ->orderByDesc('id')->limit(ShapeRegistry::SNAPSHOT_LIMITS['work_orders_all'])
+            ->toBase()->get()
             ->mapWithKeys(fn ($w) => [$w->id => $w->batches_count]);
 
         return Inertia::render('admin/work-orders/Index', [
@@ -210,7 +218,7 @@ class WorkOrderManagementController extends Controller
         // An order held for a change may only resume once one has been applied — the
         // page needs to know which, so Resume can carry it.
         $appliedChangeRequest = $workOrder->changeRequests()
-            ->where('status', \App\Enums\ChangeRequestStatus::Applied->value)
+            ->where('status', ChangeRequestStatus::Applied->value)
             ->when($openStop, fn ($q) => $q->where('applied_at', '>=', $openStop->stopped_at))
             ->reorder('applied_at', 'desc')
             ->first();
@@ -226,11 +234,11 @@ class WorkOrderManagementController extends Controller
                 'open_stop_id' => $openStop?->id,
                 'requires_change' => (bool) $openStop?->requires_change || $workOrder->isOnChangeHold(),
                 'applied_change_request_id' => $appliedChangeRequest?->id,
-                'stop_types' => collect(\App\Enums\WorkOrderStopType::cases())
+                'stop_types' => collect(WorkOrderStopType::cases())
                     ->map(fn ($t) => ['value' => $t->value, 'label' => $t->label()])->values(),
-                'effective_points' => collect(\App\Enums\ChangeEffectivePoint::cases())
+                'effective_points' => collect(ChangeEffectivePoint::cases())
                     ->map(fn ($p) => ['value' => $p->value, 'label' => $p->label()])->values(),
-                'can_raise_change' => request()->user()->can('create', \App\Models\WorkOrderChangeRequest::class),
+                'can_raise_change' => request()->user()->can('create', WorkOrderChangeRequest::class),
                 ...WorkOrderChangeControlController::formOptions($workOrder),
             ],
             'workOrder' => [
@@ -554,10 +562,10 @@ class WorkOrderManagementController extends Controller
                     $workOrder->refresh()->update(['status' => WorkOrder::STATUS_ACCEPTED]);
                 }
                 if ($workOrder->status === WorkOrder::STATUS_ACCEPTED && ! $workOrder->execution_release_id) {
-                    app(\App\Services\Execution\ReleaseService::class)->reconcileAccepted($workOrder, auth()->user(), '接单后补全工单配置');
+                    app(ReleaseService::class)->reconcileAccepted($workOrder, auth()->user(), '接单后补全工单配置');
                 }
             });
-        } catch (\Illuminate\Validation\ValidationException $e) {
+        } catch (ValidationException $e) {
             throw $e;
         } catch (\Throwable $e) {
             report($e);

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
@@ -10,6 +10,8 @@ import { appPath } from '../../lib/appPath.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
+import { getServerNow } from '../../lib/serverClock.js';
+import { useCountdown } from '../../lib/useCountdown.js';
 import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -268,21 +270,13 @@ export function ActionDialog({ action, onClose, onDone }) {
     const [challenge, setChallenge] = useState(null);
     const [limitWarning, setLimitWarning] = useState('');
     const rework = action.path === `${quality}/rework` || action.path === `${quality}/rework/authorize-retest`;
-    const [time, setTime] = useState(0);
+    const time = useCountdown(challenge?.expires) ?? 0;
     const operation = useRef(null);
     const pending = useRef(false);
 
-    useEffect(() => {
-        if (!challenge) return undefined;
-        const tick = () => setTime(Math.max(0, Math.ceil((challenge.expires - Date.now()) / 1000)));
-        tick();
-        const timer = setInterval(tick, 1000);
-        return () => clearInterval(timer);
-    }, [challenge]);
-
     async function submit(event) {
         event.preventDefault();
-        if (pending.current || (challenge && Date.now() >= challenge.expires)) return;
+        if (pending.current || (challenge && getServerNow() >= challenge.expires)) return;
         const form = new FormData(event.currentTarget);
         const fields = Object.fromEntries(form);
         const buildBody = () => {
@@ -300,8 +294,7 @@ export function ActionDialog({ action, onClose, onDone }) {
                 const body = buildBody();
                 const result = await post(action.prepare, body);
                 if (!result?.challenge) throw new Error('签字核验未能发起，请重试。');
-                const expires = Math.min(Date.parse(result.expires_at) || Infinity, Date.now() + 120_000);
-                setTime(Math.max(0, Math.ceil((expires - Date.now()) / 1000)));
+                const expires = Math.min(Date.parse(result.expires_at) || Infinity, getServerNow() + 120_000);
                 setChallenge({ ...result, expires, body });
                 return;
             }
@@ -489,6 +482,32 @@ function LabelDownloads({ orderId, unitIds, result }) {
     });
 }
 
+const UNIT_PAGE_SIZE = 50;
+
+function UnitWindow({ units, label, children }) {
+    const [query, setQuery] = useState('');
+    const [page, setPage] = useState(1);
+    const large = units.length > UNIT_PAGE_SIZE;
+    const matches = useMemo(() => {
+        const needle = query.trim().toLowerCase();
+        if (!large || !needle) return units;
+        return units.filter((row) => [row.sn, row.serial_no, row.psn, row.id]
+            .some((code) => code != null && String(code).toLowerCase().includes(needle)));
+    }, [units, large, query]);
+    const pages = Math.max(1, Math.ceil(matches.length / UNIT_PAGE_SIZE));
+    const current = Math.min(page, pages);
+    return <>
+        {large && <div className="mes-button-row">
+            <Input type="search" aria-label={label} placeholder="搜索 SN / PSN" value={query}
+                onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+            <Button variant="secondary" disabled={current <= 1} onClick={() => setPage(current - 1)}>上一页</Button>
+            <span aria-live="polite">第 {current} / {pages} 页 · 共 {matches.length} 台</span>
+            <Button variant="secondary" disabled={current >= pages} onClick={() => setPage(current + 1)}>下一页</Button>
+        </div>}
+        {children(matches.slice((current - 1) * UNIT_PAGE_SIZE, current * UNIT_PAGE_SIZE))}
+    </>;
+}
+
 function BatchLabelPicker({ orderId, units, hasTemplate }) {
     const [selected, setSelected] = useState(() => new Set());
     const printable = units.filter(canPrintUnit);
@@ -504,8 +523,9 @@ function BatchLabelPicker({ orderId, units, hasTemplate }) {
                 onClick={() => setSelected(new Set(printable.map((unit) => unit.id)))}>全选在制</Button>
             <Button variant="ghost" disabled={!selectedIds.length} title={!selectedIds.length ? '尚未选择设备' : undefined} onClick={() => setSelected(new Set())}>清空选择</Button>
         </div>
-        <ul className="max-h-64 overflow-y-auto divide-y divide-slate-200 border-y border-slate-200" aria-label="设备标签">
-            {units.map((unit) => <li key={unit.id}>
+        {units.length > UNIT_PAGE_SIZE && <p className="mes-muted">全选应用于整张工单，翻页和搜索会保留已选设备。</p>}
+        <UnitWindow units={units} label="搜索标签设备">{(visible) => <ul className="max-h-64 overflow-y-auto divide-y divide-slate-200 border-y border-slate-200" aria-label="设备标签">
+            {visible.map((unit) => <li key={unit.id}>
                 <label className="flex min-h-11 flex-wrap items-center gap-3 px-2 py-2">
                     <input type="checkbox" className="shrink-0" checked={canPrintUnit(unit) && selected.has(unit.id)} disabled={!canPrintUnit(unit)}
                         onChange={(event) => {
@@ -523,7 +543,7 @@ function BatchLabelPicker({ orderId, units, hasTemplate }) {
                         <Badge className="shrink-0" tone={unit.label_confirmed ? 'ok' : 'warning'}>{unit.label_confirmed ? '已回扫' : '未贴码'}</Badge>}
                 </label>
             </li>)}
-        </ul>
+        </ul>}</UnitWindow>
         <p className="mes-muted" aria-live="polite">已选 {selectedIds.length} 台</p>
         {hasTemplate !== false && <LabelDownloads orderId={orderId} unitIds={selectedIds} />}
     </div>;
@@ -682,12 +702,16 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     </div>
                     {data.units?.length > 0 && (
                         <div className="grid gap-2 border-t border-slate-200 pt-3">
-                            <Select label="单台 SN / PSN" value={unit?.id ?? ''} onChange={(event) => selectUnit(event.target.value)} disabled={loading}>
-                                {data.units.map((row) => <option key={row.id} value={row.id}>
-                                    {serial(row) ?? `单台 #${row.id}`}{row.psn && row.psn !== serial(row) ? ` · ${row.psn}` : ''}
-                                    {row.status === 'blocked' ? ' · 冻结' : ''}{Number(row.open_shortages_count) > 0 ? ` · 欠料 ${row.open_shortages_count}` : ''}
-                                </option>)}
-                            </Select>
+                            <UnitWindow units={data.units} label="搜索工单设备">{(visible) => (
+                                <Select label="单台 SN / PSN" value={unit?.id ?? ''} onChange={(event) => selectUnit(event.target.value)} disabled={loading}>
+                                    {unit && !visible.some((row) => same(row.id, unit.id)) &&
+                                        <option value={unit.id} disabled>当前 · {serial(unit) ?? unit.id}</option>}
+                                    {visible.map((row) => <option key={row.id} value={row.id}>
+                                        {serial(row) ?? `单台 #${row.id}`}{row.psn && row.psn !== serial(row) ? ` · ${row.psn}` : ''}
+                                        {row.status === 'blocked' ? ' · 冻结' : ''}{Number(row.open_shortages_count) > 0 ? ` · 欠料 ${row.open_shortages_count}` : ''}
+                                    </option>)}
+                                </Select>
+                            )}</UnitWindow>
                             {data.units.length <= 8 && (
                                 <div className="mes-button-row" role="group" aria-label="单台快捷切换">
                                     {data.units.map((row) => {
@@ -961,7 +985,7 @@ function usePhotoReceipt(preview, inspection, reload) {
     const inFlight = useRef(null);
     const expires = preview?.expires ? Date.parse(preview.expires) : Infinity;
     const [expiredAt, setExpiredAt] = useState(null);
-    const expired = expiredAt === expires || Date.now() >= expires;
+    const expired = expiredAt === expires || getServerNow() >= expires;
     const received = preview?.token && inspection?.evidences?.some((photo) => !photo.invalidated_at
         && photo.action_id === preview.actionId && photo.item_id === preview.itemId
         && !preview.existingIds.includes(photo.id));
@@ -984,10 +1008,10 @@ function usePhotoReceipt(preview, inspection, reload) {
     }, [reload]);
     useEffect(() => {
         if (!preview?.token || received || expired) return;
-        const delay = expires - Date.now();
+        const delay = expires - getServerNow();
         const timeout = delay <= 2_147_483_647 ? setTimeout(() => setExpiredAt(expires), delay) : null;
         const timer = setInterval(() => {
-            if (Date.now() >= expires) setExpiredAt(expires);
+            if (getServerNow() >= expires) setExpiredAt(expires);
             else refresh();
         }, 2500);
         return () => {

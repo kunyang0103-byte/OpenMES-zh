@@ -31,7 +31,11 @@ class LotSequenceController extends Controller
         $data['year_prefix'] = $data['year_prefix'] ?? true;
         $data['pad_size'] = $data['pad_size'] ?? 4;
 
-        $sequence = LotSequence::create($data);
+        $data['prefix'] ??= '';
+        $data['reset_period'] ??= 'none';
+        $sequence = new LotSequence($data);
+        $sequence->assertResetConfiguration();
+        $sequence->save();
 
         return response()->json([
             'message' => 'LOT sequence created',
@@ -41,7 +45,12 @@ class LotSequenceController extends Controller
 
     public function update(UpdateLotSequenceRequest $request, LotSequence $lotSequence): JsonResponse
     {
-        $lotSequence->update($request->validated());
+        $data = $request->validated();
+        if (array_key_exists('reset_period', $data)) {
+            $data['reset_period'] ??= 'none';
+        }
+        $lotSequence->fill($data)->assertResetConfiguration();
+        $lotSequence->save();
 
         return response()->json([
             'message' => 'LOT sequence updated',

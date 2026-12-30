@@ -7,7 +7,6 @@ use App\Models\AuditLog;
 use App\Support\Csv;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Response;
 
 class AuditLogController extends Controller
 {
@@ -85,7 +84,7 @@ class AuditLogController extends Controller
             ->entity($request->entity_type)
             ->where('entity_id', $request->entity_id)
             ->with('user')
-            ->orderBy('created_at', 'desc')
+            ->orderByDesc('created_at')->orderByDesc('id')->limit(500)
             ->get();
 
         return response()->json([
@@ -108,7 +107,7 @@ class AuditLogController extends Controller
             'end_date' => 'nullable|date',
         ]);
 
-        $query = AuditLog::with('user')
+        $query = AuditLog::with('user:id,username')
             ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
@@ -129,27 +128,23 @@ class AuditLogController extends Controller
             $query->dateRange($request->start_date, $request->end_date);
         }
 
-        $auditLogs = $query->limit(10000)->get(); // Limit to prevent memory issues
+        $filename = 'audit_log_'.date('Y-m-d_H-i-s').'.csv';
 
-        // Generate CSV
-        $csv = Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
-
-        foreach ($auditLogs as $log) {
-            $changes = $this->formatChanges($log);
-
-            $csv .= Csv::row([
-                $log->created_at->toIso8601String(),
-                $log->user ? $log->user->username : 'System',
-                $log->entity_type ? $log->entity_name.' #'.$log->entity_id : '—',
-                $log->action,
-                $log->ip_address ?? 'N/A',
-                $changes,
-            ]);
-        }
-
-        return Response::make($csv, 200, [
+        return response()->streamDownload(function () use ($query) {
+            echo Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
+            foreach ($query->orderByDesc('id')->lazy(200)->take(10000) as $log) {
+                echo Csv::row([
+                    $log->created_at->toIso8601String(),
+                    $log->user ? $log->user->username : 'System',
+                    $log->entity_type ? $log->entity_name.' #'.$log->entity_id : '—',
+                    $log->action,
+                    $log->ip_address ?? 'N/A',
+                    $this->formatChanges($log),
+                ]);
+            }
+        }, null, [
             'Content-Type' => 'text/csv',
-            'Content-Disposition' => 'attachment; filename="audit_log_'.date('Y-m-d_H-i-s').'.csv"',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
 

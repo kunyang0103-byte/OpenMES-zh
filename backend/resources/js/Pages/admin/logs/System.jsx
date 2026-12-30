@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Head, router, usePage } from '@inertiajs/react';
 import { Dropdown } from '@openmes/ui';
 import AppDatePicker from '../../../components/AppDatePicker';
 import AppDataTable from '../../../components/AppDataTable';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
 import AppLayout from '../../../layouts/AppLayout';
 import { __ } from '../../../lib/i18n';
 
@@ -68,7 +69,6 @@ function AppTab({ entries: initialEntries, availableDates, date, level, search }
     const [entries, setEntries] = useState(Array.isArray(initialEntries) ? initialEntries : []);
     const [live, setLive] = useState(false);
     const [liveError, setLiveError] = useState(null);
-    const timerRef = useRef(null);
 
     // Keep entries in sync when Inertia re-renders after navigation
     useEffect(() => {
@@ -88,36 +88,20 @@ function AppTab({ entries: initialEntries, availableDates, date, level, search }
         router.get('/admin/logs/system', { tab: 'app' }, { preserveState: false });
     };
 
-    const fetchLive = async () => {
-        try {
-            const r = await fetch('/admin/logs/system/tail', {
-                headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' },
-                cache: 'no-store',
-                credentials: 'same-origin',
-            });
-            if (!r.ok) { setLiveError(`Live tail error: ${r.status}`); return; }
-            const d = await r.json();
-            setEntries(Array.isArray(d.entries) ? d.entries : []);
-            setLiveError(null);
-        } catch {
-            setLiveError('Live tail unreachable');
-        }
-    };
+    const { expired } = useVisiblePoll(async (signal) => {
+        const data = await pollJson('/admin/logs/system/tail', signal);
+        setEntries(Array.isArray(data.entries) ? data.entries : []);
+        setLiveError(null);
+    }, 5000, {
+        enabled: live, immediate: true,
+        onError: () => setLiveError('日志刷新失败，正在重试。'),
+    });
 
     const startLive = () => {
         setLive(true);
         setLiveError(null);
-        fetchLive();
-        timerRef.current = setInterval(fetchLive, 5000);
     };
-
-    const stopLive = () => {
-        setLive(false);
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-    };
-
-    useEffect(() => () => clearInterval(timerRef.current), []);
+    const stopLive = () => setLive(false);
 
     const truncate = (s, n) => (!s ? '' : s.length > n ? s.substring(0, n) + '…' : s);
 
@@ -190,6 +174,7 @@ function AppTab({ entries: initialEntries, availableDates, date, level, search }
                 </div>
             </div>
 
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             {/* Live tail toggle */}
             <div className="flex items-center justify-between mb-3">
                 <button
@@ -207,7 +192,7 @@ function AppTab({ entries: initialEntries, availableDates, date, level, search }
                         <>&#9654; {__('Live tail')}</>
                     )}
                 </button>
-                {live && (
+                {live && !expired && (
                     <span className="text-xs text-om-muted">
                         {liveError
                             ? <span className="text-om-blocked">{liveError}</span>

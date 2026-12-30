@@ -1,6 +1,8 @@
 import { Head } from '@inertiajs/react';
 import { Activity, ArrowRight, BadgeCheck, CheckCircle2, CircleAlert, ClipboardList, LogOut, Printer, RefreshCw, ScanLine, UserRound } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { apiCall, apiGet } from '../../lib/http';
+import { LOGIN_EXPIRED, useVisiblePoll } from '../../lib/useVisiblePoll';
 import './station-terminal.css';
 
 const base = '/station-terminal';
@@ -29,15 +31,11 @@ function scannerIsNext(job) {
     return ['material', 'store'].includes(next.kind) || (next.kind === 'finish' && !job.finish_requested);
 }
 
-async function request(path, data, sessionId) {
-    const headers = { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
-    if (data !== undefined) {
-        headers['Content-Type'] = 'application/json';
-        headers['X-CSRF-TOKEN'] = document.querySelector('meta[name=csrf-token]')?.content ?? '';
-    }
-    if (sessionId) headers['X-Station-Session'] = sessionId;
-    const response = await fetch(base + path, { method: data === undefined ? 'GET' : 'POST', headers,
-        body: data === undefined ? undefined : JSON.stringify(data), cache: 'no-store' });
+async function request(path, data, sessionId, signal) {
+    const headers = sessionId ? { 'X-Station-Session': sessionId } : {};
+    const response = data === undefined
+        ? await apiGet(base + path, { headers, signal, cache: 'no-store' })
+        : await apiCall(base + path, 'POST', data, { headers });
     const payload = await response.json().catch(() => null);
     if (!response.ok) {
         const first = Object.values(payload?.errors ?? {})[0];
@@ -72,7 +70,6 @@ export default function StationTerminal() {
     const focusActivity = useRef(0);
     const busyRef = useRef(false);
     const retryRef = useRef(null);
-    const refreshRef = useRef(false);
     const mutationVersion = useRef(0);
     const sessionRef = useRef(null);
     const deskRef = useRef(null);
@@ -98,9 +95,10 @@ export default function StationTerminal() {
         setRetryWork(false);
     }
 
-    async function sync(owned = false, preserveScan = false) {
+    async function sync(owned = false, preserveScan = false, signal) {
         const version = mutationVersion.current;
-        const updated = await request('/session');
+        const updated = await request('/session', undefined, undefined, signal);
+        signal?.throwIfAborted();
         if (version !== mutationVersion.current || (busyRef.current && !owned)) return;
         if (sessionRef.current?.worker?.session_id !== updated.worker?.session_id) {
             if (sessionRef.current?.worker) {
@@ -117,7 +115,26 @@ export default function StationTerminal() {
         if (!updated.worker) return;
         const selected = deskRef.current?.job;
         const focus = new URLSearchParams(selected?.choices ? { unit: selected.unit } : context(selected)).toString();
-        const work = await request('/work' + (focus ? '?' + focus : ''), undefined, updated.worker.session_id);
+        let work;
+        try {
+            work = await request('/work' + (focus ? '?' + focus : ''), undefined, updated.worker.session_id, signal);
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            if (error.status === 401) {
+                // Badge session timed out between /session and /work; drop the desk
+                // and refresh /session so the terminal returns to the badge gate instead of locking out.
+                updateDesk(null);
+                const refreshed = await request('/session', undefined, undefined, signal);
+                signal?.throwIfAborted();
+                if (version !== mutationVersion.current || (busyRef.current && !owned)) return;
+                sessionRef.current = refreshed;
+                setSession(refreshed);
+                setNotice({ text: error.message || '工位刷卡会话已超时，请重新刷卡。', tone: 'info' });
+                return;
+            }
+            throw error;
+        }
+        signal?.throwIfAborted();
         if (sessionRef.current.worker?.session_id !== updated.worker.session_id
             || version !== mutationVersion.current || (busyRef.current && !owned)) return;
         updateDesk(work);
@@ -142,30 +159,21 @@ export default function StationTerminal() {
         }
     }, [scannerFocusRequest]);
 
-    useEffect(() => {
-        async function refresh() {
-            if (busyRef.current || refreshRef.current) return;
-            const version = mutationVersion.current;
-            refreshRef.current = true;
-            try {
-                await sync();
-            } catch (error) {
-                if (version !== mutationVersion.current || busyRef.current) return;
-                if (error.status === 401 || error.status === 403 || error.status === 409) {
-                    updateDesk(null);
-                }
-                if (!retryRef.current) setNotice({ text: error.message, tone: 'error' });
-            } finally {
-                refreshRef.current = false;
-            }
+    const { expired, expire, cancel } = useVisiblePoll(async (signal) => {
+        if (busyRef.current) return;
+        try {
+            await sync(false, false, signal);
+        } catch (error) {
+            if (signal.aborted || busyRef.current) return;
+            if ([401, 403, 409].includes(error.status)) updateDesk(null);
+            if (error.status !== 401 && !retryRef.current) setNotice({ text: error.message, tone: 'error' });
+            throw error;
         }
-        void refresh();
-        const timer = setInterval(refresh, 5000);
-        return () => clearInterval(timer);
-    }, []);
+    }, 5000, { immediate: true });
 
     async function run(operation, { focus = false, focusAfterApply = false } = {}) {
-        if (busyRef.current) return null;
+        if (busyRef.current || expired) return null;
+        cancel();
         busyRef.current = true;
         mutationVersion.current += 1;
         const focusRequest = focusAfterApply ? { source: document.activeElement, activity: focusActivity.current,
@@ -181,7 +189,14 @@ export default function StationTerminal() {
             return result;
         } catch (error) {
             setNotice({ text: error.message || '连接暂时中断，请重试。', tone: 'error' });
-            if ([401, 403, 409].includes(error.status)) await sync(true).catch(() => {});
+            if ([401, 403, 409].includes(error.status)) {
+                updateDesk(null);
+                try {
+                    await sync(true);
+                } catch (syncError) {
+                    if (syncError.status === 401) expire();
+                }
+            }
             return null;
         } finally {
             busyRef.current = false;
@@ -326,6 +341,7 @@ export default function StationTerminal() {
         <main className="terminal-screen" onFocusCapture={() => { focusActivity.current += 1; }}
             onInputCapture={() => { focusActivity.current += 1; }}>
             <Head title="工位终端" />
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             <header className="terminal-top">
                 <div className="terminal-shell terminal-top-inner">
                     <div className="terminal-brand">

@@ -128,6 +128,7 @@ class LotSequenceController
                     'next_number' => $data['next_number'] ?? 1,
                     'reset_period' => $data['reset_period'] ?? 'none',
                 ]);
+                $sequence->assertResetConfiguration();
                 $this->ensureAvailable($sequence);
                 $sequence->last_reset_key = $sequence->currentResetKey();
                 $sequence->save();
@@ -157,6 +158,7 @@ class LotSequenceController
                 }
 
                 $sequence->fill([...$data, ...$format, 'reset_period' => $effective['reset_period'] ?? 'none']);
+                $sequence->assertResetConfiguration();
                 $this->ensureAvailable($sequence);
                 if ($sequence->reset_period === 'none' || $sequence->isDirty('reset_period') || array_key_exists('next_number', $data)) {
                     $sequence->last_reset_key = $sequence->currentResetKey();

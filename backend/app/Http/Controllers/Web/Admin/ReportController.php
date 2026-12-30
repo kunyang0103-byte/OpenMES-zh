@@ -11,7 +11,6 @@ use App\Support\Csv;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Response;
 use Inertia\Inertia;
 
 /**
@@ -92,37 +91,29 @@ class ReportController extends Controller
         $filters = $this->resolveFilters($request);
 
         $orders = $this->baseQuery($filters)
+            ->select('id', 'order_no', 'line_id', 'product_type_id', 'status', 'planned_qty', 'produced_qty', 'completed_at')
             ->with(['line:id,name', 'productType:id,name,code', 'batches:id,work_order_id,lot_number'])
             ->withMin('batches as first_started_at', 'started_at')
             ->withCount('issues')
-            ->orderByDesc('completed_at')
-            ->limit(10000)
-            ->get();
+            ->orderByDesc('completed_at')->orderByDesc('id');
+        $filename = 'work-order-history_'.date('Y-m-d_H-i-s').'.csv';
 
-        $csv = Csv::row([
-            'Order', 'Product', 'Line', 'Status', 'Planned qty', 'Produced qty',
-            'Completed at', 'Execution (min)', 'LOTs', 'Issues',
-        ]);
-
-        foreach ($orders as $wo) {
-            $row = $this->listRow($wo);
-            $csv .= Csv::row([
-                $row['order_no'],
-                $row['product_name'],
-                $row['line_name'],
-                $row['status'],
-                $row['planned_qty'],
-                $row['produced_qty'],
-                $row['completed_at'],
-                $row['execution_minutes'] ?? '',
-                implode(' | ', $row['lots']),
-                $row['issues_count'],
+        return response()->streamDownload(function () use ($orders) {
+            echo Csv::row([
+                'Order', 'Product', 'Line', 'Status', 'Planned qty', 'Produced qty',
+                'Completed at', 'Execution (min)', 'LOTs', 'Issues',
             ]);
-        }
-
-        return Response::make($csv, 200, [
+            foreach ($orders->lazy(200)->take(10000) as $wo) {
+                $row = $this->listRow($wo);
+                echo Csv::row([
+                    $row['order_no'], $row['product_name'], $row['line_name'], $row['status'],
+                    $row['planned_qty'], $row['produced_qty'], $row['completed_at'],
+                    $row['execution_minutes'] ?? '', implode(' | ', $row['lots']), $row['issues_count'],
+                ]);
+            }
+        }, null, [
             'Content-Type' => 'text/csv',
-            'Content-Disposition' => 'attachment; filename="work-order-history_'.date('Y-m-d_H-i-s').'.csv"',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
 

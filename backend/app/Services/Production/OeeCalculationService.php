@@ -51,31 +51,26 @@ class OeeCalculationService
         $productionData = $this->getProductionData($line, $date, $shift);
         $totalProduced = $productionData['total_produced'];
         $scrapQty = $productionData['scrap_qty'];
-        $goodProduced = $totalProduced - $scrapQty;
+        $goodProduced = max(0.0, $totalProduced - $scrapQty);
 
         // Ideal cycle time
         $idealCycle = $this->getIdealCycleTime($line, $date, $shift);
 
         // Calculate OEE components
         $availability = $netPlannedMinutes > 0
-            ? ($operatingMinutes / $netPlannedMinutes) * 100
+            ? self::percentage($operatingMinutes / $netPlannedMinutes * 100)
             : null;
 
         $performance = ($operatingMinutes > 0 && $idealCycle > 0)
-            ? (($totalProduced * $idealCycle) / $operatingMinutes) * 100
+            ? self::percentage($totalProduced * $idealCycle / $operatingMinutes * 100)
             : null;
 
         $quality = $totalProduced > 0
-            ? ($goodProduced / $totalProduced) * 100
+            ? self::percentage($goodProduced / $totalProduced * 100)
             : null;
 
-        // Cap performance at 100% to avoid nonsensical values
-        if ($performance !== null && $performance > 100) {
-            $performance = 100;
-        }
-
         $oee = ($availability !== null && $performance !== null && $quality !== null)
-            ? ($availability / 100) * ($performance / 100) * ($quality / 100) * 100
+            ? self::percentage($availability * $performance * $quality / 10000)
             : null;
 
         // Store/update record
@@ -101,6 +96,17 @@ class OeeCalculationService
                 'oee_pct' => $oee !== null ? round($oee, 2) : null,
             ]
         );
+    }
+
+    private static function percentage(float $value): float
+    {
+        return min(100.0, max(0.0, $value));
+    }
+
+    /** Decimal(8,4) cannot store even a single 10-day cycle. */
+    private static function cycleMinutes(float $value): float
+    {
+        return min(9999.9999, max(0.0, round($value, 4)));
     }
 
     /**
@@ -291,7 +297,7 @@ class OeeCalculationService
 
             // 1. Manual ideal cycle time
             if ($template?->ideal_cycle_minutes) {
-                return (float) $template->ideal_cycle_minutes;
+                return self::cycleMinutes((float) $template->ideal_cycle_minutes);
             }
         }
 
@@ -311,14 +317,14 @@ class OeeCalculationService
             ->min();
 
         if ($bestCycle !== null && $bestCycle > 0) {
-            return round((float) $bestCycle, 4);
+            return self::cycleMinutes((float) $bestCycle);
         }
 
         // 3. Fallback: sum of estimated step durations
         if (isset($template)) {
             $totalEstimated = $template->steps()->sum('estimated_duration_minutes');
             if ($totalEstimated > 0) {
-                return (float) $totalEstimated;
+                return self::cycleMinutes((float) $totalEstimated);
             }
         }
 

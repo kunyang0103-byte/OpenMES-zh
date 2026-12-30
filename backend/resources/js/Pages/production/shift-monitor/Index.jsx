@@ -9,7 +9,8 @@ import StopPanel from '../../../components/shift-monitor/StopPanel';
 import TopStrip from '../../../components/shift-monitor/TopStrip';
 import { SEGMENT_COLOR } from '../../../components/shift-monitor/tokens';
 import { echo } from '../../../lib/echo';
-import { apiCall, apiGet } from '../../../lib/http';
+import { apiCall } from '../../../lib/http';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
 import { __, formatNumber } from '../../../lib/i18n';
 
 /**
@@ -61,6 +62,12 @@ export default function ShiftMonitorIndex() {
 
     const [snapshot, setSnapshot] = useState(page.snapshot ?? null);
     const [selected, setSelected] = useState(page.selected ?? null);
+    const [followLive, setFollowLive] = useState(() => {
+        const query = new URLSearchParams(window.location.search);
+        return page.followLive ?? !(query.get('shift') || query.get('date'));
+    });
+    const followRef = useRef(followLive);
+    followRef.current = followLive;
     const [view, setView] = useState('live');
     const [metric, setMetric] = useState('rate');
     const [openSegment, setOpenSegment] = useState(null);
@@ -79,45 +86,39 @@ export default function ShiftMonitorIndex() {
         toastTimer.current = setTimeout(() => setToast(null), 2800);
     }, []);
 
-    // One snapshot in flight at a time. Four things ask for a refresh (a nudge,
-    // the fallback interval, a re-subscribe, and each mutation), and the request
-    // is expensive enough that overlapping them wastes a full round trip and can
-    // apply an older snapshot last.
-    const inFlight = useRef(false);
-    const pending = useRef(false);
-
-    const refresh = useCallback(async function run(target) {
-        if (inFlight.current) {
-            pending.current = true;
-            return;
-        }
-        inFlight.current = true;
-
+    const { refresh, replace, expired, expire } = useVisiblePoll(async (signal) => {
+        if (pausedRef.current) return;
         const params = new URLSearchParams();
-        const next = target ?? selectedRef.current;
+        const next = selectedRef.current;
         if (next?.workstationId) params.set('workstation', next.workstationId);
-        if (next?.shiftId) params.set('shift', next.shiftId);
-        if (next?.date) params.set('date', next.date);
-
-        try {
-            const res = await apiGet(`${basePath}/check?${params}`);
-            if (!res.ok) return;
-            const json = await res.json();
-            if (json.data) {
-                setSnapshot(json.data);
-                if (json.selected) setSelected(json.selected);
-            }
-        } catch (_) {
-            // Keep the last good snapshot — a dropped fetch shouldn't blank the
-            // screen someone is watching the line on.
-        } finally {
-            inFlight.current = false;
-            if (pending.current) {
-                pending.current = false;
-                run();
-            }
+        if (!followRef.current) {
+            if (next?.shiftId) params.set('shift', next.shiftId);
+            if (next?.date) params.set('date', next.date);
         }
-    }, [basePath]);
+        const json = await pollJson(`${basePath}/check?${params}`, signal);
+        if (!json.data || pausedRef.current) return;
+        setSnapshot(json.data);
+        if (json.selected) {
+            selectedRef.current = json.selected;
+            setSelected(json.selected);
+        }
+    }, FALLBACK_POLL_MS, { resource: basePath });
+
+    const select = useCallback((target, live) => {
+        selectedRef.current = target;
+        followRef.current = live;
+        pausedRef.current = false;
+        setFollowLive(live);
+        setSelected(target);
+        setOpenSegment(null);
+        replace();
+    }, [replace]);
+
+    const closeSegment = useCallback(() => {
+        pausedRef.current = false;
+        setOpenSegment(null);
+        return replace();
+    }, [replace]);
 
     // Nudges arrive per change; a burst of them needs one re-fetch, not one
     // each. Trailing edge, so the fetch sees the last change in the burst.
@@ -137,7 +138,7 @@ export default function ShiftMonitorIndex() {
     // trail of live subscriptions behind it.
     const workstationId = selected?.workstationId;
     useEffect(() => {
-        if (!workstationId) return undefined;
+        if (!workstationId || expired) return undefined;
 
         const name = `shift-monitor.${workstationId}`;
         const channel = echo.private(name);
@@ -146,14 +147,7 @@ export default function ShiftMonitorIndex() {
         channel.subscribed(() => { if (!pausedRef.current) refresh(); });
 
         return () => echo.leave(name);
-    }, [workstationId, scheduleRefresh, refresh]);
-
-    useEffect(() => {
-        const id = setInterval(() => {
-            if (!pausedRef.current) refresh();
-        }, FALLBACK_POLL_MS);
-        return () => clearInterval(id);
-    }, [refresh]);
+    }, [workstationId, scheduleRefresh, refresh, expired]);
 
     useEffect(() => () => clearTimeout(toastTimer.current), []);
 
@@ -186,11 +180,9 @@ export default function ShiftMonitorIndex() {
         // Shift ids belong to a line, so moving station drops the pinned shift
         // and lets the server resolve the one that station is actually running.
         const target = { workstationId: next.id, shiftId: null, date: selectedRef.current?.date ?? null };
-        setSelected(target);
-        setOpenSegment(null);
-        refresh(target);
+        select(target, followRef.current);
         fire(`${next.code} · ${next.name}`);
-    }, [stations, refresh, fire]);
+    }, [stations, select, fire]);
 
     const stepShift = useCallback((delta) => {
         const current = selectedRef.current;
@@ -201,27 +193,27 @@ export default function ShiftMonitorIndex() {
         const date = new Date(`${current.date}T12:00:00`);
         date.setDate(date.getDate() + delta);
         const target = { ...current, date: localDate(date) };
-        setSelected(target);
-        setOpenSegment(null);
-        refresh(target);
-    }, [refresh]);
+        select(target, false);
+    }, [select]);
 
     const jumpLive = useCallback(() => {
         const target = { workstationId: selectedRef.current?.workstationId, shiftId: null, date: null };
-        setSelected(target);
-        setOpenSegment(null);
-        refresh(target);
+        select(target, true);
         fire(__('Jumped to now'));
-    }, [refresh, fire]);
+    }, [select, fire]);
 
     const post = useCallback(async (url, body) => {
         const res = await apiCall(url, 'POST', body);
+        if (res.status === 401) {
+            expire();
+            throw new Error(LOGIN_EXPIRED);
+        }
         const json = await res.json().catch(() => ({}));
         if (!res.ok) {
             throw new Error(json.message ?? __('Something went wrong.'));
         }
         return json;
-    }, []);
+    }, [expire]);
 
     const classify = useCallback(async (segment, reason, notes) => {
         // A stop drawn from a state slice with no downtime row has no id to
@@ -244,13 +236,12 @@ export default function ShiftMonitorIndex() {
                 // quietly overwrite the earlier decision.
                 seen_classified_at: segment.classifiedAt ?? null,
             });
-            setOpenSegment(null);
-            await refresh();
+            await closeSegment();
             fire(json.message);
         } catch (e) {
             fire(e.message);
         }
-    }, [post, basePath, refresh, fire]);
+    }, [post, basePath, closeSegment, fire]);
 
     const escalate = useCallback(async (segment, notes) => {
         if (segment?.downtimeId == null) {
@@ -262,13 +253,12 @@ export default function ShiftMonitorIndex() {
             const json = await post(`${basePath}/downtimes/${segment.downtimeId}/escalate`, {
                 note: notes || null,
             });
-            setOpenSegment(null);
-            await refresh();
+            await closeSegment();
             fire(json.message);
         } catch (e) {
             fire(e.message);
         }
-    }, [post, basePath, refresh, fire]);
+    }, [post, basePath, closeSegment, fire]);
 
     const openAttention = useCallback(() => {
         const key = snapshot?.attention?.first?.key;
@@ -287,6 +277,7 @@ export default function ShiftMonitorIndex() {
             <AppLayout>
                 <Head title={__('Shift monitor')} />
                 <PageTitle>{__('Shift monitor')}</PageTitle>
+                {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
                 <p className="rounded-om border border-om-line bg-om-card px-5 py-8 text-center text-sm text-om-muted">
                     {__('No workstation has reported any machine state yet.')}
                 </p>
@@ -298,6 +289,7 @@ export default function ShiftMonitorIndex() {
         <AppLayout>
             <Head title={__('Shift monitor')} />
             <PageTitle>{__('Shift monitor')}</PageTitle>
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
 
             {/* The whole screen is meant to be read at a glance from across a
                 shop floor, so it is laid out to the viewport rather than to its
@@ -384,7 +376,7 @@ export default function ShiftMonitorIndex() {
                         idealRatePerMinute={snapshot.chart.idealRatePerMinute}
                         // Catch up on whatever was nudged while the drawer held
                         // refreshes off, instead of waiting for the safety net.
-                        onClose={() => { setOpenSegment(null); refresh(); }}
+                        onClose={closeSegment}
                         onClassify={classify}
                         onEscalate={escalate}
                     />

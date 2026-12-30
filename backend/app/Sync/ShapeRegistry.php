@@ -42,6 +42,15 @@ class ShapeRegistry
         'issues_all' => 5000,
         'serial_units' => 5000,
         'serial_units_recent' => 5000,
+        'material_lots' => 2000,
+        'warehouse_stocks' => 3000,
+        'pallets' => 2000,
+        'shipments' => 2000,
+        'maintenance_events' => 2000,
+        'work_order_stops' => 2000,
+        'work_order_change_requests' => 2000,
+        'issue_actions' => 2000,
+        'planning_insight_acknowledgements' => 1000,
     ];
 
     protected array $shapes = [

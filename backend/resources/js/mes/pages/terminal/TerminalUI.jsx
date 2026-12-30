@@ -3,6 +3,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import { useCountdown } from '../../lib/useCountdown.js';
 import { api } from '../../lib/api.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { fetchDocument, inlineRoot, payload, quick, stationHeaders } from './terminalApi.js';
@@ -138,16 +139,7 @@ export function takeApproval(form) {
     return credentials;
 }
 
-export function useCountdown(expiresAt) {
-    const [now, setNow] = useState(Date.now);
-    useEffect(() => {
-        if (!expiresAt) return;
-        setNow(Date.now());
-        const timer = setInterval(() => setNow(Date.now()), 1000);
-        return () => clearInterval(timer);
-    }, [expiresAt]);
-    return expiresAt ? Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1000)) : null;
-}
+export { useCountdown };
 
 export function countdownText(seconds) {
     return seconds == null ? '' : String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');

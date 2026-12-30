@@ -62,7 +62,7 @@ fi
 php -r '
     $names = [
         "APP_KEY", "APP_ENV", "APP_DEBUG", "APP_URL", "APP_TIMEZONE", "APP_LOCALE", "APP_FALLBACK_LOCALE",
-        "LOG_CHANNEL", "LOG_STACK", "LOG_LEVEL", "SESSION_PATH", "OPENMES_TELEMETRY", "QUEUE_CONNECTION",
+        "LOG_CHANNEL", "LOG_STACK", "LOG_DAILY_DAYS", "LOG_LEVEL", "SESSION_PATH", "OPENMES_TELEMETRY", "QUEUE_CONNECTION",
         "DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD",
         "BROADCAST_CONNECTION", "REVERB_APP_ID", "REVERB_APP_KEY", "REVERB_APP_SECRET", "REVERB_HOST",
         "REVERB_PORT", "REVERB_SCHEME", "REVERB_SERVER_HOST", "REVERB_SERVER_PORT",
@@ -222,22 +222,52 @@ php artisan view:cache
 
 echo "[OpenMES] Ready at http://localhost:8080"
 
-# ── Scheduler (runs every 60s in background) ─────────────────────────────────
-# Only on the primary, so sidecars don't each spawn a competing scheduler.
-# `|| true` so a non-zero run can't trip `set -e` and kill the restart loop.
-if [ "$IS_PRIMARY" = "1" ]; then
-    (while true; do php artisan schedule:run >> storage/logs/scheduler.log 2>&1 || true; sleep 60; done) &
-fi
+# ── Background workers (primary only) ───────────────────────────────────────
+# Check existing files before each start. Keep rotating while schedule:work
+# stays alive, without leaving a writer attached to the renamed file.
+WORKER_LOG_LIMIT=$((20 * 1024 * 1024))
+rotate_worker_log() {
+    mv -f "$1" "$1.1"
+    : > "$1"
+}
 
-# ── Queue worker (background) ────────────────────────────────────────────────
-# QUEUE_CONNECTION defaults to "database" (see docker-compose.yml), so real jobs
-# (webhook delivery, CSV import, MQTT, auto-update) need a worker — without one
-# they'd queue and never run. Run a self-restarting worker on the primary so a
-# default `docker compose up` processes jobs out of the box (the standalone
-# `queue-worker` service, profile: workers, can still scale this out). `|| true`
-# keeps `set -e` from killing the loop when `queue:work` exits non-zero.
+prepare_worker_log() {
+    : >> "$1"
+    if [ "$(wc -c < "$1")" -gt "$WORKER_LOG_LIMIT" ]; then
+        rotate_worker_log "$1"
+    fi
+}
+
+write_worker_log() {
+    LC_ALL=C
+    bytes=$(wc -c < "$1")
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >> "$1"
+        bytes=$((bytes + ${#line} + 1))
+        if [ "$bytes" -gt "$WORKER_LOG_LIMIT" ]; then
+            rotate_worker_log "$1"
+            bytes=0
+        fi
+    done
+}
+
 if [ "$IS_PRIMARY" = "1" ]; then
-    (while true; do php artisan queue:work --sleep=1 --tries=5 --max-time=3600 >> storage/logs/queue-worker.log 2>&1 || true; sleep 2; done) &
+    (
+        set +e
+        while true; do
+            prepare_worker_log storage/logs/scheduler.log || true
+            php artisan schedule:work 2>&1 | write_worker_log storage/logs/scheduler.log || true
+            sleep 2
+        done
+    ) &
+    (
+        set +e
+        while true; do
+            prepare_worker_log storage/logs/queue-worker.log || true
+            php artisan queue:work --sleep=1 --tries=5 --max-time=3600 2>&1 | write_worker_log storage/logs/queue-worker.log || true
+            sleep 2
+        done
+    ) &
 fi
 
 exec "$@"

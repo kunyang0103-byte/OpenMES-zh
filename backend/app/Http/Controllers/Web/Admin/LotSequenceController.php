@@ -35,7 +35,9 @@ class LotSequenceController extends Controller
 
     public function store(LotSequenceRequest $request)
     {
-        LotSequence::create($request->payload());
+        $sequence = new LotSequence($request->payload());
+        $sequence->assertResetConfiguration();
+        $sequence->save();
 
         return $this->saved($request, redirect()->route('admin.lot-sequences.index'), __('LOT sequence created successfully.'));
     }
@@ -54,7 +56,8 @@ class LotSequenceController extends Controller
 
     public function update(LotSequenceRequest $request, LotSequence $lotSequence)
     {
-        $lotSequence->update($request->payload());
+        $lotSequence->fill($request->payload())->assertResetConfiguration();
+        $lotSequence->save();
 
         return $this->saved($request, redirect()->route('admin.lot-sequences.index'), __('LOT sequence updated successfully.'));
     }

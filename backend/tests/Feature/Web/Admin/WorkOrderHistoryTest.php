@@ -176,7 +176,7 @@ class WorkOrderHistoryTest extends TestCase
 
         $response->assertOk();
         $this->assertStringContainsString('text/csv', (string) $response->headers->get('Content-Type'));
-        $body = $response->getContent();
+        $body = $response->streamedContent();
         $this->assertStringContainsString('WO-CSV-1', $body);
         $this->assertStringContainsString('Order', $body); // header row
     }

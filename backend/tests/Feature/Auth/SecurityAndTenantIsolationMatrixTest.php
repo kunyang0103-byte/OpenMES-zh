@@ -380,8 +380,9 @@ class SecurityAndTenantIsolationMatrixTest extends TestCase
         $webAudit = $this->actingAs($this->adminA, 'web')
             ->get(route('admin.audit-logs.export'))
             ->assertOk();
-        $this->assertStringContainsString("WorkOrder #{$woA->id}", $webAudit->getContent());
-        $this->assertStringNotContainsString("WorkOrder #{$woB->id}", $webAudit->getContent());
+        $csv = $webAudit->streamedContent();
+        $this->assertStringContainsString("WorkOrder #{$woA->id}", $csv);
+        $this->assertStringNotContainsString("WorkOrder #{$woB->id}", $csv);
     }
 
     // ── CsvImportController & CsvParserService ───────────────────────────────

@@ -88,6 +88,7 @@ class CollectionController extends Controller
             'channel' => "col.{$tenantKey}.{$name}",
             'at' => now()->timestamp,
             'watermarkSeq' => $watermarkSeq,
+            'truncated' => $limit !== null && $rows->count() >= $limit,
         ]);
     }
 }

@@ -51,12 +51,12 @@ class MesLotSequenceBffTest extends TestCase
         $options = $this->withSession(['locale' => 'en'])->getJson(self::API.'/options')->assertOk()
             ->assertJsonCount(1, 'data.products')->assertJsonPath('data.products.0.code', 'CDU125')
             ->assertJsonPath('data.pattern_tokens.0.label', '流水号，按设置位数补零')
-            ->assertJsonCount(13, 'data.pattern_tokens')->assertJsonCount(5, 'data.purposes')
+            ->assertJsonCount(16, 'data.pattern_tokens')->assertJsonCount(5, 'data.purposes')
             ->assertJsonPath('data.purposes.work_order', '生产工单号（WO）')
             ->assertJsonPath('data.pattern_tokens.12.label', '工单 ERP 项目号')->assertJsonPath('data.pattern_tokens.12.example', 'PRJ-01')
             ->assertJsonCount(5, 'data.reset_periods')->json('data');
         $this->assertEqualsCanonicalizing(['lot', 'unit_serial', 'process_serial', 'material_serial', 'work_order'], array_keys($options['purposes']));
-        $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project'],
+        $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project', 'isoyear', 'isoyear2', 'isoyear1'],
             array_column($options['pattern_tokens'], 'token'));
 
         $pattern = 'CDU125-[year2][month]-[seq]';

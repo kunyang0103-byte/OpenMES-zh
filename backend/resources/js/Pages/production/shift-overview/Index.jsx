@@ -5,7 +5,7 @@ import AppLayout from '../../../layouts/AppLayout';
 import PageTitle from '../../../components/PageTitle';
 import { SEGMENT_COLOR, pct, ratioColor, scoreColor, segmentColor } from '../../../components/shift-monitor/tokens';
 import { echo } from '../../../lib/echo';
-import { apiGet } from '../../../lib/http';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
 import { __, formatNumber } from '../../../lib/i18n';
 
 /**
@@ -40,27 +40,12 @@ export default function ShiftOverviewIndex() {
     const lineRef = useRef(lineId);
     lineRef.current = lineId;
 
-    const inFlight = useRef(false);
-    const refresh = useCallback(async (targetLine) => {
-        if (inFlight.current) return;
-        inFlight.current = true;
-
+    const { refresh, replace, expired } = useVisiblePoll(async (signal) => {
         const params = new URLSearchParams();
-        const line = targetLine ?? lineRef.current;
-        if (line) params.set('line', line);
-
-        try {
-            const res = await apiGet(`${basePath}/check?${params}`);
-            if (!res.ok) return;
-            const json = await res.json();
-            if (json.data) setSnapshot(json.data);
-        } catch (_) {
-            // Keep the last good snapshot — a dropped fetch shouldn't blank a
-            // screen somebody is watching the line on.
-        } finally {
-            inFlight.current = false;
-        }
-    }, [basePath]);
+        if (lineRef.current) params.set('line', lineRef.current);
+        const json = await pollJson(`${basePath}/check?${params}`, signal);
+        if (json.data) setSnapshot(json.data);
+    }, FALLBACK_POLL_MS, { resource: basePath });
 
     // One channel per station on the line. A line-wide push would need a
     // channel of its own and an authorisation rule to go with it; the per
@@ -80,24 +65,20 @@ export default function ShiftOverviewIndex() {
     useEffect(() => () => clearTimeout(coalesceTimer.current), []);
 
     useEffect(() => {
-        if (!stationIds.length) return undefined;
+        if (!stationIds.length || expired) return undefined;
 
         const names = stationIds.map((id) => `shift-monitor.${id}`);
         names.forEach((name) => echo.private(name).listen('.changed', scheduleRefresh));
 
         return () => names.forEach((name) => echo.leave(name));
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [stationKey, scheduleRefresh]);
-
-    useEffect(() => {
-        const id = setInterval(() => refresh(), FALLBACK_POLL_MS);
-        return () => clearInterval(id);
-    }, [refresh]);
+    }, [stationKey, scheduleRefresh, expired]);
 
     const pickLine = useCallback((id) => {
+        lineRef.current = id;
         setLineId(id);
-        refresh(id);
-    }, [refresh]);
+        replace();
+    }, [replace]);
 
     const openStation = useCallback((station) => {
         router.visit(`${monitorPath}?workstation=${station.id}`);
@@ -108,6 +89,7 @@ export default function ShiftOverviewIndex() {
             <AppLayout>
                 <Head title={__('Line overview')} />
                 <PageTitle>{__('Line overview')}</PageTitle>
+                {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
                 <p className="rounded-om border border-om-line bg-om-card px-5 py-8 text-center text-sm text-om-muted">
                     {__('No production line is configured yet.')}
                 </p>
@@ -119,6 +101,7 @@ export default function ShiftOverviewIndex() {
         <AppLayout>
             <Head title={__('Line overview')} />
             <PageTitle>{__('Line overview')}</PageTitle>
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
 
             <div className="flex h-full min-h-0 flex-col">
                 <div className="flex min-h-0 flex-1 flex-col overflow-hidden border border-om-line2 bg-om-card">

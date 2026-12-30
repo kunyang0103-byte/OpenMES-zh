@@ -150,18 +150,24 @@ class MaterialAllocationService
             return [];
         }
 
-        $byId = $ids !== []
-            ? Material::whereIn('id', array_unique($ids))->get()->keyBy('id')
-            : collect();
-        $byCode = $codes !== []
-            ? Material::whereIn('code', array_unique($codes))->get()->keyBy('code')
-            : collect();
+        $columns = ['id', 'code', 'name', 'unit_of_measure', 'stock_quantity', 'reserved_quantity'];
+        $byId = Material::whereIntegerInRaw('id', array_unique($ids))->get($columns)->keyBy('id');
+        $byCode = collect(array_unique($codes))->chunk(500)
+            ->flatMap(fn ($chunk) => Material::whereIn('code', $chunk)->get($columns))->keyBy('code');
 
-        $covered = MaterialAllocation::whereIn('work_order_id', $workOrders->pluck('id'))
-            ->where('status', '!=', MaterialAllocation::STATUS_RETURNED)
-            ->whereHas('batch', fn ($query) => $query->where('status', '!=', 'CANCELLED'))
-            ->get()->groupBy('work_order_id')->map(fn ($rows) => $rows->groupBy('material_id')
-            ->map(fn ($items) => $items->sum(fn ($item) => max(0, (float) $item->allocated_qty - (float) $item->returned_qty))));
+        $covered = [];
+        foreach (array_chunk(array_keys($boms), 500) as $orderIds) {
+            $allocations = MaterialAllocation::whereIn('work_order_id', $orderIds)
+                ->where('status', '!=', MaterialAllocation::STATUS_RETURNED)
+                ->whereHas('batch', fn ($query) => $query->where('status', '!=', 'CANCELLED'))
+                ->groupBy('work_order_id', 'material_id')
+                ->selectRaw('work_order_id, material_id, SUM(CASE WHEN allocated_qty > COALESCE(returned_qty, 0)
+                    THEN allocated_qty - COALESCE(returned_qty, 0) ELSE 0 END) AS covered_qty')
+                ->toBase()->get();
+            foreach ($allocations as $allocation) {
+                $covered[$allocation->work_order_id][$allocation->material_id] = (float) $allocation->covered_qty;
+            }
+        }
         $out = [];
 
         foreach ($workOrders as $workOrder) {
@@ -172,7 +178,7 @@ class MaterialAllocationService
 
             $short = [];
             $takes = [];
-            $remainingCovered = ($covered->get($workOrder->id) ?? collect())->all();
+            $remainingCovered = $covered[$workOrder->id] ?? [];
 
             $requirements = [];
             foreach ($bom as $bomItem) {

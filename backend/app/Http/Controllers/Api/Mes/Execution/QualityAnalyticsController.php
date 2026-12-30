@@ -21,6 +21,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\LazyCollection;
 
 class QualityAnalyticsController
 {
@@ -95,8 +96,10 @@ class QualityAnalyticsController
             ->select(['serial_units.id', 'serial_units.status', 'serial_units.work_order_id', 'c.id as card_id', 'c.batch_id', 'd.id as decision_id'])
             ->selectRaw('COALESCE(d.created_at, c.fqc_at, c.completed_at, serial_units.produced_at, serial_units.shipped_at, serial_units.updated_at) as finished_at');
 
+        // The IN subquery deduplicates all three sources once. Only evidence reads repeat per block.
         DB::query()->fromSub($units, 'u')->where('finished_at', '>=', $from)->where('finished_at', '<', $until)
-            ->chunkById(500, function (Collection $rows) use ($tenantId, &$daily) {
+            ->orderBy('u.id')->cursor()->chunk(500)->each(function (LazyCollection $chunk) use ($tenantId, &$daily) {
+                $rows = $chunk->collect();
                 $ids = $rows->pluck('id');
                 $cards = $rows->pluck('card_id')->filter();
                 $reworks = DB::table('execution_reworks')->whereIn('card_id', $cards)->distinct()->pluck('card_id')->flip();
@@ -135,7 +138,7 @@ class QualityAnalyticsController
                     $daily[$date]['scrapped_units'] += (int) $scrapped;
                     $daily[$date]['defective_units'] += (int) $defective;
                 }
-            }, 'u.id', 'id');
+            });
 
         $summary = [];
         foreach (['total_units', 'first_pass_units', 'reworked_units', 'scrapped_units', 'defective_units'] as $key) {

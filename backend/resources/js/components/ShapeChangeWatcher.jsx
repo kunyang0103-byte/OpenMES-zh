@@ -24,11 +24,17 @@ export default function ShapeChangeWatcher({
     onChange,
 }) {
     const collection = useMemo(() => realtimeCollection(shape, (r) => r.id), [shape]);
-    const { data: rows = [] } = useLiveQuery((q) => q.from({ r: collection }));
+    const { data: rows = [] } = useLiveQuery({
+        query: (q) => q.from({ r: collection }), startSync: false,
+    }, [collection]);
 
+    const fieldsKey = fields.join(',');
     const signature = useMemo(
-        () => rows.map((r) => fields.map((f) => String(r[f] ?? '')).join(':')).sort().join('|'),
-        [rows, fields],
+        () => {
+            const watched = fieldsKey.split(',');
+            return rows.map((r) => watched.map((f) => String(r[f] ?? '')).join(':')).sort().join('|');
+        },
+        [rows, fieldsKey],
     );
 
     const cbRef = useRef(onChange);

@@ -318,9 +318,13 @@ class WallboardController extends Controller
             $digest = $this->receiptDigest(Arr::except($input, 'request_key'));
             // Use the existing database cache table on the domain connection so
             // the receipt and staffing rows commit, roll back, and retry together.
-            DB::table('cache')->insertOrIgnore(['key' => $key, 'value' => '', 'expiration' => 2147483647]);
+            $now = now()->toImmutable();
+            $expires = $now->addDays(30)->timestamp;
+            // Lock even on conflict so pruning cannot remove the row before we read it.
+            // A replay must preserve the original value and must not extend its lifetime.
+            DB::table('cache')->upsert(['key' => $key, 'value' => '', 'expiration' => $expires], ['key'], ['key']);
             $receipt = DB::table('cache')->where('key', $key)->lockForUpdate()->first();
-            if ($receipt->value !== '') {
+            if ($receipt->expiration > $now->timestamp && $receipt->value !== '') {
                 [$previous, $status, $body] = json_decode($receipt->value, true, flags: JSON_THROW_ON_ERROR);
                 if (! hash_equals($previous, $digest)) {
                     $this->conflict('IDEMPOTENCY_MISMATCH', '本次提交标识已用于其他内容，请核对数据后重新提交。');
@@ -338,6 +342,7 @@ class WallboardController extends Controller
             MesRealtimeBroadcaster::notify($actor->tenant_id, 'wallboard', 'staffing_updated');
             DB::table('cache')->where('key', $key)->update([
                 'value' => json_encode([$digest, $response->getStatusCode(), $response->getData()], JSON_THROW_ON_ERROR),
+                'expiration' => $expires,
             ]);
 
             return $response;

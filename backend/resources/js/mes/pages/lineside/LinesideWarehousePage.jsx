@@ -1,3 +1,4 @@
+import { flushSync } from 'react-dom';
 import React, { useEffect, useState } from 'react';
 import {
     ClipboardCheck, Download, History, Layers, PenLine, Plus, Printer, RefreshCw, Settings2,
@@ -84,6 +85,21 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
     const query = new URLSearchParams({ lineside_warehouse_id: warehouseId, ...filters });
     const summary = useRead('summary', query.toString(), revision, true);
     const rows = summary.data?.balances ?? [];
+    const [printing, setPrinting] = useState(false);
+    useEffect(() => {
+        const before = () => flushSync(() => setPrinting(true));
+        const after = () => setPrinting(false);
+        window.addEventListener('beforeprint', before);
+        window.addEventListener('afterprint', after);
+        return () => {
+            window.removeEventListener('beforeprint', before);
+            window.removeEventListener('afterprint', after);
+        };
+    }, []);
+    const printSheet = () => {
+        flushSync(() => setPrinting(true));
+        try { window.print(); } finally { setPrinting(false); }
+    };
     const chosen = rows.filter((row) => selected.has(row.id));
     const refresh = () => setRevision((previous) => previous + 1);
     const close = () => setDialog(null);
@@ -112,7 +128,7 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
             icon: ClipboardCheck, shortcut: 'n', disabled: !canStocktake, run: startStocktake },
         canRecord && { id: 'lineside:movement', group: '线边仓', title: '手工录入/核销', icon: PenLine, shortcut: 'm', disabled: !canCreate,
             run: () => setDialog({ kind: 'movements' }) },
-        { id: 'lineside:print', group: '线边仓', title: '打印盘点表', icon: Printer, shortcut: 'p', disabled: !rows.length, run: () => window.print() },
+        { id: 'lineside:print', group: '线边仓', title: '打印盘点表', icon: Printer, shortcut: 'p', disabled: !rows.length, run: printSheet },
         ...['xlsx', 'csv'].map((format) => ({
             id: `lineside:export:${format}`, group: '线边仓', title: `导出 ${format === 'xlsx' ? 'Excel' : 'CSV'}`, icon: Download,
             run: () => {
@@ -159,7 +175,7 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
                     download href={`${base}/summary/export?${query}&format=${format}`}>
                     <Download size={15} aria-hidden="true" />导出 {format === 'xlsx' ? 'Excel' : 'CSV'}
                 </a>)}
-                <Button variant="secondary" disabled={!rows.length} title={!rows.length ? '暂无可打印的库存行' : '打印盘点表（P）'} onClick={() => window.print()}><Printer size={15} aria-hidden="true" />打印盘点表</Button>
+                <Button variant="secondary" disabled={!rows.length} title={!rows.length ? '暂无可打印的库存行' : '打印盘点表（P）'} onClick={printSheet}><Printer size={15} aria-hidden="true" />打印盘点表</Button>
                 {canRecord && <Button variant="secondary" disabled={!canCreate} title={canCreate ? '手工录入/核销（M）' : undefined} onClick={() => setDialog({ kind: 'movements' })}>
                     <PenLine size={15} aria-hidden="true" />手工录入/核销
                 </Button>}
@@ -188,6 +204,6 @@ function Warehouse({ warehouse, lines, warehouses, canRecord, canManage, selecto
         {dialog?.kind === 'detail' ? <StocktakeDialog id={dialog.id} initial={dialog.initial} canRecord={canRecord}
             canManage={canManage} close={close} refresh={refresh} /> : dialog && <CreateDialog kind={dialog.kind}
             warehouse={warehouse} materials={rows} chosen={dialog.chosen} project={filters.project_ref} close={close} onCreated={created} />}
-        {rows.length > 0 && <CountSheet warehouse={warehouse} rows={rows} filters={filters} />}
+        {printing && rows.length > 0 && <CountSheet warehouse={warehouse} rows={rows} filters={filters} />}
     </>;
 }

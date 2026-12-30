@@ -18,6 +18,7 @@ use App\Support\UnitSerialisation;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use SplPriorityQueue;
 
 class IpqcQueueService
 {
@@ -34,7 +35,7 @@ class IpqcQueueService
         }
 
         $count = 0;
-        $this->candidateCards($actor, [])->whereNull('c.completed_at')
+        $this->queueCards($actor, [])
             ->select(['c.id', 'c.ordinal', 'c.work_order_id', 'c.release_id', 'c.serial_unit_id', 'c.batch_id', 'c.cycle',
                 'c.operation_cycles', 'c.fqc_at', 'u.serial_no', 'u.psn', 'u.status as unit_status', 'u.extra_data'])
             ->chunkById(250, function (Collection $cards) use ($actor, &$count) {
@@ -70,10 +71,6 @@ class IpqcQueueService
     public function queue(User $actor, array $filters): array
     {
         Execution::authorize($actor, Execution::QUALITY);
-        $entries = $this->collectQueueEntries($actor, $filters);
-        $counts = array_replace(array_fill_keys(array_keys(self::PRIORITY), 0), $entries->countBy('queue_state')->all());
-        $counts['actionable'] = $counts['ready_for_ipqc'] + $counts['ipqc_ng'];
-        $counts['all'] = $entries->count();
         $states = match ($filters['status'] ?? 'actionable') {
             'ready' => ['ready_for_ipqc'],
             'ng' => ['ipqc_ng'],
@@ -81,15 +78,17 @@ class IpqcQueueService
             'all' => array_keys(self::PRIORITY),
             default => self::ACTIONABLE,
         };
-        $rows = $entries->whereInStrict('queue_state', $states)->sort(fn ($a, $b) => (self::PRIORITY[$a['queue_state']] <=> self::PRIORITY[$b['queue_state']])
-            ?: ($b['updated_at'] <=> $a['updated_at']) ?: ($b['card_id'] <=> $a['card_id']) ?: ($a['step_no'] <=> $b['step_no']));
         $page = (int) ($filters['page'] ?? 1);
         $perPage = (int) ($filters['per_page'] ?? 25);
-        $total = $rows->count();
+        [$counts, $rows] = $this->collectQueueEntries($actor, $filters, $states, $page, $perPage);
+        $all = array_sum($counts);
+        $counts['actionable'] = $counts['ready_for_ipqc'] + $counts['ipqc_ng'];
+        $counts['all'] = $all;
+        $total = array_sum(array_intersect_key($counts, array_flip($states)));
         $lines = $this->visibleLines($actor);
 
         return [
-            'data' => $rows->forPage($page, $perPage)->values()->all(),
+            'data' => $rows,
             'meta' => ['page' => $page, 'per_page' => $perPage, 'total' => $total, 'last_page' => max(1, (int) ceil($total / $perPage))],
             'counts' => $counts, 'lines' => $lines->all(),
         ];
@@ -112,7 +111,7 @@ class IpqcQueueService
         }
         $page = (int) ($filters['page'] ?? 1);
         $perPage = (int) ($filters['per_page'] ?? 20);
-        $cards = $this->candidateCards($actor, $filters)->whereIn('o.line_id', $lines->pluck('id'));
+        $cards = $this->candidateCards($actor, $filters)->whereIn('o.line_id', Line::where('tenant_id', $actor->tenant_id)->active()->select('id'));
         $total = (clone $cards)->count();
         $rows = $cards->orderByDesc('u.id')->orderByDesc('c.id')->forPage($page, $perPage)
             ->select(['u.id as unit_id', 'c.id as card_id', 'u.serial_no', 'u.psn', 'u.status as unit_status',
@@ -256,15 +255,69 @@ class IpqcQueueService
                 ->orWhereContains('u.psn', $search)->orWhereContains('o.order_no', $search)));
     }
 
-    private function collectQueueEntries(User $actor, array $filters = []): Collection
+    private function queueCards(User $actor, array $filters): Builder
     {
-        $cards = $this->candidateCards($actor, $filters)->get();
-        if ($cards->isEmpty()) {
-            return collect();
-        }
-        $data = $this->preload($actor, $cards);
+        // Plain routes are still available for manual spot checks and history.
+        // Test the frozen steps once per release, before loading any evidence.
+        $steps = DB::getDriverName() === 'pgsql'
+            ? "jsonb_array_elements(CASE WHEN jsonb_typeof(plan::jsonb->'steps') = 'array' THEN plan::jsonb->'steps' ELSE '[]'::jsonb END) AS step(value)"
+            : "json_each(CASE WHEN json_type(plan, '$.steps') = 'array' THEN plan ELSE '{\"steps\":[]}' END, '$.steps') AS step";
+        $releases = DB::table('execution_releases')->select('id')
+            ->whereExists(fn ($q) => $q->fromRaw($steps)
+                ->whereRaw("CAST(step.value->>'ipqc_every' AS TEXT) NOT IN ('', '0', 'false')")
+                ->orWhereRaw("CAST(step.value->>'ipqc_daily_first' AS TEXT) IN ('1', 'true')")
+                ->whereJsonTextContains('step.value', InspectionDefinition::KIND, 'or'));
 
-        return $cards->flatMap(fn ($card) => $this->steps($card, $data));
+        return $this->candidateCards($actor, $filters)->whereNull('c.completed_at')
+            ->where('o.status', '!=', WorkOrder::STATUS_DONE)->whereIn('c.release_id', $releases);
+    }
+
+    private function collectQueueEntries(User $actor, array $filters, array $states, int $page, int $perPage): array
+    {
+        $counts = array_fill_keys(array_keys(self::PRIORITY), 0);
+        $limit = $page * $perPage;
+        // The heap removes the worst row first, preserving the existing global
+        // order across card chunks. On deep pages keep only compact sort keys.
+        $ranked = new class extends SplPriorityQueue
+        {
+            public function compare(mixed $a, mixed $b): int
+            {
+                return ($a[0] <=> $b[0]) ?: ($b[1] <=> $a[1]) ?: ($b[2] <=> $a[2]) ?: ($a[3] <=> $b[3]);
+            }
+        };
+        $query = $this->queueCards($actor, $filters);
+        (clone $query)->chunkById(250, function (Collection $cards) use ($actor, $states, $ranked, $limit, &$counts) {
+            $data = $this->preload($actor, $cards);
+            foreach ($cards as $card) {
+                foreach ($this->steps($card, $data) as $row) {
+                    $state = $row['queue_state'];
+                    $counts[$state]++;
+                    if (! in_array($state, $states, true)) {
+                        continue;
+                    }
+                    $key = [self::PRIORITY[$state], $row['updated_at'], $row['card_id'], $row['step_no']];
+                    $ranked->insert($limit <= 500 ? $row : $key, $key);
+                    if ($ranked->count() > $limit) {
+                        $ranked->extract();
+                    }
+                }
+            }
+        }, 'c.id', 'id');
+
+        $rows = [];
+        while ($ranked->count() > $limit - $perPage) {
+            $rows[] = $ranked->extract();
+        }
+        $rows = array_reverse($rows);
+        if ($limit > 500 && $rows !== []) {
+            $cards = $query->whereIn('c.id', array_unique(array_column($rows, 2)))->get();
+            $data = $this->preload($actor, $cards);
+            $byStep = $cards->flatMap(fn ($card) => $this->steps($card, $data))
+                ->whereInStrict('queue_state', $states)->keyBy(fn ($row) => $row['card_id'].':'.$row['step_no']);
+            $rows = array_values(array_filter(array_map(fn ($key) => $byStep->get($key[2].':'.$key[3]), $rows)));
+        }
+
+        return [$counts, $rows];
     }
 
     private static function key(object $row): string
@@ -278,6 +331,13 @@ class IpqcQueueService
             ->pluck('plan', 'id')->map(fn ($plan) => json_decode($plan, true, flags: JSON_THROW_ON_ERROR));
     }
 
+    /** Related IDs (materials, inspectors, stations) can outnumber the cards. */
+    private function fetchIn(Collection $ids, callable $fetch): Collection
+    {
+        return $ids->filter()->unique()->chunk(500)->flatMap($fetch);
+    }
+
+    /** All callers load at most 250 cards, including both hold scopes together. */
     private function preload(User $actor, Collection $cards, ?Collection $plans = null, ?Collection $steps = null, ?Collection $done = null): array
     {
         $ids = $cards->pluck('id');
@@ -286,30 +346,35 @@ class IpqcQueueService
         $steps ??= $plans->flatMap(fn ($plan) => $plan['steps']);
         $sheets = $steps->filter(fn ($step) => ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []);
         $kinds = $sheets->flatMap(fn ($step) => array_column(StationActionSequence::actions($step), 'kind'))->unique();
-        $stations = $summary ? collect() : Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
-            ->whereIn('line_id', $cards->pluck('line_id')->unique())
-            ->whereIn('id', $steps->flatMap(fn ($step) => $step['stations'] ?? [$step['station'] ?? null])->filter()->unique())
-            ->get(['id', 'code', 'name', 'line_id'])->keyBy('id');
+        $stations = $summary ? collect() : $this->fetchIn(
+            $steps->flatMap(fn ($step) => $step['stations'] ?? [$step['station'] ?? null]),
+            fn ($stationIds) => Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
+                ->whereIn('line_id', $cards->pluck('line_id')->unique())->whereIn('id', $stationIds)
+                ->get(['id', 'code', 'name', 'line_id'])
+        )->keyBy('id');
         $forCards = fn ($table) => DB::table($table)->whereIn('card_id', $ids);
         $active = fn ($table) => $forCards($table)->whereNull('invalidated_at');
-        $passes = $summary && $sheets->isEmpty() ? collect() : $active('execution_passes')
-            ->when($summary, fn ($q) => $q->whereNull('finished_at')->whereIn('step_no', $sheets->pluck('number')))
-            ->get(['card_id', 'step_no', 'cycle', 'finished_at', 'started_at', 'started_by', 'production_record']);
+        $inspection = fn ($query, array $columns) => $summary
+            ? $this->fetchIn($sheets->pluck('number'), fn ($numbers) => (clone $query)->whereIn('step_no', $numbers)->get($columns))
+            : $query->get($columns);
+        $passes = $inspection($active('execution_passes')->when($summary, fn ($q) => $q->whereNull('finished_at')),
+            ['card_id', 'step_no', 'cycle', 'finished_at', 'started_at', 'started_by', 'production_record']);
         $claims = $summary && ! $steps->contains(fn ($step) => isset($step['stations'])) ? collect()
             : $forCards('execution_station_claims')->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->get();
         $holds = DB::table('execution_holds')->whereNull('cleared_at')
             ->where(fn ($q) => $q->whereIn('card_id', $ids)->orWhere(fn ($q) => $q->whereNull('card_id')
                 ->whereIn('batch_id', $cards->pluck('batch_id')->unique())))->latest('id')->get();
-        $inspection = fn ($table) => $active($table)->when($summary, fn ($q) => $q->whereIn('step_no', $sheets->pluck('number')));
-        $results = $sheets->isEmpty() ? collect() : $inspection(ProcessInspectionService::RESULTS)->orderBy('item_id')->orderBy('inspector_role')
-            ->get(['card_id', 'step_no', 'cycle', 'action_id', 'item_id', 'inspector_role', 'numeric_value', 'numeric_value_scaled',
+        $results = $sheets->isEmpty() ? collect() : $inspection($active(ProcessInspectionService::RESULTS)->orderBy('item_id')->orderBy('inspector_role'),
+            ['card_id', 'step_no', 'cycle', 'action_id', 'item_id', 'inspector_role', 'numeric_value', 'numeric_value_scaled',
                 'text_value', 'note', 'verdict', 'recorded_by', 'recorded_at', 'updated_at']);
-        $evidence = $sheets->isEmpty() ? collect() : $inspection(ProcessInspectionService::EVIDENCE)->orderBy('item_id')->orderBy('sha256')
-            ->get(['card_id', 'step_no', 'cycle', 'action_id', 'item_id', 'sha256', 'uploaded_at']);
-        $signatures = $sheets->isEmpty() ? collect() : $inspection(ProcessInspectionService::SIGNATURES)->latest('id')
-            ->get(['card_id', 'step_no', 'cycle', 'action_id', 'role_type', 'payload_digest', 'signed_at', 'invalidated_at']);
-        $users = $summary ? collect() : User::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $results->pluck('recorded_by')
-            ->concat($claims->pluck('claimed_by'))->concat($passes->pluck('started_by'))->filter()->unique())->pluck('name', 'id');
+        $evidence = $sheets->isEmpty() ? collect() : $inspection($active(ProcessInspectionService::EVIDENCE)->orderBy('item_id')->orderBy('sha256'),
+            ['card_id', 'step_no', 'cycle', 'action_id', 'item_id', 'sha256', 'uploaded_at']);
+        $signatures = $sheets->isEmpty() ? collect() : $inspection($active(ProcessInspectionService::SIGNATURES)->latest('id'),
+            ['card_id', 'step_no', 'cycle', 'action_id', 'role_type', 'payload_digest', 'signed_at', 'invalidated_at']);
+        $users = $summary ? collect() : $this->fetchIn(
+            $results->pluck('recorded_by')->concat($claims->pluck('claimed_by'))->concat($passes->pluck('started_by')),
+            fn ($userIds) => User::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $userIds)->get(['id', 'name'])
+        )->pluck('name', 'id');
         $concessions = $sheets->isEmpty() ? collect() : $forCards('execution_holds')->whereNotNull('cleared_at')
             ->where(['kind' => ProcessInspectionService::HOLD_KIND, 'disposition_type' => 'concession'])->latest('id')->get();
         $data = [
@@ -322,8 +387,9 @@ class IpqcQueueService
             'batch_holds' => $holds->whereNull('card_id')->groupBy('batch_id'),
             'reworks' => $forCards('execution_reworks')->whereNull('closed_at')->get()->keyBy('card_id'),
             'concessions' => $concessions->groupBy(fn ($h) => $h->card_id.':'.$h->step_no.':'.$h->inspection_cycle),
-            'approvals' => $concessions->isEmpty() ? collect() : $forCards('execution_signatures')->where('action', 'clear-hold')->whereIn('hold_id', $concessions->pluck('id'))
-                ->get(['hold_id', 'card_id', 'user_id', 'payload_digest'])->groupBy('hold_id'),
+            'approvals' => $this->fetchIn($concessions->pluck('id'), fn ($holdIds) => $forCards('execution_signatures')
+                ->where('action', 'clear-hold')->whereIn('hold_id', $holdIds)
+                ->get(['hold_id', 'card_id', 'user_id', 'payload_digest']))->groupBy('hold_id'),
             'results' => $results->groupBy(self::key(...)), 'evidence' => $evidence->groupBy(self::key(...)),
             'signatures' => $signatures->groupBy(self::key(...)),
             'signers' => ! $sheets->contains(fn ($step) => ! empty($step['traveler']['signers'])) ? collect() : $forCards('execution_route_tasks')->where('kind', 'signer')
@@ -355,21 +421,21 @@ class IpqcQueueService
             ->whereIn('b.serial_unit_id', $units)->whereNull('b.unbound_at')
             ->get(['b.serial_unit_id', 'b.material_id', 'b.material_lot_id', 'b.component_serial_unit_id', 'b.quantity',
                 'b.substitute_approval_id', 'b.actual_revision', 's.step_number']);
-        $lots = MaterialLot::where('tenant_id', $actor->tenant_id)->whereIn('id', $parts->pluck('material_lot_id')->filter()->unique())
-            ->whereIn('status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
-            ->whereNotIn('id', MaterialLotStopService::stoppedLots())->get(['id', 'material_id', 'inspection_id', 'extra_data']);
-        $revisions = PurchaseReceipt::where('tenant_id', $actor->tenant_id)->whereIn('inspection_id', $lots->pluck('inspection_id')->filter()->unique())
-            ->pluck('material_revision', 'inspection_id');
+        $lots = $this->fetchIn($parts->pluck('material_lot_id'), fn ($ids) => MaterialLot::where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $ids)->whereIn('status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
+            ->whereNotIn('id', MaterialLotStopService::stoppedLots())->get(['id', 'material_id', 'inspection_id', 'extra_data']));
+        $revisions = $this->fetchIn($lots->pluck('inspection_id'), fn ($ids) => PurchaseReceipt::where('tenant_id', $actor->tenant_id)
+            ->whereIn('inspection_id', $ids)->get(['material_revision', 'inspection_id']))->pluck('material_revision', 'inspection_id');
 
         return [
             'installed' => $parts->groupBy('serial_unit_id'),
             'lotInfo' => $lots->keyBy('id')->map(fn ($lot) => ['qualified' => true, 'key' => json_encode([
                 $lot->material_id, $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null),
             ], JSON_THROW_ON_ERROR)]),
-            'approvals' => DB::table('execution_substitute_approvals')->where('tenant_id', $actor->tenant_id)
-                ->whereIn('id', $parts->pluck('substitute_approval_id')->filter()->unique())->get()->keyBy('id'),
-            'serials' => SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('id', $parts->pluck('component_serial_unit_id')->filter()->unique())
-                ->get(['id', 'extra_data'])->keyBy('id'),
+            'approvals' => $this->fetchIn($parts->pluck('substitute_approval_id'), fn ($ids) => DB::table('execution_substitute_approvals')
+                ->where('tenant_id', $actor->tenant_id)->whereIn('id', $ids)->get())->keyBy('id'),
+            'serials' => $this->fetchIn($parts->pluck('component_serial_unit_id'), fn ($ids) => SerialUnit::where('tenant_id', $actor->tenant_id)
+                ->whereIn('id', $ids)->get(['id', 'extra_data']))->keyBy('id'),
         ];
     }
 

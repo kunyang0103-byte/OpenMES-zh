@@ -218,7 +218,8 @@ class SystemController extends Controller
                 TenantScope::maintenanceFor($request->user())
                     ->whereBetween('scheduled_at', [$from, $to])
                     ->when($lineId, fn ($q) => $q->where('line_id', $lineId))
-                    ->get()
+                    ->orderBy('scheduled_at')->orderByDesc('id')->limit(2000)
+                    ->get(['id', 'line_id', 'title', 'scheduled_at', 'completed_at', 'status'])
                     ->map(fn ($e) => [
                         'type' => 'maintenance',
                         'id' => $e->id,
@@ -237,7 +238,8 @@ class SystemController extends Controller
                 TenantScope::ordersFor($request->user()->tenant_id, $request->user())
                     ->whereBetween('due_date', [$from, $to])
                     ->when($lineId, fn ($q) => $q->where('line_id', $lineId))
-                    ->get()
+                    ->orderBy('due_date')->orderByDesc('id')->limit(2000)
+                    ->get(['id', 'order_no', 'line_id', 'due_date', 'end_date', 'status'])
                     ->map(fn ($wo) => [
                         'type' => 'work_order',
                         'id' => $wo->id,
@@ -307,7 +309,7 @@ class SystemController extends Controller
 
         // Web AlertController categories — keep mobile + web in lockstep.
         $overdueOrders = TenantScope::ordersFor($request->user()->tenant_id, $request->user())->whereNotNull('due_date')
-            ->whereDate('due_date', '<', today())
+            ->where('due_date', '<', today()->toDateString())
             ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
             ->count();
         $blockedOrders = TenantScope::ordersFor($request->user()->tenant_id, $request->user())->where('status', WorkOrder::STATUS_BLOCKED)->count();
@@ -340,7 +342,7 @@ class SystemController extends Controller
         if ($type === 'all' || $type === 'issue') {
             $alerts = $alerts->concat(
                 TenantScope::openIssuesFor($request->user())
-                    ->with(['issueType', 'workOrder'])
+                    ->with('issueType:id,name,severity')
                     ->orderByDesc('reported_at')
                     ->limit(50)
                     ->get()
@@ -378,7 +380,8 @@ class SystemController extends Controller
             $alerts = $alerts->concat(
                 MachineConnection::where('is_active', true)
                     ->whereIn('status', ['error', 'disconnected'])
-                    ->get()
+                    ->orderByDesc('last_connected_at')->orderByDesc('id')->limit(500)
+                    ->get(['id', 'name', 'protocol', 'status', 'last_connected_at'])
                     ->map(fn ($c) => [
                         'type' => 'machine_offline',
                         'id' => $c->id,
@@ -393,12 +396,13 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'overdue_order') {
             $alerts = $alerts->concat(
-                TenantScope::ordersFor($request->user()->tenant_id, $request->user())->with('line')
+                TenantScope::ordersFor($request->user()->tenant_id, $request->user())->with('line:id,name')
                     ->whereNotNull('due_date')
-                    ->whereDate('due_date', '<', today())
+                    ->where('due_date', '<', today()->toDateString())
                     ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
                     ->orderBy('due_date')
-                    ->get()
+                    ->orderByDesc('id')->limit(500)
+                    ->get(['id', 'order_no', 'line_id', 'due_date', 'status'])
                     ->map(fn ($w) => [
                         'type' => 'overdue_order',
                         'id' => $w->id,
@@ -413,10 +417,11 @@ class SystemController extends Controller
 
         if ($type === 'all' || $type === 'blocked_order') {
             $alerts = $alerts->concat(
-                TenantScope::ordersFor($request->user()->tenant_id, $request->user())->with('line')
+                TenantScope::ordersFor($request->user()->tenant_id, $request->user())->with('line:id,name')
                     ->where('status', WorkOrder::STATUS_BLOCKED)
                     ->orderByDesc('updated_at')
-                    ->get()
+                    ->orderByDesc('id')->limit(500)
+                    ->get(['id', 'order_no', 'line_id', 'updated_at', 'status'])
                     ->map(fn ($w) => [
                         'type' => 'blocked_order',
                         'id' => $w->id,
@@ -433,9 +438,9 @@ class SystemController extends Controller
             $alerts = $alerts->concat(
                 TenantScope::openIssuesFor($request->user())
                     ->where('blocks_work_order', true)
-                    ->with(['issueType', 'workOrder'])
-                    ->orderByDesc('reported_at')
-                    ->get()
+                    ->with('issueType:id,name,severity')
+                    ->orderByDesc('reported_at')->orderByDesc('id')->limit(500)
+                    ->get(['id', 'title', 'issue_type_id', 'status', 'reported_at'])
                     ->map(fn ($i) => [
                         'type' => 'blocking_issue',
                         'id' => $i->id,

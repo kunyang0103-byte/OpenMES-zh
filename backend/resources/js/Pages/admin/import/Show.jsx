@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import AppDataTable from '../../../components/AppDataTable';
-import { Head, Link, router, usePage } from '@inertiajs/react';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
+import { Head, Link, usePage } from '@inertiajs/react';
 import { InlineAlert, ProgressBar, StatusPill } from '@openmes/ui';
 import AppLayout from '../../../layouts/AppLayout';
 import PageTrail from '../../../components/PageTrail';
@@ -9,7 +10,10 @@ import { __, formatDateTime } from '../../../lib/i18n';
 import { isActiveStatus, newerRun, progressOf, statusTone } from '../../../components/import/statusTone';
 
 export default function ImportShow() {
-    const { basePath = '/admin/import', import: initial, entity, userName } = usePage().props;
+    const { component, version, props } = usePage();
+    const { basePath = '/admin/import', import: original, entity, userName } = props;
+    const [snapshot, setSnapshot] = useState(null);
+    const initial = snapshot?.id === original?.id ? newerRun(original, snapshot) : original;
 
     const { data: live = [] } = useSyncedShape('data_imports');
     const run = useMemo(() => {
@@ -27,17 +31,21 @@ export default function ImportShow() {
 
     const active = isActiveStatus(run?.status);
 
-    // A worker without Reverb configured still moves the page along — and the
-    // moment the live row says the run is over, fetch the props once more: the
-    // error list only travels with the page, never with the collection.
-    const wasActive = useRef(active);
+    // Poll the same Inertia partial props directly so cancellation and HTTP
+    // status are observable. Only the final server props contain row errors.
+    const needDetails = isActiveStatus(initial?.status);
+    const { expired, refresh } = useVisiblePoll(async (signal) => {
+        const page = await pollJson(window.location.href, signal, {
+            'X-Inertia': 'true',
+            'X-Inertia-Partial-Component': component,
+            'X-Inertia-Partial-Data': 'import',
+            ...(version ? { 'X-Inertia-Version': version } : {}),
+        });
+        if (page.props?.import?.id === original.id) setSnapshot(page.props.import);
+    }, 5000, { enabled: needDetails, resource: original?.id });
     useEffect(() => {
-        if (wasActive.current && !active) router.reload({ only: ['import'] });
-        wasActive.current = active;
-        if (!active) return undefined;
-        const id = setInterval(() => router.reload({ only: ['import'] }), 5000);
-        return () => clearInterval(id);
-    }, [active]);
+        if (needDetails && !active) refresh();
+    }, [active, needDetails, refresh]);
 
     if (!run) return null;
 
@@ -82,6 +90,7 @@ export default function ImportShow() {
     return (
         <div className="w-full">
             <Head title={__('Import run')} />
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             <PageTrail append={[{ label: run.original_filename ?? run.filename ?? `#${run.id}` }]} />
 
             <div className="bg-om-card border-b border-om-line2">

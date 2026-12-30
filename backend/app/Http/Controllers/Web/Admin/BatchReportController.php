@@ -33,8 +33,7 @@ class BatchReportController extends Controller
     private function gatherReportData(Batch $batch): array
     {
         $batch->load([
-            'workOrder.line',
-            'workOrder.productType',
+            'workOrder' => fn ($query) => $query->withTrashed()->with(['line', 'productType']),
             'workstation',
             'steps.startedBy',
             'steps.completedBy',
@@ -46,7 +45,7 @@ class BatchReportController extends Controller
         ]);
 
         $workOrder = $batch->workOrder;
-        $snapshot = $workOrder->process_snapshot ?? [];
+        $snapshot = $workOrder?->process_snapshot ?? [];
         $bom = $snapshot['bom'] ?? [];
 
         $bomWithTotals = array_map(function ($item) use ($batch) {

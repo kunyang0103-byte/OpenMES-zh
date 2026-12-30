@@ -39,36 +39,46 @@ export function useEngineeringPermissions() {
     };
 }
 
-export function useEngineeringData(path, { list = false, keepPreviousKey = null } = {}) {
+const MAX_LIST_PAGES = 25;
+
+export function useEngineeringData(path, { list = false, keepPreviousKey = null, signal: externalSignal } = {}) {
     const [result, setResult] = useState(null);
     const [generation, setGeneration] = useState(0);
     const reload = () => setGeneration((value) => value + 1);
 
     useEffect(() => {
-        if (!path) return;
+        if (!path || externalSignal?.aborted) return;
         const controller = new AbortController();
         const { signal } = controller;
+        const abort = () => controller.abort();
+        externalSignal?.addEventListener('abort', abort, { once: true });
 
         async function load() {
             try {
                 let data;
+                let truncated = false;
                 if (list) {
                     const entries = [];
                     const [endpoint, query] = path.split('?');
                     const params = new URLSearchParams(query);
                     params.set('per_page', '100');
-                    for (let page = 1; ; page++) {
+                    for (let page = 1; page <= MAX_LIST_PAGES; page++) {
+                        signal.throwIfAborted();
                         params.set('page', String(page));
                         const response = await api(`${ENGINEERING_API}${endpoint}?${params}`, { signal });
                         signal.throwIfAborted();
                         entries.push(...response.data);
                         if (page >= (response.meta?.last_page ?? 1)) break;
+                        if (page === MAX_LIST_PAGES || !response.data.length) {
+                            truncated = true;
+                            break;
+                        }
                     }
                     data = entries;
                 } else {
                     ({ data } = await api(`${ENGINEERING_API}${path}`, { signal }));
                 }
-                if (!signal.aborted) setResult({ path, keepKey: keepPreviousKey, generation, data, error: null });
+                if (!signal.aborted) setResult({ path, keepKey: keepPreviousKey, generation, data, truncated, error: null });
             } catch (error) {
                 if (!signal.aborted) {
                     setResult((previous) => ({
@@ -85,16 +95,20 @@ export function useEngineeringData(path, { list = false, keepPreviousKey = null 
         }
 
         load();
-        return () => controller.abort();
-    }, [path, list, generation, keepPreviousKey]);
+        return () => {
+            externalSignal?.removeEventListener('abort', abort);
+            abort();
+        };
+    }, [path, list, generation, keepPreviousKey, externalSignal]);
 
     const exact = result?.path === path ? result : null;
     const kept = !exact && keepPreviousKey != null && result?.keepKey === keepPreviousKey ? result : null;
     const effective = exact ?? kept;
     return {
         data: effective?.data ?? null,
+        truncated: Boolean(effective?.truncated),
         error: exact?.generation === generation ? exact.error : null,
-        loading: Boolean(path && exact?.generation !== generation),
+        loading: Boolean(path && !externalSignal?.aborted && exact?.generation !== generation),
         reload,
     };
 }
@@ -279,6 +293,9 @@ function MaterialCatalog({ canWrite, onClose, mutation, knownUnits, onUnitUsed }
 
     return (
         <div className="mes-stack">
+            {(materials.truncated || types.truncated) && <InlineAlert tone="warning">
+                {materials.truncated ? '物料目录' : '物料分类'}数据较多，最多加载前 {MAX_LIST_PAGES} 页，请缩小检索范围。
+            </InlineAlert>}
             <EngineeringError error={types.error} title="读取物料分类" onRetry={types.reload} />
             {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
             {!editing && !deleting && <EngineeringError error={mutation.error} title="物料操作失败" />}

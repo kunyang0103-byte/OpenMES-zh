@@ -67,6 +67,9 @@ export function usePolledResource(fetcher, {
         let queued = false;
         let nudgeTimer;
         let nextNudge = 0;
+        let failures = 0;
+        let retryAt = 0;
+        let denied = false;
 
         const pause = () => {
             clearTimeout(pollingTimer);
@@ -80,8 +83,12 @@ export function usePolledResource(fetcher, {
             pending = null;
         };
 
-        const load = async (realtimeUpdate = false) => {
-            if (!active || document.hidden) return;
+        const load = async (realtimeUpdate = false, manual = false) => {
+            if (!active || document.hidden || (denied && !manual)) return;
+            if (!manual && Date.now() < retryAt) {
+                if (!realtimeUpdate) schedule();
+                return;
+            }
             if (pending) {
                 queued = true;
                 return;
@@ -111,10 +118,19 @@ export function usePolledResource(fetcher, {
                 const data = await fetchResource({ signal: controller.signal });
                 if (!controller.signal.aborted) {
                     completed = true;
+                    denied = false;
+                    failures = retryAt = 0;
                     setState({ resource, data, error: null, loading: false });
                 }
             } catch (error) {
                 if (!controller.signal.aborted) {
+                    denied = [401, 403].includes(error.status);
+                    if (!error.status || error.status >= 500) {
+                        failures = Math.min(6, failures + 1);
+                        retryAt = Date.now() + Math.min(60_000, (pollingInterval() || 1000) * 2 ** failures);
+                    } else {
+                        failures = retryAt = 0;
+                    }
                     setState((previous) => ({
                         resource, error, loading: false,
                         data: [401, 403, 404].includes(error.status) ? undefined : previous?.data,
@@ -123,10 +139,13 @@ export function usePolledResource(fetcher, {
             } finally {
                 if (pending === controller) {
                     pending = null;
-                    if (queued) {
+                    if (queued && !denied && !failures) {
                         queued = false;
                         load(true);
-                    } else schedule();
+                    } else {
+                        queued = false;
+                        schedule();
+                    }
                 }
             }
         };
@@ -134,7 +153,9 @@ export function usePolledResource(fetcher, {
         const schedule = () => {
             clearTimeout(pollingTimer);
             const delay = pollingInterval();
-            if (delay > 0 && !pending && !document.hidden) pollingTimer = setTimeout(load, delay);
+            if (!denied && delay > 0 && !pending && !document.hidden) {
+                pollingTimer = setTimeout(load, Math.max(delay, retryAt - Date.now()));
+            }
         };
 
         const onVisibilityChange = () => {
@@ -143,7 +164,7 @@ export function usePolledResource(fetcher, {
             else schedule();
         };
 
-        refreshRef.current = load;
+        refreshRef.current = (nudge = false) => load(nudge, !nudge);
         scheduleRef.current = schedule;
         document.addEventListener('visibilitychange', onVisibilityChange);
         load();

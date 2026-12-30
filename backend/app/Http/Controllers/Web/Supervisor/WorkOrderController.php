@@ -6,17 +6,23 @@ use App\Http\Controllers\Concerns\BuildsWorkOrderFormOptions;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Web\Admin\BulkWorkOrderActionRequest;
 use App\Http\Requests\Web\Admin\StoreWorkOrderRequest;
+use App\Http\Requests\Web\Supervisor\UpdateWorkOrderRequest;
 use App\Http\Requests\WorkOrder\ResumeWorkOrderRequest;
 use App\Models\BatchStep;
 use App\Models\Customer;
 use App\Models\Line;
 use App\Models\ProductType;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Models\WorkstationState;
+use App\Models\WorkstationType;
 use App\Services\CustomFieldService;
+use App\Services\Execution\ReleaseService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Services\WorkOrder\WorkOrderStopService;
+use App\Sync\ShapeRegistry;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 class WorkOrderController extends Controller
@@ -31,7 +37,9 @@ class WorkOrderController extends Controller
     public function index(Request $request, CustomFieldService $customFields)
     {
         $serialPlanUrl = $this->serialOnlyPlanUrl($request->user());
-        $counts = WorkOrder::withCount('batches')->get(['id'])
+        $counts = WorkOrder::select('id')->withCount('batches')
+            ->orderByDesc('id')->limit(ShapeRegistry::SNAPSHOT_LIMITS['work_orders_all'])
+            ->toBase()->get()
             ->mapWithKeys(fn ($w) => [$w->id => $w->batches_count]);
 
         return Inertia::render('supervisor/work-orders/Index', [
@@ -154,9 +162,9 @@ class WorkOrderController extends Controller
             ],
             // Pool dispatch (#52): active workstations (with their type) for the
             // per-step "assign workstation" picker, filtered client-side by type.
-            'workstations' => \App\Models\Workstation::where('is_active', true)->orderBy('name')
+            'workstations' => Workstation::where('is_active', true)->orderBy('name')
                 ->get(['id', 'name', 'workstation_type_id']),
-            'workstationTypeNames' => \App\Models\WorkstationType::pluck('name', 'id'),
+            'workstationTypeNames' => WorkstationType::pluck('name', 'id'),
         ]);
     }
 
@@ -309,15 +317,15 @@ class WorkOrderController extends Controller
         ]);
     }
 
-    public function update(\App\Http\Requests\Web\Supervisor\UpdateWorkOrderRequest $request, WorkOrder $workOrder)
+    public function update(UpdateWorkOrderRequest $request, WorkOrder $workOrder)
     {
         $validated = $request->validated();
 
-        \Illuminate\Support\Facades\DB::transaction(function () use ($workOrder, $validated) {
-            $locked=WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail();
+        DB::transaction(function () use ($workOrder, $validated) {
+            $locked = WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail();
             $locked->update($validated);
-            if ($locked->status===WorkOrder::STATUS_ACCEPTED && ! $locked->execution_release_id) {
-                app(\App\Services\Execution\ReleaseService::class)->reconcileAccepted($locked,auth()->user(),'接单后补全工单配置');
+            if ($locked->status === WorkOrder::STATUS_ACCEPTED && ! $locked->execution_release_id) {
+                app(ReleaseService::class)->reconcileAccepted($locked, auth()->user(), '接单后补全工单配置');
             }
         });
 

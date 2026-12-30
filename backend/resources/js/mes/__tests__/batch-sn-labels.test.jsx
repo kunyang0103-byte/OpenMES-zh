@@ -113,6 +113,34 @@ function traveler(url, { units = existing, preparations = [], capacity = 2 } = {
 }
 
 describe('批量发号与标签打印', () => {
+    it('千台工单只挂载一页设备和标签，翻页搜索保留勾选', async () => {
+        const units = Array.from({ length: 1051 }, (_, index) => ({
+            id: index + 1, sn: '设备-' + (index + 1), status: 'in_production', label_confirmed: false,
+        }));
+        await mount('/orders/18', (url) => traveler(url, { units }));
+        const search = await find(() => container.querySelector('[aria-label="搜索工单设备"]'));
+        expect(search.closest('.grid').querySelectorAll('select option')).toHaveLength(50);
+        await click('批量打印标签');
+        const print = await find(() => container.querySelector('ul[aria-label="设备标签"]')?.closest('dialog'));
+        const boxes = () => print.querySelectorAll('input[type="checkbox"]');
+        expect(boxes()).toHaveLength(50);
+        await act(async () => boxes()[0].click());
+        await click('下一页', print);
+        expect(print.textContent).toContain('设备-51');
+        await act(async () => boxes()[0].click());
+        const query = print.querySelector('[aria-label="搜索标签设备"]');
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(query, '1051');
+            query.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        expect(boxes()).toHaveLength(1);
+        expect(print.textContent).toContain('已选 2 台');
+        await act(async () => boxes()[0].click());
+        expect(link('批量打印标签 (PDF)', print).href).toContain('unit_ids=1,51,1051');
+        await click('全选在制', print);
+        expect(print.textContent).toContain('已选 1051 台');
+    });
+
     it('从流转卡提交指定编号，查看生成结果并筛选批量打印', async () => {
         let units = existing;
         const writes = [];

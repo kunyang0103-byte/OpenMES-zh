@@ -15,16 +15,26 @@ afterEach(() => {
     setApiSession();
 });
 
-it('uses the scoped encrypted Laravel cookie without taking a different tab’s changed login', async () => {
+it('读取最新的网关加密令牌，保留登录请求的路径隔离', async () => {
     const value = crypto.randomUUID() + '=';
     document.cookie = 'XSRF-TOKEN=' + encodeURIComponent(value) + '; Path=/app-test/mes/';
     updateCsrfToken(crypto.randomUUID());
-    document.cookie = 'XSRF-TOKEN=' + crypto.randomUUID() + '; Path=/app-test/mes/';
+    const latest = crypto.randomUUID() + '=';
+    document.cookie = 'XSRF-TOKEN=' + encodeURIComponent(latest) + '; Path=/app-test/mes/';
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ ok: true })));
     await api(MES_API + '/auth/login', { method: 'POST', body: {} });
     const headers = fetch.mock.calls[0][1].headers;
-    expect(headers.get('X-XSRF-TOKEN')).toBe(value);
+    expect(headers.get('X-XSRF-TOKEN')).toBe(latest);
     expect(headers.has('X-CSRF-TOKEN')).toBe(false);
+});
+
+it('网关令牌轮换后，另一标签页变更了账号时拒绝发送原写入', async () => {
+    setApiSession({ user: { id: 7 }, tenant_id: 1 });
+    updateCsrfToken(crypto.randomUUID());
+    document.cookie = 'XSRF-TOKEN=' + crypto.randomUUID() + '; Path=/app-test/mes/';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ data: { user: { id: 8 }, tenant_id: 1 } })));
+    await expect(api(MES_API + '/operation', { method: 'POST', body: {} })).rejects.toMatchObject({ status: 409 });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([MES_API + '/me']);
 });
 
 it('keeps real routes, the login screen and both guest requests on the test mount', async () => {

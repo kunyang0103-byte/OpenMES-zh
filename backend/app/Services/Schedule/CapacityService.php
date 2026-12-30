@@ -526,13 +526,20 @@ class CapacityService
             return collect();
         }
 
-        return ScheduledOperation::committed()
-            ->whereIn('work_order_id', $orders->pluck('id'))
-            ->whereIn('status', [ScheduledOperationStatus::Scheduled->value, ScheduledOperationStatus::ScheduledLate->value])
-            ->whereNotNull('planned_start_at')
-            ->whereNotNull('planned_end_at')
-            ->get()
-            ->groupBy('work_order_id');
+        $grouped = collect();
+        foreach ($orders->pluck('id')->unique()->chunk(500) as $ids) {
+            $operations = ScheduledOperation::committed()
+                ->whereIn('work_order_id', $ids)
+                ->whereIn('status', [ScheduledOperationStatus::Scheduled->value, ScheduledOperationStatus::ScheduledLate->value])
+                ->whereNotNull('planned_start_at')
+                ->whereNotNull('planned_end_at')
+                ->get(['work_order_id', 'line_id', 'workstation_id', 'planned_start_at', 'planned_end_at']);
+            foreach ($operations->groupBy('work_order_id') as $id => $rows) {
+                $grouped->put($id, $rows);
+            }
+        }
+
+        return $grouped;
     }
 
     /**
