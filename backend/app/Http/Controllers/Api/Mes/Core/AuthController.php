@@ -57,7 +57,7 @@ class AuthController extends Controller
         $acctKey = 'mes-password:'.$request->ip().':'.sha1($normalized);
         $account = 'mes-password-acct:'.sha1($normalized);
         $ipKey = 'mes-password-ip:'.$request->ip();
-        if ($limited = $this->credentialLimit([$acctKey => 10, $account => 10, $ipKey => 60])) {
+        if ($limited = $this->credentialLimit([$acctKey => 10, $account => 30, $ipKey => 60])) {
             return $limited;
         }
 
@@ -86,7 +86,7 @@ class AuthController extends Controller
         $acctKey = 'mes-pin:'.$request->ip().':'.sha1($normalized);
         $account = 'mes-pin-acct:'.sha1($normalized);
         $ipKey = 'mes-pin-ip:'.$request->ip();
-        if ($limited = $this->credentialLimit([$acctKey => 5, $account => 5, $ipKey => 30])) {
+        if ($limited = $this->credentialLimit([$acctKey => 5, $account => 15, $ipKey => 30])) {
             return $limited;
         }
 

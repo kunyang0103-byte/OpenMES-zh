@@ -105,14 +105,17 @@ class AuthController extends Controller
     private function loginKeys(Request $request, string $method, int $limit): array
     {
         $account = sha1(mb_strtolower(trim($request->input('username'))));
-        $keys = ["mes-{$method}:".$request->ip().':'.$account, "mes-{$method}-acct:".$account];
-        foreach ($keys as $key) {
-            if (RateLimiter::tooManyAttempts($key, $limit)) {
+        $limits = [
+            "mes-{$method}:".$request->ip().':'.$account => $limit,
+            "mes-{$method}-acct:".$account => $limit * 3,
+        ];
+        foreach ($limits as $key => $max) {
+            if (RateLimiter::tooManyAttempts($key, $max)) {
                 abort(429, '尝试次数过多，请稍后重试。', ['Retry-After' => max(1, RateLimiter::availableIn($key))]);
             }
         }
 
-        return $keys;
+        return array_keys($limits);
     }
 
     private function recordFailure(array $keys): void

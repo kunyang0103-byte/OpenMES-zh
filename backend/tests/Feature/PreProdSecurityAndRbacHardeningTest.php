@@ -81,8 +81,8 @@ class PreProdSecurityAndRbacHardeningTest extends TestCase
         $this->assertTrue(Validator::make(['headers' => ['X-Trace' => 'valid']], $rules)->passes());
     }
 
-    #[TestWith(['password', 10, '/api/mes/v1/auth/login', '/login'])]
-    #[TestWith(['pin', 5, '/api/mes/v1/auth/pin', '/login/pin'])]
+    #[TestWith(['password', 30, '/api/mes/v1/auth/login', '/login'])]
+    #[TestWith(['pin', 15, '/api/mes/v1/auth/pin', '/login/pin'])]
     public function test_per_account_limit_survives_ip_rotation_and_is_shared_across_front_doors(string $method, int $limit, string $api, string $web): void
     {
         LoginPin::setEnabled(true);
