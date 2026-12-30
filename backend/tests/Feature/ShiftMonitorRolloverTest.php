@@ -6,6 +6,7 @@ use App\Models\Line;
 use App\Models\Shift;
 use App\Models\User;
 use App\Models\Workstation;
+use App\Support\TimezoneRegistry;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia;
@@ -34,7 +35,7 @@ class ShiftMonitorRolloverTest extends TestCase
         $station = Workstation::factory()->create(['line_id' => $line->id]);
         $makeShift = fn (string $code, string $start, string $end) => Shift::create([
             'name' => $code, 'code' => $code, 'line_id' => $line->id, 'is_active' => true,
-            'start_time' => $start, 'end_time' => $end, 'days_of_week' => '1,2,3,4,5,6,7',
+            'start_time' => $start, 'end_time' => $end, 'days_of_week' => [1, 2, 3, 4, 5, 6, 7],
         ]);
         $day = $makeShift('S1', '06:00:00', '18:00:00');
         $night = $makeShift('S2', '18:00:00', '06:00:00');
@@ -48,7 +49,7 @@ class ShiftMonitorRolloverTest extends TestCase
                 ['2027-01-01 00:00:00', $night, '2026-12-31'],
                 ['2027-01-01 06:00:00', $day, '2027-01-01'],
             ] as [$time, $shift, $date]) {
-                Carbon::setTestNow(Carbon::parse($time));
+                Carbon::setTestNow(Carbon::parse($time, TimezoneRegistry::current()));
                 $this->getJson($path.'/check'.$query)->assertOk()
                     ->assertJsonPath('selected.shiftId', $shift->id)
                     ->assertJsonPath('selected.date', $date)

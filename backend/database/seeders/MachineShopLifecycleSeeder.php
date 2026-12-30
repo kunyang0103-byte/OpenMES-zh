@@ -2,6 +2,8 @@
 
 namespace Database\Seeders;
 
+use App\Enums\RevisionLifecycle;
+use App\Exceptions\InsufficientStockException;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\BatchStepLotConsumption;
@@ -399,7 +401,7 @@ class MachineShopLifecycleSeeder extends Seeder
             }
             ProductRevision::updateOrCreate(['product_type_id' => $pt->id, 'revision_code' => 'A'], [
                 'description' => 'Initial release', 'change_reason' => 'New product introduced this quarter.',
-                'lifecycle_status' => \App\Enums\RevisionLifecycle::Released, 'process_template_id' => $tpl->id,
+                'lifecycle_status' => RevisionLifecycle::Released, 'process_template_id' => $tpl->id,
                 'external_ref' => "DRW-{$code}-A", 'effective_from' => now()->subDays(40), 'released_at' => now()->subDays(40),
                 'released_by_id' => $this->supervisor->id,
             ]);
@@ -1162,7 +1164,7 @@ class MachineShopLifecycleSeeder extends Seeder
             if ($wo->productType?->code === 'KIT40' || str_starts_with($wo->productType?->code ?? '', 'SA_')) {
                 try {
                     DB::transaction(fn () => $this->replayOrder($wo->fresh()));
-                } catch (\App\Exceptions\InsufficientStockException $e) {
+                } catch (InsufficientStockException $e) {
                     DB::table('work_orders')->where('id', $wo->id)->update(['status' => WorkOrder::STATUS_ACCEPTED, 'produced_qty' => 0, 'completed_at' => null]);
                     $this->log("  ! {$wo->order_no} components not in stock yet — left unstarted");
                 }
@@ -1326,7 +1328,7 @@ class MachineShopLifecycleSeeder extends Seeder
             try {
                 // A make-up batch the semi-finished stock cannot cover is simply not run.
                 [$t, $stopped] = DB::transaction(fn () => $this->runBatch($wo, $short, $t, $cutoff, $factor * 0.8, false, $halt));
-            } catch (\App\Exceptions\InsufficientStockException $e) {
+            } catch (InsufficientStockException $e) {
                 $this->log("  ! {$wo->order_no} make-up batch of {$short} skipped: ".$e->getMessage());
                 break;
             }
