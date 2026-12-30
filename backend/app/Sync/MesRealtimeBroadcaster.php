@@ -107,7 +107,7 @@ class MesRealtimeBroadcaster
                 if (self::atCommitBoundary(DB::connection())) {
                     self::reset();
                 }
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 self::reset();
             }
         });

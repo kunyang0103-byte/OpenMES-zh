@@ -444,9 +444,11 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
         $this->getJson($path.'/labels/zpl?unit_ids='.$unit->id.','.$other->id)->assertNotFound();
         $this->getJson($path.'/labels/zpl?unit_ids=0')->assertUnprocessable();
         $this->getJson($path.'/labels/zpl?unit_ids='.$unit->id.','.$unit->id)->assertOk();
-        LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT)->update(['fields_config' => ['serial' => true]]);
-        $this->getJson($path.'/labels/zpl')->assertUnprocessable()
-            ->assertJsonPath('errors.execution.0', '请配置包含条码或二维码的整机标签模板。');
+        $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
+        $template->update(['fields_config' => ['serial' => true]]);
+        $fallback = $this->getJson($path.'/labels/zpl')->assertOk()->getContent();
+        $this->assertTrue(str_contains($fallback, '^BQN') || str_contains($fallback, '^BCN'));
+        $this->assertSame(['serial' => true], $template->fresh()->fields_config);
     }
 
     private function signEntryMaterial(WorkOrder $order, int $quantity): array

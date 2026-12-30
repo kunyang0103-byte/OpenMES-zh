@@ -44,11 +44,6 @@ class UnitLabelService
 
     public function printTemplate(?int $tenantId): ?LabelTemplate
     {
-        $configured = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT, $tenantId);
-        if ($configured && ! $configured->hasField('barcode') && ! $configured->hasField('qr')) {
-            return null;
-        }
-
         return LabelGenerator::defaultTemplate(LabelTemplate::TYPE_SERIAL_UNIT, $tenantId);
     }
 
