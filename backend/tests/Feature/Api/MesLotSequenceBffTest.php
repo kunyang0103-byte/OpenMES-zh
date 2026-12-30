@@ -203,6 +203,7 @@ class MesLotSequenceBffTest extends TestCase
             $this->assertDatabaseHas('lot_sequences', ['id' => $sequence->id, 'next_number' => 42, 'last_reset_key' => '2020-01-01']);
         }
         $this->assertSame('SN-PRJ-02-0001', $sequence->generateNext(' prj-02 '));
+        $sequence->delete();
         foreach (LotSequence::PURPOSES as $purpose) {
             $limit = match ($purpose) {
                 'lot' => 50,

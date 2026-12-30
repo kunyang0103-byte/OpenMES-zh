@@ -625,6 +625,9 @@ class SecurityAndTenantIsolationMatrixTest extends TestCase
         $reloader->shouldReceive('reload')->twice();
         $this->app->instance(OctaneReloader::class, $reloader);
 
+        $standaloneAdmin = User::factory()->create(['tenant_id' => null])->assignRole('Admin');
+        $standaloneAdmin->forceFill(['tenant_id' => null])->save();
+
         // Tenant-scoped admins must never toggle host-wide modules or read global update checks.
         $this->actingAs($this->adminA, 'sanctum')
             ->postJson('/api/v1/system/modules/ExampleHooks/enable')
@@ -633,8 +636,6 @@ class SecurityAndTenantIsolationMatrixTest extends TestCase
         $this->actingAs($this->adminA, 'sanctum')
             ->getJson('/api/v1/system/update-check')
             ->assertForbidden();
-
-        $standaloneAdmin = User::factory()->create(['tenant_id' => null])->assignRole('Admin');
 
         $this->actingAs($standaloneAdmin, 'sanctum')
             ->postJson('/api/v1/system/modules/bad!slug/enable')
