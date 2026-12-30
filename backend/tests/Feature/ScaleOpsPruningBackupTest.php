@@ -227,18 +227,18 @@ class ScaleOpsPruningBackupTest extends TestCase
         $input = ['line_id' => $line->id, 'business_date' => '2026-12-07', 'crew_multiplier' => 1];
         $key = ['Idempotency-Key' => (string) Str::uuid()];
         $created = $this->actingAs($actor)->putJson($path, $input, $key)->assertCreated();
-        $receipts = DB::table('cache')->where('key', 'like', 'mes-staffing-receipt:%');
+        $receipts = fn () => DB::table('cache')->where('key', 'like', 'mes-staffing-receipt:%');
         $expiry = now()->addDays(30)->timestamp;
-        $this->assertSame($expiry, (int) $receipts->sole()->expiration);
+        $this->assertSame($expiry, (int) $receipts()->sole()->expiration);
         $this->travel(1)->day();
         $this->putJson($path, $input, $key)->assertCreated()->assertExactJson($created->json());
-        $this->assertSame($expiry, (int) $receipts->sole()->expiration);
+        $this->assertSame($expiry, (int) $receipts()->sole()->expiration);
         $change = [...$input, 'crew_multiplier' => 2, 'version' => $created->json('data.version')];
         $this->putJson($path, $change, $key)->assertConflict()->assertJsonPath('code', 'IDEMPOTENCY_MISMATCH');
 
-        $receipts->update(['expiration' => now()->timestamp]);
+        $receipts()->update(['expiration' => now()->timestamp]);
         $this->putJson($path, $change, $key)->assertOk()->assertJsonPath('data.crew_multiplier', 2);
-        $this->assertSame(now()->addDays(30)->timestamp, (int) $receipts->sole()->expiration);
+        $this->assertSame(now()->addDays(30)->timestamp, (int) $receipts()->sole()->expiration);
         DB::table('cache')->insert([
             ['key' => 'mes-staffing-receipt:legacy', 'value' => 'old', 'expiration' => 2147483647],
             ['key' => 'mes-staffing-receipt:expired', 'value' => 'expired', 'expiration' => now()->timestamp],
@@ -250,7 +250,7 @@ class ScaleOpsPruningBackupTest extends TestCase
         $this->assertDatabaseHas('cache', ['key' => 'other:expired']);
         $this->travel(31)->days();
         $this->artisan(self::PRUNE)->assertSuccessful();
-        $this->assertSame(0, $receipts->count());
+        $this->assertSame(0, $receipts()->count());
     }
 
     public function test_full_and_data_backups_keep_business_data_and_pg_restores_all_number_sequences(): void
