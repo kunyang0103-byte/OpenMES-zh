@@ -250,7 +250,7 @@ class ScaleExecutionHardeningTest extends TestCase
         $admin = $this->admin();
         $order = WorkOrder::factory()->create();
         $batch = Batch::factory()->create(['work_order_id' => $order->id]);
-        $order->delete();
+        DB::table('work_orders')->where('id', $order->id)->update(['deleted_at' => now()]);
         $this->assertSoftDeleted($order);
         $this->actingAs($admin)->get(route('admin.batch-report', $batch))->assertOk()
             ->assertInertia(fn ($page) => $page->where('workOrder.order_no', $order->order_no));
@@ -306,6 +306,7 @@ class ScaleExecutionHardeningTest extends TestCase
         $this->assertSame('D-20270101-0042', $sequence->generateNext());
         $this->post($web, ['name' => '无日期规则', 'pattern' => 'BAD-[seq]', 'reset_period' => 'yearly'])
             ->assertSessionHasErrors('reset_period');
+        $sequence->delete();
         $api = '/api/v1/lot-sequences';
         $id = $this->actingAs($admin, 'sanctum')->postJson($api, ['name' => '年序列', 'prefix' => 'Y', 'reset_period' => 'yearly'])
             ->assertCreated()->assertJsonPath('data.last_reset_key', '2027')->json('data.id');

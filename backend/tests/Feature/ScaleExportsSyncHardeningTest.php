@@ -118,7 +118,7 @@ class ScaleExportsSyncHardeningTest extends TestCase
                 $this->assertStringNotContainsString(' offset ', strtolower($query['query']));
             }
         }
-        $this->get('/admin/trash'.$page)->assertOk()->assertInertia(fn (Assert $view) => $view
+        $this->actingAs($admin, 'web')->get('/admin/trash'.$page)->assertOk()->assertInertia(fn (Assert $view) => $view
             ->where('counts.material_lots', 105)->where('meta.total', 105)->has('items', 5)->where('items.0.id', $expected[0]));
         $this->getJson($base.'?page=0')->assertUnprocessable();
         $this->getJson('/api/v1/trash?per_page=101')->assertUnprocessable();
