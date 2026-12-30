@@ -103,13 +103,15 @@ class MesLotSequenceBffTest extends TestCase
 
         $path = self::API.'/'.$snId;
         $this->patchJson($path, ['pattern' => null, 'prefix' => 'SIMPLE', 'suffix' => 'END', 'year_prefix' => true, 'next_number' => 205])
+            ->assertUnprocessable()->assertJsonValidationErrors('reset_period');
+        $this->patchJson($path, ['pattern' => null, 'prefix' => 'SIMPLE', 'suffix' => 'END', 'year_prefix' => true, 'reset_period' => 'yearly', 'next_number' => 205])
             ->assertOk()->assertJsonPath('data.mode', 'simple')->assertJsonPath('data.next_preview', 'SIMPLE-2027-0205-END')
-            ->assertJsonPath('data.last_reset_key', '2027-01');
+            ->assertJsonPath('data.last_reset_key', '2027');
         $this->getJson('/api/mes/v1/settings/audit-logs?entity_id='.$snId.'&action=updated')->assertOk()
             ->assertJsonFragment(['field' => 'next_number', 'before' => 2, 'after' => 205]);
-        $this->travelTo(Carbon::create(2027, 2, 11, 12));
+        $this->travelTo(Carbon::create(2028, 2, 11, 12));
         $this->patchJson($path, ['name' => '改名规则'])->assertOk()
-            ->assertJsonPath('data.last_reset_key', '2027-01')->assertJsonPath('data.next_preview', 'SIMPLE-2027-0001-END');
+            ->assertJsonPath('data.last_reset_key', '2027')->assertJsonPath('data.next_preview', 'SIMPLE-2028-0001-END');
 
         $product->update(['is_active' => false]);
         $this->getJson(self::API.'/options')->assertOk()->assertJsonCount(0, 'data.products');

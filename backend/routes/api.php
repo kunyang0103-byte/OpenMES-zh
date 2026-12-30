@@ -513,7 +513,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/system/dashboard-widgets', [SystemController::class, 'dashboardWidgets']);
     Route::get('/system/alerts', [SystemController::class, 'alerts']);
     Route::get('/system/alerts/counts', [SystemController::class, 'alertsCounts']);
-    Route::get('/system/update-check', [SystemController::class, 'updateCheck']);
+    Route::get('/system/update-check', [SystemController::class, 'updateCheck'])->middleware(EnsureStandaloneAdmin::class);
 
     // Lines + Workstations admin mutations
     Route::middleware('role:Admin')->group(function () {
