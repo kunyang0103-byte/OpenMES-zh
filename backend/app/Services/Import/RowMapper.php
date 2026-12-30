@@ -126,7 +126,7 @@ class RowMapper
 
         switch ($type) {
             case 'number':
-                $normalised = $this->normaliseNumber($value);
+                $normalised = self::normaliseNumber($value);
 
                 if ($normalised === null || ! is_finite((float) $normalised)
                     || ((float) $normalised == 0.0 && preg_match('/[1-9]/', strtok($normalised, 'eE')))) {
@@ -136,7 +136,7 @@ class RowMapper
                 return (float) $normalised;
 
             case 'integer':
-                $normalised = $this->normaliseNumber($value) ?? '';
+                $normalised = self::normaliseNumber($value) ?? '';
 
                 // The integer columns used by the importers are signed 32-bit.
                 if (! preg_match('/^-?\d+$/D', $normalised) || $normalised < -2147483648 || $normalised > 2147483647) {
@@ -190,7 +190,7 @@ class RowMapper
      * both appear, the one that comes last is the decimal mark. Comma-only
      * groups of three digits are thousands separators.
      */
-    private function normaliseNumber(string $value): ?string
+    public static function normaliseNumber(string $value): ?string
     {
         $v = str_replace([' ', "\u{00A0}", "\u{202F}"], '', $value);
 

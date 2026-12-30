@@ -8,6 +8,7 @@ use App\Models\MaterialType;
 use App\Models\StockMovement;
 use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Import\RowMapper;
 use App\Services\Material\MaterialTrackingChangeService;
 use App\Services\Material\StockMovementService;
 use App\Support\TenantContext;
@@ -94,18 +95,21 @@ class MaterialImportService
 
             // Validate before resolving a material type, which may create a record.
             foreach (['stock_quantity' => '库存', 'min_stock_level' => '安全库存', 'unit_price' => '单价', 'default_scrap_percentage' => '默认报废率'] as $field => $label) {
-                if (! isset($row[$field])) {
+                if (! isset($row[$field]) || $row[$field] === '') {
+                    unset($row[$field]);
                     continue;
                 }
-                $value = $row[$field];
-                if (! is_numeric($value) || ! is_finite((float) $value) || $value < 0) {
+                $raw = $row[$field];
+                $value = is_string($raw) ? RowMapper::normaliseNumber(trim(mb_convert_kana($raw, 'as', 'UTF-8'))) : $raw;
+                if ($value === null || is_bool($value) || ! is_numeric($value) || ! is_finite((float) $value) || (float) $value < 0) {
                     return $this->error($field, $label.'必须为有效的非负数。');
                 }
-                if ($field === 'default_scrap_percentage' && $value > 100) {
+                $numeric = (float) $value;
+                if ($field === 'default_scrap_percentage' && $numeric > 100) {
                     return $this->error($field, '默认报废率必须在 0 到 100 之间。');
                 }
-                $rounded = round((float) $value, $field === 'default_scrap_percentage' ? 2 : 4);
-                if (($value > 0 && $rounded <= 0) || $rounded >= ($field === 'unit_price' ? 100_000_000 : 100_000_000_000_000)) {
+                $rounded = round($numeric, $field === 'default_scrap_percentage' ? 2 : 4);
+                if (($numeric > 0 && $rounded <= 0) || $rounded >= ($field === 'unit_price' ? 100_000_000 : 100_000_000_000_000)) {
                     return $this->error($field, $label.'超出可保存的范围或精度。');
                 }
                 $row[$field] = $rounded;

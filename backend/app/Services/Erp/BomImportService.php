@@ -7,6 +7,7 @@ use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Import\RowMapper;
 use App\Support\Units\UnitNormalizer;
 
 /**
@@ -85,13 +86,15 @@ class BomImportService
                     ));
                 }
 
-                $quantity = $component['quantity_per_unit'] ?? null;
-                if (! is_numeric($quantity) || ! is_finite((float) $quantity)
+                $rawQuantity = $component['quantity_per_unit'] ?? null;
+                $quantity = is_string($rawQuantity) ? RowMapper::normaliseNumber(trim(mb_convert_kana($rawQuantity, 'as', 'UTF-8'))) : $rawQuantity;
+                if ($quantity === null || is_bool($quantity) || ! is_numeric($quantity) || ! is_finite((float) $quantity)
                     || round((float) $quantity, 4) <= 0 || round((float) $quantity, 4) >= 100_000_000) {
                     return $this->error('components', "物料 {$materialCode} 的单台用量保留四位小数后必须大于 0 且小于 1 亿。");
                 }
-                $scrap = $component['scrap_percentage'] ?? 0;
-                if (! is_numeric($scrap) || ! is_finite((float) $scrap) || $scrap < 0 || $scrap > 100) {
+                $rawScrap = $component['scrap_percentage'] ?? 0;
+                $scrap = is_string($rawScrap) ? RowMapper::normaliseNumber(trim(mb_convert_kana($rawScrap, 'as', 'UTF-8'))) : $rawScrap;
+                if ($scrap === null || is_bool($scrap) || ! is_numeric($scrap) || ! is_finite((float) $scrap) || (float) $scrap < 0 || (float) $scrap > 100) {
                     return $this->error('components', "物料 {$materialCode} 的报废率必须在 0 到 100 之间。");
                 }
                 $notes = $component['notes'] ?? '';
