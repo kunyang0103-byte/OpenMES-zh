@@ -190,6 +190,45 @@ describe('MES API transport', () => {
         }
     });
 
+    it('写入 419 后会话核验 401，保留新令牌、通知登录过期且不重放', async () => {
+        const onExpired = vi.fn();
+        window.addEventListener(SESSION_EXPIRED, onExpired);
+        const refreshed = crypto.randomUUID();
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({}, { status: 419 }))
+            .mockResolvedValueOnce(Response.json({ data: { csrf_token: refreshed } }))
+            .mockResolvedValueOnce(new Response('', { status: 401 })));
+        try {
+            await expect(api(operationURL, { method: 'POST', body: {} }))
+                .rejects.toMatchObject({ status: 401, code: 'session_expired' });
+            expect(fetch.mock.calls.map(([url]) => url)).toEqual([operationURL, csrfURL, sessionURL]);
+            expect(document.querySelector('meta[name="csrf-token"]').content).toBe(refreshed);
+            expect(onExpired).toHaveBeenCalledOnce();
+            expect(onExpired.mock.calls[0][0].detail.source).toBe(operationURL);
+        } finally {
+            window.removeEventListener(SESSION_EXPIRED, onExpired);
+        }
+    });
+
+    it('旧请求核验时重新登录，即使同一账号也不能注销新会话或写回旧令牌', async () => {
+        const onExpired = vi.fn();
+        window.addEventListener(SESSION_EXPIRED, onExpired);
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(Response.json({}, { status: 419 }))
+            .mockResolvedValueOnce(Response.json({ csrf_token: crypto.randomUUID() }))
+            .mockImplementationOnce(async () => {
+                setApiSession(actor);
+                return Response.json({}, { status: 401 });
+            }));
+        try {
+            await expect(api(operationURL, { method: 'POST', body: {} })).rejects.toMatchObject({ status: 409 });
+            expect(onExpired).not.toHaveBeenCalled();
+            expect(document.querySelector('meta[name="csrf-token"]').content).toBe('expired');
+        } finally {
+            window.removeEventListener(SESSION_EXPIRED, onExpired);
+        }
+    });
+
     it('刷新令牌后重试收到非 JSON 401 也通知会话过期', async () => {
         const expired = vi.fn();
         window.addEventListener(SESSION_EXPIRED, expired, { once: true });

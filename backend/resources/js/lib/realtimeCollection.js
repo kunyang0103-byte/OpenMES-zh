@@ -12,6 +12,15 @@ export function refreshRealtimeCollection(name) {
     refreshRequests.dispatchEvent(new Event(name));
 }
 
+// These shapes have a time window or a snapshot row limit on the server.
+// Falling out of that window does not generate a delete event.
+const rollingShapes = new Set([
+    'oee_records_recent', 'serial_units', 'serial_units_recent', 'pallet_movements',
+    'shipment_items', 'shipment_scans', 'data_imports', 'work_orders_all',
+    'stock_documents', 'webhook_deliveries', 'issues_all',
+]);
+const WINDOW_REFRESH_MS = 6 * 60 * 60 * 1000;
+
 const isSeq = (v) => typeof v === 'number' && Number.isFinite(v);
 
 /**
@@ -39,7 +48,10 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
     const initialChannel = options.channel ?? channelManager?.channelFor?.(name) ?? null;
     const fallbackMs = options.fallbackMs ?? 60_000;
 
-    return createCollection({
+    const refreshMs = options.refreshMs ?? (rollingShapes.has(name) ? WINDOW_REFRESH_MS : 0);
+    const tombstoneLimit = options.tombstoneLimit ?? 2000;
+
+    const collection = createCollection({
         id: name,
         getKey,
         gcTime: 1000,
@@ -50,9 +62,15 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                 let activeChannel = initialChannel;
                 let subscribed = false;
                 let snapshotFailed = false;
+                let unauthorized = false;
+                let idle = false;
+                let controller = null;
+                let nextRefresh = Infinity;
 
                 const keys = new Set();
                 const rowSeqs = new Map();
+                const tombstones = new Map();
+                let forgottenSeq = -1;
                 let lastWatermarkSeq = -1;
 
                 let generation = 0;
@@ -61,13 +79,30 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                 let pendingReload = false;
                 let deltaBuffer = [];
 
+                const rememberDelete = (key, seq) => {
+                    rowSeqs.delete(key);
+                    tombstones.delete(key);
+                    tombstones.set(key, seq);
+                    if (tombstones.size > tombstoneLimit) {
+                        const oldest = tombstones.keys().next().value;
+                        // Until a fresh snapshot covers this delete, an old
+                        // delta or lagging snapshot must not resurrect it.
+                        forgottenSeq = Math.max(forgottenSeq, tombstones.get(oldest));
+                        tombstones.delete(oldest);
+                    }
+                };
+
                 const applyDelta = (e) => {
                     if (!alive || !e?.row) return;
                     const key = getKey(e.row);
                     const hasSeq = isSeq(e.seq);
                     if (hasSeq) {
-                        const prevSeq = rowSeqs.get(key) ?? -1;
-                        if (e.seq <= prevSeq) {
+                        const prevSeq = rowSeqs.get(key) ?? tombstones.get(key) ?? -1;
+                        if (e.seq <= Math.max(lastWatermarkSeq, prevSeq)) return;
+                        if (!keys.has(key) && e.seq <= forgottenSeq) {
+                            // It could also be a legitimate late insert. Ask
+                            // the server to disambiguate on the next check.
+                            snapshotFailed = true;
                             return;
                         }
                     }
@@ -84,8 +119,12 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                     }
                     commit();
 
-                    if (hasSeq) {
-                        rowSeqs.set(key, e.seq);
+                    if (e.op === 'delete') {
+                        if (hasSeq) rememberDelete(key, e.seq);
+                        else rowSeqs.delete(key);
+                    } else {
+                        tombstones.delete(key);
+                        if (hasSeq) rowSeqs.set(key, e.seq);
                     }
                 };
 
@@ -134,12 +173,14 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                         keys.clear();
                     }
                     rowSeqs.clear();
+                    tombstones.clear();
+                    forgottenSeq = -1;
                     lastWatermarkSeq = -1;
                 };
 
                 const applySnapshot = (rows, watermarkSeq) => {
                     const hasWatermark = isSeq(watermarkSeq);
-                    if (hasWatermark && watermarkSeq < lastWatermarkSeq) {
+                    if (hasWatermark && watermarkSeq < Math.max(lastWatermarkSeq, forgottenSeq)) {
                         return false;
                     }
 
@@ -148,15 +189,14 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                     for (const row of rows) {
                         const key = getKey(row);
                         fresh.add(key);
-                        const currentRowSeq = rowSeqs.get(key) ?? -1;
+                        const currentRowSeq = rowSeqs.get(key) ?? tombstones.get(key) ?? -1;
                         if (hasWatermark && watermarkSeq < currentRowSeq) {
                             continue;
                         }
                         write({ type: keys.has(key) ? 'update' : 'insert', value: row });
                         keys.add(key);
-                        if (hasWatermark) {
-                            rowSeqs.set(key, watermarkSeq);
-                        }
+                        tombstones.delete(key);
+                        rowSeqs.delete(key);
                     }
 
                     for (const key of Array.from(keys)) {
@@ -167,15 +207,17 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                             }
                             write({ type: 'delete', key });
                             keys.delete(key);
-                            if (hasWatermark) {
-                                rowSeqs.set(key, watermarkSeq);
-                            }
+                            rowSeqs.delete(key);
                         }
                     }
                     commit();
 
                     if (hasWatermark) {
                         lastWatermarkSeq = watermarkSeq;
+                        forgottenSeq = -1;
+                        for (const [key, seq] of tombstones) {
+                            if (seq <= watermarkSeq) tombstones.delete(key);
+                        }
                     }
                     return true;
                 };
@@ -207,17 +249,22 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                     }
                 };
 
-                const load = async () => {
-                    if (!alive) return;
-                    if (inFlight) {
+                const load = async (replace = false) => {
+                    if (!alive || idle || unauthorized) return;
+                    if (inFlight && !replace) {
                         pendingReload = true;
                         return;
                     }
 
+                    // Explicit invalidation supersedes an outstanding read.
+                    // Keep its buffered deltas until the new snapshot settles.
+                    controller?.abort();
+                    controller = new AbortController();
+                    const { signal } = controller;
+                    pendingReload = false;
                     inFlight = true;
                     const gen = ++generation;
                     buffering = true;
-                    deltaBuffer = [];
 
                     // Subscribe before fetching whenever the channel is already
                     // known so concurrent deltas during the fetch are buffered.
@@ -234,13 +281,19 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                         // lands the browser on this JSON instead of the page.
                         const res = await fetcher(appPath(`/api/collections/${name}`), {
                             headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                            credentials: 'same-origin', cache: 'no-store',
+                            credentials: 'same-origin', cache: 'no-store', signal,
                         });
+                        if (signal.aborted) return;
+                        if (res.status === 401 || res.status === 403) {
+                            unauthorized = true;
+                            release?.();
+                            release = null;
+                            deltaBuffer = [];
+                            resetCollectionRows();
+                        }
                         if (!res.ok) throw new Error(`snapshot ${name}: HTTP ${res.status}`);
                         const { rows, channel, watermarkSeq } = await res.json();
                         if (!alive || gen !== generation) return;
-                        snapshotFailed = false;
-
                         if (channel && activeChannel && channel !== activeChannel) {
                             resetCollectionRows();
                             deltaBuffer = [];
@@ -260,6 +313,8 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                         }
 
                         const snapshotApplied = applySnapshot(rows, watermarkSeq);
+                        snapshotFailed = !snapshotApplied;
+                        if (snapshotApplied && refreshMs > 0) nextRefresh = Date.now() + refreshMs;
                         if (snapshotApplied && isSeq(watermarkSeq)) {
                             appliedWatermark = watermarkSeq;
                         }
@@ -274,11 +329,10 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                             console.warn(`[live-sync] snapshot for "${name}" failed:`, e?.message ?? e);
                         }
                     } finally {
-                        if (gen === generation) {
+                        if (gen === generation && alive) {
+                            controller = null;
                             buffering = false;
                             inFlight = false;
-                        }
-                        if (alive) {
                             markReady();
                             if (pendingReload && !inFlight) {
                                 pendingReload = false;
@@ -288,7 +342,24 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                     }
                 };
 
-                refreshRequests.addEventListener(name, load);
+                const invalidate = () => load(true);
+                refreshRequests.addEventListener(name, invalidate);
+                // TanStack evicts the row store via gcTime after the last
+                // subscriber leaves. Abort the large transfer immediately,
+                // even if GC is delayed waiting for browser idle time.
+                const offSubscribers = collection.on('subscribers:change', ({ subscriberCount }) => {
+                    if (subscriberCount === 0) {
+                        idle = true;
+                        generation++;
+                        controller?.abort();
+                        controller = null;
+                        inFlight = buffering = pendingReload = false;
+                        deltaBuffer = [];
+                    } else if (idle) {
+                        idle = false;
+                        load();
+                    }
+                });
                 if (activeChannel) {
                     subscribe(activeChannel);
                 }
@@ -297,22 +368,29 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
                 // Connection alone doesn't imply private-channel authorization.
                 // Check the subscription too, including channels shared before this mount.
                 const fallback = () => {
-                    if (!alive || inFlight || globalThis.document?.hidden) return;
+                    if (!alive || idle || unauthorized || inFlight || globalThis.document?.hidden) return;
                     const pusher = connection?.connector?.pusher;
                     const live = pusher
                         ? pusher.connection?.state === 'connected' && pusher.channel?.('private-' + activeChannel)?.subscribed
                         : subscribed;
-                    if (!release || !live || snapshotFailed) load();
+                    if (Date.now() >= nextRefresh || (fallbackMs > 0 && (!release || !live || snapshotFailed))) load();
                 };
                 let timer;
-                if (fallbackMs > 0) {
-                    timer = setInterval(fallback, fallbackMs);
+                if (fallbackMs > 0 || refreshMs > 0) {
+                    const interval = Math.min(fallbackMs || Infinity, refreshMs || Infinity);
+                    timer = setInterval(fallback, interval);
                     globalThis.document?.addEventListener('visibilitychange', fallback);
                 }
 
                 return () => {
                     alive = false;
-                    refreshRequests.removeEventListener(name, load);
+                    offSubscribers();
+                    controller?.abort();
+                    controller = null;
+                    keys.clear();
+                    rowSeqs.clear();
+                    tombstones.clear();
+                    refreshRequests.removeEventListener(name, invalidate);
                     clearInterval(timer);
                     globalThis.document?.removeEventListener('visibilitychange', fallback);
                     generation++;
@@ -326,6 +404,7 @@ export function realtimeCollection(name, getKey = (row) => row.id, options = {})
             },
         },
     });
+    return collection;
 }
 
 /**
@@ -384,6 +463,8 @@ export function staticCollection(id, getKey = (row) => row.id) {
                 }
                 markReady();
                 return () => {
+                    keys.clear();
+                    pending = null;
                     api = null;
                 };
             },

@@ -33,6 +33,8 @@ class SchedulePlannerController extends Controller
 {
     use RespondsWithMesJson;
 
+    private const BACKLOG_LIMIT = 1000;
+
     private const STATUSES = [...WorkOrder::ACTIVE_STATUSES, WorkOrder::STATUS_PAUSED, WorkOrder::STATUS_CHANGE_HOLD];
 
     private const LOCKED = '该工单已锁版下达，不能跨产线拖拽调整；请前往工单控制发起在制变更申请，或仅调整本产线排程时段。';
@@ -118,12 +120,23 @@ class SchedulePlannerController extends Controller
         };
         $end = $start->copy()->addUnit($unit);
         $lines = $this->lines($request);
-        $orders = $this->rangedOrders($this->orders($request), $lines, $start, $end)->with('productType:id,name')->byPriority()->get();
+        $columns = [
+            'id', 'order_no', 'execution_release_id', 'status', 'planned_qty', 'priority', 'product_type_id',
+            ...WorkOrder::PLACEMENT_FIELDS, 'process_snapshot->bom as board_bom',
+        ];
+        $orders = $this->rangedOrders($this->orders($request), $lines, $start, $end)
+            ->with('productType:id,name')->byPriority()->orderBy('id')->get($columns);
         $backlog = $this->orders($request)->with('productType:id,name')
             ->whereNull('planned_start_at')->whereNull('due_date')
             ->where(fn ($q) => $q->whereIn('line_id', $lines->keys())->orWhereNull('line_id'))
-            ->byPriority()->get();
-        $shortages = $allocation->shortagesForWorkOrders($orders->merge($backlog));
+            ->byPriority()->orderBy('id')->limit(self::BACKLOG_LIMIT + 1)->get($columns);
+        $backlogTruncated = $backlog->count() > self::BACKLOG_LIMIT;
+        $backlog = $backlog->take(self::BACKLOG_LIMIT);
+        $boardOrders = $orders->merge($backlog);
+        foreach ($boardOrders as $order) {
+            $order->process_snapshot = ['bom' => json_decode($order->board_bom ?? '[]', true)];
+        }
+        $shortages = $allocation->shortagesForWorkOrders($boardOrders);
         $row = fn ($order) => $this->orderRow($order) + ['has_material_shortage' => ! empty($shortages[$order->id])];
         $stations = $this->stations($request, $lines);
         [$events, $schedules] = $this->maintenance($lines, $stations, $start, $end);
@@ -142,6 +155,7 @@ class SchedulePlannerController extends Controller
             'work_orders' => $orders->map(fn ($order) => $row($order) + [
                 'placements' => $this->planner->placementSnapshot($order)['placements'],
             ]),
+            'backlog_truncated' => $backlogTruncated,
             'backlog_orders' => $backlog->map($row),
             'maintenance_events' => $events->map(fn ($event) => [
                 ...$event->only(['id', 'workstation_id', 'title', 'event_type', 'status']),
@@ -367,6 +381,13 @@ class SchedulePlannerController extends Controller
             ->whereIn('work_order_id', $this->tenantOrders($tenantId)->select('id'));
     }
 
+    private function placedOrderIds(Builder $operations, array $orderIds): Collection
+    {
+        return collect($orderIds)->chunk(500)
+            ->flatMap(fn ($ids) => (clone $operations)->whereIn('work_order_id', $ids)->distinct()->pluck('work_order_id'))
+            ->flip();
+    }
+
     private function primaryWindows(WorkOrder $order, array $columns): array
     {
         if ($order->hasMinutePlanning()) {
@@ -411,7 +432,7 @@ class SchedulePlannerController extends Controller
                 ->get()->map(fn ($op) => [$op->planned_start_at, $op->planned_end_at])->all();
             $orders = $this->rangedOrders($this->tenantOrders($tenantId), $lines->only([$lineId]), $from->copy()->subDay()->startOfDay(), $to)
                 ->whereKeyNot($order->id)->get();
-            $committed = $ops->whereIn('work_order_id', $orders->modelKeys())->pluck('work_order_id')->flip();
+            $committed = $this->placedOrderIds($ops, $orders->modelKeys());
             foreach ($orders as $other) {
                 if ($other->line_id == $lineId && ! $committed->has($other->id)) {
                     array_push($others, ...$this->primaryWindows($other, $columns));
@@ -496,7 +517,7 @@ class SchedulePlannerController extends Controller
         $placements = [];
         if ($axis === 'line') {
             $orders = $this->rangedOrders($this->tenantOrders($tenantId), $lines, $start, $end)->with('batches.steps')->get();
-            $placed = $committed->whereIn('work_order_id', $orders->modelKeys())->pluck('work_order_id')->flip();
+            $placed = $this->placedOrderIds($committed, $orders->modelKeys());
             foreach ($orders as $order) {
                 if ($lines->has($order->line_id) && ! $placed->has($order->id)) {
                     $placements[$order->line_id][] = [$order, $order];

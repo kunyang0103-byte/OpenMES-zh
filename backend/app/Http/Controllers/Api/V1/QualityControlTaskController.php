@@ -37,8 +37,8 @@ class QualityControlTaskController extends Controller
                 'line:id,name',
                 'workstation:id,name',
             ])
-            ->orderByDesc('fired_at')
-            ->get()
+            ->orderByDesc('fired_at')->orderByDesc('id')->limit(500)
+            ->get(['id', 'status', 'due_reason', 'fired_at', 'quality_control_trigger_id', 'work_order_id', 'batch_id', 'line_id', 'workstation_id'])
             ->map(fn (QualityControlTask $t) => [
                 'id' => $t->id,
                 'status' => $t->status,
@@ -66,18 +66,19 @@ class QualityControlTaskController extends Controller
             'meta' => [
                 // Roaming triggers a control can be raised against ad-hoc.
                 'roaming_triggers' => $this->triggerService->triggersFor($tenantId, $actor)->active()
-                    ->ofType(QualityControlTrigger::TYPE_ROAMING)
+                    ->ofType(QualityControlTrigger::TYPE_ROAMING)->orderBy('id')->limit(1000)
                     ->get(['id', 'name']),
                 // In-progress batches a roaming control can target.
                 'active_batches' => $this->triggerService->batchesFor($tenantId, $actor)->where('status', Batch::STATUS_IN_PROGRESS)
-                    ->with('workOrder:id,order_no')
-                    ->get()
+                    ->with('workOrder:id,order_no')->orderByDesc('id')->limit(1000)
+                    ->get(['id', 'batch_number', 'work_order_id'])
                     ->map(fn (Batch $b) => [
                         'id' => $b->id,
                         'label' => trim(($b->workOrder?->order_no ?? '').' · #'.$b->batch_number, ' ·'),
                     ]),
                 // Pallets a recorded control can be linked to (#106) — not yet shipped.
                 'pallets' => $this->triggerService->palletsFor($actor)->whereIn('status', ['open', 'closed'])
+                    ->orderByDesc('id')->limit(2000)
                     ->get(['id', 'pallet_no', 'work_order_id'])
                     ->map(fn (Pallet $p) => [
                         'id' => $p->id,

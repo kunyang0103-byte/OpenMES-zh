@@ -50,6 +50,7 @@ use App\Support\UnitSerialisation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 
 class OrderTravelerController
 {
@@ -125,25 +126,50 @@ class OrderTravelerController
         $order = Execution::order($workOrder, $actor, lock: false);
         abort_unless($actor->can('view', $order), 403);
         abort_unless($order->execution_release_id, 404);
-        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $workOrder)
+        $query = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $workOrder)
             ->whereIn('id', DB::table('execution_cards')->where('work_order_id', $workOrder)->select('serial_unit_id'))
-            ->orderBy('id')->get();
+            ->orderBy('id');
+        // A focused unit can be outside the requested page. Apply the same
+        // tenant, order and card constraints to both reads.
         $id = $request->validated('unit_id');
-        $unit = $id === null ? null : $units->firstWhere('id', $id);
-        abort_if($id !== null && ! $unit, 404);
-        abort_if($request->validated('step') && ! $unit, 422, 'Select a unit before selecting a step.');
+        $unit = $id === null ? null : (clone $query)->findOrFail($id);
+        abort_if($request->validated('step') && ! $unit, 422, '请先选择整机，再选择工序。');
+        $meta = null;
+        if ($request->query->has('page') || $request->query->has('per_page')) {
+            $page = filter_var($request->query('page', 1), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => intdiv(PHP_INT_MAX, 100)]]);
+            $perPage = filter_var($request->query('per_page', 25), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 100]]);
+            if (! $page || ! $perPage) {
+                throw ValidationException::withMessages(array_filter([
+                    'page' => $page ? null : '页码须为正整数。',
+                    'per_page' => $perPage ? null : '每页条数须为 1 至 100 之间的整数。',
+                ]));
+            }
+            $total = (clone $query)->count();
+            $query->forPage($page, $perPage);
+            $meta = ['page' => $page, 'per_page' => $perPage, 'total' => $total, 'last_page' => max(1, (int) ceil($total / $perPage))];
+        }
+        $units = $query->get(['id', 'work_order_id', 'psn', 'serial_no', 'status']);
         $card = $unit ? Execution::card($unit) : null;
         $release = $card?->release_id ?? $order->execution_release_id;
         $plan = Execution::plan($release);
         $semiStock = ($plan['end_mode'] ?? null) === 'semi_finished' ? app(SemiFinishedStockService::class) : null;
         $semiFinished = $unit ? $semiStock?->canStore($unit, $card, $plan, $order) : null;
-        $labelMap = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
-            ->where('c.work_order_id', $order->id)->pluck('l.confirmed_at', 'c.serial_unit_id')
-            ->map(fn ($confirmedAt) => $confirmedAt !== null);
-        $open = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
-            ->whereIn('serial_unit_id', $units->modelKeys())->where('status', ExecutionUnitShortage::STATUS_OPEN)
-            ->orderBy('id')->get()->map(UnitShortageService::present(...));
+        $unitIds = collect($units->modelKeys());
+        $offPage = $unit && ! $unitIds->contains($unit->id);
+        if ($offPage) {
+            $unitIds->push($unit->id);
+        }
+        $chunks = $unitIds->chunk(500);
+        $labelMap = $chunks->flatMap(fn ($ids) => DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
+            ->where('c.work_order_id', $order->id)->whereIn('c.serial_unit_id', $ids)->get(['l.confirmed_at', 'c.serial_unit_id']))
+            ->pluck('confirmed_at', 'serial_unit_id')->map(fn ($confirmedAt) => $confirmedAt !== null);
+        $open = $chunks->flatMap(fn ($ids) => ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+            ->whereIn('serial_unit_id', $ids)->where('status', ExecutionUnitShortage::STATUS_OPEN)->get())
+            ->sortBy('id')->values()->map(UnitShortageService::present(...));
         $byUnit = $open->groupBy('serial_unit_id');
+        if ($offPage) {
+            $open = $open->where('serial_unit_id', '!=', $unit->id)->values();
+        }
         $presentUnit = fn (SerialUnit $u) => self::unitData($u) + [
             'label_confirmed' => $labelMap->get($u->id),
             'open_shortages_count' => $byUnit->get($u->id)?->count() ?? 0,
@@ -152,9 +178,9 @@ class OrderTravelerController
         $canManageLabels = UnitLabelService::canBatchManageLabels($actor);
         $stationIds = collect($plan['steps'])->flatMap(fn (array $step) => $step['stations'] ?? (isset($step['station']) ? [$step['station']] : []))
             ->map(fn ($id) => (int) $id)->filter(fn (int $id) => $id > 0)->unique()->values();
-        $workstations = $stationIds->isEmpty() ? collect() : Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
-            ->whereIn('id', $stationIds)->with(['line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name')])
-            ->get(['id', 'line_id', 'code', 'name']);
+        $workstations = $stationIds->chunk(500)->flatMap(fn ($ids) => Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $ids)->with(['line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name')])
+            ->get(['id', 'line_id', 'code', 'name']));
         $media = RouteSopMedia::forRelease($release, $actor->tenant_id, $plan['steps']);
         foreach ($plan['steps'] as &$step) {
             $step['sop_media'] = RouteSopMedia::references($step, $media, fn (int $id) => route('mes-execution.sop-media', [
@@ -168,8 +194,8 @@ class OrderTravelerController
         $selected = $number !== null ? collect($steps)->firstWhere('number', $number) : null;
         abort_if($number !== null && ! $selected, 404);
         $passes = $card ? DB::table('execution_passes')->where('card_id', $card->id)->orderBy('id')->get() : collect();
-        $runs = DB::table('execution_time_runs')->whereIn('pass_id', $passes->pluck('id'))
-            ->orderBy('id')->get(['pass_id', 'state'])->keyBy('pass_id');
+        $runs = $passes->pluck('id')->chunk(500)->flatMap(fn ($ids) => DB::table('execution_time_runs')->whereIn('pass_id', $ids)
+            ->orderBy('id')->get(['pass_id', 'state']))->keyBy('pass_id');
         $holds = $card ? DB::table('execution_holds')->where('batch_id', $card->batch_id)
             ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->orderBy('id')->get() : collect();
         $openRework = $card ? Execution::openRework($card) : null;
@@ -262,7 +288,7 @@ class OrderTravelerController
             'semi_finished_locations' => $semiStock?->locationOptions($actor)->map->only([
                 'id', 'code', 'name', 'warehouse_id', 'warehouse_code', 'warehouse_name',
             ]) ?? [],
-            'open_shortages_units' => $byUnit->count(), 'open_shortages_count' => $open->count(), 'open_shortages' => $open,
+            'open_shortages_units' => $open->pluck('serial_unit_id')->unique()->count(), 'open_shortages_count' => $open->count(), 'open_shortages' => $open,
             'launch_capacity' => app(WorkOrderPlanService::class)->launchCapacity($order),
             'requires_label' => UnitLabelService::required($plan),
             'preparations' => app(WorkOrderPreparation::class)->forTraveler($release, $plan),
@@ -306,15 +332,15 @@ class OrderTravelerController
             'unit_label' => $unitLabel,
             'reference_url' => Storage::disk('local')->exists(TravelerDownloads::referencePath($workOrder))
                 ? route('mes-execution.reference', ['workOrder' => $workOrder], false) : null,
-        ]);
+        ], meta: $meta);
     }
 
     private function travelerMaterials(SerialUnit $unit, object $card, array $plan, User $actor)
     {
         $components = $unit->components()->where('tenant_id', $actor->tenant_id)
             ->with('material:id,code,name', 'batchStep:id,step_number')->orderBy('id')->get();
-        $recoveries = DB::table('execution_component_recoveries')->whereIn('binding_id', $components->modelKeys())
-            ->get()->keyBy('binding_id');
+        $recoveries = $components->pluck('id')->chunk(500)->flatMap(fn ($ids) => DB::table('execution_component_recoveries')
+            ->whereIn('binding_id', $ids)->get())->keyBy('binding_id');
 
         return $components->map(function (SerialUnitComponent $component) use ($unit, $card, $plan, $actor, $recoveries) {
             $component->setRelation('unit', $unit);
@@ -462,7 +488,8 @@ class OrderTravelerController
             $requested = array_values(array_unique(explode(',', $data['unit_ids'])));
             $ids = array_map(intval(...), $requested);
             abort_unless(array_map(strval(...), $ids) === $requested, 404);
-            $units = $query->whereIn('id', $ids)->whereIn('id', $cards)->get();
+            $units = collect($ids)->chunk(500)->flatMap(fn ($chunk) => (clone $query)->whereIn('id', $chunk)->whereIn('id', $cards)->get())
+                ->sortBy('id')->values();
             abort_if($units->count() !== count($ids), 404);
             Execution::require($units->every(fn (SerialUnit $unit) => ! in_array($unit->status, $excludedStatuses, true)),
                 '包含已完工、已发运或已报废的设备，无法批量打印生产标签。');
@@ -581,7 +608,22 @@ class OrderTravelerController
                     : SerialUnit::where('tenant_id', $actor->tenant_id)->find((int) ($data['unit_id'] ?? 0));
                 $lockOrder = $peek !== null && $this->production->shouldLockOrderForFinish($peek, isset($data['step']) ? (int) $data['step'] : null);
             }
-            $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions, lockOrder: $lockOrder);
+            if (in_array($command, ['bind', 'remove'], true)) {
+                // resolveUnit locks the parent immediately, which reverses the order for an older child.
+                $parent = isset($data['serial']) ? Execution::lookup($data['serial'], $actor)
+                    : SerialUnit::where('tenant_id', $actor->tenant_id)->find($data['unit_id']);
+                abort_unless($parent && (! isset($data['unit_id']) || (int) $data['unit_id'] === $parent->id), 404);
+                Execution::order((int) $parent->work_order_id, $actor, lock: false);
+                $traceLocker = app(SerialTraceService::class);
+                $locked = $command === 'bind'
+                    ? $traceLocker->lockBindingUnits($parent, $data['lot'], $actor)
+                    : $traceLocker->lockUnbindingUnits($parent, (int) $data['component_id'], $actor);
+                $unit = $locked->get($parent->id);
+                abort_unless($unit->work_order_id === $parent->work_order_id
+                    && (! isset($data['serial']) || Execution::lookup($data['serial'], $actor)?->id === $unit->id), 409, '整机已发生变化，请重新扫描。');
+            } else {
+                $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions, lockOrder: $lockOrder);
+            }
             self::checkFocus(Execution::card($unit), $data);
             if (($data['time_mode'] ?? null) === 'scan') {
                 abort_unless(app(UnitSerialisation::class)->normalize($data['serial']) === ($unit->serial_no ?? $unit->psn),
@@ -676,9 +718,8 @@ class OrderTravelerController
 
             return $includeRecorders ? $ids->concat($cycle['items']->pluck('recorded_by'))->concat($cycle['ipqc_items']->pluck('recorded_by')) : $ids;
         })->filter()->unique()->values();
-        $namesById = $userIds->isEmpty()
-            ? collect()
-            : User::where('tenant_id', $unit->tenant_id)->withTrashed()->whereIn('id', $userIds)->pluck('name', 'id');
+        $namesById = $userIds->chunk(500)->flatMap(fn ($ids) => User::where('tenant_id', $unit->tenant_id)
+            ->withTrashed()->whereIn('id', $ids)->get(['id', 'name']))->pluck('name', 'id');
 
         $present = function (array $state) use ($unit, $action, $terminal, $namesById, $includeRecorders) {
             foreach (['items', 'ipqc_items', 'signatures', 'evidences'] as $key) {

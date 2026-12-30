@@ -51,12 +51,12 @@ class MesLotSequenceBffTest extends TestCase
         $options = $this->withSession(['locale' => 'en'])->getJson(self::API.'/options')->assertOk()
             ->assertJsonCount(1, 'data.products')->assertJsonPath('data.products.0.code', 'CDU125')
             ->assertJsonPath('data.pattern_tokens.0.label', '流水号，按设置位数补零')
-            ->assertJsonCount(13, 'data.pattern_tokens')->assertJsonCount(5, 'data.purposes')
+            ->assertJsonCount(16, 'data.pattern_tokens')->assertJsonCount(5, 'data.purposes')
             ->assertJsonPath('data.purposes.work_order', '生产工单号（WO）')
             ->assertJsonPath('data.pattern_tokens.12.label', '工单 ERP 项目号')->assertJsonPath('data.pattern_tokens.12.example', 'PRJ-01')
             ->assertJsonCount(5, 'data.reset_periods')->json('data');
         $this->assertEqualsCanonicalizing(['lot', 'unit_serial', 'process_serial', 'material_serial', 'work_order'], array_keys($options['purposes']));
-        $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project'],
+        $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project', 'isoyear', 'isoyear2', 'isoyear1'],
             array_column($options['pattern_tokens'], 'token'));
 
         $pattern = 'CDU125-[year2][month]-[seq]';
@@ -103,13 +103,15 @@ class MesLotSequenceBffTest extends TestCase
 
         $path = self::API.'/'.$snId;
         $this->patchJson($path, ['pattern' => null, 'prefix' => 'SIMPLE', 'suffix' => 'END', 'year_prefix' => true, 'next_number' => 205])
+            ->assertUnprocessable()->assertJsonValidationErrors('reset_period');
+        $this->patchJson($path, ['pattern' => null, 'prefix' => 'SIMPLE', 'suffix' => 'END', 'year_prefix' => true, 'reset_period' => 'yearly', 'next_number' => 205])
             ->assertOk()->assertJsonPath('data.mode', 'simple')->assertJsonPath('data.next_preview', 'SIMPLE-2027-0205-END')
-            ->assertJsonPath('data.last_reset_key', '2027-01');
+            ->assertJsonPath('data.last_reset_key', '2027');
         $this->getJson('/api/mes/v1/settings/audit-logs?entity_id='.$snId.'&action=updated')->assertOk()
             ->assertJsonFragment(['field' => 'next_number', 'before' => 2, 'after' => 205]);
-        $this->travelTo(Carbon::create(2027, 2, 11, 12));
+        $this->travelTo(Carbon::create(2028, 2, 11, 12));
         $this->patchJson($path, ['name' => '改名规则'])->assertOk()
-            ->assertJsonPath('data.last_reset_key', '2027-01')->assertJsonPath('data.next_preview', 'SIMPLE-2027-0001-END');
+            ->assertJsonPath('data.last_reset_key', '2027')->assertJsonPath('data.next_preview', 'SIMPLE-2028-0001-END');
 
         $product->update(['is_active' => false]);
         $this->getJson(self::API.'/options')->assertOk()->assertJsonCount(0, 'data.products');
@@ -201,6 +203,7 @@ class MesLotSequenceBffTest extends TestCase
             $this->assertDatabaseHas('lot_sequences', ['id' => $sequence->id, 'next_number' => 42, 'last_reset_key' => '2020-01-01']);
         }
         $this->assertSame('SN-PRJ-02-0001', $sequence->generateNext(' prj-02 '));
+        $sequence->delete();
         foreach (LotSequence::PURPOSES as $purpose) {
             $limit = match ($purpose) {
                 'lot' => 50,
@@ -231,6 +234,7 @@ class MesLotSequenceBffTest extends TestCase
         $this->actingAs($actor)->withSession(['selected_line_id' => $order->line_id + 1])->postJson($url, $body)->assertForbidden();
         $this->postJson($url, [...$body, 'work_order_id' => $foreign->id])->assertNotFound();
         $this->assertSame(1, $sequence->fresh()->next_number);
+        $actor->lines()->attach($order->line_id);
         $this->withSession(['selected_line_id' => $order->line_id])->postJson($url, $body)->assertOk()->assertJsonPath('identifier', 'PRJ7-0001');
     }
 

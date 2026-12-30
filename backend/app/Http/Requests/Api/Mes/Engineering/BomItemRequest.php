@@ -14,7 +14,7 @@ class BomItemRequest extends EngineeringRequest
         'quantity_per_unit' => 'required|numeric|decimal:0,4|gt:0|lt:100000000',
         'scrap_percentage' => 'nullable|numeric|decimal:0,2|between:0,100',
         'sort_order' => 'sometimes|integer|between:0,2147483647',
-        'notes' => 'nullable|string',
+        'notes' => 'nullable|string|max:1000|not_regex:/\x00/',
     ];
 
     public const FIELDS = [

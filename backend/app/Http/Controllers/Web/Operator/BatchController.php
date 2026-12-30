@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web\Operator;
 use App\Exceptions\InsufficientStockException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Operator\CompleteBatchStepRequest;
+use App\Http\Requests\Operator\CorrectStepQuantityRequest;
 use App\Http\Requests\Operator\RecordStepQuantityRequest;
 use App\Http\Requests\Operator\RecordStepTimeRequest;
 use App\Http\Requests\Operator\SkipStepRequest;
@@ -14,10 +15,12 @@ use App\Models\BatchStep;
 use App\Models\BatchStepChecklistCompletion;
 use App\Models\BatchStepDocument;
 use App\Models\BatchStepOutputValue;
+use App\Models\Pallet;
 use App\Models\TemplateStepChecklistItem;
 use App\Models\TemplateStepOutput;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Rules\VisibleToCaller;
 use App\Services\Lot\BatchReleaseService;
 use App\Services\Lot\LotService;
 use App\Services\Material\MaterialAllocationService;
@@ -30,6 +33,10 @@ use App\Services\Production\StepTimeService;
 use App\Services\WorkOrder\BatchService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class BatchController extends Controller
@@ -155,7 +162,7 @@ class BatchController extends Controller
     }
 
     /** Save an auditable correction to a running manual step. */
-    public function correctQuantity(\App\Http\Requests\Operator\CorrectStepQuantityRequest $request, BatchStep $batchStep)
+    public function correctQuantity(CorrectStepQuantityRequest $request, BatchStep $batchStep)
     {
         if (! $this->servesStep($request, $batchStep)) {
             return back()->withErrors(['good_qty' => __('This step does not belong to the selected line.')]);
@@ -299,7 +306,7 @@ class BatchController extends Controller
         if (! $step || ! $this->servesStep($request, $step)) {
             abort(403);
         }
-        abort_unless($batchStepDocument->file_path && \Illuminate\Support\Facades\Storage::exists($batchStepDocument->file_path), 404);
+        abort_unless($batchStepDocument->file_path && Storage::exists($batchStepDocument->file_path), 404);
 
         // Only render a narrow safelist inline; anything else (HTML, SVG, ...) is
         // forced to download, so an uploaded document can't run script in the
@@ -308,7 +315,7 @@ class BatchController extends Controller
         $mime = $batchStepDocument->mime_type ?? 'application/octet-stream';
         $disposition = in_array($mime, $inlineSafe, true) ? 'inline' : 'attachment';
 
-        return response()->file(\Illuminate\Support\Facades\Storage::path($batchStepDocument->file_path), [
+        return response()->file(Storage::path($batchStepDocument->file_path), [
             'Content-Type' => $mime,
             'Content-Disposition' => $disposition.'; filename="'.addslashes($batchStepDocument->original_name ?? 'document').'"',
             'X-Content-Type-Options' => 'nosniff',
@@ -386,10 +393,10 @@ class BatchController extends Controller
             if ($output->value_type === TemplateStepOutput::TYPE_PICTURE) {
                 $validated = $request->validate(['value' => ['required', 'image', 'max:10240']]);
                 $clean = $sanitizer->sanitize($validated['value']->getRealPath());
-                $path = 'batch-step-outputs/'.\Illuminate\Support\Str::random(40).'.'.$clean['extension'];
+                $path = 'batch-step-outputs/'.Str::random(40).'.'.$clean['extension'];
                 // Pin to the private disk explicitly: the default disk follows
                 // FILESYSTEM_DISK, and a `public` default would web-expose the file.
-                \Illuminate\Support\Facades\Storage::disk('local')->put($path, $clean['bytes']);
+                Storage::disk('local')->put($path, $clean['bytes']);
                 $attrs += [
                     'file_path' => $path,
                     'original_name' => $validated['value']->getClientOriginalName(),
@@ -401,7 +408,7 @@ class BatchController extends Controller
             }
         } catch (\InvalidArgumentException $e) {
             return back()->with('error', __('The uploaded file is not a valid image.'));
-        } catch (\Illuminate\Validation\ValidationException $e) {
+        } catch (ValidationException $e) {
             throw $e;
         }
 
@@ -410,7 +417,7 @@ class BatchController extends Controller
         // steps run in one transaction with the live rows locked, so a failed insert
         // can't leave the output with no value and two concurrent posts can't both
         // pass the delete and then collide on the partial-unique index.
-        \Illuminate\Support\Facades\DB::transaction(function () use ($batchStep, $output, $attrs) {
+        DB::transaction(function () use ($batchStep, $output, $attrs) {
             BatchStepOutputValue::where('batch_step_id', $batchStep->id)
                 ->where('output_id', $output->id)
                 ->lockForUpdate()
@@ -444,7 +451,7 @@ class BatchController extends Controller
             ],
             TemplateStepOutput::TYPE_SELECT => [
                 'value_text' => $request->validate([
-                    'value' => ['required', \Illuminate\Validation\Rule::in($output->options ?? [])],
+                    'value' => ['required', Rule::in($output->options ?? [])],
                 ])['value'],
             ],
             default => [
@@ -465,13 +472,13 @@ class BatchController extends Controller
         if (! $step || ! $this->servesStep($request, $step)) {
             abort(403);
         }
-        abort_unless($batchStepOutputValue->file_path && \Illuminate\Support\Facades\Storage::disk('local')->exists($batchStepOutputValue->file_path), 404);
+        abort_unless($batchStepOutputValue->file_path && Storage::disk('local')->exists($batchStepOutputValue->file_path), 404);
 
         $inlineSafe = ['image/png', 'image/jpeg', 'image/webp'];
         $mime = $batchStepOutputValue->mime_type ?? 'application/octet-stream';
         $disposition = in_array($mime, $inlineSafe, true) ? 'inline' : 'attachment';
 
-        return response()->file(\Illuminate\Support\Facades\Storage::disk('local')->path($batchStepOutputValue->file_path), [
+        return response()->file(Storage::disk('local')->path($batchStepOutputValue->file_path), [
             'Content-Type' => $mime,
             'Content-Disposition' => $disposition.'; filename="'.addslashes($batchStepOutputValue->original_name ?? 'output').'"',
             'X-Content-Type-Options' => 'nosniff',
@@ -539,14 +546,19 @@ class BatchController extends Controller
     public function store(Request $request)
     {
         $request->validate([
-            'work_order_id' => 'required|exists:work_orders,id',
+            'work_order_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => WorkOrder::query())],
             'target_qty' => 'required|numeric|min:0.01',
-            'workstation_id' => 'nullable|exists:workstations,id',
+            'workstation_id' => ['bail', 'nullable', 'integer', VisibleToCaller::workstation()],
             'lot_number' => 'nullable|string|max:50',
             'auto_lot' => 'nullable|boolean',
         ]);
 
-        $workOrder = WorkOrder::find($request->input('work_order_id'));
+        $workOrder = WorkOrder::findOrFail($request->input('work_order_id'));
+
+        if ($request->filled('workstation_id')
+            && ! Workstation::where('line_id', $workOrder->line_id)->whereKey($request->integer('workstation_id'))->exists()) {
+            return back()->with('error', '所选工位不属于当前工单产线。');
+        }
 
         if (! app(OperatorWorkstationSelection::class)->servesWorkOrder($request, $workOrder)) {
             return back()->with('error', __('This work order does not belong to the selected line.'));
@@ -555,7 +567,7 @@ class BatchController extends Controller
         // The plan check and the new batch under one work-order lock (the one
         // createBatch() takes too): two operators batching the last pieces at
         // once must not both pass the check against the same remainder.
-        return \Illuminate\Support\Facades\DB::transaction(function () use ($request, $workOrder) {
+        return DB::transaction(function () use ($request, $workOrder) {
             $workOrder = WorkOrder::whereKey($workOrder->getKey())->lockForUpdate()->firstOrFail();
 
             // Closed order → flash; whole pieces / over the plan → a target_qty
@@ -600,6 +612,8 @@ class BatchController extends Controller
 
     public function confirmParameters(Request $request, Batch $batch)
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $request->validate([
             'confirmation_type' => 'required|in:parameters,drying,custom',
             'value' => 'nullable|string|max:100',
@@ -629,9 +643,12 @@ class BatchController extends Controller
 
     public function qualityCheck(Request $request, Batch $batch)
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $request->validate([
             'production_quantity' => 'nullable|numeric|min:0',
-            'pallet_id' => 'nullable|integer|exists:pallets,id',
+            'pallet_id' => ['bail', 'nullable', 'integer', Rule::exists('pallets', 'id')
+                ->where('tenant_id', $request->user()->tenant_id)->where('work_order_id', $batch->work_order_id)->withoutTrashed()],
             'samples' => 'required|array|min:1',
             'samples.*.sample_number' => 'required|integer',
             'samples.*.parameter_name' => 'required|string',
@@ -653,8 +670,8 @@ class BatchController extends Controller
         // Optional pallet link (#106): the pallet must belong to the batch's work order.
         $pallet = null;
         if ($request->filled('pallet_id')) {
-            $pallet = \App\Models\Pallet::find($request->input('pallet_id'));
-            if ($pallet && $pallet->work_order_id !== $batch->work_order_id) {
+            $pallet = Pallet::find($request->input('pallet_id'));
+            if (! $pallet || $pallet->work_order_id !== $batch->work_order_id) {
                 return back()->with('error', __('That pallet belongs to a different work order.'));
             }
         }
@@ -667,6 +684,8 @@ class BatchController extends Controller
 
     public function packagingChecklist(Request $request, Batch $batch)
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $request->validate([
             'udi_readable' => 'required',
             'packaging_condition' => 'required',
@@ -701,17 +720,23 @@ class BatchController extends Controller
 
     public function release(Request $request, Batch $batch)
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+        abort_unless(BatchReleaseService::mayRelease($request->user()), 403);
+
         $request->validate([
             'release_type' => 'required|in:for_production,for_sale',
             'scrap_qty' => 'nullable|numeric|min:0',
         ]);
 
-        if ($request->filled('scrap_qty')) {
-            $batch->update(['scrap_qty' => $request->input('scrap_qty')]);
-        }
-
         try {
-            $released = $this->releaseService->release($batch, $request->user(), $request->input('release_type'));
+            $released = DB::transaction(function () use ($batch, $request) {
+                $released = $this->releaseService->release($batch, $request->user(), $request->input('release_type'));
+                if ($request->filled('scrap_qty')) {
+                    $released->update(['scrap_qty' => $request->input('scrap_qty')]);
+                }
+
+                return $released;
+            });
 
             $msg = "Batch released (LOT: {$released->lot_number})";
             if ($released->expiry_date) {

@@ -931,7 +931,7 @@ class SettingsController extends Controller
         foreach ($roles as $role) {
             $matrix[$role->name] = $role->permissions
                 ->pluck('name')
-                ->filter(fn ($p) => str_starts_with($p, 'tab:'))
+                ->filter(fn ($p) => $p !== 'tab:modules' && str_starts_with($p, 'tab:'))
                 ->map(fn ($p) => substr($p, 4))
                 ->values()
                 ->all();
@@ -943,7 +943,7 @@ class SettingsController extends Controller
         ]);
 
         return Inertia::render('settings/Access', [
-            'tabs' => collect(TabRegistry::labels())
+            'tabs' => collect(TabRegistry::labels())->except('modules')
                 ->map(fn ($label, $key) => ['key' => $key, 'label' => $label])
                 ->values(),
             'roles' => $roles->pluck('name')->values(),
@@ -990,7 +990,7 @@ class SettingsController extends Controller
             if (array_key_exists($roleName, $access)) {
                 $names = $names->reject(fn ($p) => str_starts_with($p, 'tab:'))
                     ->merge(collect($access[$roleName])
-                        ->filter(fn ($k) => TabRegistry::exists($k))
+                        ->filter(fn ($k) => $k !== 'modules' && TabRegistry::exists($k))
                         ->map(fn ($k) => TabRegistry::permission($k)));
             }
 

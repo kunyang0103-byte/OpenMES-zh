@@ -12,7 +12,10 @@ use App\Models\ShipmentScan;
 use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\SalesDispatchService;
 use App\Services\Packaging\UnitPackingService;
+use App\Services\Traceability\ShippedPackingList;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
@@ -91,7 +94,7 @@ class ShipmentLoadingService
                 ]));
             }
 
-            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id', $existing->id)->exists(), '逐台发运清单已锁定，如需调整请撤销并重新建单。');
+            Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id', $existing->id)->exists(), '逐台发运清单已锁定，如需调整请撤销并重新建单。');
             $existing->update($attributes);
             $this->syncItems($existing, $items);
 
@@ -114,7 +117,7 @@ class ShipmentLoadingService
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
 
-            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->exists(), '逐台发运清单已锁定，如需调整请撤销并重新建单。');
+            Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->exists(), '逐台发运清单已锁定，如需调整请撤销并重新建单。');
             $shipment->update($attributes);
             if ($items !== null) {
                 $this->syncItems($shipment, $items);
@@ -199,7 +202,7 @@ class ShipmentLoadingService
             $this->assertActive($shipment);
 
             if (DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->exists()) {
-                \App\Services\Execution\Execution::authorize($user, \App\Services\Execution\Execution::SHIP);
+                Execution::authorize($user, Execution::SHIP);
             }
             $code = $this->normalise($code);
             [$pallet, $carton] = $this->lockUnitsFor($code);
@@ -392,6 +395,8 @@ class ShipmentLoadingService
             // quality release or gained a held unit since it was scanned.
             // All or nothing: one unit that may not leave stops the whole load.
             $this->lockWorkOrders($shipment, $loaded);
+            DB::table('execution_sales_lines')->whereIn('id', DB::table('execution_dispatch_units')
+                ->where('shipment_id', $shipment->id)->select('sales_line_id'))->orderBy('id')->lockForUpdate()->get(['id']);
             $this->lockLoadedUnits($loaded);
             $refusals = $loaded
                 ->map(fn (ShipmentItem $i) => ($i->pallet || $i->carton) ? $this->blocker($shipment, $i->unit_type === ShipmentItem::TYPE_PALLET ? $i->pallet : null, $i->unit_type === ShipmentItem::TYPE_CARTON ? $i->carton : null) : null)
@@ -403,7 +408,7 @@ class ShipmentLoadingService
                 ])]);
             }
 
-            app(\App\Services\Execution\SalesDispatchService::class)->issue($shipment, $loaded, $user);
+            app(SalesDispatchService::class)->issue($shipment, $loaded, $user);
             $now = now();
             foreach ($loaded as $item) {
                 if ($item->unit_type === ShipmentItem::TYPE_PALLET && $item->pallet) {
@@ -423,10 +428,10 @@ class ShipmentLoadingService
                 'confirmed_by_id' => $user->id,
                 'short_reason' => $missing > 0 ? $reason : null,
             ]);
-            app(\App\Services\Traceability\ShippedPackingList::class)->freeze($shipment, $loaded);
+            app(ShippedPackingList::class)->freeze($shipment, $loaded);
 
             return $shipment;
-        });
+        }, attempts: 3);
     }
 
     /** Call the load off. Nothing ships; the log stays. */
@@ -699,7 +704,7 @@ class ShipmentLoadingService
             ]);
         }
 
-        return app(\App\Services\Execution\SalesDispatchService::class)->reason($shipment, $pallet, $carton, $checkManifest);
+        return app(SalesDispatchService::class)->reason($shipment, $pallet, $carton, $checkManifest);
     }
 
     /**

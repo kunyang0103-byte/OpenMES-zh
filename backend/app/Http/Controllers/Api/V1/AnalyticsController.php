@@ -13,6 +13,7 @@ use App\Models\WorkOrder;
 use App\Models\WorkOrderOutputEntry;
 use App\Services\Production\OperatorProductionRateService;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -25,55 +26,34 @@ class AnalyticsController extends Controller
     {
         $lineId = $request->lineId();
 
-        $query = WorkOrder::query();
-        if ($lineId) {
-            $query->where('line_id', $lineId);
-        }
+        $orders = WorkOrder::when($lineId, fn ($q) => $q->where('line_id', $lineId))
+            ->selectRaw("COUNT(*) AS total_work_orders,
+                COUNT(CASE WHEN status = 'PENDING' THEN 1 END) AS pending_work_orders,
+                COUNT(CASE WHEN status IN ('ACCEPTED', 'IN_PROGRESS') THEN 1 END) AS in_progress_work_orders,
+                COUNT(CASE WHEN status IN ('PENDING', 'ACCEPTED', 'IN_PROGRESS') THEN 1 END) AS active_work_orders,
+                COUNT(CASE WHEN status = 'DONE' THEN 1 END) AS completed_work_orders,
+                COUNT(CASE WHEN status = 'DONE' AND completed_at >= ? THEN 1 END) AS done_today_work_orders,
+                COUNT(CASE WHEN status = 'BLOCKED' THEN 1 END) AS blocked_work_orders", [today()])
+            ->toBase()->first();
 
-        $todayStart = Carbon::now()->startOfDay();
+        // Batches and issues inherit tenancy from their parent records.
+        $batches = Batch::whereHas('workOrder', fn ($q) => $lineId ? $q->where('line_id', $lineId) : $q->withTrashed())
+            ->selectRaw("COUNT(*) AS total_batches, COUNT(CASE WHEN status = 'IN_PROGRESS' THEN 1 END) AS active_batches")
+            ->toBase()->first();
+
+        $issues = $this->issues($lineId)
+            ->join('issue_types', 'issues.issue_type_id', '=', 'issue_types.id')
+            ->whereIn('issues.status', ['OPEN', 'ACKNOWLEDGED'])
+            ->selectRaw("COUNT(CASE WHEN issues.status = 'OPEN' THEN 1 END) AS open_issues,
+                COUNT(CASE WHEN issues.blocks_work_order THEN 1 END) AS blocking_issues,
+                COUNT(CASE WHEN issues.status = 'OPEN' AND issue_types.severity = 'CRITICAL'
+                    AND issue_types.deleted_at IS NULL THEN 1 END) AS critical_issues")
+            ->toBase()->first();
 
         $stats = [
-            // Work orders
-            'total_work_orders' => (clone $query)->count(),
-            'pending_work_orders' => (clone $query)->where('status', 'PENDING')->count(),
-            // "In progress (incl. accepted)" matches the web dashboard label.
-            'in_progress_work_orders' => (clone $query)->whereIn('status', ['ACCEPTED', 'IN_PROGRESS'])->count(),
-            'active_work_orders' => (clone $query)->whereIn('status', ['PENDING', 'ACCEPTED', 'IN_PROGRESS'])->count(),
-            'completed_work_orders' => (clone $query)->where('status', 'DONE')->count(),
-            // completed_at, not updated_at: any later edit to an old order
-            // (a note, a priority) used to count it as done today.
-            'done_today_work_orders' => (clone $query)
-                ->where('status', 'DONE')
-                ->where('completed_at', '>=', $todayStart)
-                ->count(),
-            'blocked_work_orders' => (clone $query)->where('status', 'BLOCKED')->count(),
-
-            // Batches
-            'total_batches' => Batch::when($lineId, function ($q) use ($lineId) {
-                $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-            })->count(),
-            'active_batches' => Batch::where('status', 'IN_PROGRESS')
-                ->when($lineId, function ($q) use ($lineId) {
-                    $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-                })->count(),
-
-            // Issues
-            'open_issues' => Issue::where('status', 'OPEN')
-                ->when($lineId, function ($q) use ($lineId) {
-                    $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-                })->count(),
-            // Issues that block their work order AND status is OPEN/ACKNOWLEDGED.
-            'blocking_issues' => Issue::whereIn('status', ['OPEN', 'ACKNOWLEDGED'])
-                ->where('blocks_work_order', true)
-                ->when($lineId, function ($q) use ($lineId) {
-                    $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-                })->count(),
-            'critical_issues' => Issue::where('status', 'OPEN')
-                ->whereHas('issueType', fn ($q) => $q->where('severity', 'CRITICAL'))
-                ->when($lineId, function ($q) use ($lineId) {
-                    $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-                })->count(),
-
+            ...array_map('intval', (array) $orders),
+            ...array_map('intval', (array) $batches),
+            ...array_map('intval', (array) $issues),
             // Lines with at least one active (PENDING/ACCEPTED/IN_PROGRESS/BLOCKED) work order
             'active_lines' => Line::where('is_active', true)
                 ->whereHas('workOrders', fn ($q) => $q->whereIn('status', ['PENDING', 'ACCEPTED', 'IN_PROGRESS', 'BLOCKED']))
@@ -95,24 +75,32 @@ class AnalyticsController extends Controller
         // the end day — the whole window, when it was a single day.
         $endExclusive = Carbon::parse($request->query('end_date', Carbon::now()->toDateString()))->addDay()->startOfDay();
 
-        $metrics = Line::with(['workOrders' => function ($query) use ($start, $endExclusive) {
-            $query->where('created_at', '>=', $start)->where('created_at', '<', $endExclusive);
-        }])
-            ->get()
-            ->map(function ($line) {
-                return [
-                    'line_id' => $line->id,
-                    'line_name' => $line->name,
-                    'line_code' => $line->code,
-                    'total_work_orders' => $line->workOrders->count(),
-                    'completed' => $line->workOrders->where('status', 'DONE')->count(),
-                    'in_progress' => $line->workOrders->where('status', 'IN_PROGRESS')->count(),
-                    'pending' => $line->workOrders->where('status', 'PENDING')->count(),
-                    'blocked' => $line->workOrders->where('status', 'BLOCKED')->count(),
-                    'total_planned_qty' => $line->workOrders->sum('planned_qty'),
-                    'total_produced_qty' => $line->workOrders->sum('produced_qty'),
-                ];
-            });
+        $totals = WorkOrder::where('created_at', '>=', $start)->where('created_at', '<', $endExclusive)
+            ->groupBy('line_id')
+            ->selectRaw("line_id, COUNT(*) as total,
+                COUNT(CASE WHEN status = 'DONE' THEN 1 END) as completed,
+                COUNT(CASE WHEN status = 'IN_PROGRESS' THEN 1 END) as in_progress,
+                COUNT(CASE WHEN status = 'PENDING' THEN 1 END) as pending,
+                COUNT(CASE WHEN status = 'BLOCKED' THEN 1 END) as blocked,
+                SUM(planned_qty) as planned, SUM(produced_qty) as produced")
+            ->toBase()->get()->keyBy('line_id');
+
+        $metrics = Line::get(['id', 'name', 'code'])->map(function ($line) use ($totals) {
+            $row = $totals->get($line->id);
+
+            return [
+                'line_id' => $line->id,
+                'line_name' => $line->name,
+                'line_code' => $line->code,
+                'total_work_orders' => (int) $row?->total,
+                'completed' => (int) $row?->completed,
+                'in_progress' => (int) $row?->in_progress,
+                'pending' => (int) $row?->pending,
+                'blocked' => (int) $row?->blocked,
+                'total_planned_qty' => (float) $row?->planned,
+                'total_produced_qty' => (float) $row?->produced,
+            ];
+        });
 
         return response()->json(['data' => $metrics]);
     }
@@ -131,11 +119,17 @@ class AnalyticsController extends Controller
             ->when($lineId, function ($q) use ($lineId) {
                 $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
             })
-            ->where('completed_at', '>=', Carbon::now()->subDays($days))
-            ->with('workOrder.productType')
-            ->get();
+            ->whereHas('workOrder', fn ($q) => $q->withTrashed())
+            ->where('completed_at', '>=', Carbon::now()->subDays($days));
+        $minutes = DB::getDriverName() === 'pgsql'
+            ? 'EXTRACT(EPOCH FROM (completed_at - started_at)) / 60.0'
+            : "(strftime('%s', completed_at) - strftime('%s', started_at)) / 60.0";
+        $totals = (clone $completedBatches)->selectRaw("COUNT(*) as total, AVG($minutes) as average")->toBase()->first();
 
-        $cycleTimeData = $completedBatches->map(function ($batch) {
+        $batches = $completedBatches->with(['workOrder:id,order_no,product_type_id', 'workOrder.productType:id,name'])
+            ->orderByDesc('completed_at')->orderByDesc('id')->limit(2000)
+            ->get(['id', 'work_order_id', 'target_qty', 'produced_qty', 'started_at', 'completed_at']);
+        $cycleTimeData = $batches->map(function ($batch) {
             $startedAt = Carbon::parse($batch->started_at);
             $completedAt = Carbon::parse($batch->completed_at);
             $cycleTimeMinutes = $startedAt->diffInMinutes($completedAt);
@@ -152,14 +146,15 @@ class AnalyticsController extends Controller
             ];
         });
 
-        $avgCycleTime = $cycleTimeData->avg('cycle_time_minutes') ?? 0;
+        $avgCycleTime = (float) $totals->average;
 
         return response()->json([
             'data' => [
                 'batches' => $cycleTimeData->values(),
                 'average_cycle_time_minutes' => round($avgCycleTime, 2),
                 'average_cycle_time_hours' => round($avgCycleTime / 60, 2),
-                'total_batches' => $cycleTimeData->count(),
+                'total_batches' => (int) $totals->total,
+                'truncated' => $totals->total > $batches->count(),
             ],
         ]);
     }
@@ -201,6 +196,14 @@ class AnalyticsController extends Controller
         ]);
     }
 
+    private function issues(?int $lineId): Builder
+    {
+        return Issue::whereHas('issueType', fn ($q) => $q->withTrashed())
+            ->when($lineId, fn ($q) => $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId)),
+                fn ($q) => $q->where(fn ($parent) => $parent->whereNull('work_order_id')
+                    ->orWhereHas('workOrder', fn ($order) => $order->withTrashed())));
+    }
+
     /**
      * Get issue statistics and trends
      */
@@ -211,37 +214,21 @@ class AnalyticsController extends Controller
 
         $startDate = Carbon::now()->subDays($days);
 
-        // Issues by type
-        $issuesByType = Issue::selectRaw('issue_types.name as type_name, COUNT(*) as count')
-            ->join('issue_types', 'issues.issue_type_id', '=', 'issue_types.id')
-            ->when($lineId, function ($q) use ($lineId) {
-                $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-            })
-            ->where('issues.reported_at', '>=', $startDate)
-            ->groupBy('issue_types.name')
-            ->get();
+        $query = $this->issues($lineId)->where('issues.reported_at', '>=', $startDate);
 
-        // Issues by status
-        $issuesByStatus = Issue::selectRaw('status, COUNT(*) as count')
-            ->when($lineId, function ($q) use ($lineId) {
-                $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-            })
-            ->where('reported_at', '>=', $startDate)
-            ->groupBy('status')
-            ->get();
+        $issuesByType = (clone $query)->selectRaw('issue_types.name as type_name, COUNT(*) as count')
+            ->join('issue_types', 'issues.issue_type_id', '=', 'issue_types.id')
+            ->groupBy('issue_types.name')
+            ->orderByDesc('count')->orderBy('issue_types.name')->limit(2000)->get();
+
+        $issuesByStatus = (clone $query)->selectRaw('status, COUNT(*) as count')
+            ->groupBy('status')->get();
 
         // Average resolution time
-        $avgResolutionTime = Issue::whereNotNull('resolved_at')
-            ->whereNotNull('reported_at')
-            ->when($lineId, function ($q) use ($lineId) {
-                $q->whereHas('workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-            })
-            ->where('reported_at', '>=', $startDate)
-            ->get()
-            ->map(function ($issue) {
-                return Carbon::parse($issue->reported_at)->diffInMinutes($issue->resolved_at);
-            })
-            ->avg();
+        $minutes = DB::getDriverName() === 'pgsql'
+            ? 'EXTRACT(EPOCH FROM (resolved_at - reported_at)) / 60.0'
+            : "(strftime('%s', resolved_at) - strftime('%s', reported_at)) / 60.0";
+        $avgResolutionTime = $query->whereNotNull('resolved_at')->toBase()->avg(DB::raw($minutes));
 
         return response()->json([
             'data' => [
@@ -265,16 +252,15 @@ class AnalyticsController extends Controller
 
         $stepStats = BatchStep::where('status', 'DONE')
             ->whereNotNull('duration_minutes')
-            ->when($lineId, function ($q) use ($lineId) {
-                $q->whereHas('batch.workOrder', fn ($wo) => $wo->where('line_id', $lineId));
-            })
+            ->whereHas('batch', fn ($batch) => $batch->when(! $lineId, fn ($q) => $q->withTrashed())
+                ->whereHas('workOrder', fn ($order) => $lineId ? $order->where('line_id', $lineId) : $order->withTrashed()))
             ->where(function ($q) use ($startDate) {
                 $q->whereNull('completed_at')
                     ->orWhere('completed_at', '>=', $startDate);
             })
             ->selectRaw('name, AVG(duration_minutes) as avg_duration, COUNT(*) as count')
             ->groupBy('name')
-            ->orderBy('avg_duration', 'desc')
+            ->orderBy('avg_duration', 'desc')->limit(2000)
             ->get();
 
         return response()->json([

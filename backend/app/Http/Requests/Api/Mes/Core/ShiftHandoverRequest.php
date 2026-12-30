@@ -2,11 +2,11 @@
 
 namespace App\Http\Requests\Api\Mes\Core;
 
-use App\Models\Line;
 use App\Scopes\TenantScope;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\ValidationException;
 
 class ShiftHandoverRequest extends FormRequest
 {
@@ -33,10 +33,14 @@ class ShiftHandoverRequest extends FormRequest
     public function lineId(): ?int
     {
         if ($this->validated('line_id') === null) {
+            if ($this->route()->getActionMethod() !== 'index' && ! TenantScope::unrestrictedLines($this->user())) {
+                throw ValidationException::withMessages(['line_id' => '请选择有权限的交接产线。']);
+            }
+
             return null;
         }
 
-        return Line::withoutGlobalScope(TenantScope::class)->where('tenant_id', $this->user()->tenant_id)
+        return TenantScope::linesFor($this->user()->tenant_id, $this->user())
             ->findOrFail($this->validated('line_id'))->id;
     }
 

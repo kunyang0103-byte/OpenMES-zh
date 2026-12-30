@@ -2,12 +2,12 @@
 
 namespace App\Http\Requests\Api\V1;
 
+use App\Http\Requests\LotSequenceRequest;
 use App\Models\LotSequence;
 use App\Rules\ValidLotPattern;
-use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
-class StoreLotSequenceRequest extends FormRequest
+class StoreLotSequenceRequest extends LotSequenceRequest
 {
     public function authorize(): bool
     {
@@ -18,7 +18,7 @@ class StoreLotSequenceRequest extends FormRequest
     {
         return [
             'name' => ['required', 'string', 'max:50'],
-            'product_type_id' => ['nullable', 'exists:product_types,id', 'unique:lot_sequences,product_type_id'],
+            'product_type_id' => $this->productRules(),
             'pattern' => ['nullable', 'string', 'max:100', new ValidLotPattern],
             'prefix' => ['required_without:pattern', 'nullable', 'string', 'max:20'],
             'suffix' => ['nullable', 'string', 'max:20'],

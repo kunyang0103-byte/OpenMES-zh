@@ -79,15 +79,23 @@ class PlannerFollowsStaffingTest extends TestCase
     public function test_the_planner_watches_columns_its_shape_carries(): void
     {
         $planner = file_get_contents(resource_path('js/Pages/admin/schedule/Planner.jsx'));
-        preg_match_all('/<ShapeChangeWatcher shape="([a-z_]+)" fields=\{\[([^\]]*)\]\}/', $planner, $watchers, PREG_SET_ORDER);
+        $constants = [];
+        preg_match_all('/const\s+([A-Z0-9_]+)\s*=\s*\[([^\]]*)\]/', $planner, $defs, PREG_SET_ORDER);
+        foreach ($defs as [, $name, $items]) {
+            $constants[$name] = $items;
+        }
+        preg_match_all('/<ShapeChangeWatcher shape="([a-z_]+)" fields=\{(?:\[([^\]]*)\]|([A-Z0-9_]+))\}/', $planner, $watchers, PREG_SET_ORDER);
         $this->assertNotEmpty($watchers);
 
         $registry = app(ShapeRegistry::class);
         $staffing = false;
-        foreach ($watchers as [, $shape, $fields]) {
+        foreach ($watchers as $match) {
+            $shape = $match[1];
+            $fields = $match[2] !== '' ? $match[2] : ($constants[$match[3] ?? ''] ?? '');
             $columns = $registry->find($shape)?->columns();
             $this->assertNotNull($columns, "the planner watches unknown shape {$shape}");
             preg_match_all("/'([a-z_]+)'/", $fields, $names);
+            $this->assertNotEmpty($names[1], "the planner watches no fields on {$shape}");
             foreach ($names[1] as $field) {
                 $this->assertContains($field, $columns, "{$shape} carries no {$field}, so the planner would never see it change");
             }

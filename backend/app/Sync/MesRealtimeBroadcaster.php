@@ -100,7 +100,14 @@ class MesRealtimeBroadcaster
             }
         });
         $events->listen([JobProcessed::class, JobFailed::class, CommandFinished::class, RequestHandled::class], function (): void {
-            if (self::atCommitBoundary(DB::connection())) {
+            if (self::$queued === []) {
+                return;
+            }
+            try {
+                if (self::atCommitBoundary(DB::connection())) {
+                    self::reset();
+                }
+            } catch (Throwable) {
                 self::reset();
             }
         });

@@ -10,21 +10,17 @@ use Illuminate\Validation\Rule;
 /**
  * Query parameters for `GET /api/v1/work-orders`.
  *
- * Every parameter is optional, and a request without any of the new ones
- * (`page`, `per_page`, `search`, `due_from`, `due_to`, `include`) gets exactly
- * the legacy response: every visible order, unpaginated, with `line`,
- * `product_type` and `batches.steps` loaded.
- *
- * Pagination is switched on by `page` alone. `per_page` only sizes the pages
- * and is ignored without `page`: the mobile app has long sent `per_page=100`
- * and `per_page=200` to this endpoint, which never paginated, and it relies on
- * getting every order back.
+ * Only page opts into pagination. Legacy callers get a bounded data array
+ * with the same fields and relations, regardless of per_page. Full snapshots
+ * and nested step histories use a smaller budget than simple summary rows.
  */
 class ListWorkOrdersRequest extends FormRequest
 {
     public const DEFAULT_PER_PAGE = 25;
 
     public const MAX_PER_PAGE = 100;
+
+    public const MAX_PAGE = 1_000_000;
 
     /**
      * `include` token => Eloquent relation. The keys are the JSON keys the
@@ -37,7 +33,12 @@ class ListWorkOrdersRequest extends FormRequest
         'batches.steps' => 'batches.steps',
     ];
 
-    public const MAX_PAGE = 1_000_000;
+    public function unpagedLimit(): int
+    {
+        return $this->columns() !== null && ! in_array('batches.steps', $this->relations(), true)
+            ? 2000
+            : self::MAX_PER_PAGE;
+    }
 
     public function authorize(): bool
     {

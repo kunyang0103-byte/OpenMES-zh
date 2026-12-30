@@ -3,6 +3,8 @@ import { Head, Link, router, usePage } from '@inertiajs/react';
 import { ConfirmDialog, Icon, SegmentedControl } from '@openmes/ui';
 import AppLayout from '../../../../layouts/AppLayout';
 import Tooltip from '../../../../components/Tooltip';
+import { fmtKey, parseDate } from '@openmes/ui/planner';
+import { usePlantDate } from '../../../../lib/usePlantDate';
 import { formatDate, __ } from '../../../../lib/i18n';
 
 // ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -122,8 +124,8 @@ export default function EmployeeDay() {
         activities = [], customTypes = [], typeMeta = {},
     } = usePage().props;
 
-    const dateObj = new Date(date);
-    const isToday = dateObj.toISOString().slice(0, 10) === new Date().toISOString().slice(0, 10);
+    const today = usePlantDate();
+    const isToday = date === today;
     const nowMin = isToday ? (new Date().getHours() * 60 + new Date().getMinutes()) : null;
 
     const sums = {};
@@ -133,9 +135,9 @@ export default function EmployeeDay() {
 
     // 7-day strip: 3 days before and 3 days after
     const dayStrip = Array.from({ length: 7 }, (_, i) => {
-        const d = new Date(date);
+        const d = parseDate(date);
         d.setDate(d.getDate() + (i - 3));
-        return d.toISOString().slice(0, 10);
+        return fmtKey(d);
     });
 
     const navTo = (params) => router.get('/admin/schedule/employees', params, { preserveState: false });
@@ -235,7 +237,7 @@ export default function EmployeeDay() {
                         <div className="flex flex-wrap justify-between items-start gap-3">
                             <div>
                                 <div className="font-mono text-[10px] tracking-wider font-bold uppercase text-om-accent">
-                                    {formatDate(dateObj, { weekday: 'short', day: 'numeric', month: 'short' })}
+                                    {formatDate(date, { weekday: 'short', day: 'numeric', month: 'short' })}
                                 </div>
                                 <div className="text-lg md:text-xl font-bold text-om-ink mt-1">
                                     {fmtMins(totalWork + totalBreaks + (sums.maint ?? 0) + (sums.meeting ?? 0) + (sums.training ?? 0) + (sums.travel ?? 0))} {__('planned')}

@@ -533,14 +533,21 @@ class WallboardService
     {
         $day = $businessDate ?? today()->toDateString();
         Validator::make(['business_date' => $day], ['business_date' => 'required|date_format:Y-m-d'])->validate();
-        $lines = $this->lines($tenantId)->get(['id', 'code']);
-        $records = $this->staffing($tenantId)->whereIntegerInRaw('line_id', $lines->modelKeys())->where('business_date', '<=', $day)
-            ->latest('business_date')->latest('updated_at')->latest('id')->get();
-        $shift = $records->first()?->shift_name ?? ExecutionShiftStaffing::DEFAULT_SHIFT;
-        $latest = $records->where('shift_name', $shift)->groupBy('line_id')->map->first();
+        $history = $this->staffing($tenantId)->where('business_date', '<=', $day)
+            ->latest('business_date')->latest('updated_at')->latest('id');
+        $header = (clone $history)->whereIn('line_id', $this->lines($tenantId)->reorder()->select('id'))
+            ->first(['shift_name', 'template_name']);
+        $shift = $header?->shift_name ?? ExecutionShiftStaffing::DEFAULT_SHIFT;
+
+        // Keep a single shift across the template. Seek its last record per active line.
+        $lines = $this->lines($tenantId)->select('id', 'code')
+            ->addSelect(['staffing_id' => $history->select('id')->where('shift_name', $shift)
+                ->whereColumn('line_id', 'lines.id')->limit(1)])->get();
+        $latest = $this->staffing($tenantId)->whereIntegerInRaw('id', $lines->pluck('staffing_id')->filter())
+            ->get(['line_id', ...array_keys(self::STAFFING_RULES)])->keyBy('line_id');
 
         return [
-            'template_name' => $records->first()?->template_name ?? 'Shift staffing',
+            'template_name' => $header?->template_name ?? 'Shift staffing',
             'business_date' => $day,
             'shift' => $shift,
             'lines' => $lines->map(fn (Line $line) => [

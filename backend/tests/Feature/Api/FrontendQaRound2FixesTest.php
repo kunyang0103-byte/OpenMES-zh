@@ -220,8 +220,11 @@ class FrontendQaRound2FixesTest extends TestCase
             ->assertInertia(fn (Assert $page) => $page->has('auditLogs.data', 2)
                 ->where('auditLogs.data.0.before_state', null)
                 ->where('auditLogs.data.0.after_state.bind_password', '[REDACTED]'));
-        $this->get('/admin/audit-logs/export')->assertOk()->assertDontSee($secret)
-            ->assertDontSee('foreign_action')->assertSee('[REDACTED]')->assertSee('新名称');
+        $csv = $this->get('/admin/audit-logs/export')->assertOk()->streamedContent();
+        $this->assertStringNotContainsString($secret, $csv);
+        $this->assertStringNotContainsString('foreign_action', $csv);
+        $this->assertStringContainsString('[REDACTED]', $csv);
+        $this->assertStringContainsString('新名称', $csv);
         $this->assertSame($secret, $entry->fresh()->before_state['password']);
     }
 
@@ -241,7 +244,7 @@ class FrontendQaRound2FixesTest extends TestCase
         ] as $query => $ids) {
             $rows = $this->get('/admin/audit-logs?'.$query)->assertOk()->inertiaProps('auditLogs.data');
             $this->assertSame($ids, array_column($rows, 'entity_id'));
-            $csv = $this->get('/admin/audit-logs/export?'.$query)->assertOk()->getContent();
+            $csv = $this->get('/admin/audit-logs/export?'.$query)->assertOk()->streamedContent();
             $lines = array_slice(explode("\r\n", trim($csv)), 1);
             $this->assertSame(array_map(fn ($id) => 'User #'.$id, $ids),
                 array_map(fn ($line) => str_getcsv($line, escape: '')[2], $lines));

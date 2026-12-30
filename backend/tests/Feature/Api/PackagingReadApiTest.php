@@ -5,6 +5,8 @@ namespace Tests\Feature\Api;
 use App\Models\LabelTemplate;
 use App\Models\Pallet;
 use App\Models\User;
+use App\Models\WorkOrder;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -19,7 +21,7 @@ class PackagingReadApiTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
     }
 
     private function auth(string $role)
@@ -59,7 +61,7 @@ class PackagingReadApiTest extends TestCase
 
     public function test_admin_can_crud_pallet(): void
     {
-        $wo = \App\Models\WorkOrder::factory()->create();
+        $wo = WorkOrder::factory()->create();
 
         $create = $this->auth('Admin')->postJson('/api/v1/pallets', [
             'work_order_id' => $wo->id, 'qty' => 10, 'status' => 'open', 'location' => 'A-1',
@@ -83,7 +85,7 @@ class PackagingReadApiTest extends TestCase
 
     public function test_pallet_form_meta_lists_statuses_and_work_orders(): void
     {
-        \App\Models\WorkOrder::factory()->create();
+        WorkOrder::factory()->create();
         $this->auth('Supervisor')->getJson('/api/v1/pallets/meta')
             ->assertStatus(200)
             ->assertJsonStructure(['data' => ['statuses' => [['value', 'label']], 'work_orders' => [['id', 'order_no']]]]);
@@ -91,7 +93,7 @@ class PackagingReadApiTest extends TestCase
 
     public function test_operator_cannot_create_pallet(): void
     {
-        $wo = \App\Models\WorkOrder::factory()->create();
+        $wo = WorkOrder::factory()->create();
         $this->auth('Operator')->postJson('/api/v1/pallets', [
             'work_order_id' => $wo->id, 'status' => 'open',
         ])->assertStatus(403);
@@ -143,17 +145,20 @@ class PackagingReadApiTest extends TestCase
         // A second default of the same type demotes the first.
         $second = $this->auth('Admin')->postJson('/api/v1/label-templates', array_merge($payload, ['name' => 'WO label 2']));
         $secondId = $second->json('data.id');
-        $this->assertFalse(\App\Models\LabelTemplate::find($id)->is_default);
+        $this->assertFalse(LabelTemplate::find($id)->is_default);
 
         $this->auth('Admin')->patchJson("/api/v1/label-templates/{$id}", array_merge($payload, ['name' => 'WO renamed', 'is_default' => false]))
             ->assertStatus(200)->assertJsonPath('data.name', 'WO renamed');
 
         $this->auth('Admin')->postJson("/api/v1/label-templates/{$id}/set-default")
             ->assertStatus(200)->assertJsonPath('data.is_default', true);
-        $this->assertFalse(\App\Models\LabelTemplate::find($secondId)->is_default);
+        $this->assertFalse(LabelTemplate::find($secondId)->is_default);
 
-        $this->auth('Admin')->deleteJson("/api/v1/label-templates/{$id}")->assertStatus(204);
-        $this->assertSoftDeleted('label_templates', ['id' => $id]);
+        $this->auth('Admin')->deleteJson("/api/v1/label-templates/{$id}")->assertUnprocessable()->assertJsonValidationErrors('is_default');
+        $this->auth('Admin')->deleteJson("/api/v1/label-templates/{$secondId}")->assertNoContent();
+        $this->assertSoftDeleted('label_templates', ['id' => $secondId]);
+        $this->auth('Admin')->deleteJson("/api/v1/label-templates/{$id}")->assertUnprocessable()->assertJsonValidationErrors('type');
+        $this->assertNotSoftDeleted('label_templates', ['id' => $id]);
     }
 
     public function test_create_label_template_validates_enums(): void

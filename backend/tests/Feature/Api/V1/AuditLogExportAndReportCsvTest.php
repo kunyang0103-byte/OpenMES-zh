@@ -144,10 +144,11 @@ class AuditLogExportAndReportCsvTest extends TestCase
     private function csvRows(TestResponse $response): array
     {
         $response->assertOk()->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
-        $csv = $response->getContent();
+        $csv = $response->streamedContent();
         $this->assertTrue(mb_check_encoding($csv, 'UTF-8'));
         $stream = fopen('php://memory', 'r+');
-        fwrite($stream, $csv);
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $csv);
+        fwrite($stream, substr($csv, 3));
         rewind($stream);
         $rows = [];
         while (($row = fgetcsv($stream, escape: '')) !== false) {

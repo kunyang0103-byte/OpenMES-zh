@@ -7,6 +7,7 @@ use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Import\RowMapper;
 use App\Support\Units\UnitNormalizer;
 
 /**
@@ -85,12 +86,25 @@ class BomImportService
                     ));
                 }
 
-                $quantity = (float) ($component['quantity_per_unit'] ?? 0);
-
-                if ($quantity <= 0) {
-                    return $this->error('components', __("Quantity per unit for ':code' must be greater than 0", [
-                        'code' => $materialCode,
-                    ]));
+                $rawQuantity = $component['quantity_per_unit'] ?? null;
+                $quantity = is_string($rawQuantity) ? RowMapper::normaliseNumber(trim(mb_convert_kana($rawQuantity, 'as', 'UTF-8'))) : $rawQuantity;
+                if ($quantity === null || is_bool($quantity) || ! is_numeric($quantity) || ! is_finite((float) $quantity)
+                    || round((float) $quantity, 4) <= 0 || round((float) $quantity, 4) >= 100_000_000) {
+                    return $this->error('components', "物料 {$materialCode} 的单台用量保留四位小数后必须大于 0 且小于 1 亿。");
+                }
+                $rawScrap = $component['scrap_percentage'] ?? 0;
+                $scrap = is_string($rawScrap) ? RowMapper::normaliseNumber(trim(mb_convert_kana($rawScrap, 'as', 'UTF-8'))) : $rawScrap;
+                if ($scrap === null || is_bool($scrap) || ! is_numeric($scrap) || ! is_finite((float) $scrap) || (float) $scrap < 0 || (float) $scrap > 100) {
+                    return $this->error('components', "物料 {$materialCode} 的报废率必须在 0 到 100 之间。");
+                }
+                $notes = $component['notes'] ?? '';
+                if (! is_string($notes) || mb_strlen($notes) > 1000 || str_contains($notes, "\0")) {
+                    return $this->error('components', "物料 {$materialCode} 的备注须为不超过 1000 个字符的文本，且不能包含空字符。");
+                }
+                if (isset($component['sort_order']) && filter_var($component['sort_order'], FILTER_VALIDATE_INT, [
+                    'options' => ['min_range' => 0, 'max_range' => 2147483647],
+                ]) === false) {
+                    return $this->error('components', "物料 {$materialCode} 的排序必须为有效的非负整数。");
                 }
 
                 if (isset($resolved[$material->id])) {
@@ -101,8 +115,8 @@ class BomImportService
 
                 $resolved[$material->id] = [
                     'material_id' => $material->id,
-                    'quantity_per_unit' => $quantity,
-                    'scrap_percentage' => (float) ($component['scrap_percentage'] ?? 0),
+                    'quantity_per_unit' => round((float) $quantity, 4),
+                    'scrap_percentage' => round((float) $scrap, 2),
                     'notes' => $component['notes'] ?? null,
                     'sort_order' => (int) ($component['sort_order'] ?? $position),
                 ];

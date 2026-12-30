@@ -1,6 +1,6 @@
 import Echo from 'laravel-echo';
 import Pusher from 'pusher-js';
-import { APP_PREFIX, appPath } from '../mes/lib/appPath.js';
+import { APP_PREFIX } from '../mes/lib/appPath.js';
 
 /**
  * Single app-wide WebSocket to Laravel Reverb (Pusher protocol). One connection
@@ -14,16 +14,20 @@ import { APP_PREFIX, appPath } from '../mes/lib/appPath.js';
 window.Pusher = Pusher;
 
 const isHttps = window.location.protocol === 'https:';
+// Inertia pages can be mounted outside the /mes router.
+const mount = document.querySelector('meta[name="mes-prefix"]')?.content;
+const prefix = APP_PREFIX || (mount && /^(?:\/[a-zA-Z0-9_-]+)+$/.test(mount)
+    && window.location.pathname.startsWith(mount + '/') ? mount : '');
 const port = window.location.port
     ? Number(window.location.port)
     : (isHttps ? 443 : 80);
 
 const options = {
     broadcaster: 'reverb',
-    key: import.meta.env.VITE_REVERB_APP_KEY || 'openmeskey',
+    key: document.querySelector('meta[name="reverb-key"]')?.content?.trim() || import.meta.env.VITE_REVERB_APP_KEY,
     wsHost: window.location.hostname,
-    wsPath: APP_PREFIX,
-    authEndpoint: appPath('/broadcasting/auth'),
+    wsPath: prefix,
+    authEndpoint: prefix + '/broadcasting/auth',
     wsPort: port,
     wssPort: port,
     forceTLS: isHttps,

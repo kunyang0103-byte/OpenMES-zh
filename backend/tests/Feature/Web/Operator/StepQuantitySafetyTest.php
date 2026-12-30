@@ -4,17 +4,28 @@ namespace Tests\Feature\Web\Operator;
 
 use App\Models\Batch;
 use App\Models\BatchStep;
+use App\Models\Issue;
+use App\Models\IssueType;
 use App\Models\Line;
+use App\Models\LineStatus;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
+use App\Models\QualityControlTask;
+use App\Models\QualityControlTrigger;
+use App\Models\ScrapEntry;
+use App\Models\ScrapReason;
+use App\Models\Shift;
 use App\Models\TemplateStep;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderShiftEntry;
 use App\Services\WorkOrder\BatchService;
+use App\Services\WorkOrder\MachineProductionService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\ProductionFlow;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Laravel\Sanctum\Sanctum;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -39,6 +50,7 @@ class StepQuantitySafetyTest extends TestCase
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
     }
 
     /** One batch of 10 through three plain sequential steps. */
@@ -122,8 +134,8 @@ class StepQuantitySafetyTest extends TestCase
         $batch = $this->makeBatch();
         $service = app(BatchService::class);
         $service->startStep($this->step($batch, 1), $this->operator);
-        $type = \App\Models\IssueType::factory()->blocking()->create();
-        \App\Models\Issue::factory()->create(['work_order_id' => $batch->work_order_id, 'issue_type_id' => $type->id, 'status' => 'OPEN']);
+        $type = IssueType::factory()->blocking()->create();
+        Issue::factory()->create(['work_order_id' => $batch->work_order_id, 'issue_type_id' => $type->id, 'status' => 'OPEN']);
         $this->assertTrue($batch->workOrder->fresh()->isBlocked());
         try {
             $service->recordQuantity($this->step($batch, 1), $this->operator, 4);
@@ -141,8 +153,8 @@ class StepQuantitySafetyTest extends TestCase
         $service = app(BatchService::class);
         $service->startStep($this->step($batch, 1), $this->operator);
         $service->recordQuantity($this->step($batch, 1), $this->operator, 0, 2);
-        $entry = \App\Models\ScrapEntry::where('batch_step_id', $this->step($batch, 1)->id)->firstOrFail();
-        \Laravel\Sanctum\Sanctum::actingAs($this->operator, ['*']);
+        $entry = ScrapEntry::where('batch_step_id', $this->step($batch, 1)->id)->firstOrFail();
+        Sanctum::actingAs($this->operator, ['*']);
         $this->patchJson('/api/v1/scrap-entries/'.$entry->id, ['quantity' => 3])->assertUnprocessable()->assertJsonValidationErrors('quantity');
         $this->assertEquals(2, $this->step($batch, 1)->scrap_qty);
         $this->assertEquals(2, $entry->fresh()->quantity);
@@ -152,10 +164,10 @@ class StepQuantitySafetyTest extends TestCase
     {
         ProductionFlow::set(ProductionFlow::TRANSFER);
         $batch = $this->makeBatch();
-        $shift = \App\Models\Shift::create(['line_id' => $this->line->id, 'name' => 'Day', 'code' => 'D', 'start_time' => '06:00', 'end_time' => '14:00', 'is_active' => true]);
+        $shift = Shift::create(['line_id' => $this->line->id, 'name' => 'Day', 'code' => 'D', 'start_time' => '06:00', 'end_time' => '14:00', 'is_active' => true]);
         $this->actingAsOperator()->post('/operator/workstation/'.$batch->work_order_id.'/shift-entry', ['shift_id' => $shift->id, 'quantity' => 10])
             ->assertSessionHasErrors('quantity');
-        $entry = \App\Models\WorkOrderShiftEntry::create(['work_order_id' => $batch->work_order_id, 'shift_id' => $shift->id, 'quantity' => 1, 'user_id' => $this->operator->id, 'production_date' => today()]);
+        $entry = WorkOrderShiftEntry::create(['work_order_id' => $batch->work_order_id, 'shift_id' => $shift->id, 'quantity' => 1, 'user_id' => $this->operator->id, 'production_date' => today()]);
         $this->get('/operator/shift-entry/'.$entry->id.'/correct')->assertForbidden();
         $this->put('/operator/shift-entry/'.$entry->id.'/correct', ['quantity' => 10])->assertForbidden();
         $this->assertEquals(1, $entry->fresh()->quantity);
@@ -176,8 +188,8 @@ class StepQuantitySafetyTest extends TestCase
         $batch = $this->makeBatch();
         $service = app(BatchService::class);
         $service->startStep($this->step($batch, 1), $this->operator);
-        $trigger = \App\Models\QualityControlTrigger::factory()->blocking()->create();
-        \App\Models\QualityControlTask::factory()->create(['quality_control_trigger_id' => $trigger->id, 'work_order_id' => $batch->work_order_id, 'batch_id' => $batch->id]);
+        $trigger = QualityControlTrigger::factory()->blocking()->create();
+        QualityControlTask::factory()->create(['quality_control_trigger_id' => $trigger->id, 'work_order_id' => $batch->work_order_id, 'batch_id' => $batch->id]);
         $this->actingAsOperator()->post('/operator/batch-step/'.$this->step($batch, 1)->id.'/quantity', ['good_qty' => 4])
             ->assertSessionHasErrors('good_qty');
         $this->assertEquals(0, $service->recordMachinePass($this->step($batch, 1), 4));
@@ -191,9 +203,9 @@ class StepQuantitySafetyTest extends TestCase
         $service = app(BatchService::class);
         $service->startStep($this->step($batch, 1), $this->operator);
         $service->recordQuantity($this->step($batch, 1), $this->operator, 0, 2);
-        $entry = \App\Models\ScrapEntry::where('batch_step_id', $this->step($batch, 1)->id)->firstOrFail();
-        $reason = \App\Models\ScrapReason::factory()->create(['is_active' => true]);
-        \Laravel\Sanctum\Sanctum::actingAs($this->operator, ['*']);
+        $entry = ScrapEntry::where('batch_step_id', $this->step($batch, 1)->id)->firstOrFail();
+        $reason = ScrapReason::factory()->create(['is_active' => true]);
+        Sanctum::actingAs($this->operator, ['*']);
         $this->patchJson('/api/v1/scrap-entries/'.$entry->id, ['scrap_reason_id' => $reason->id, 'notes' => 'Classified later'])->assertOk();
         $this->assertEquals($reason->id, $entry->fresh()->scrap_reason_id);
         $this->patchJson('/api/v1/scrap-entries/'.$entry->id, ['batch_step_id' => null])->assertUnprocessable();
@@ -225,7 +237,7 @@ class StepQuantitySafetyTest extends TestCase
         ProductionFlow::set(ProductionFlow::TRANSFER);
         DB::table('system_settings')->updateOrInsert(['key' => 'workflow_mode'], ['value' => json_encode('board_status')]);
         $batch = $this->makeBatch();
-        $status = \App\Models\LineStatus::create(['name' => 'Done', 'is_done_status' => true]);
+        $status = LineStatus::create(['name' => 'Done', 'is_done_status' => true]);
         $this->actingAsOperator()->post('/operator/work-order/'.$batch->work_order_id.'/line-status', ['line_status_id' => $status->id, 'produced_qty' => 10])
             ->assertSessionHas('error', 'Record production on the work order steps.');
         $this->assertNotSame(WorkOrder::STATUS_DONE, $batch->workOrder->fresh()->status);
@@ -236,10 +248,10 @@ class StepQuantitySafetyTest extends TestCase
     {
         ProductionFlow::set(ProductionFlow::TRANSFER);
         $batch = $this->makeBatch();
-        $reason = \App\Models\ScrapReason::factory()->create(['is_active' => true]);
+        $reason = ScrapReason::factory()->create(['is_active' => true]);
         $data = ['work_order_id' => $batch->work_order_id, 'scrap_reason_id' => $reason->id, 'quantity' => 2];
         $this->actingAsOperator()->post('/operator/scrap', $data)->assertSessionHasErrors('quantity');
-        \Laravel\Sanctum\Sanctum::actingAs($this->operator, ['*']);
+        Sanctum::actingAs($this->operator, ['*']);
         $this->postJson('/api/v1/work-orders/'.$batch->work_order_id.'/scrap-entries', $data)->assertUnprocessable();
         $this->assertDatabaseMissing('scrap_entries', ['work_order_id' => $batch->work_order_id]);
     }
@@ -248,7 +260,7 @@ class StepQuantitySafetyTest extends TestCase
     {
         ProductionFlow::set(ProductionFlow::TRANSFER);
         $order = WorkOrder::factory()->create(['counting_source' => 'machine', 'process_snapshot' => ['steps' => [['step_number' => 1]]]]);
-        $machine = app(\App\Services\WorkOrder\MachineProductionService::class);
+        $machine = app(MachineProductionService::class);
         $this->assertFalse($machine->recordGoodCount($order, 10));
         $this->assertFalse($machine->recordAbsoluteCount($order->fresh(), 10));
         $this->assertEquals(0, $order->fresh()->produced_qty);
@@ -267,7 +279,7 @@ class StepQuantitySafetyTest extends TestCase
         }
         $service->startStep($this->step($batch, 3), $this->operator);
         // A raw absolute reading without a persistent source is rejected.
-        $machine = app(\App\Services\WorkOrder\MachineProductionService::class);
+        $machine = app(MachineProductionService::class);
         $this->assertFalse($machine->recordAbsoluteCount($batch->workOrder, 4));
         $this->assertEquals(0, $this->step($batch, 3)->passed_qty);
         $this->assertEquals(0, $batch->workOrder->fresh()->produced_qty);

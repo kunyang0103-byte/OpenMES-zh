@@ -25,6 +25,8 @@ class Webhook extends Model
     use Auditable, HasFactory, HasTenant;
     use SoftDeletesWithAudit;
 
+    protected $auditExclude = ['secret', 'headers'];
+
     protected $fillable = [
         'name',
         'url',
@@ -85,5 +87,14 @@ class Webhook extends Model
     public function subscribesTo(string $event): bool
     {
         return in_array($event, $this->events ?? [], true);
+    }
+
+    /** Auditable uses the raw change set on update, bypassing getAuditableAttributes(). */
+    protected function auditUpdate(): void
+    {
+        $changes = array_diff_key($this->getChanges(), array_flip($this->auditExclude));
+        if ($changes !== []) {
+            $this->createAuditLog('updated', array_intersect_key($this->getRawOriginal(), $changes), $changes);
+        }
     }
 }

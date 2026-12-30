@@ -33,6 +33,8 @@ class EngineeringDocumentController extends Controller
 
     public function index(EngineeringDocumentRequest $request): JsonResponse
     {
+        $this->authorizeLibrary($request);
+
         $type = $request->validated('entity_type');
         $id = $request->integer('entity_id');
         $this->access->assertOwnedEntity($type, $id, $request->user()->tenant_id);
@@ -98,11 +100,15 @@ class EngineeringDocumentController extends Controller
 
     public function download(EngineeringDocumentRequest $request, int $document): StreamedResponse
     {
+        $this->authorizeLibrary($request);
+
         return $this->file($this->access->findOwnedDocument($document, $request->user()->tenant_id));
     }
 
     public function viewerUrl(EngineeringDocumentRequest $request, int $document): JsonResponse
     {
+        $this->authorizeLibrary($request);
+
         return $this->viewer($this->access->findOwnedDocument($document, $request->user()->tenant_id));
     }
 
@@ -199,5 +205,11 @@ class EngineeringDocumentController extends Controller
             ...self::HEADERS,
             'Content-Type' => $inline ? $mime : 'application/octet-stream',
         ], $inline ? 'inline' : 'attachment');
+    }
+
+    private function authorizeLibrary(EngineeringDocumentRequest $request): void
+    {
+        $actor = $request->user();
+        abort_if($actor->hasAnyRole(['Operator', 'Tester']) && ! EngineeringDocumentRequest::permitted($actor, false), 403);
     }
 }

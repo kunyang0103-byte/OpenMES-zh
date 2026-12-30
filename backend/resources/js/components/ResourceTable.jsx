@@ -412,9 +412,14 @@ export default function ResourceTable({
         if (staticRows) collection.applyRows(staticRows);
     }, [collection, staticRows]);
 
-    const { data: rows } = useLiveQuery((q) =>
-        q.from({ r: collection }).orderBy(({ r }) => r[orderBy], orderDir),
-    );
+    // Release the derived query promptly as well as its backing snapshot.
+    // Changing shape on an existing mount must unsubscribe the old source.
+    const { data: rows } = useLiveQuery({
+        query: (q) => q.from({ r: collection }).orderBy(({ r }) => r[orderBy], orderDir),
+        // Subscribe on mount so a discarded React render cannot pin a source.
+        startSync: false,
+        gcTime: 1,
+    }, [collection, orderBy, orderDir]);
 
     // A live column (e.g. elapsed time) opts the table into a shared clock. The
     // clock state lives in LiveClockProvider (below the memoized DataTable), so a

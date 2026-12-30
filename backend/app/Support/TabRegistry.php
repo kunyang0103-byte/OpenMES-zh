@@ -2,6 +2,9 @@
 
 namespace App\Support;
 
+use App\Extension\FilterRegistry;
+use Spatie\Permission\Models\Role;
+
 /**
  * Canonical list of admin-panel "tabs" — the unit of access the role × tab
  * matrix (Settings → Access) grants. Each tab maps to a set of `/admin` path
@@ -124,7 +127,7 @@ class TabRegistry
      */
     public static function all(): array
     {
-        return app(\App\Extension\FilterRegistry::class)->filter('tabs.registry', self::TABS);
+        return app(FilterRegistry::class)->filter('tabs.registry', self::TABS);
     }
 
     /**
@@ -162,7 +165,8 @@ class TabRegistry
 
         return array_values(array_filter(
             self::keys(),
-            fn (string $key) => $user->can(self::permission($key))
+            fn (string $key) => ($key !== 'modules' || ($user->tenant_id === null && $user->hasRole('Admin')))
+                && $user->can(self::permission($key))
                 && (! in_array(self::moduleFor($key), $optional, true) || in_array(self::moduleFor($key), $enabled, true)),
         ));
     }
@@ -176,7 +180,7 @@ class TabRegistry
      */
     public static function accessibleForRole(string $role): array
     {
-        $model = \Spatie\Permission\Models\Role::query()->where('name', $role)->first();
+        $model = Role::query()->where('name', $role)->first();
         if (! $model) {
             return [];
         }
@@ -187,7 +191,8 @@ class TabRegistry
 
         return array_values(array_filter(
             self::keys(),
-            fn (string $key) => in_array(self::permission($key), $granted, true)
+            fn (string $key) => ($key !== 'modules' || $role === 'Admin')
+                && in_array(self::permission($key), $granted, true)
                 && (! in_array(self::moduleFor($key), $optional, true) || in_array(self::moduleFor($key), $enabled, true)),
         ));
     }
@@ -261,6 +266,9 @@ class TabRegistry
         }
 
         foreach (self::all() as $key => $tab) {
+            if ($key === 'modules' && ($user->tenant_id !== null || ! $user->hasRole('Admin'))) {
+                continue;
+            }
             if ($user->can(self::permission($key))) {
                 return $tab['prefixes'][0] ?? null;
             }

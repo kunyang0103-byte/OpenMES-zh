@@ -9,9 +9,10 @@ use Illuminate\Support\Facades\DB;
 class GenerateMaintenanceEvents
 {
     /** Generate at most one occurrence per schedule in this sweep. */
-    public function run(): int
+    public function run(?int $scheduleId = null): int
     {
-        $active = MaintenanceSchedule::where('is_active', true);
+        $active = MaintenanceSchedule::where('is_active', true)
+            ->when($scheduleId !== null, fn ($q) => $q->whereKey($scheduleId));
         $horizon = now()->addDays((int) (clone $active)->max('lead_time_days'));
         $created = 0;
         foreach ($active->where('next_due_at', '<=', $horizon)->lazyById(200) as $candidate) {

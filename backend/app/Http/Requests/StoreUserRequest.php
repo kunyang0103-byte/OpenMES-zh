@@ -7,6 +7,7 @@ use App\Http\Requests\Concerns\NormalizesOptionalEmail;
 use App\Http\Requests\Concerns\ValidatesWorkforceIds;
 use App\Models\User;
 use App\Models\Worker;
+use App\Rules\VisibleToCaller;
 use App\Support\AccountRights;
 use App\Support\InspectionPermissions;
 use Illuminate\Foundation\Http\FormRequest;
@@ -48,7 +49,7 @@ class StoreUserRequest extends FormRequest
             'password' => $this->passwordRules(),
             'role' => ['bail', 'required_if:account_type,user', 'nullable', 'string', 'exists:roles,name', $this->assignableRole()],
             'account_type' => ['bail', 'required', 'in:user,workstation', $this->assignableAccountType()],
-            'workstation_id' => ['bail', 'nullable', 'integer', 'exists:workstations,id', 'required_if:account_type,workstation', $this->reachableWorkstation()],
+            'workstation_id' => ['bail', 'nullable', 'integer', VisibleToCaller::workstation(), 'required_if:account_type,workstation', $this->reachableWorkstation()],
             'worker_id' => ['bail', 'nullable', 'integer', 'prohibits:worker_code', $this->linkableWorker(), $this->workerAccountUniqueness()],
             'worker_code' => ['nullable', 'string', 'max:50', $this->workerCodeUniqueness()],
             'worker_phone' => ['nullable', 'string', 'max:50'],

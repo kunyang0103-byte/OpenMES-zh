@@ -10,6 +10,7 @@ use Carbon\CarbonInterface;
  * Supported tokens:
  *   [seq]        sequence number, zero-padded to pad_size
  *   [year]       4-digit year            [year2]   2-digit year        [year1]  last digit of the year
+ *   [isoyear]    ISO week-year           [isoyear2] last two digits   [isoyear1] last digit
  *   [month]      2-digit month           [day]     2-digit day of month
  *   [doy]        3-digit day of the year, 1-based (Jan 1 -> 001)
  *   [week]       2-digit ISO week        [weekday] 1-7, Monday = 1
@@ -24,7 +25,7 @@ use Carbon\CarbonInterface;
  */
 class LotPatternFormatter
 {
-    public const TOKENS = ['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project'];
+    public const TOKENS = ['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date', 'project', 'isoyear', 'isoyear2', 'isoyear1'];
 
     public const PROJECT_EXAMPLE = 'PRJ-01';
 
@@ -35,6 +36,61 @@ class LotPatternFormatter
         preg_match_all(self::TOKEN_REGEX, $pattern, $matches);
 
         return in_array($token, $matches[1], true);
+    }
+
+    /**
+     * Existing week codes such as [year1][week][weekday] must not repeat
+     * December's W01 in January, or January's W52 in December. Keep explicit
+     * calendar dates and patterns showing both years independent.
+     */
+    private static function legacyWeekYear(string $pattern): bool
+    {
+        return str_contains($pattern, '[week]')
+            && preg_match('/\[year[12]?\]/', $pattern)
+            && ! preg_match('/\[(?:isoyear[12]?|month|day|doy|date(?::[^\]]+)?)\]/', $pattern);
+    }
+
+    /** Include custom PHP date formats, excluding escaped literal letters. */
+    private static function dateFields(string $pattern): string
+    {
+        preg_match_all(self::TOKEN_REGEX, $pattern, $matches, PREG_SET_ORDER);
+        $fields = '';
+        foreach ($matches as $match) {
+            $fields .= match ($match[1]) {
+                'year', 'year2', 'year1' => self::legacyWeekYear($pattern) ? 'o' : 'Y',
+                'isoyear', 'isoyear2', 'isoyear1' => 'o',
+                'month' => 'm',
+                'day' => 'd',
+                'doy' => 'z',
+                'week' => 'W',
+                'weekday' => 'N',
+                'hour' => 'H',
+                'date' => preg_replace('/\\\\./', '', $match[2] ?? 'Ymd'),
+                default => '',
+            };
+        }
+
+        return $fields;
+    }
+
+    public static function resetsOnIsoYear(string $pattern): bool
+    {
+        $fields = self::dateFields($pattern);
+
+        return str_contains($fields, 'o') && ! preg_match('/[YyXxcrU]/', $fields);
+    }
+
+    public static function distinguishesPeriod(string $pattern, string $period): bool
+    {
+        $fields = self::dateFields($pattern);
+
+        return match ($period) {
+            'yearly' => (bool) preg_match('/[YyoXxcrU]/', $fields),
+            'monthly' => (bool) preg_match('/[mnFMzcrU]/', $fields),
+            'daily' => (bool) preg_match('/[djzNDlwcrU]/', $fields),
+            'hourly' => (bool) preg_match('/[HGhgcrU]/', $fields),
+            default => true,
+        };
     }
 
     public static function sanitizeProjectCode(?string $project): ?string
@@ -49,7 +105,10 @@ class LotPatternFormatter
      */
     public function format(string $pattern, int $number, int $padSize, ?string $productCode, CarbonInterface $now, ?string $projectCode = null): string
     {
-        return preg_replace_callback(self::TOKEN_REGEX, function (array $m) use ($number, $padSize, $productCode, $now, $projectCode) {
+        $isoYear = $now->format('o');
+        $year = self::legacyWeekYear($pattern) ? $isoYear : $now->format('Y');
+
+        return preg_replace_callback(self::TOKEN_REGEX, function (array $m) use ($number, $padSize, $productCode, $now, $projectCode, $isoYear, $year) {
             return match ($m[1]) {
                 'seq' => str_pad((string) $number, $padSize, '0', STR_PAD_LEFT),
                 // A plain [date] has no format group at all, so read it defensively.
@@ -58,9 +117,12 @@ class LotPatternFormatter
                     'o1' => (string) ((int) $now->format('o') % 10),
                     default => $now->format($m[2] ?? 'Ymd'),
                 },
-                'year' => $now->format('Y'),
-                'year2' => $now->format('y'),
-                'year1' => (string) ($now->year % 10),
+                'year' => $year,
+                'year2' => substr($year, -2),
+                'year1' => substr($year, -1),
+                'isoyear' => $isoYear,
+                'isoyear2' => substr($isoYear, -2),
+                'isoyear1' => substr($isoYear, -1),
                 'month' => $now->format('m'),
                 'day' => $now->format('d'),
                 'doy' => str_pad((string) ($now->dayOfYear), 3, '0', STR_PAD_LEFT),
@@ -88,6 +150,9 @@ class LotPatternFormatter
             'year' => __('Year, 4 digits', locale: $locale),
             'year2' => __('Year, 2 digits', locale: $locale),
             'year1' => __('Year, last digit', locale: $locale),
+            'isoyear' => __('ISO week-year, 4 digits', locale: $locale),
+            'isoyear2' => __('ISO week-year, 2 digits', locale: $locale),
+            'isoyear1' => __('ISO week-year, last digit', locale: $locale),
             'month' => __('Month, 2 digits', locale: $locale),
             'day' => __('Day of month, 2 digits', locale: $locale),
             'doy' => __('Day of year, 3 digits', locale: $locale),

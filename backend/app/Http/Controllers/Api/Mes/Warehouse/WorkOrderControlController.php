@@ -7,11 +7,11 @@ use App\Enums\ChangeRequestType;
 use App\Enums\WorkOrderStopType;
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Requests\Api\Mes\Warehouse\WorkOrderControlRequest;
-use App\Models\Line;
 use App\Models\ProductRevision;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
 use App\Models\WorkOrderStop;
+use App\Scopes\TenantScope;
 use App\Services\WorkOrder\ChangeRequestService;
 use App\Services\WorkOrder\WorkOrderStopService;
 use App\Sync\MesRealtimeBroadcaster;
@@ -46,7 +46,7 @@ class WorkOrderControlController
             'change_requests' => $changes->map(fn ($change) => $this->changeRow($change, $request)),
             'can' => ['edit' => $request->canEdit(), 'approve' => $request->canApprove()],
             'form_options' => [
-                'lines' => Line::where('tenant_id', $tenant)->active()->orderBy('name')->get(['id', 'code', 'name']),
+                'lines' => TenantScope::linesFor($tenant, $request->user())->active()->orderBy('name')->get(['id', 'code', 'name']),
                 'product_revisions' => ProductRevision::where('product_type_id', $order->product_type_id)
                     ->whereHas('productType', fn ($q) => $q->where('tenant_id', $tenant))
                     ->selectable()->orderBy('revision_code')->get(['id', 'revision_code']),
@@ -59,7 +59,7 @@ class WorkOrderControlController
 
     public function stop(WorkOrderControlRequest $request): JsonResponse
     {
-        $stop = $this->perform(fn () => $this->stops->stop($request->order(), $request->validated(), $request->user()));
+        $stop = $this->perform($request, fn ($order) => $this->stops->stop($order, $request->validated(), $request->user()));
         MesRealtimeBroadcaster::notify($request->user()->tenant_id, ['orders', 'wallboard'], 'order_stopped', $request->order()->id);
 
         return $this->ok($this->stopRow($stop), '工单已暂停。');
@@ -67,7 +67,7 @@ class WorkOrderControlController
 
     public function resume(WorkOrderControlRequest $request): JsonResponse
     {
-        $stop = $this->perform(fn () => $this->stops->resume($request->order(), $request->validated(), $request->user()));
+        $stop = $this->perform($request, fn ($order) => $this->stops->resume($order, $request->validated(), $request->user()));
         MesRealtimeBroadcaster::notify($request->user()->tenant_id, ['orders', 'wallboard'], 'order_resumed', $request->order()->id);
 
         return $this->ok($stop ? $this->stopRow($stop) : null, '已恢复生产。');
@@ -99,13 +99,7 @@ class WorkOrderControlController
 
     public function storeChangeRequest(WorkOrderControlRequest $request): JsonResponse
     {
-        return $this->write($request, function () use ($request) {
-            return DB::transaction(function () use ($request) {
-                $order = WorkOrder::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($request->order()->id);
-
-                return $this->changes->create($order, $request->validated(), $request->user());
-            }, 3);
-        }, '变更单已创建。', 201);
+        return $this->write($request, fn ($order) => $this->changes->create($order, $request->validated(), $request->user()), '变更单已创建。', 201);
     }
 
     private function editableChange(WorkOrderControlRequest $request): WorkOrderChangeRequest
@@ -182,16 +176,35 @@ class WorkOrderControlController
 
     private function write(WorkOrderControlRequest $request, callable $action, string $message, int $status = 200): JsonResponse
     {
-        $change = $this->perform($action);
+        $change = $this->perform($request, $action);
         MesRealtimeBroadcaster::notify($request->user()->tenant_id, ['orders', 'wallboard'], 'change_request_updated', $change->id);
 
         return $this->ok($this->changeRow($change, $request), $message, status: $status);
     }
 
-    private function perform(callable $action): mixed
+    private function perform(WorkOrderControlRequest $request, callable $action): mixed
     {
         try {
-            return $action();
+            return DB::transaction(function () use ($request, $action) {
+                $user = $request->user();
+                $order = WorkOrder::where('tenant_id', $user->tenant_id)->forUser($user)
+                    ->lockForUpdate()->findOrFail($request->order()->id);
+                $proposed = $request->validated('proposed', []);
+                if ($request->route('changeRequest')) {
+                    $change = $request->changes()->where('work_order_id', $order->id)
+                        ->lockForUpdate()->findOrFail($request->change()->id);
+                    if (in_array($request->route()->getActionMethod(), ['approveChangeRequest', 'applyChangeRequest'], true)) {
+                        $proposed = $change->proposed ?? [];
+                    }
+                }
+                if (array_key_exists('line_id', $proposed)) {
+                    $line = $proposed['line_id'];
+                    abort_unless($line === null ? $user->hasAnyRole(['Admin', 'Supervisor'])
+                        : TenantScope::linesFor($user->tenant_id, $user)->whereKey($line)->exists(), 403);
+                }
+
+                return $action($order);
+            }, 3);
         } catch (DomainException|InvalidArgumentException $e) {
             $message = $e->getMessage();
             throw ValidationException::withMessages(['control' => match (true) {

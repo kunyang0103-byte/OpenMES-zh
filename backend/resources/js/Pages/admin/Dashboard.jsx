@@ -8,7 +8,8 @@ import { useDashboardShapes } from '../../lib/useDashboardShapes';
 import { useHotShapes } from '../../components/LiveShapesProvider';
 import OeeGauge, { oeeColor } from '../../components/OeeGauge';
 import AppLayout from '../../layouts/AppLayout';
-import { __, todayInPlant } from '../../lib/i18n';
+import { __, plantDate } from '../../lib/i18n';
+import { usePlantDate } from '../../lib/usePlantDate';
 import OverviewHeader from '../../components/dashboard/overview/OverviewHeader';
 import OverviewGrid from '../../components/dashboard/overview/OverviewGrid';
 import useOverviewRefresh from '../../components/dashboard/overview/useOverviewRefresh';
@@ -69,9 +70,10 @@ function DashboardBody({
         return issues.filter((i) => lineWoIds.has(String(i.work_order_id)));
     }, [issues, workOrders, selectedLineId]);
 
+    const today = usePlantDate();
     const stats = useMemo(
-        () => computeStats(scopedWorkOrders, scopedIssues, lines),
-        [scopedWorkOrders, scopedIssues, lines],
+        () => computeStats(scopedWorkOrders, scopedIssues, lines, today),
+        [scopedWorkOrders, scopedIssues, lines, today],
     );
 
     const recentWorkOrders = useMemo(
@@ -141,7 +143,7 @@ function DashboardBody({
 
                     {showWidget('oee_overview') && oeeRecords.length > 0 && (
                         <Section order={order.oee_overview}>
-                            <OeeOverview records={oeeRecords} lines={lines} />
+                            <OeeOverview records={oeeRecords} lines={lines} todayStr={today} />
                         </Section>
                     )}
 
@@ -316,10 +318,9 @@ function KpiCard({ href, label, value, accent, hint }) {
     );
 }
 
-function OeeOverview({ records, lines }) {
+function OeeOverview({ records, lines, todayStr }) {
     // Today's OEE per line. Mirrors the old Blade widget: one gauge card per
     // line, N/A where there's no record for today.
-    const todayStr = todayInPlant(); // plant date, not UTC
     // A line has several records a day: one for the whole day and one per shift
     // (including shifts that have not started yet, with no production). Show the
     // whole-day record; without one, the shift that actually produced most.
@@ -332,7 +333,7 @@ function OeeOverview({ records, lines }) {
         };
         const map = new Map();
         records
-            .filter((r) => String(r.record_date ?? '').slice(0, 10) === todayStr)
+            .filter((r) => plantDate(r.record_date) === todayStr)
             .forEach((r) => {
                 const key = String(r.line_id);
                 map.set(key, map.has(key) ? better(map.get(key), r) : r);
@@ -725,7 +726,7 @@ function ModuleWidget({ w, compact = false }) {
         : <Link href={w.href} className={cls}>{card}</Link>;
 }
 
-function computeStats(workOrders, issues, lines) {
+function computeStats(workOrders, issues, lines, today) {
     const counts = workOrders.reduce(
         (acc, wo) => {
             acc.total++;
@@ -741,10 +742,7 @@ function computeStats(workOrders, issues, lines) {
     // synced rows. Surface a related signal: WOs updated today (proxy for
     // production activity). Real done-today belongs to a separate shape or
     // an Inertia prop later.
-    const today = new Date().toISOString().slice(0, 10);
-    const active_today = workOrders.filter(
-        (wo) => (wo.updated_at ?? '').slice(0, 10) === today,
-    ).length;
+    const active_today = workOrders.filter((wo) => plantDate(wo.updated_at) === today).length;
 
     const blocking_issues = issues.filter((i) => boolColumn(i.blocks_work_order)).length;
 

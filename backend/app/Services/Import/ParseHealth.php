@@ -5,13 +5,8 @@ namespace App\Services\Import;
 /**
  * What the preview can tell the user about how their file was read.
  *
- * The reader is deliberately forgiving — it scrubs invalid UTF-8 rather than
- * failing, and falls back to a comma when it cannot detect a delimiter — so a
- * mis-declared encoding or separator produces a readable-looking table with
- * dropped accents or every column crammed into one. That silence is the
- * problem: the user picks both settings before seeing a single row. These
- * checks turn each failure into a visible warning with the setting that would
- * fix it.
+ * The reader automatically converts valid GB18030. A preview must never
+ * suggest undoing that conversion with a single-byte encoding.
  */
 class ParseHealth
 {
@@ -58,13 +53,22 @@ class ParseHealth
     /** @return list<array{code: string, message: string, fix: array<string, string>|null}> */
     private function encodingWarnings(string $raw, string $encoding, array $parsed): array
     {
-        // Declared UTF-8 but the bytes are not: the reader scrubs what it cannot
-        // decode, so accented characters are silently dropped from every row.
-        if ($encoding === 'utf-8' && ! mb_check_encoding($raw, 'UTF-8')) {
+        if (! mb_check_encoding($raw, 'UTF-8')) {
+            if (@iconv('GB18030', 'UTF-8', $raw) !== false) {
+                return in_array($encoding, ['utf-8', 'gb18030'], true) ? [] : [$this->warning(
+                    'encoding_not_utf8',
+                    '文件可能使用中文编码，请尝试使用 GB18030 预览。',
+                    ['encoding' => 'gb18030'],
+                )];
+            }
+
+            if ($encoding !== 'utf-8') {
+                return [];
+            }
+
             return [$this->warning(
                 'encoding_not_utf8',
-                __('This file is not valid UTF-8, so accented characters are being dropped. Excel on Windows usually saves Polish text as Windows-1250.'),
-                ['encoding' => 'windows-1250'],
+                '无法识别文件编码，请确认原始编码或另存为 UTF-8 格式。',
             )];
         }
 
@@ -73,7 +77,7 @@ class ParseHealth
         if ($encoding !== 'utf-8' && $this->looksLikeMojibake($parsed)) {
             return [$this->warning(
                 'encoding_mojibake',
-                __('Accented characters look doubled (e.g. "Ä…" instead of "ą") — the file is probably already UTF-8.'),
+                '预览中出现乱码，请尝试使用 UTF-8 编码。',
                 ['encoding' => 'utf-8'],
             )];
         }

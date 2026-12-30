@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -41,10 +41,12 @@ function errorText(error) {
 
 function useWrite(refresh, onChanged) {
     const [busy, setBusy] = useState(false);
+    const submitting = useRef(false);
     const [notice, setNotice] = useState(null);
 
     async function run(action, success) {
-        if (busy) return;
+        if (submitting.current) return;
+        submitting.current = true;
         setBusy(true);
         setNotice(null);
         try {
@@ -56,6 +58,7 @@ function useWrite(refresh, onChanged) {
         } catch (error) {
             setNotice({ tone: 'danger', message: errorText(error) });
         } finally {
+            submitting.current = false;
             setBusy(false);
         }
     }

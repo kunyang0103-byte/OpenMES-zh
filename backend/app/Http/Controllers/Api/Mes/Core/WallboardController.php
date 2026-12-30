@@ -215,7 +215,7 @@ class WallboardController extends Controller
             $preview = Cache::get(self::PREVIEW_KEY.$input['token']);
             if (! $preview || $preview['actor'] !== $actor->id
                 || $preview['tenant'] !== $actor->tenant_id || $preview['expires'] <= now()->timestamp) {
-                $this->conflict('STALE_PREVIEW', 'The staffing preview expired. Preview the import again.');
+                $this->conflict('STALE_PREVIEW', '人员排班预览已过期，请重新预览导入内容。');
             }
             $rows = collect($preview['rows']);
             $lines = $this->visibleLines($actor)->whereIn('id', $rows->pluck('line_id'))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
@@ -223,7 +223,7 @@ class WallboardController extends Controller
             $payload = ['template' => 'execution_shift_staffing', 'version' => 1, 'rows' => $entries];
             $resolved = $this->wallboard->previewJsonImport($actor->tenant_id, $payload);
             if ($resolved['error_count']) {
-                $this->conflict('STALE_PREVIEW', 'A line or shift changed. Preview the import again.');
+                $this->conflict('STALE_PREVIEW', '产线或班次已变更，请重新预览导入内容。');
             }
 
             $writes = [];
@@ -236,7 +236,7 @@ class WallboardController extends Controller
                 if (! $line || $line->code !== $row['entry']['line_code'] || $current['line']['id'] !== $line->id
                     || $current['data']['shift_id'] !== $occurrence['shift_id'] || $current['data']['shift_name'] !== $occurrence['shift_name']
                     || ($record ? self::version($record) : null) !== $row['version']) {
-                    $this->conflict('STALE_PREVIEW', 'A staffing row changed. Preview the import again.');
+                    $this->conflict('STALE_PREVIEW', '人员排班记录已变更，请重新预览导入内容。');
                 }
                 if ($row['action'] === 'unchanged') {
                     $staffing[$index] = $this->present($record, $line->code, $current['data']['shift_code']);
@@ -318,9 +318,13 @@ class WallboardController extends Controller
             $digest = $this->receiptDigest(Arr::except($input, 'request_key'));
             // Use the existing database cache table on the domain connection so
             // the receipt and staffing rows commit, roll back, and retry together.
-            DB::table('cache')->insertOrIgnore(['key' => $key, 'value' => '', 'expiration' => 2147483647]);
+            $now = now()->toImmutable();
+            $expires = $now->addDays(30)->timestamp;
+            // Lock even on conflict so pruning cannot remove the row before we read it.
+            // A replay must preserve the original value and must not extend its lifetime.
+            DB::table('cache')->upsert(['key' => $key, 'value' => '', 'expiration' => $expires], ['key'], ['key']);
             $receipt = DB::table('cache')->where('key', $key)->lockForUpdate()->first();
-            if ($receipt->value !== '') {
+            if ($receipt->expiration > $now->timestamp && $receipt->value !== '') {
                 [$previous, $status, $body] = json_decode($receipt->value, true, flags: JSON_THROW_ON_ERROR);
                 if (! hash_equals($previous, $digest)) {
                     $this->conflict('IDEMPOTENCY_MISMATCH', '本次提交标识已用于其他内容，请核对数据后重新提交。');
@@ -338,6 +342,7 @@ class WallboardController extends Controller
             MesRealtimeBroadcaster::notify($actor->tenant_id, 'wallboard', 'staffing_updated');
             DB::table('cache')->where('key', $key)->update([
                 'value' => json_encode([$digest, $response->getStatusCode(), $response->getData()], JSON_THROW_ON_ERROR),
+                'expiration' => $expires,
             ]);
 
             return $response;

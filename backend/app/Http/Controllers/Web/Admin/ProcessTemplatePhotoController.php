@@ -8,6 +8,7 @@ use App\Models\ProcessTemplate;
 use App\Models\ProcessTemplatePhoto;
 use App\Models\ProductType;
 use App\Services\Media\ImageSanitizer;
+use App\Services\Production\OperatorWorkstationSelection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -108,6 +109,8 @@ class ProcessTemplatePhotoController extends Controller
         ProcessTemplate $processTemplate,
         ProcessTemplatePhoto $photo,
     ) {
+        abort_if(auth()->user()->isWorkstationAccount(), 403);
+        abort_unless(OperatorWorkstationSelection::mayViewTemplate(auth()->user(), $processTemplate), 404);
         abort_unless($photo->process_template_id === $processTemplate->id, 404);
 
         abort_unless(Storage::exists($photo->storage_path), 404);
@@ -117,7 +120,7 @@ class ProcessTemplatePhotoController extends Controller
             'Content-Type' => $photo->mime_type,
             'Content-Disposition' => 'inline',
             'X-Content-Type-Options' => 'nosniff',
-            'Cache-Control' => 'private, max-age=3600',
+            'Cache-Control' => 'private, no-store',
         ]);
     }
 
@@ -129,6 +132,8 @@ class ProcessTemplatePhotoController extends Controller
         ProcessTemplate $processTemplate,
         ?ProcessTemplatePhoto $photo = null,
     ): void {
+        abort_if(auth()->user()->isWorkstationAccount(), 403);
+        abort_unless($processTemplate->tenant_id === auth()->user()->tenant_id && $productType->tenant_id === auth()->user()->tenant_id, 404);
         abort_unless($processTemplate->product_type_id === $productType->id, 404);
 
         if ($photo) {

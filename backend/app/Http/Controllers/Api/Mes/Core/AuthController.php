@@ -55,23 +55,27 @@ class AuthController extends Controller
         $data = $request->validated();
         $normalized = mb_strtolower(trim($data['username']));
         $acctKey = 'mes-password:'.$request->ip().':'.sha1($normalized);
+        $account = 'mes-password-acct:'.sha1($normalized);
         $ipKey = 'mes-password-ip:'.$request->ip();
-        if ($limited = $this->credentialLimit([$acctKey => 10, $ipKey => 60])) {
+        if ($limited = $this->credentialLimit([$acctKey => 10, $account => 30, $ipKey => 60])) {
             return $limited;
         }
 
         $user = app(CredentialAuthenticator::class)->authenticate($data['username'], $data['password']);
         if (! $user) {
             RateLimiter::hit($acctKey, 60);
+            RateLimiter::hit($account, 60);
             RateLimiter::hit($ipKey, 60);
 
             return $this->fail('UNAUTHENTICATED', '账号或密码错误。', 401);
         }
-        RateLimiter::clear($acctKey);
+        $response = $this->startLogin($request, $user, $badges, (bool) ($data['remember'] ?? false));
+        if ($response->isSuccessful()) {
+            RateLimiter::clear($acctKey);
+            RateLimiter::clear($account);
+        }
 
-        $this->rememberIntended($request);
-
-        return $this->startLogin($request, $user, $badges, (bool) ($data['remember'] ?? false));
+        return $response;
     }
 
     public function pin(AuthRequest $request, StationBadgeAccess $badges): JsonResponse
@@ -80,23 +84,27 @@ class AuthController extends Controller
         $data = $request->validated();
         $normalized = mb_strtolower(trim($data['username']));
         $acctKey = 'mes-pin:'.$request->ip().':'.sha1($normalized);
+        $account = 'mes-pin-acct:'.sha1($normalized);
         $ipKey = 'mes-pin-ip:'.$request->ip();
-        if ($limited = $this->credentialLimit([$acctKey => 5, $ipKey => 30])) {
+        if ($limited = $this->credentialLimit([$acctKey => 5, $account => 15, $ipKey => 30])) {
             return $limited;
         }
 
         $user = LoginPin::enabled() ? User::where('username', $data['username'])->first() : null;
         if (! $user?->canLoginWorkbench() || ! $user->pin || ! Hash::check($data['pin'], $user->pin)) {
             RateLimiter::hit($acctKey, 60);
+            RateLimiter::hit($account, 60);
             RateLimiter::hit($ipKey, 60);
 
             return $this->fail('UNAUTHENTICATED', 'PIN 码错误或未启用 PIN 登录。', 401);
         }
-        RateLimiter::clear($acctKey);
+        $response = $this->startLogin($request, $user, $badges, false);
+        if ($response->isSuccessful()) {
+            RateLimiter::clear($acctKey);
+            RateLimiter::clear($account);
+        }
 
-        $this->rememberIntended($request);
-
-        return $this->startLogin($request, $user, $badges, false);
+        return $response;
     }
 
     public function twoFactor(AuthRequest $request, StationBadgeAccess $badges): JsonResponse
@@ -111,7 +119,7 @@ class AuthController extends Controller
         }
         RateLimiter::hit($key, 60);
 
-        $user = DB::transaction(function () use ($pending, $data) {
+        return DB::transaction(function () use ($pending, $data, $request, $badges) {
             $user = User::whereKey($pending['user_id'])->lockForUpdate()->first();
             abort_unless($user?->canLoginWorkbench() && ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null)
                 && $user->two_factor_secret
@@ -120,7 +128,7 @@ class AuthController extends Controller
             if (isset($data['code'])) {
                 abort_unless((new Google2FA)->verifyKey(Crypt::decryptString($user->two_factor_secret), $data['code'], 1), 401);
 
-                return $user;
+                return $this->completeLogin($request, $user, $badges, $pending['remember']);
             }
 
             $codes = $user->two_factor_recovery_codes
@@ -131,13 +139,11 @@ class AuthController extends Controller
                     unset($codes[$index]);
                     $user->update(['two_factor_recovery_codes' => Crypt::encryptString(json_encode(array_values($codes), JSON_THROW_ON_ERROR))]);
 
-                    return $user;
+                    return $this->completeLogin($request, $user, $badges, $pending['remember']);
                 }
             }
             abort(401);
-        }, 3);
-
-        return $this->completeLogin($request, $user, $badges, $pending['remember']);
+        });
     }
 
     public function changePassword(AuthRequest $request, AuthService $auth, StationBadgeAccess $badges): JsonResponse
@@ -202,7 +208,22 @@ class AuthController extends Controller
         }
     }
 
-    private function startLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
+    private function startLogin(AuthRequest $request, User $verified, StationBadgeAccess $badges, bool $remember): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $verified, $badges, $remember) {
+            $user = User::whereKey($verified->id)->lockForUpdate()->first();
+            if (! app(CredentialAuthenticator::class)->stillValid($verified, $user)
+                || ($request->has('pin') && ($verified->pin !== $user->pin || ! LoginPin::enabled()))) {
+                return $this->fail('UNAUTHENTICATED', '账号或凭据已失效，请重新登录。', 401);
+            }
+
+            $this->rememberIntended($request);
+
+            return $this->challengeOrLogin($request, $user, $badges, $remember);
+        });
+    }
+
+    private function challengeOrLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
     {
         if (! ($user->two_factor_enabled || $user->two_factor_confirmed_at !== null)) {
             return $this->completeLogin($request, $user, $badges, $remember);

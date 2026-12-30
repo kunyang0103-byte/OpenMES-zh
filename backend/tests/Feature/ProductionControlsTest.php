@@ -7,6 +7,7 @@ use App\Models\Line;
 use App\Models\ProcessConfirmation;
 use App\Models\ProcessTemplate;
 use App\Models\QualityCheckTemplate;
+use App\Models\TemplateStep;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Production\PackagingChecklistService;
@@ -354,7 +355,7 @@ class ProductionControlsTest extends TestCase
     public function test_template_step_has_confirmation_fields(): void
     {
         $template = ProcessTemplate::factory()->create();
-        $step = \App\Models\TemplateStep::factory()->create([
+        $step = TemplateStep::factory()->create([
             'process_template_id' => $template->id,
             'min_duration_minutes' => 720, // 12h drying
             'requires_confirmation' => true,
@@ -369,6 +370,7 @@ class ProductionControlsTest extends TestCase
     private function createBatch(): Batch
     {
         $line = Line::factory()->create();
+        $this->operator->lines()->attach($line);
         $wo = WorkOrder::factory()->create([
             'line_id' => $line->id,
             'status' => WorkOrder::STATUS_IN_PROGRESS,

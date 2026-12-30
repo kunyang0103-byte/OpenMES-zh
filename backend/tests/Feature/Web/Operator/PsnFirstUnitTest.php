@@ -7,7 +7,9 @@ use App\Models\LotSequence;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -33,6 +35,7 @@ class PsnFirstUnitTest extends TestCase
         $this->operator->assignRole('Operator');
         $this->wo = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_IN_PROGRESS]);
         // The station works on the order's line (unit actions are line-scoped).
+        $this->operator->lines()->attach($this->wo->line_id);
         $this->withSession(['selected_line_id' => $this->wo->line_id]);
         LotSequence::create(['name' => 'PSN', 'product_type_id' => $this->wo->product_type_id, 'purpose' => LotSequence::PURPOSE_PROCESS_SERIAL, 'prefix' => '', 'pattern' => 'P-[seq]', 'pad_size' => 4, 'next_number' => 1, 'reset_period' => 'none']);
     }
@@ -79,8 +82,8 @@ class PsnFirstUnitTest extends TestCase
 
     public function test_a_psn_off_the_configured_format_is_refused_in_words(): void
     {
-        \Illuminate\Support\Facades\DB::table('system_settings')->updateOrInsert(['key' => 'unit_psn_pattern'], ['value' => json_encode('^P-[0-9]{4}$'), 'updated_at' => now()]);
-        app(\App\Support\UnitSerialisation::class)->forget();
+        DB::table('system_settings')->updateOrInsert(['key' => 'unit_psn_pattern'], ['value' => json_encode('^P-[0-9]{4}$'), 'updated_at' => now()]);
+        app(UnitSerialisation::class)->forget();
 
         $this->send('operator.unit-labels.start', ['psn' => 'lamp 7'])->assertStatus(422)
             ->assertJsonValidationErrors(['psn' => 'The process serial number does not match the configured format.']);

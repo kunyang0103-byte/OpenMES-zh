@@ -22,7 +22,8 @@ class StoreBatchStepDocumentRequest extends FormRequest
             'reference' => ['nullable', 'string', 'max:255'],
             'is_mandatory' => ['sometimes', 'boolean'],
             'requires_validation' => ['sometimes', 'boolean'],
-            'file' => ['nullable', 'file', 'max:20480'], // 20 MB
+            'file' => ['nullable', 'file', 'max:20480', 'mimes:pdf,png,jpg,jpeg,doc,docx,xls,xlsx',
+                'extensions:pdf,png,jpg,jpeg,doc,docx,xls,xlsx'], // 20 MB
         ];
     }
 }

@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\ListWorkOrdersRequest;
+use App\Http\Requests\Api\V1\StoreWorkOrderRequest;
+use App\Http\Requests\Api\V1\UpdateWorkOrderRequest;
 use App\Http\Requests\WorkOrder\ResumeWorkOrderRequest;
 use App\Models\WorkOrder;
 use App\Services\WorkOrder\WorkOrderService;
@@ -19,7 +21,7 @@ class WorkOrderController extends Controller
     /**
      * Get list of work orders (filtered by user's assigned lines).
      *
-     * Without `page` the response is the legacy one: every matching order in a
+     * Without `page` the response is the legacy one: a bounded list in a
      * bare `data` array. With `page` it is a page of `per_page` orders plus a
      * `meta` block. See ListWorkOrdersRequest for the full query contract.
      */
@@ -35,7 +37,7 @@ class WorkOrderController extends Controller
 
         if (! $request->wantsPagination()) {
             return response()->json([
-                'data' => $query->get(),
+                'data' => $query->orderBy('work_orders.id')->limit($request->unpagedLimit())->get(),
             ]);
         }
 
@@ -79,7 +81,7 @@ class WorkOrderController extends Controller
     /**
      * Create a new work order.
      */
-    public function store(\App\Http\Requests\Api\V1\StoreWorkOrderRequest $request): JsonResponse
+    public function store(StoreWorkOrderRequest $request): JsonResponse
     {
         $this->authorize('create', WorkOrder::class);
 
@@ -96,7 +98,7 @@ class WorkOrderController extends Controller
     /**
      * Update a work order.
      */
-    public function update(\App\Http\Requests\Api\V1\UpdateWorkOrderRequest $request, WorkOrder $workOrder): JsonResponse
+    public function update(UpdateWorkOrderRequest $request, WorkOrder $workOrder): JsonResponse
     {
         $this->authorize('update', $workOrder);
 

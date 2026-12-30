@@ -10,11 +10,14 @@ use App\Models\DowntimeReason;
 use App\Models\Line;
 use App\Models\OeeRecord;
 use App\Models\ProductionDowntime;
+use App\Models\Workstation;
+use App\Scopes\TenantScope;
 use App\Services\Production\DowntimeService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class OeeController extends Controller
 {
@@ -40,6 +43,7 @@ class OeeController extends Controller
             ? ['line:id,name,code', 'shift:id,name']
             : ['line', 'shift']);
 
+        $query->whereIn('line_id', $this->lines()->select('id'));
         if ($request->line_id) {
             $query->where('line_id', $request->line_id);
         }
@@ -70,6 +74,7 @@ class OeeController extends Controller
      */
     public function show(Line $line, Request $request): JsonResponse
     {
+        $this->lines()->findOrFail($line->id);
         $days = (int) $request->query('days', 7);
 
         // -($days - 1) keeps the window inclusive of today (e.g. days=7 → today + 6 prior).
@@ -99,7 +104,10 @@ class OeeController extends Controller
     {
         $validated = $request->validated();
 
-        $line = Line::findOrFail($validated['line_id']);
+        $line = $this->lines()->findOrFail($validated['line_id']);
+        if (isset($validated['workstation_id']) && ! Workstation::where('line_id', $line->id)->whereKey($validated['workstation_id'])->exists()) {
+            throw ValidationException::withMessages(['workstation_id' => '工位不属于所选产线。']);
+        }
 
         $downtime = $this->downtimeService->start(
             $line,
@@ -120,6 +128,7 @@ class OeeController extends Controller
      */
     public function stopDowntime(ProductionDowntime $downtime): JsonResponse
     {
+        $this->lines()->findOrFail($downtime->line_id);
         if ($downtime->ended_at) {
             return response()->json(['message' => 'Downtime already stopped.'], 422);
         }
@@ -150,6 +159,7 @@ class OeeController extends Controller
             ]
             : ['reason', 'line', 'workstation', 'reportedBy']);
 
+        $query->whereIn('line_id', $this->lines()->select('id'));
         if ($request->line_id) {
             $query->where('line_id', $request->line_id);
         }
@@ -233,5 +243,12 @@ class OeeController extends Controller
                 'last_page' => $page->lastPage(),
             ],
         ]);
+    }
+
+    private function lines(): Builder
+    {
+        $actor = request()->user();
+
+        return TenantScope::linesFor($actor->tenant_id, $actor);
     }
 }

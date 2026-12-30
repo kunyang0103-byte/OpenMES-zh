@@ -27,8 +27,8 @@ class ImportExampleController extends Controller
                     'filename' => 'production_lines_example.csv',
                     'headers' => ['code', 'name', 'description'],
                     'rows' => [
-                        ['CNC-1', 'CNC Machining', 'CNC milling and turning center'],
-                        ['ASSEMBLY', 'Assembly Line', 'Manual assembly workstations'],
+                        ['CNC-1', '数控加工线', '数控铣削与车削中心'],
+                        ['ASSEMBLY', '装配线', '手工装配工位'],
                     ],
                 ],
             ];
@@ -41,7 +41,7 @@ class ImportExampleController extends Controller
             $filename = $sample['filename'];
         }
 
-        $csv = Csv::row($sample['headers']);
+        $csv = "\xEF\xBB\xBF".Csv::row($sample['headers']);
 
         foreach ($sample['rows'] as $row) {
             $csv .= Csv::row(array_map('strval', $row));

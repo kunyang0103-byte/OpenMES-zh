@@ -43,6 +43,8 @@ Schedule::command('priority:recalculate')->hourly()->withoutOverlapping();
 // Uploads the importer abandoned (previewed but never run, validated and left).
 Schedule::command('imports:prune-uploads')->dailyAt('03:20')->withoutOverlapping();
 Schedule::command('mes:prune-operational-logs')->dailyAt('03:10')->withoutOverlapping();
+Schedule::command('sanctum:prune-expired --hours=24')->dailyAt('03:15')->withoutOverlapping();
+Schedule::command('queue:prune-failed --hours=720')->dailyAt('03:25')->withoutOverlapping();
 // Polled counters write an "unchanged" reading every poll; keep a week of them.
 Schedule::command('machine-counters:prune-readings')->dailyAt('03:40')->withoutOverlapping();
 // Operator-panel rows on Admin -> Workstation devices left inactive for weeks

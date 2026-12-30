@@ -56,7 +56,10 @@ class ProductType extends Model
      * these (or with no unit at all — the default is pcs) cannot be logged,
      * scrapped or batched in fractions; kg, m, l and the like can.
      */
-    public const COUNTED_UNITS = ['pcs', 'pc', 'piece', 'pieces', 'ea', 'each', 'unit', 'units', 'szt', 'szt.', 'sztuka', 'sztuk'];
+    public const COUNTED_UNITS = [
+        'pcs', 'pc', 'piece', 'pieces', 'ea', 'each', 'unit', 'units', 'szt', 'szt.', 'sztuka', 'sztuk',
+        '个', '件', '台', '套', '只', '支', '把', '张', '盒', '箱', '条', '颗', '片', '块', '根',
+    ];
 
     public function isCountedInPieces(): bool
     {

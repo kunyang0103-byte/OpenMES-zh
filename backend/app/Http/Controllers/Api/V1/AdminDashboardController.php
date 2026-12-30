@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Inspection;
 use App\Models\Issue;
-use App\Models\IssueType;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialLot;
@@ -52,26 +51,31 @@ class AdminDashboardController extends Controller
         if ($lineId) {
             $woQuery->where('line_id', $lineId);
         }
-        $workOrders = $woQuery->get();
+        $orders = (clone $woQuery)->selectRaw("COUNT(*) as total,
+            COUNT(CASE WHEN status = 'PENDING' THEN 1 END) as pending,
+            COUNT(CASE WHEN status IN ('ACCEPTED', 'IN_PROGRESS') THEN 1 END) as in_progress,
+            COUNT(CASE WHEN status = 'BLOCKED' THEN 1 END) as blocked,
+            COUNT(CASE WHEN updated_at >= ? AND updated_at < ? THEN 1 END) as active_today",
+            [today(), today()->addDay()])->toBase()->first();
 
-        // Open issues, scoped to the line's work orders when filtered.
-        $issuesQuery = Issue::open();
+        $issuesQuery = Issue::open()->whereHas('issueType', fn ($q) => $q->withTrashed())
+            ->where(fn ($q) => $q->whereNull('work_order_id')->orWhereHas('workOrder', fn ($order) => $order->withTrashed()));
         if ($lineId) {
-            $issuesQuery->whereIn('work_order_id', $workOrders->pluck('id'));
+            $issuesQuery->whereIn('work_order_id', (clone $woQuery)->select('id'));
         }
-        $issues = $issuesQuery->get();
-
-        $lines = Line::orderBy('name')->get();
+        $issues = (clone $issuesQuery)->selectRaw('COUNT(*) as total, COUNT(CASE WHEN blocks_work_order THEN 1 END) as blocking')
+            ->toBase()->first();
+        $lines = Line::orderBy('name')->get(['id', 'name', 'is_active']);
         $today = today()->toDateString();
 
         $stats = [
-            'total_work_orders' => $workOrders->count(),
-            'pending' => $workOrders->where('status', WorkOrder::STATUS_PENDING)->count(),
-            'in_progress' => $workOrders->whereIn('status', [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS])->count(),
-            'blocked' => $workOrders->where('status', WorkOrder::STATUS_BLOCKED)->count(),
-            'active_today' => $workOrders->filter(fn ($wo) => optional($wo->updated_at)->toDateString() === $today)->count(),
-            'open_issues' => $issues->count(),
-            'blocking_issues' => $issues->where('blocks_work_order', true)->count(),
+            'total_work_orders' => (int) $orders->total,
+            'pending' => (int) $orders->pending,
+            'in_progress' => (int) $orders->in_progress,
+            'blocked' => (int) $orders->blocked,
+            'active_today' => (int) $orders->active_today,
+            'open_issues' => (int) $issues->total,
+            'blocking_issues' => (int) $issues->blocking,
             'active_lines' => $lines->where('is_active', true)->count(),
         ];
 
@@ -95,29 +99,27 @@ class AdminDashboardController extends Controller
 
         // Recent work orders (10, newest first).
         $lineById = $lines->keyBy('id');
-        $recent = $workOrders->sortByDesc('created_at')->take(10)->map(fn (WorkOrder $wo) => [
-            'id' => $wo->id,
-            'order_no' => $wo->order_no,
-            'line_name' => optional($lineById->get($wo->line_id))->name,
-            'status' => $wo->status,
-            'produced_qty' => (float) $wo->produced_qty,
-            'planned_qty' => (float) $wo->planned_qty,
-        ])->values();
+        $recent = $woQuery->orderByDesc('created_at')->orderByDesc('id')->limit(10)
+            ->get(['id', 'order_no', 'line_id', 'status', 'produced_qty', 'planned_qty'])->map(fn (WorkOrder $wo) => [
+                'id' => $wo->id,
+                'order_no' => $wo->order_no,
+                'line_name' => optional($lineById->get($wo->line_id))->name,
+                'status' => $wo->status,
+                'produced_qty' => (float) $wo->produced_qty,
+                'planned_qty' => (float) $wo->planned_qty,
+            ])->values();
 
         // Open issues (5, newest first).
-        $typeById = IssueType::all()->keyBy('id');
-        $openIssues = $issues->sortByDesc('created_at')->take(5)->map(function (Issue $i) use ($typeById) {
-            $type = $typeById->get($i->issue_type_id);
-
-            return [
-                'id' => $i->id,
-                'title' => $i->title,
-                'type_name' => optional($type)->name,
-                'is_blocking' => $i->blocks_work_order,
-                'work_order_id' => $i->work_order_id,
-                'status' => $i->status,
-            ];
-        })->values();
+        $openIssues = $issuesQuery->with('issueType:id,name')->orderByDesc('created_at')->orderByDesc('id')->limit(5)
+            ->get(['id', 'title', 'issue_type_id', 'blocks_work_order', 'work_order_id', 'status'])
+            ->map(fn (Issue $issue) => [
+                'id' => $issue->id,
+                'title' => $issue->title,
+                'type_name' => $issue->issueType?->name,
+                'is_blocking' => $issue->blocks_work_order,
+                'work_order_id' => $issue->work_order_id,
+                'status' => $issue->status,
+            ]);
 
         return response()->json([
             'data' => [

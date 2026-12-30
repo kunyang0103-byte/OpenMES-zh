@@ -48,6 +48,7 @@ class OperatorExecutionPanelTest extends TestCase
         $this->operator->assignRole('Operator');
 
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
         $productType = ProductType::factory()->create(['name' => 'Printed Pillow Cover']);
         $this->template = ProcessTemplate::factory()->create(['product_type_id' => $productType->id]);
         $this->workOrder = WorkOrder::factory()->create([

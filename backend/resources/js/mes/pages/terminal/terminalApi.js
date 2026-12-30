@@ -1,3 +1,4 @@
+import { syncServerClock } from '../../lib/serverClock.js';
 import { api, ApiError, MES_API, newOperationId } from '../../lib/api.js';
 import { appPath, localPath } from '../../lib/appPath.js';
 import { translateErrorMessage } from '../../lib/errorMessages.js';
@@ -112,6 +113,7 @@ export async function mobileRequest(token, { photo, signal } = {}) {
         headers: { Accept: 'application/json', 'X-Inspection-Token': token },
         body: photo ? multipart({ photo }) : undefined, signal,
     });
+    if (!signal?.aborted) syncServerClock(response);
     const data = await response.json().catch(() => null);
     if (!response.ok || !data) throw new ApiError(translateErrorMessage(data?.message) || '无法读取上传服务，请重试。', { status: response.status });
     return payload(data);

@@ -32,6 +32,10 @@ use Symfony\Component\HttpFoundation\HeaderUtils;
 
 class TraceController
 {
+    private const LIMIT = 1000;
+
+    private const UNIT_COLUMNS = ['id', 'work_order_id', 'serial_no', 'psn', 'status'];
+
     public function __construct(private ShippedUnitTrace $trace) {}
 
     private function internalScope(User $actor): array
@@ -94,27 +98,37 @@ class TraceController
                 'lot' => $this->lot($this->findLot($term, $actor), $orders, $units),
                 'component_sn' => $this->componentSn($term, $normalized, $actor, $orders, $units),
                 'work_order' => ($order = (clone $orders)->whereRaw('UPPER(order_no) = ?', [strtoupper(trim($term))])
-                    ->with(['line' => fn ($q) => $q->where('tenant_id', $actor->tenant_id)])->first()) ? [
+                    ->with(['line' => fn ($q) => $q->where('tenant_id', $actor->tenant_id)])
+                    ->first(['id', 'order_no', 'status', 'line_id'])) ? [
                         'order' => $order->only('id', 'order_no', 'status', 'line_id') + [
                             'line_code' => $order->line?->code, 'line_name' => $order->line?->name,
                         ],
-                        'units' => (clone $units)->where('work_order_id', $order->id)->orderBy('id')->get()->map(fn (SerialUnit $unit) => OrderTravelerController::unitData($unit) + ['order_no' => $order->order_no]),
+                        ...$this->unitResults((clone $units)->where('work_order_id', $order->id)),
                     ] : null,
                 'pallet' => ($pallet = Pallet::where('tenant_id', $actor->tenant_id)->whereRaw('UPPER(pallet_no) = ?', [strtoupper(trim($term))])
                     ->whereIn('work_order_id', (clone $orders)->select('id'))->first()) ? [
                         'pallet' => $pallet->only('id', 'pallet_no', 'status'),
-                        'units' => (clone $units)->where(fn ($q) => $q->where('pallet_id', $pallet->id)
-                            ->orWhereIn('carton_id', UnitCarton::where('tenant_id', $actor->tenant_id)->where('pallet_id', $pallet->id)->select('id')))
-                            ->with('workOrder:id,order_no')->orderBy('id')->get()->map($this->unitSummary(...)),
+                        ...$this->unitResults((clone $units)->where(fn ($q) => $q->where('pallet_id', $pallet->id)
+                            ->orWhereIn('carton_id', UnitCarton::where('tenant_id', $actor->tenant_id)->where('pallet_id', $pallet->id)->select('id')))),
                     ] : null,
                 'preassembly' => $this->preassembly($term, clone $units),
             };
             if ($found !== null) {
-                return ExecutionJson::success(['type' => $candidate, ...$this->trace->isoTimes($found)]);
+                return ExecutionJson::success(['type' => $candidate, 'truncated' => false, ...$this->trace->isoTimes($found)]);
             }
         }
 
         abort(404);
+    }
+
+    private function unitResults(Builder $query): array
+    {
+        $units = $query->with('workOrder:id,order_no')->orderBy('id')->limit(self::LIMIT + 1)->get(self::UNIT_COLUMNS);
+
+        return [
+            'units' => $units->take(self::LIMIT)->map($this->unitSummary(...)),
+            'truncated' => $units->count() > self::LIMIT,
+        ];
     }
 
     private function unitSummary(SerialUnit $unit): array
@@ -132,6 +146,7 @@ class TraceController
             'workOrder.productType' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
             'workOrder.productRevision' => fn ($q) => $q->withTrashed()->whereHas('productType', fn ($product) => $product->withTrashed()
                 ->where('tenant_id', $unit->tenant_id)),
+            'history' => fn ($q) => $q->limit(self::LIMIT + 1),
             'history.workstation:id,name,code,line_id',
             'history.workstation.line:id,name,code',
             'history.operator:id,name',
@@ -140,6 +155,8 @@ class TraceController
             'carton.pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
             'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
         ]);
+        $historyTruncated = $unit->history->count() > self::LIMIT;
+        $unit->setRelation('history', $unit->history->take(self::LIMIT));
         $product = $unit->workOrder?->productType;
         $pallet = $unit->pallet ?? $unit->carton?->pallet;
         [$card, $plan] = $this->trace->cardAndPlan($unit);
@@ -151,7 +168,7 @@ class TraceController
             $entry->summary = $this->historySummary($entry, $bindings, $steps);
         }
         $aliases = DB::table('execution_identifiers')->where(['tenant_key' => $unit->tenant_id ?? 0, 'serial_unit_id' => $unit->id])
-            ->whereNull('reserved_step_no')->orderBy('identifier')->pluck('identifier');
+            ->whereNull('reserved_step_no')->orderBy('identifier')->limit(self::LIMIT + 1)->pluck('identifier');
 
         return [
             'unit' => $this->unitSummary($unit) + [
@@ -159,7 +176,8 @@ class TraceController
                 'revision_code' => $plan['revision'] ?? $unit->workOrder?->productRevision?->revision_code
                     ?? $unit->workOrder?->process_snapshot['revision']['revision_code'] ?? null,
             ],
-            'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter(fn ($alias) => filled($alias))->unique()->values(),
+            'truncated' => $historyTruncated || $aliases->count() > self::LIMIT,
+            'aliases' => $aliases->take(self::LIMIT)->concat([$unit->psn, $unit->serial_no])->filter(fn ($alias) => filled($alias))->unique()->values(),
             'semi_finished_stock' => $card ? $this->semiFinishedStock($unit, $card->id) : null,
             'installed_in' => $this->installedIn($unit, $actor, $orders),
             'materials' => $material, 'material_tree' => $tree, 'history' => $unit->history,
@@ -301,8 +319,12 @@ class TraceController
         }
         $bindings = SerialUnitComponent::where('tenant_id', $lot->tenant_id)->where('material_lot_id', $lot->id)
             ->whereIn('serial_unit_id', (clone $units)->select('id'))
-            ->with('unit.workOrder:id,order_no')->orderBy('id')->limit(1000)->get();
+            ->with(['unit:id,work_order_id,serial_no,psn,status', 'unit.workOrder:id,order_no'])
+            ->orderBy('id')->limit(self::LIMIT + 1)->get();
         $issues = $this->trace->lotOrderIssues($lot, $orders);
+        $truncated = $bindings->count() > self::LIMIT || $issues->count() > self::LIMIT;
+        $bindings = $bindings->take(self::LIMIT);
+        $issues = $issues->take(self::LIMIT);
         if ($bindings->isEmpty() && $issues->isEmpty() && $this->lotIsHidden($lot->id, $lot->tenant_id, $orders, $units)) {
             return null;
         }
@@ -311,12 +333,12 @@ class TraceController
         $orderIds = $issues->filter(fn (array $issue) => $issue['signed_at'] !== null
             && ($issue['supply_mode'] === BomItem::SUPPLY_FACTORY_CONSUMABLE || $bindings->isEmpty()))
             ->pluck('work_order_id')->unique();
-        $orderUnits = $orderIds->isEmpty() ? [] : (clone $units)->whereIn('work_order_id', $orderIds)
-            ->whereNotIn('id', $bindings->pluck('serial_unit_id'))->with('workOrder:id,order_no')
-            ->orderBy('id')->limit(500)->get()
-            ->map(fn (SerialUnit $unit) => OrderTravelerController::unitData($unit) + ['order_no' => $unit->workOrder?->order_no]);
+        $orderUnits = $orderIds->chunk(500)->flatMap(fn ($ids) => (clone $units)->whereIn('work_order_id', $ids)
+            ->whereIntegerNotInRaw('id', $bindings->pluck('serial_unit_id'))->with('workOrder:id,order_no')
+            ->orderBy('id')->limit(501)->get(self::UNIT_COLUMNS))->sortBy('id')->values();
 
         return [
+            'truncated' => $truncated || $orderUnits->count() > 500,
             'lot' => $lot->only('id', 'lot_number', 'material_id', 'status', 'supplier_lot_no') + [
                 'material_code' => $lot->material?->code, 'material_name' => $lot->material?->name,
                 'tracking_type' => $lot->material?->tracking_type,
@@ -327,7 +349,7 @@ class TraceController
                 'binding_id' => $row->id, 'quantity' => $row->quantity, 'bound_at' => $row->bound_at, 'unbound_at' => $row->unbound_at,
             ]),
             'order_issues' => $issues,
-            'order_units' => $orderUnits,
+            'order_units' => $orderUnits->take(500)->map($this->unitSummary(...)),
             'active_stop' => MaterialLotStopService::open($lot->id)->first(),
         ];
     }
@@ -340,21 +362,29 @@ class TraceController
         }
 
         $matchesSerial = fn ($q) => $q->whereIn('serial_no', $candidates)->orWhereIn('psn', $candidates);
-        $bindings = SerialUnitComponent::where('tenant_id', $actor->tenant_id)
-            ->where(fn ($q) => $q->whereIn('identifier', $candidates)
-                ->orWhereHas('componentUnit', fn ($part) => $part->where('tenant_id', $actor->tenant_id)->where($matchesSerial)));
+        // Each lookup can use its own index. Apply the parent unit scope before
+        // limiting each branch so hidden lines never displace visible history.
+        $parts = SerialUnit::where('tenant_id', $actor->tenant_id)->where($matchesSerial)->select('id');
+        $direct = SerialUnitComponent::where('tenant_id', $actor->tenant_id)->whereIn('identifier', $candidates);
+        $linked = SerialUnitComponent::where('tenant_id', $actor->tenant_id)->whereIn('component_serial_unit_id', $parts);
+        $visible = fn ($query) => (clone $query)->whereIn('serial_unit_id', (clone $units)->select('id'));
+        $keys = fn ($query) => $visible($query)->orderByDesc('id')->limit(self::LIMIT + 1)->pluck('id');
+        $ids = $keys($direct)->concat($keys($linked))->unique()->sortDesc()->values();
         $historical = fn ($q) => $q->withTrashed()->where('tenant_id', $actor->tenant_id);
-        $visibleBindings = (clone $bindings)->whereIn('serial_unit_id', (clone $units)->select('id'))
-            ->with([
-                'unit:id,work_order_id,serial_no,psn,status,pallet_id,carton_id,packed_at', 'unit.workOrder:id,order_no',
-                'material' => $historical, 'materialLot' => $historical,
-                'batchStep:id,step_number', 'workstation' => fn ($q) => $historical($q)->select('id', 'code', 'name'),
-                'boundBy' => fn ($q) => $historical($q)->select('id', 'name'),
-            ])->orderByDesc('id')->limit(1000)->get()->reverse()->values();
+        $visibleBindings = $ids->take(self::LIMIT)->reverse()->chunk(500)
+            ->flatMap(fn ($chunk) => $visible(SerialUnitComponent::where('tenant_id', $actor->tenant_id))
+                ->whereIn('id', $chunk)->with([
+                    'unit:id,work_order_id,serial_no,psn,status', 'unit.workOrder:id,order_no',
+                    'material' => fn ($q) => $historical($q)->select('id', 'code', 'name', 'tracking_type'),
+                    'materialLot' => fn ($q) => $historical($q)->select('id', 'lot_number', 'supplier_lot_no'),
+                    'batchStep:id,step_number', 'workstation' => fn ($q) => $historical($q)->select('id', 'code', 'name'),
+                    'boundBy' => fn ($q) => $historical($q)->select('id', 'name'),
+                ])->orderBy('id')->get())->values();
         if ($visibleBindings->isNotEmpty()) {
             $current = $visibleBindings->last(fn (SerialUnitComponent $binding) => $binding->unbound_at === null) ?? $visibleBindings->last();
 
             return [
+                'truncated' => $ids->count() > self::LIMIT,
                 'component' => $this->componentData(
                     $current->identifier ?? $normalized ?? trim($term), $current->material, $current->materialLot,
                     $current->unbound_at === null ? 'bound' : 'unbound', $current->captured_tracking_type
@@ -372,8 +402,7 @@ class TraceController
         }
 
         // Never expose a part on another line as an unbound warehouse receipt.
-        $anyBindingExists = $bindings->exists();
-        if ($anyBindingExists) {
+        if ($direct->exists() || $linked->exists()) {
             return null;
         }
         $part = SerialUnit::where('tenant_id', $actor->tenant_id)->whereNull('work_order_id')
@@ -420,9 +449,9 @@ class TraceController
         $edges = DB::table(PreassemblyInventory::BINDINGS.' as b')->join('execution_cards as c', 'c.id', '=', 'b.card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->join('work_orders as o', 'o.id', '=', 'u.work_order_id')
             ->where('b.preassembly_part_id', $row->id)->whereIn('c.serial_unit_id', (clone $units)->select('id'))
-            ->orderBy('b.id')->get(['b.id', 'b.step_no', 'b.bound_at', 'b.detached_at', ...$identifiers]);
+            ->orderBy('b.id')->limit(self::LIMIT + 1)->get(['b.id', 'b.step_no', 'b.bound_at', 'b.detached_at', ...$identifiers]);
 
-        return ['part' => $row, 'bindings' => $edges];
+        return ['part' => $row, 'bindings' => $edges->take(self::LIMIT), 'truncated' => $edges->count() > self::LIMIT];
     }
 
     public function unit(ExecutionRequest $request)

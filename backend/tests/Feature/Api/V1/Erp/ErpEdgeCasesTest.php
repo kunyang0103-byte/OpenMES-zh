@@ -140,7 +140,7 @@ class ErpEdgeCasesTest extends TestCase
         $this->assertSame(0, $report['imported']);
         $this->assertCount(1, $report['errors']);
         $this->assertSame('components', $report['errors'][0]['field']);
-        $this->assertStringContainsString('greater than 0', $report['errors'][0]['message']);
+        $this->assertStringContainsString('单台用量保留四位小数后必须大于 0', $report['errors'][0]['message']);
         $this->assertSame(0, BomItem::where('process_template_id', $template->id)
             ->where('material_id', $material->id)
             ->count());

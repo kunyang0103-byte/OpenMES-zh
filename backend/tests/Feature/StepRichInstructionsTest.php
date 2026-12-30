@@ -13,6 +13,7 @@ use App\Models\TemplateStepChecklistItem;
 use App\Models\TemplateStepMedia;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\WorkOrder\BatchService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -50,6 +51,7 @@ class StepRichInstructionsTest extends TestCase
         $this->operator->assignRole('Operator');
 
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
         $productType = ProductType::factory()->create();
         $this->template = ProcessTemplate::factory()->create(['product_type_id' => $productType->id]);
         $this->templateStep = TemplateStep::factory()->create([
@@ -179,7 +181,7 @@ class StepRichInstructionsTest extends TestCase
             'template_step_id' => $this->templateStep->id,
             'label' => 'Safety lockout verified',
         ]);
-        $service = app(\App\Services\WorkOrder\BatchService::class);
+        $service = app(BatchService::class);
 
         // Blocked while the required item is unchecked.
         try {

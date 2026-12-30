@@ -1,3 +1,4 @@
+import { useCountdown } from '../../lib/useCountdown.js';
 import React, { useEffect, useState } from 'react';
 import { Camera, QrCode } from 'lucide-react';
 import { AnimatedDrawer, AnimatedModal, AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
@@ -11,7 +12,7 @@ import MutualSignModal from './MutualSignModal.jsx';
 import { inspectionWorkflow, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { inlineRoot, mobileUploadPath, multipart } from './terminalApi.js';
-import { countdownText, DefectCodeField, Pulse, StationModal, useCountdown, useDefectCodes, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
+import { countdownText, DefectCodeField, Pulse, StationModal, useDefectCodes, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
 
 export function NgHoldModal({ job, request, busy, close }) {
     const defects = useDefectCodes();

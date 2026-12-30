@@ -42,6 +42,7 @@ class UnitLabelStationTest extends TestCase
     {
         $line = Line::factory()->create(['name' => 'Line A']);
         $other = Line::factory()->create();
+        $this->operator->lines()->attach($line);
         $mine = WorkOrder::factory()->create(['line_id' => $line->id, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
         WorkOrder::factory()->create(['line_id' => $other->id, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
 

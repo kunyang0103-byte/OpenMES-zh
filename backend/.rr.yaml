@@ -1,0 +1,5 @@
+version: "3"
+
+# Octane supplies the address, worker command, pool and execution timeout.
+http:
+  max_request_size: 512

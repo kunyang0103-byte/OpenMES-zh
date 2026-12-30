@@ -5,6 +5,7 @@ import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import { getServerNow } from '../../lib/serverClock.js';
 import { storageKey } from '../../lib/appPath.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import { photoAccept, prepareTabletPhoto } from '../../components/inspection/photoUpload.js';
@@ -16,11 +17,11 @@ const tokenKey = storageKey('mes:mobile-photo-grant');
 
 function readGrant() {
     const { hash, pathname, search } = window.location;
-    if (hash) return { token: new URLSearchParams(hash.slice(1)).get('token'), expires: Date.now() + 15 * 60_000 };
+    if (hash) return { token: new URLSearchParams(hash.slice(1)).get('token'), expires: getServerNow() + 15 * 60_000 };
     if (pathname !== mobileUploadPath || search) return {};
     try {
         const grant = JSON.parse(sessionStorage.getItem(tokenKey));
-        return grant?.expires > Date.now() ? grant : {};
+        return grant?.expires > getServerNow() ? grant : {};
     } catch { return {}; }
 }
 
@@ -35,6 +36,9 @@ function closedMessage(error) {
 
 export function MobileUploadPage() {
     const [{ token, expires }] = useState(readGrant);
+    // The link can open before the first Date header calibrates this phone.
+    // Keep the local storage lifetime relative to the clock used at entry.
+    const entered = useRef({ now: getServerNow(), elapsed: performance.now() });
     const [photo, setPhoto] = useState(null);
     const [receipt, setReceipt] = useState(null);
     const [failure, setFailure] = useState(null);
@@ -56,16 +60,17 @@ export function MobileUploadPage() {
         }
     }, []);
     useEffect(() => {
-        const deadline = Math.min(expires, Date.parse(data?.expires_at) || Infinity);
+        const localNow = entered.current.now + (performance.now() - entered.current.elapsed);
+        const ttl = Math.min(expires - localNow, (Date.parse(data?.expires_at) || Infinity) - getServerNow());
         const discard = () => {
             try { sessionStorage.removeItem(tokenKey); } catch { /* Private browsing may block storage. */ }
         };
-        if (closed || deadline <= Date.now()) {
+        if (closed || ttl <= 0) {
             discard();
             return;
         }
-        try { sessionStorage.setItem(tokenKey, JSON.stringify({ token, expires: deadline })); } catch { /* Upload still works. */ }
-        const timer = setTimeout(discard, deadline - Date.now());
+        try { sessionStorage.setItem(tokenKey, JSON.stringify({ token, expires: localNow + ttl })); } catch { /* Upload still works. */ }
+        const timer = setTimeout(discard, ttl);
         return () => clearTimeout(timer);
     }, [token, expires, data?.expires_at, closed]);
     useEffect(() => () => upload.current?.abort(), []);

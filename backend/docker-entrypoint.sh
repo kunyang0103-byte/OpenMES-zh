@@ -62,10 +62,11 @@ fi
 php -r '
     $names = [
         "APP_KEY", "APP_ENV", "APP_DEBUG", "APP_URL", "APP_TIMEZONE", "APP_LOCALE", "APP_FALLBACK_LOCALE",
-        "LOG_CHANNEL", "LOG_STACK", "LOG_LEVEL", "SESSION_PATH", "OPENMES_TELEMETRY", "QUEUE_CONNECTION",
+        "LOG_CHANNEL", "LOG_STACK", "LOG_DAILY_DAYS", "LOG_LEVEL", "SESSION_PATH", "OPENMES_TELEMETRY", "QUEUE_CONNECTION",
+        "SESSION_SECURE_COOKIE", "OCTANE_HTTPS", "OCTANE_MAX_EXECUTION_TIME", "TRUSTED_PROXIES", "APP_UPDATE_CHECK_ENABLED", "ZPL_CJK_FONT",
         "DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD",
         "BROADCAST_CONNECTION", "REVERB_APP_ID", "REVERB_APP_KEY", "REVERB_APP_SECRET", "REVERB_HOST",
-        "REVERB_PORT", "REVERB_SCHEME", "REVERB_SERVER_HOST", "REVERB_SERVER_PORT",
+        "REVERB_PORT", "REVERB_SCHEME", "REVERB_SERVER_HOST", "REVERB_SERVER_PORT", "REVERB_ALLOWED_ORIGINS",
     ];
     $lines = file(".env", FILE_IGNORE_NEW_LINES);
     if ($lines === false) {
@@ -73,7 +74,7 @@ php -r '
     }
     foreach ($names as $name) {
         $value = getenv($name);
-        if ($value === false || $value === "") {
+        if ($value === false || ($value === "" && !in_array($name, ["TRUSTED_PROXIES", "REVERB_ALLOWED_ORIGINS"], true))) {
             continue;
         }
         $entry = $name."=\"".addcslashes($value, "\\\"\$\n\r\t")."\"";
@@ -220,24 +221,86 @@ php artisan config:cache
 php artisan route:cache
 php artisan view:cache
 
-echo "[OpenMES] Ready at http://localhost:8080"
+# ── Background workers (primary only) ───────────────────────────────────────
+# Check existing files before each start. Keep rotating while schedule:work
+# stays alive, without leaving a writer attached to the renamed file.
+WORKER_LOG_LIMIT=$((20 * 1024 * 1024))
+rotate_worker_log() {
+    mv -f "$1" "$1.1"
+    : > "$1"
+}
 
-# ── Scheduler (runs every 60s in background) ─────────────────────────────────
-# Only on the primary, so sidecars don't each spawn a competing scheduler.
-# `|| true` so a non-zero run can't trip `set -e` and kill the restart loop.
-if [ "$IS_PRIMARY" = "1" ]; then
-    (while true; do php artisan schedule:run >> storage/logs/scheduler.log 2>&1 || true; sleep 60; done) &
+prepare_worker_log() {
+    : >> "$1"
+    if [ "$(wc -c < "$1")" -gt "$WORKER_LOG_LIMIT" ]; then
+        rotate_worker_log "$1"
+    fi
+}
+
+write_worker_log() {
+    LC_ALL=C
+    bytes=$(wc -c < "$1")
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >> "$1"
+        bytes=$((bytes + ${#line} + 1))
+        if [ "$bytes" -gt "$WORKER_LOG_LIMIT" ]; then
+            rotate_worker_log "$1"
+            bytes=0
+        fi
+    done
+}
+
+# Keep the PHP PID separate from the log reader. In a pipeline $! would
+# identify the reader, so queue:work would never see the shutdown signal.
+supervise_worker() {
+    stopping=0
+    child=
+    trap 'stopping=1; if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi' TERM INT QUIT
+    while [ "$stopping" = 0 ]; do
+        "$@" &
+        child=$!
+        if [ "$stopping" = 1 ]; then kill -TERM "$child" 2>/dev/null || true; fi
+        wait "$child" || true
+        if [ "$stopping" = 1 ]; then
+            # A trapped signal interrupts wait before the worker finishes its job.
+            wait "$child" 2>/dev/null || true
+            break
+        fi
+        child=
+        sleep 2
+    done
+}
+
+if [ "$IS_PRIMARY" != "1" ]; then
+    exec "$@"
 fi
 
-# ── Queue worker (background) ────────────────────────────────────────────────
-# QUEUE_CONNECTION defaults to "database" (see docker-compose.yml), so real jobs
-# (webhook delivery, CSV import, MQTT, auto-update) need a worker — without one
-# they'd queue and never run. Run a self-restarting worker on the primary so a
-# default `docker compose up` processes jobs out of the box (the standalone
-# `queue-worker` service, profile: workers, can still scale this out). `|| true`
-# keeps `set -e` from killing the loop when `queue:work` exits non-zero.
-if [ "$IS_PRIMARY" = "1" ]; then
-    (while true; do php artisan queue:work --sleep=1 --tries=5 --max-time=3600 >> storage/logs/queue-worker.log 2>&1 || true; sleep 2; done) &
-fi
+shutdown() {
+    trap '' TERM INT QUIT
+    for pid in "$server" "$scheduler" "$queue"; do
+        if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; fi
+    done
+    # Both readers exit on EOF after the last worker closes its pipe.
+    wait || true
+    rm -f "$pipes/scheduler" "$pipes/queue"
+    rmdir "$pipes"
+}
 
-exec "$@"
+pipes=$(mktemp -d)
+mkfifo "$pipes/scheduler" "$pipes/queue"
+prepare_worker_log storage/logs/scheduler.log
+prepare_worker_log storage/logs/queue-worker.log
+write_worker_log storage/logs/scheduler.log < "$pipes/scheduler" &
+supervise_worker php artisan schedule:work > "$pipes/scheduler" 2>&1 &
+scheduler=$!
+write_worker_log storage/logs/queue-worker.log < "$pipes/queue" &
+supervise_worker php artisan queue:work --sleep=1 --tries=5 --memory=220 --max-time=3600 > "$pipes/queue" 2>&1 &
+queue=$!
+trap 'shutdown; exit 0' TERM INT QUIT
+"$@" &
+server=$!
+status=0
+wait "$server" || status=$?
+server=
+shutdown
+exit "$status"

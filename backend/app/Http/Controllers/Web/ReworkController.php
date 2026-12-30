@@ -12,7 +12,9 @@ use App\Models\BatchStep;
 use App\Models\Issue;
 use App\Models\ReworkOperation;
 use App\Models\Workstation;
+use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\StepTimeService;
+use App\Services\Quality\NonConformanceReportService;
 use App\Services\Quality\ReworkService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -33,6 +35,7 @@ class ReworkController extends Controller
     /** The issue's rework so far, and the steps its pieces could go to. */
     public function forIssue(Request $request, Issue $issue): JsonResponse
     {
+        app(NonConformanceReportService::class)->visibleIssues()->findOrFail($issue->id);
         if ($issue->workOrder) {
             $this->authorize('view', $issue->workOrder);
         }
@@ -53,6 +56,10 @@ class ReworkController extends Controller
 
     public function cancel(CancelReworkOperationRequest $request, ReworkOperation $rework): JsonResponse
     {
+        abort_unless($rework->workOrder()->where('tenant_id', $request->user()->tenant_id)->forUser($request->user())->exists(), 404);
+        if ($rework->issue_id !== null) {
+            app(NonConformanceReportService::class)->visibleIssues()->findOrFail($rework->issue_id);
+        }
         try {
             $this->rework->cancel($rework, $request->validated('reason'), $request->user());
         } catch (\DomainException $e) {
@@ -105,7 +112,7 @@ class ReworkController extends Controller
                 return $action === 'start' ? __('Clocked on.') : __('Clocked off.');
             }
 
-            $workstation = $step->workstation ?? Workstation::find($request->session()->get('selected_workstation_id'));
+            $workstation = $step->workstation ?? Workstation::where('line_id', $rework->workOrder->line_id)->find($request->session()->get('selected_workstation_id'));
             $action === 'start'
                 ? $this->time->startMachine($step, $workstation, $user, rework: $rework)
                 : $this->time->stopMachine($step, null, $user, rework: $rework);
@@ -117,7 +124,7 @@ class ReworkController extends Controller
     /** @param  callable(): string  $fn  returns the success message */
     private function operator(Request $request, ReworkOperation $rework, callable $fn): RedirectResponse
     {
-        $lineId = $request->session()->get('selected_line_id');
+        $lineId = app(OperatorWorkstationSelection::class)->resolveLine($request);
         if (! $lineId || (int) $rework->workOrder?->line_id !== (int) $lineId) {
             return back()->with('error', __('This step does not belong to the selected line.'));
         }

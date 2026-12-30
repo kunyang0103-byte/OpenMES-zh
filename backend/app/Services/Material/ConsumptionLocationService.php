@@ -2,6 +2,7 @@
 
 namespace App\Services\Material;
 
+use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
 use App\Models\StockMovement;
@@ -83,6 +84,8 @@ class ConsumptionLocationService
                 return [];
             }
 
+            // Inbound receipts and ERP updates also lock the material before its location rows.
+            Material::whereKey($locked->material_id)->lockForUpdate()->first();
             $movements = [];
 
             foreach ($this->splitByLocation($locked, $delta, $fallback) as $warehouseId => $split) {
@@ -101,7 +104,7 @@ class ConsumptionLocationService
             ]);
 
             return $movements;
-        });
+        }, attempts: 3);
     }
 
     /**

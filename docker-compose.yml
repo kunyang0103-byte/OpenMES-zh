@@ -61,6 +61,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_DEBUG: ${APP_DEBUG:-false}
       # The key every service encrypts with — sessions, webhook secrets, integration
@@ -69,6 +70,14 @@ services:
       # along with everything encrypted under it.
       APP_KEY: ${APP_KEY}
       APP_URL: ${APP_URL:-http://localhost}
+      APP_UPDATE_CHECK_ENABLED: ${APP_UPDATE_CHECK_ENABLED:-false}
+      # 填写直接连接后端的反向代理 IP 或 CIDR（逗号分隔），空值或 none 表示不信任。
+      # 使用 Caddy 时请显式配置其来源地址，避免将所有客户端视为同一地址。
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES-127.0.0.1,::1}"
+      OCTANE_MAX_EXECUTION_TIME: ${OCTANE_MAX_EXECUTION_TIME:-120}
+      # 公网入口使用 HTTPS 时同时设为 true。
+      OCTANE_HTTPS: ${OCTANE_HTTPS:-false}
+      SESSION_SECURE_COOKIE: ${SESSION_SECURE_COOKIE:-false}
       MES_UI_DEFAULT: ${MES_UI_DEFAULT:-mes}
       MES_ERP_SYNC_ENABLED: ${MES_ERP_SYNC_ENABLED:-true}
       MES_ERP_SYNC_INTERVAL_MINUTES: ${MES_ERP_SYNC_INTERVAL_MINUTES:-5}
@@ -131,6 +140,8 @@ services:
     volumes:
       - backend_storage:/var/www/html/storage
       - backend_cache:/var/www/html/bootstrap/cache
+    # Allow even a running 30-minute update job to finish on SIGTERM.
+    stop_grace_period: 31m
     restart: unless-stopped
     networks:
       - openmmes-network
@@ -167,6 +178,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
@@ -181,6 +193,9 @@ services:
       REVERB_APP_SECRET: ${REVERB_APP_SECRET:-openmessecret}
       REVERB_SERVER_HOST: 0.0.0.0
       REVERB_SERVER_PORT: 8080
+      REVERB_ALLOWED_ORIGINS: "${REVERB_ALLOWED_ORIGINS-*}"
+    volumes:
+      - backend_storage:/var/www/html/storage
     expose:
       - "8080"
     depends_on:
@@ -226,6 +241,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
@@ -290,6 +306,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       DB_CONNECTION: pgsql
@@ -373,7 +390,8 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     container_name: ${OPENMES_NAME_PREFIX:-openmmes}-queue-worker
-    command: ["php", "artisan", "queue:work", "--sleep=1", "--tries=5", "--timeout=120"]
+    command: ["php", "artisan", "queue:work", "--sleep=1", "--tries=5", "--timeout=120", "--memory=220", "--max-time=3600"]
+    stop_grace_period: 31m
     environment:
       APP_ENV: ${APP_ENV:-production}
       # Plant timezone: every rendered timestamp, report boundary and scheduled job
@@ -384,6 +402,7 @@ services:
       OPENMES_TELEMETRY: ${OPENMES_TELEMETRY:-false}
       LOG_CHANNEL: ${LOG_CHANNEL:-daily}
       LOG_STACK: ${LOG_STACK:-daily}
+      LOG_DAILY_DAYS: ${LOG_DAILY_DAYS:-14}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_KEY: ${APP_KEY}
       QUEUE_CONNECTION: ${QUEUE_CONNECTION:-database}

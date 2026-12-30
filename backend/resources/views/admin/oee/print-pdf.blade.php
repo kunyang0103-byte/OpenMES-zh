@@ -29,7 +29,7 @@
         .pareto-row td { border: 0; padding: 2px 4px; }
         .pareto-bar { background: #e5e7eb; height: 10px; width: 100%; position: relative; }
         .pareto-fill { height: 10px; }
-        .page-break { page-break-after: always; }
+        .page-break { page-break-before: always; }
         .avoid-break { page-break-inside: avoid; }
         .header { border-bottom: 2px solid #1f2937; padding-bottom: 8px; margin-bottom: 14px; }
         .footer-note { margin-top: 16px; padding-top: 8px; border-top: 1px solid #e5e7eb; font-size: 8px; color: #6b7280; }
@@ -56,7 +56,7 @@
         </table>
     </div>
 
-    @forelse($perLine as $idx => $entry)
+    @forelse($perLine as $entry)
         @php
             $line = $entry['line'];
             $records = $entry['records'];
@@ -76,7 +76,7 @@
             [$nX, $nY] = $pointAt($needleVal, 35.0);
         @endphp
 
-        <div class="{{ $idx > 0 ? 'page-break' : '' }}">
+        <div class="{{ $loop->first ? '' : 'page-break' }}">
             <h2>{{ $line->name }} <span class="meta">({{ $line->code }})</span></h2>
 
             <div class="avoid-break">
@@ -119,7 +119,7 @@
                                                     @case('green') {{ __('World-class') }} @break
                                                     @case('yellow') {{ __('Typical') }} @break
                                                     @case('red') {{ __('Needs improvement') }} @break
-                                                    @default No data
+                                                    @default {{ __('No data') }}
                                                 @endswitch
                                             </span>
                                         </div>
@@ -214,9 +214,9 @@
         <span class="badge badge-red">&lt; 65% {{ __('Needs improvement') }}</span>
         &nbsp;·&nbsp;
         <strong>{{ __('Downtime kinds:') }}</strong>
-        <span class="badge badge-blue">{{ __('Planned') }}</span> (subtracted from planned time) ·
-        <span class="badge badge-red">{{ __('Unplanned') }}</span> &
-        <span class="badge badge-amber">{{ __('Changeover') }}</span> (counted as availability loss)
+        <span class="badge badge-blue">计划停机</span>（从计划时间中扣除） ·
+        <span class="badge badge-red">非计划停机</span>和
+        <span class="badge badge-amber">{{ __('Changeover') }}</span>（计入时间开动率损失）
     </div>
 
 </body>

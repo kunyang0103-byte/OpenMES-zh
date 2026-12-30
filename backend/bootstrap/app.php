@@ -15,6 +15,7 @@ use App\Http\Middleware\LogRequest;
 use App\Http\Middleware\RedirectMesBrowserEntry;
 use App\Http\Middleware\RejectMachineGatewayToken;
 use App\Http\Middleware\RejectMalformedModelKeys;
+use App\Http\Middleware\RejectNullBytes;
 use App\Http\Middleware\RejectWritesWithReadOnlyToken;
 use App\Http\Middleware\RequestIdMiddleware;
 use App\Http\Middleware\SetLocale;
@@ -30,6 +31,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Foundation\Http\Middleware\TrimStrings;
 use Illuminate\Http\Exceptions\PostTooLargeException;
 use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
@@ -39,6 +41,7 @@ use Illuminate\Session\Middleware\StartSession;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Env;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
 use Inertia\Inertia;
 use Laravel\Sanctum\Http\Middleware\CheckForAnyAbility;
 use Spatie\Permission\Exceptions\UnauthorizedException;
@@ -55,7 +58,29 @@ $app = Application::configure(basePath: dirname(__DIR__))
         api: __DIR__.'/../routes/api.php',
         commands: __DIR__.'/../routes/console.php',
         channels: __DIR__.'/../routes/channels.php',
-        health: '/up',
+        then: static function (): void {
+            // Run independently of the web session and DB-backed API middleware.
+            Route::get('/up', static function () {
+                $checks = ['database' => false, 'storage' => false];
+                try {
+                    $checks['database'] = (int) DB::scalar('SELECT 1') === 1;
+                } catch (Throwable) {
+                    // Never expose connection details through the public probe.
+                }
+                try {
+                    $probe = storage_path('app/.up-'.bin2hex(random_bytes(12)));
+                    $checks['storage'] = @file_put_contents($probe, 'ok') === 2 && @unlink($probe);
+                } catch (Throwable) {
+                    // Failure to write or remove the probe is a readiness failure.
+                }
+                $ready = $checks['database'] && $checks['storage'];
+
+                return response()->json([
+                    'status' => $ready ? 'ready' : 'unavailable',
+                    'checks' => $checks,
+                ], $ready ? 200 : 503, ['Cache-Control' => 'no-store']);
+            });
+        },
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trimStrings(except: [
@@ -63,7 +88,21 @@ $app = Application::configure(basePath: dirname(__DIR__))
             'employee_code', 'workers.*.employee_code', 'workers.*.badge_code',
             fn (Request $request) => $request->is('station-terminal/badge', 'api/mes/v1/auth/change-password'),
         ]);
-        $middleware->trustProxies(at: ['127.0.0.1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']);
+        $middleware->replace(TrimStrings::class, RejectNullBytes::class);
+        $middleware->preventRequestsDuringMaintenance(except: ['up']);
+
+        // The HTTP kernel may be resolved before .env or the config cache loads.
+        app()->booted(static function () use ($middleware): void {
+            $value = trim((string) config('app.trusted_proxies'));
+            $proxies = match (strtolower($value)) {
+                '', 'none' => [],
+                '*' => '*',
+                default => array_values(array_filter(array_map('trim', explode(',', $value)))),
+            };
+            // An empty list must not fall back to framework cloud auto-detection.
+            config(['trustedproxy.proxies' => $proxies]);
+            $middleware->trustProxies(at: $proxies);
+        });
 
         // Sanctum SPA mode: same-origin requests carrying the session cookie are
         // treated as stateful, so api routes guarded by `auth:web,sanctum`
@@ -79,6 +118,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // Run even for errors that occur before the router or web session.
         $middleware->prepend(EnsureMesJsonResponse::class);
         $middleware->prepend(RequestIdMiddleware::class);
+        $middleware->prepend(AddSecurityHeaders::class);
         $middleware->validateCsrfTokens(except: [
             'install/*',
             'broadcasting/auth',
@@ -86,7 +126,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
 
         // Append request logging at the end of the web stack so $request->user()
         // is populated by SubstituteBindings/StartSession/Authenticate before us.
-        $middleware->web(prepend: [AddSecurityHeaders::class, RedirectMesBrowserEntry::class], append: [
+        $middleware->web(prepend: [RedirectMesBrowserEntry::class], append: [
             // Plant timezone before anything renders a date: on Octane the
             // provider that applies it boots once per worker, so a zone changed
             // in Settings only reaches this worker via this middleware.
@@ -308,7 +348,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
                     ]);
                 }
 
-                return Inertia::render('Error', ['status' => $response->getStatusCode()])
+                return Inertia::render('Error', [
+                    'status' => $response->getStatusCode(),
+                    'homeUrl' => RedirectMesBrowserEntry::mount($request).'/',
+                ])
                     ->toResponse($request)
                     ->setStatusCode($response->getStatusCode());
             }

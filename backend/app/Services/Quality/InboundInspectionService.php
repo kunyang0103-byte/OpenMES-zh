@@ -152,7 +152,7 @@ class InboundInspectionService
 
             $overall = $this->evaluateOverall($inspection);
             if ($purchaseReceipt) {
-                $overall = app(ReceivingSamplingService::class)->apply($inspection->id,$overall);
+                $overall = app(ReceivingSamplingService::class)->apply($inspection->id, $overall);
             }
 
             $inspection->update([
@@ -216,12 +216,10 @@ class InboundInspectionService
 
     private function createNonConformance(Inspection $inspection): Issue
     {
-        $issueType = IssueType::firstWhere('code', 'INBOUND_QC_FAIL')
-            ?? IssueType::firstWhere('code', 'MATERIAL_DEFECT')
-            ?? IssueType::firstWhere('code', 'OTHER');
+        $issueType = IssueType::qualityFailure($inspection->tenant_id, ['INBOUND_QC_FAIL', 'MATERIAL_DEFECT', 'OTHER']);
 
         if (! $issueType) {
-            throw new RuntimeException('No suitable IssueType found — run IssueTypesSeeder.');
+            throw new RuntimeException('未配置来料不合格问题类型，请联系管理员。');
         }
 
         $failed = $inspection->results->filter(fn ($r) => $r->is_passed === false);
@@ -237,6 +235,7 @@ class InboundInspectionService
 
         return Issue::create([
             'issue_type_id' => $issueType->id,
+            'blocks_work_order' => $issueType->is_blocking,
             'material_id' => $inspection->material_id,
             'source' => Issue::SOURCE_INBOUND_INSPECTION,
             'work_order_id' => null,

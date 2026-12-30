@@ -7,6 +7,7 @@ use App\Models\Attachment;
 use App\Models\CostSource;
 use App\Models\User;
 use App\Models\WorkOrder;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -31,7 +32,7 @@ class PerWorkOrderExtrasApiTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
         $this->adminToken = $this->admin->createToken('test')->plainTextToken;
@@ -113,6 +114,8 @@ class PerWorkOrderExtrasApiTest extends TestCase
         Storage::fake('local');
         $wo = WorkOrder::factory()->create();
 
+        $this->operator->lines()->attach($wo->line_id);
+
         $r = $this->authOperator()->post('/api/v1/attachments', [
             'entity_type' => 'work_order',
             'entity_id' => $wo->id,
@@ -147,8 +150,10 @@ class PerWorkOrderExtrasApiTest extends TestCase
     public function test_uploader_can_delete_own_attachment(): void
     {
         Storage::fake('local');
+        $order = WorkOrder::factory()->create();
+        $this->operator->lines()->attach($order->line_id);
         $a = Attachment::create([
-            'entity_type' => 'work_order', 'entity_id' => 1,
+            'entity_type' => 'work_order', 'entity_id' => $order->id,
             'original_name' => 'a.jpg', 'storage_path' => 'attachments/a.jpg',
             'uploaded_by_id' => $this->operator->id,
         ]);

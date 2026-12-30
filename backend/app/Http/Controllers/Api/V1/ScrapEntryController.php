@@ -4,8 +4,11 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\UpdateScrapEntryRequest;
+use App\Models\BatchStep;
 use App\Models\ScrapEntry;
+use App\Models\Shift;
 use App\Models\WorkOrder;
+use App\Rules\VisibleToCaller;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -18,10 +21,8 @@ class ScrapEntryController extends Controller
     {
         $this->authorize('viewAny', ScrapEntry::class);
 
-        // Tenant isolation: only entries whose work order is visible under the
-        // WorkOrder tenant scope (ScrapEntry itself has no tenant column).
-        // No-op for single-tenant installs (tenant scope is inactive there).
-        $query = ScrapEntry::query()->whereHas('workOrder')->with(['scrapReason', 'reportedBy', 'workOrder']);
+        $query = ScrapEntry::whereHas('workOrder', fn ($q) => $q->forUser($request->user()))
+            ->with(['scrapReason', 'reportedBy', 'workOrder']);
         if ($woId = $request->query('work_order_id')) {
             $query->where('work_order_id', $woId);
         }
@@ -57,6 +58,7 @@ class ScrapEntryController extends Controller
      */
     public function forWorkOrder(WorkOrder $workOrder): JsonResponse
     {
+        abort_unless(WorkOrder::forUser(request()->user())->whereKey($workOrder->id)->exists(), 404);
         $this->authorize('viewAny', ScrapEntry::class);
 
         $entries = $workOrder->scrapEntries()
@@ -85,12 +87,15 @@ class ScrapEntryController extends Controller
 
     public function store(Request $request, WorkOrder $workOrder): JsonResponse
     {
+        abort_unless(WorkOrder::forUser(request()->user())->whereKey($workOrder->id)->exists(), 404);
         $this->authorize('create', ScrapEntry::class);
         $data = $request->validate([
             'scrap_reason_id' => ['required', 'integer', Rule::exists('scrap_reasons', 'id')->where('is_active', true)],
             'quantity' => ['required', 'numeric', 'min:0.01', 'max:99999999'],
-            'batch_step_id' => ['nullable', 'integer', 'exists:batch_steps,id'],
-            'shift_id' => ['nullable', 'integer', 'exists:shifts,id'],
+            'batch_step_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => BatchStep::whereHas('batch',
+                fn ($q) => $q->where('work_order_id', $workOrder->id)))],
+            'shift_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => Shift::where(
+                fn ($q) => $q->whereNull('line_id')->orWhere('line_id', $workOrder->line_id)))],
             'notes' => ['nullable', 'string'],
             'reported_at' => ['nullable', 'date'],
         ]);
@@ -152,10 +157,9 @@ class ScrapEntryController extends Controller
      * ScrapEntry has no tenant column; isolation rides on its work order,
      * which carries the tenant scope. If the entry's work order is not
      * visible to the current tenant, treat the entry as not found.
-     * No-op for single-tenant installs (the tenant scope is inactive).
      */
     private function assertTenantVisible(ScrapEntry $scrapEntry): void
     {
-        abort_unless($scrapEntry->workOrder()->exists(), 404);
+        abort_unless($scrapEntry->workOrder()->forUser(request()->user())->exists(), 404);
     }
 }

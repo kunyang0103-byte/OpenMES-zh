@@ -4,7 +4,11 @@ namespace App\Services;
 
 use App\Enums\CustomFieldType;
 use App\Models\CustomFieldDefinition;
+use App\Models\User;
+use App\Scopes\TenantScope;
 use App\Services\Media\ImageSanitizer;
+use App\Services\Quality\NonConformanceReportService;
+use App\Support\TenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Collection;
@@ -47,7 +51,10 @@ class CustomFieldService
     /** Active definitions for an entity-type, ordered for display. */
     public function definitionsFor(string $entityType): Collection
     {
-        return $this->cache[$entityType] ??= CustomFieldDefinition::query()
+        $context = app(TenantContext::class);
+        $tenant = $context->isEstablished() ? $context->id() : auth()->user()?->tenant_id;
+
+        return $this->cache[($tenant ?? 'standalone').':'.$entityType] ??= CustomFieldDefinition::where('tenant_id', $tenant)
             ->forEntity($entityType)
             ->active()
             ->orderBy('position')
@@ -272,5 +279,39 @@ class CustomFieldService
         return $def->type instanceof CustomFieldType
             ? $def->type
             : CustomFieldType::from($def->type);
+    }
+
+    /** A random filename alone conveys no access. Verify a live reference on a visible parent. */
+    public function canDownloadFile(User $actor, string $path): bool
+    {
+        $tenant = $actor->tenant_id;
+        $entities = $this->entities();
+        $lines = TenantScope::linesFor($tenant, $actor)->select('id');
+        $orders = TenantScope::ordersFor($tenant, $actor)->select('id');
+        foreach (CustomFieldDefinition::where('tenant_id', $tenant)->active()->get() as $field) {
+            $model = $entities[$field->entity_type]['model'] ?? null;
+            if (! $model || ! $this->typeOf($field)->isFile() || ! preg_match('/^[a-zA-Z0-9_]+$/D', $field->key)) {
+                continue;
+            }
+            $owners = match ($field->entity_type) {
+                'material', 'product_type', 'worker' => $model::where('tenant_id', $tenant),
+                'work_order' => $model::whereIn('id', $orders),
+                'line' => $model::whereIn('id', $lines),
+                'workstation' => $model::whereIn('line_id', $lines),
+                'batch' => $model::whereIn('work_order_id', $orders),
+                'issue' => app(NonConformanceReportService::class)->visibleIssues($actor),
+                'shift' => $model::where(fn ($q) => $q->whereIn('line_id', $lines)
+                    ->when($tenant === null, fn ($q) => $q->orWhereNull('line_id'))),
+                'tool' => $model::where(fn ($q) => $q->whereHas('workstationType', fn ($type) => $type->where('tenant_key', $tenant ?? 0)
+                    ->when($tenant === null, fn ($type) => $type->orWhereNull('tenant_key')))
+                    ->when($tenant === null, fn ($q) => $q->orWhereNull('workstation_type_id'))),
+                default => null,
+            };
+            if ($owners?->where("custom_fields->{$field->key}->path", $path)->exists()) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

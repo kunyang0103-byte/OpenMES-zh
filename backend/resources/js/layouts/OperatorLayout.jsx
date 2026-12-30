@@ -8,6 +8,7 @@ import ShiftStrip, { shiftTimes } from '../components/operator/ShiftStrip';
 import { initialsOf, pillCls } from '../components/operator/operatorUi';
 import { Hook } from '../lib/hooks';
 import { __ } from '../lib/i18n';
+import { LOGIN_EXPIRED } from '../lib/useVisiblePoll';
 import { useOperatorHeartbeat } from '../lib/operatorHeartbeat';
 import { currentOperatorTab, operatorHref } from '../lib/operatorNavigation';
 import OperatorHandoffControls, { TakeOverWork, ShiftSupportNotice } from '../components/operator/OperatorHandoffControls';
@@ -47,7 +48,7 @@ export default function OperatorLayout({ children, flush = false }) {
     // leaves the bench out, so a tab click keeps the one the session holds.
     const knowsBench = Object.prototype.hasOwnProperty.call(props, 'selectedWorkstation');
     // Reports this panel (who, IP, line, bench, active/inactive) to Admin -> Workstation devices.
-    useOperatorHeartbeat(line?.id, knowsBench ? (selectedWorkstation?.id ?? null) : undefined);
+    const expired = useOperatorHeartbeat(line?.id, knowsBench ? (selectedWorkstation?.id ?? null) : undefined);
     const withCtx = (url, includeOrder = true) => operatorHref(url,{line:line?.id,workstation:knowsBench ? selectedWorkstation?.id ?? 'all' : props.handoffStation?.id,
         order:includeOrder ? props.order?.order_no ?? props.workOrder?.order_no : null});
     const businessArea=props.area ?? (typeof window==='undefined'?'':new URLSearchParams(window.location.search).get('area'));
@@ -78,6 +79,7 @@ export default function OperatorLayout({ children, flush = false }) {
             {/* Administrator's view switcher, in the document flow above the bar so
                 it never covers a touch target. Renders nothing for operators. */}
             <ViewAsBar />
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             <header ref={headerRef} className="shrink-0 bg-om-card border-b border-om-line">
                 {/* One row from xl up; below that the view switch takes a row of its
                     own under the line and the operator, and the bar grows with it. */}

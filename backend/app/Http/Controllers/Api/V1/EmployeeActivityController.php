@@ -263,8 +263,13 @@ class EmployeeActivityController extends Controller
 
         $onDutyTypes = ['work', 'setup', 'qc', 'maint', 'training', 'meeting'];
 
-        $rows = $workers->map(function ($w) use ($request, $date, $onDutyTypes) {
-            $segments = $this->buildDaySegments($request->user(), $w->id, $date);
+        $activities = $this->activities($request->user())->with(['workOrder:id,order_no', 'line:id,name'])
+            ->whereIntegerInRaw('worker_id', $workers->modelKeys())
+            ->whereBetween('starts_at', [$date->copy()->startOfDay(), $date->copy()->endOfDay()])
+            ->orderBy('starts_at')->orderBy('id')->get()->groupBy('worker_id');
+
+        $rows = $workers->map(function ($w) use ($activities, $date, $onDutyTypes) {
+            $segments = $this->segmentsFromRows($activities->get($w->id, []), $date);
             $sums = $this->summarize($segments);
             $onDuty = 0;
             foreach ($onDutyTypes as $t) {

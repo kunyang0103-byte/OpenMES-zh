@@ -9,6 +9,7 @@ use App\Models\WorkOrder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
 
 class WorkOrderHistoryTest extends TestCase
@@ -175,8 +176,10 @@ class WorkOrderHistoryTest extends TestCase
         $response = $this->actingAs($this->admin)->get('/admin/reports/export?preset=all');
 
         $response->assertOk();
-        $this->assertStringContainsString('text/csv', (string) $response->headers->get('Content-Type'));
-        $body = $response->getContent();
+        $response->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+        $body = $response->baseResponse instanceof StreamedResponse
+            ? $response->streamedContent() : $response->getContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBFOrder,", $body);
         $this->assertStringContainsString('WO-CSV-1', $body);
         $this->assertStringContainsString('Order', $body); // header row
     }

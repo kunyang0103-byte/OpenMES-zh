@@ -6,7 +6,9 @@ import { Icon, ConfirmDialog } from '@openmes/ui';
 import AppLayout from '../../../layouts/AppLayout';
 import LiveRefresh from '../../../components/LiveRefresh';
 import ShapeChangeWatcher from '../../../components/ShapeChangeWatcher';
-import { apiCall, apiGet } from '../../../lib/http';
+import { apiCall } from '../../../lib/http';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
+
 import { __, formatDate, formatTime } from '../../../lib/i18n';
 import { todayKey, dayList } from './planner/helpers';
 import { WeeklyView } from './planner/views';
@@ -21,6 +23,9 @@ import {
     OrderEditSheet, AssignPopup, ConflictDialog, LiveTrackingBar, Toasts, SavingOverlay,
     AddMaintenanceModal,
 } from './planner/modals';
+
+const STAFFING_FIELDS = ['id', 'updated_at'];
+const ACK_FIELDS = ['id', 'insight_key', 'updated_at'];
 
 // Hover affordances for the design's work-order blocks (brightness + reveal ✕).
 const STYLE = `
@@ -61,7 +66,9 @@ export default function Planner() {
     const userId = auth?.user?.id ?? null;
 
     const lineId = new URLSearchParams(window.location.search).get('line_id') ?? '';
-    const live = realtimeMode !== 'off';
+    const [expired, setExpired] = useState(false);
+    const stopPolling = useCallback(() => setExpired(true), []);
+    const live = !expired && realtimeMode !== 'off';
 
     // ── Navigation (server-driven: view/range/filter all reload) ───────────────
     const nav = useCallback((params) => {
@@ -75,9 +82,23 @@ export default function Planner() {
     });
     const setLineFilter = (v) => nav({ view_mode: viewMode, line_id: v, start_date: startDate });
 
-    const refreshContent = useCallback(() => new Promise((resolve) => {
-        router.reload({ preserveScroll: true, onFinish: resolve });
-    }), []);
+    const reloading = useRef(null);
+    const reloadPending = useRef(false);
+    const refreshContent = useCallback(() => {
+        if (reloading.current) {
+            reloadPending.current = true;
+            return reloading.current;
+        }
+        // Changes arriving during a reload may postdate its snapshot.
+        reloading.current = (async () => {
+            do {
+                reloadPending.current = false;
+                await new Promise((resolve) => router.reload({ preserveScroll: true, onFinish: resolve }));
+            } while (reloadPending.current && !document.hidden);
+        })().finally(() => { reloading.current = null; });
+        return reloading.current;
+    }, []);
+    useEffect(() => () => { reloadPending.current = false; }, []);
 
     // ── State ──────────────────────────────────────────────────────────────────
     const [saving, setSaving] = useState(false);
@@ -119,38 +140,21 @@ export default function Planner() {
     // aborted or overtaken request still returns.
     const gateRef = useRef(null);
     if (gateRef.current === null) gateRef.current = createInsightsGate();
-    const readRef = useRef(null);
     const applyInsights = useCallback((json, ticket) => {
         if (!gateRef.current.accept(ticket)) return;
         if (json?.drawer) setDrawer(json.drawer);
         if (json?.staffing) setStaffing(json.staffing);
     }, []);
-    const fetchInsights = useCallback(async () => {
-        if (!insightsOn) return;
-        readRef.current?.abort();
-        const controller = new AbortController();
-        readRef.current = controller;
+    const { refresh: fetchInsights, cancel: cancelInsights, expired: insightsExpired } = useVisiblePoll(async (signal) => {
         const ticket = gateRef.current.startFetch();
         setInsightsLoading(true);
         try {
-            const r = await apiGet(`/admin/schedule/insights?${new URLSearchParams(boardParams)}`, { signal: controller.signal });
-            if (r.ok) applyInsights(await r.json(), ticket);
-        } catch { /* aborted or offline — the next change or poll tries again */ } finally {
-            if (readRef.current === controller) {
-                readRef.current = null;
-                setInsightsLoading(false);
-            }
+            const json = await pollJson(`/admin/schedule/insights?${new URLSearchParams(boardParams)}`, signal);
+            applyInsights(json, ticket);
+        } finally {
+            if (!signal.aborted) setInsightsLoading(false);
         }
-    }, [insightsOn, boardParams, applyInsights]);
-    useEffect(() => { fetchInsights(); }, [fetchInsights]);
-    useEffect(() => () => readRef.current?.abort(), []);
-    // Absences recorded outside OpenMES do not broadcast; while the drawer is
-    // open, look again once a minute.
-    useEffect(() => {
-        if (!drawerOpen || !insightsOn) return undefined;
-        const t = setInterval(fetchInsights, 60000);
-        return () => clearInterval(t);
-    }, [drawerOpen, insightsOn, fetchInsights]);
+    }, drawerOpen ? 60_000 : 0, { enabled: insightsOn && !expired, immediate: true, resource: boardParams });
 
     // ── Finding the drawer: open/close, on an insight, by itself, by keyboard ──
     const closeDrawer = useCallback(() => {
@@ -433,32 +437,20 @@ export default function Planner() {
     // ── Live tracking — always on, auto-follows the first in-progress order ────
     const firstInProgress = workOrders.find((o) => o.status === 'IN_PROGRESS');
     const trackId = firstInProgress?.id ?? null;
+    useEffect(() => { setTrackingData(null); }, [trackId]);
+    const { expired: trackingExpired } = useVisiblePoll(async (signal) => {
+        const data = await pollJson(`/admin/schedule/check-updates?track=${trackId}`, signal);
+        if (data.tracked_order) setTrackingData(data.tracked_order);
+    }, 5000, { enabled: Boolean(trackId) && !expired, immediate: true, resource: trackId });
     useEffect(() => {
-        setTrackingData(null);
-        if (!trackId) return undefined;
-        let alive = true;
-        let t = null;
-        const fetchIt = async () => {
-            try {
-                const r = await apiGet(`/admin/schedule/check-updates?track=${trackId}`);
-                // Session expired → stop this 5s poll instead of 401ing forever
-                // on a left-open planner tab (a real action will redirect to login).
-                if (r.status === 401 || r.status === 419) { clearInterval(t); return; }
-                if (!r.ok) return;
-                const d = await r.json();
-                if (alive && d.tracked_order) setTrackingData(d.tracked_order);
-            } catch { /* silent */ }
-        };
-        fetchIt();
-        t = setInterval(fetchIt, 5000);
-        return () => { alive = false; clearInterval(t); };
-    }, [trackId]);
+        if (trackingExpired || insightsExpired) stopPolling();
+    }, [trackingExpired, insightsExpired, stopPolling]);
 
     // ── Live sync — defer refresh while dragging/saving ────────────────────────
     const pendingRefresh = useRef(false);
     const onWorkOrdersChanged = useCallback(() => {
         if (saving || draggingRef.current) { pendingRefresh.current = true; return; }
-        refreshContent().then(fetchInsights);
+        if (!document.hidden) return refreshContent().then(fetchInsights);
     }, [saving, refreshContent, fetchInsights]);
     useEffect(() => {
         if (!saving && pendingRefresh.current) { pendingRefresh.current = false; refreshContent().then(fetchInsights); }
@@ -467,7 +459,8 @@ export default function Planner() {
     // ── Insight actions ────────────────────────────────────────────────────────
     const postInsight = useCallback(async (url, body = {}, { reloadBoard = false } = {}) => {
         setInsightBusy(true);
-        readRef.current?.abort();
+        cancelInsights();
+        setInsightsLoading(false);
         const ticket = gateRef.current.startAction();
         try {
             const r = await apiCall(url, 'POST', { ...boardParams, ...body });
@@ -490,7 +483,7 @@ export default function Planner() {
             gateRef.current.endAction(ticket);
             setInsightBusy(false);
         }
-    }, [boardParams, toast, fetchInsights, applyInsights, refreshContent]);
+    }, [boardParams, toast, fetchInsights, applyInsights, refreshContent, cancelInsights]);
 
     const moveForInsight = useCallback(async (insight, action, force = false) => {
         const json = await postInsight('/admin/schedule/insights/move', { insight_key: insight.key, work_order_id: action.work_order_id, ...(force ? { force_conflict: true } : {}) }, { reloadBoard: true });
@@ -544,10 +537,11 @@ export default function Planner() {
         <>
             <Head title={__('Production Planner')} />
             <style>{STYLE}</style>
-            <LiveRefresh pollUrl="/admin/schedule/check-updates" shape="work_orders_all" instant enabled={live} onRefresh={onWorkOrdersChanged} />
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
+            <LiveRefresh onExpired={stopPolling} pollUrl="/admin/schedule/check-updates" shape="work_orders_all" instant enabled={live} onRefresh={onWorkOrdersChanged} />
             {/* Operators assigned to or taken off a line touch the line; acknowledgements sync too. */}
-            {insightsOn && live && <ShapeChangeWatcher shape="lines_staffing" fields={['id', 'updated_at']} onChange={() => { refreshContent().then(fetchInsights); }} />}
-            {insightsOn && live && <ShapeChangeWatcher shape="planning_insight_acknowledgements" fields={['id', 'insight_key', 'updated_at']} onChange={fetchInsights} />}
+            {insightsOn && live && <ShapeChangeWatcher shape="lines_staffing" fields={STAFFING_FIELDS} onChange={onWorkOrdersChanged} />}
+            {insightsOn && live && <ShapeChangeWatcher shape="planning_insight_acknowledgements" fields={ACK_FIELDS} onChange={fetchInsights} />}
 
             <div className="w-full min-w-0" style={insightsOn && drawerOpen ? { paddingRight: 'min(420px, 100vw)' } : undefined}>
             <DndProvider backend={HTML5Backend}>

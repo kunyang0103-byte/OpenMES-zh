@@ -106,7 +106,7 @@ class ComponentRecoveryService
                 && (($binding->captured_tracking_type ?? $material->tracking_type) !== 'serial' || $part?->serial_no),
                 '缺少零件或批次实物标识，不能回可用库存。');
             $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $locationCode)
-                ->where('is_active', true)->with('warehouse')->first();
+                ->where('is_active', true)->where('is_quarantine', false)->with('warehouse')->first();
             Execution::require($location?->warehouse?->is_active && $location->warehouse->tenant_id === $actor->tenant_id
                 && $location->warehouse->acceptsMaterials(), '请扫描已启用的物料回库库位。');
 

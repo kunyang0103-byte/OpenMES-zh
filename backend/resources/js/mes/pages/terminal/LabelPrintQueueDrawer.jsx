@@ -44,36 +44,102 @@ export function LabelReprintModal({ job, request, busy, close, previewReprint })
     </StationModal>;
 }
 
-// Keep only recent clear markers so a poll cannot immediately requeue a printed label.
-function pruneQueue(queue) {
-    const cleared = Object.entries(queue).filter(([, job]) => job.cleared)
-        .sort(([, a], [, b]) => (b.clearedAt ?? 0) - (a.clearedAt ?? 0));
-    for (const [id] of cleared.slice(100)) delete queue[id];
-    return queue;
+const QUEUE_LIMIT = 200;
+const HISTORY_MS = 24 * 60 * 60 * 1000;
+
+function completed(job) {
+    return job.cleared || job.status === 'printed';
 }
 
-export function useLabelQueue(stationId) {
+function recordedAt(job) {
+    return job.clearedAt ?? job.printedAt ?? (Date.parse(job.printed_at) || job.queuedAt || 0);
+}
+
+// Preserve pending work first. The short-lived clear markers suppress immediate
+// re-enqueue on the next desk read without retaining document URLs.
+function pruneQueue(queue, owner, limit = QUEUE_LIMIT) {
+    const cutoff = Date.now() - HISTORY_MS;
+    const entries = Object.entries(queue);
+    const keep = entries.filter(([, job]) => job && typeof job === 'object' && (!completed(job)
+        || (job.owner === owner && recordedAt(job) > cutoff)));
+    if (keep.length > limit) {
+        keep.sort(([, a], [, b]) => Number(Boolean(completed(b))) - Number(Boolean(completed(a)))
+            || recordedAt(a) - recordedAt(b));
+        return Object.fromEntries(keep.slice(-limit));
+    }
+    return keep.length === entries.length ? queue : Object.fromEntries(keep);
+}
+
+function readQueue(key, owner) {
+    try {
+        const value = JSON.parse(localStorage.getItem(key));
+        return value && typeof value === 'object' && !Array.isArray(value) ? pruneQueue(value, owner) : {};
+    } catch { return {}; }
+}
+
+function persistQueue(key, entries, owner) {
+    let saved = entries;
+    for (;;) {
+        try {
+            localStorage.setItem(key, JSON.stringify(saved));
+            return saved === entries;
+        } catch (error) {
+            const size = Object.keys(saved).length;
+            if (size <= 1 || (error.name !== 'QuotaExceededError' && error.code !== 22)) return false;
+            saved = pruneQueue(saved, owner, Math.ceil(size / 2));
+        }
+    }
+}
+
+export function useLabelQueue(stationId, owner, sessionId) {
     const queueKey = storageKey('mes:station-labels:' + stationId);
-    const [stored, setStored] = useState(() => {
-        try { return pruneQueue(JSON.parse(localStorage.getItem(queueKey)) ?? {}); } catch { return {}; }
-    });
+    const [queue, setQueue] = useState(() => ({ queueKey, owner, sessionId, entries: readQueue(queueKey, owner) }));
+    const [storageLimited, setStorageLimited] = useState(false);
+    // A session identifier is a credential. Only the non-secret operator/shift
+    // revision (owner) is stored. Compare the live session in memory only.
+    if (queue.queueKey !== queueKey || queue.owner !== owner || queue.sessionId !== sessionId) {
+        const entries = queue.queueKey !== queueKey ? readQueue(queueKey, owner)
+            : Object.fromEntries(Object.entries(queue.entries).filter(([, job]) => !completed(job)));
+        setQueue({ queueKey, owner, sessionId, entries });
+    }
     useEffect(() => {
-        try { localStorage.setItem(queueKey, JSON.stringify(stored)); } catch { /* Browser storage can be blocked. */ }
-    }, [queueKey, stored]);
-    const add = useCallback((labels) => setStored((previous) => {
-        const next = { ...previous };
+        setStorageLimited(!persistQueue(queueKey, queue.entries, owner));
+    }, [queueKey, owner, queue.entries]);
+    useEffect(() => {
+        const timer = setInterval(() => setQueue((previous) => {
+            const entries = pruneQueue(previous.entries, previous.owner);
+            return entries === previous.entries ? previous : { ...previous, entries };
+        }), 60_000);
+        return () => clearInterval(timer);
+    }, []);
+
+    const add = useCallback((labels) => setQueue((previous) => {
+        if (previous.queueKey !== queueKey || previous.sessionId !== sessionId || previous.owner !== owner) return previous;
+        const next = { ...previous.entries };
         let changed = false;
+        const now = Date.now();
         for (const job of labels) {
-            if (next[job.id]?.cleared || next[job.id]?.status === 'printed') continue;
-            if (JSON.stringify(next[job.id]) === JSON.stringify(job)) continue;
-            next[job.id] = job;
+            const existing = next[job.id];
+            if (existing && completed(existing)) continue;
+            const item = job.status === 'printed'
+                ? { ...job, printedAt: Date.parse(job.printed_at) || now, owner }
+                : { ...job, queuedAt: existing?.queuedAt ?? now };
+            if (existing && JSON.stringify(existing) === JSON.stringify(item)) continue;
+            next[job.id] = item;
             changed = true;
         }
-        return changed ? next : previous;
-    }), []);
-    const jobs = Object.values(stored).filter((job) => !job.cleared);
-    return { jobs, add, clearPrinted: () => setStored((previous) => pruneQueue(Object.fromEntries(Object.entries(previous)
-        .map(([id, job]) => [id, job.status === 'printed' ? { cleared: true, clearedAt: Date.now() } : job])))) };
+        if (!changed) return previous;
+        const entries = pruneQueue(next, owner);
+        return { ...previous, entries };
+    }), [queueKey, owner, sessionId]);
+
+    const jobs = Object.values(queue.entries).filter((job) => !job.cleared);
+    const clearPrinted = () => setQueue((previous) => ({
+        ...previous,
+        entries: pruneQueue(Object.fromEntries(Object.entries(previous.entries).map(([id, job]) =>
+            [id, job.status === 'printed' ? { cleared: true, clearedAt: Date.now(), owner } : job])), owner),
+    }));
+    return { jobs, add, clearPrinted, storageLimited };
 }
 
 export default function LabelPrintQueueDrawer({ open, close, queue, preview, show, sessionId, mark, busy }) {
@@ -87,6 +153,7 @@ export default function LabelPrintQueueDrawer({ open, close, queue, preview, sho
     return <>
         <AnimatedDrawer open={open} onClose={close} title="待打标签">
             <div className="st-stack">
+                {queue.storageLimited && <InlineAlert tone="warning">浏览器存储空间不足，部分标签仅在本页保留，请及时处理。</InlineAlert>}
                 {queue.jobs.length === 0 && <p className="mes-muted">标签队列为空。</p>}
                 {queue.jobs.map((job) => <article className="st-subpanel st-stack" key={job.id}>
                     <div className="st-heading">

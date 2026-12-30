@@ -148,8 +148,10 @@ class EngineeringChangeService
         }
 
         $this->closeUnusedBatchCapacity($order, $batch);
-        foreach ($order->batches()->whereIn('id', $priorGraphBatches)->where('status', '!=', Batch::STATUS_CANCELLED)->get() as $priorBatch) {
-            app(UnitProductionService::class)->refreshBatchProgress($order, $priorBatch);
+        foreach (array_chunk(array_unique($priorGraphBatches), 500) as $ids) {
+            foreach ($order->batches()->whereIn('id', $ids)->where('status', '!=', Batch::STATUS_CANCELLED)->get() as $priorBatch) {
+                app(UnitProductionService::class)->refreshBatchProgress($order, $priorBatch);
+            }
         }
         if ($batch) {
             app(UnitProductionService::class)->refreshBatchProgress($order, $batch);
@@ -283,12 +285,6 @@ class EngineeringChangeService
 
     private function impact(WorkOrder $order, array $target): array
     {
-        $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')->get(['c.*', 'u.serial_no', 'u.psn', 'u.status', 'u.packed_at']);
-        $plans = $cards->pluck('release_id')->unique()->mapWithKeys(fn ($id) => [$id => Execution::plan($id)]);
-        $graphPlans = $plans->filter(fn (array $prior) => Execution::hasGraph($prior) || Execution::hasGraph($target));
-        $graphCards = $cards->whereIn('release_id', $graphPlans->keys());
-        $legacyCards = $cards->whereNotIn('release_id', $graphPlans->keys());
         $inspectionSources = [ProcessInspectionService::RESULTS, ProcessInspectionService::EVIDENCE, ProcessInspectionService::SIGNATURES];
         $sources = ['execution_passes', 'execution_ipqc', 'execution_tests', 'execution_route_tasks', MobilePhotoTokenService::TABLE, ...$inspectionSources];
         foreach (['execution_test_tasks', 'execution_preassembly_bindings', 'execution_station_claims'] as $table) {
@@ -296,6 +292,34 @@ class EngineeringChangeService
                 $sources[] = $table;
             }
         }
+
+        $impact = [];
+        DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.work_order_id', $order->id)->select(['c.*', 'u.serial_no', 'u.psn', 'u.status', 'u.packed_at'])
+            ->chunkById(500, function (Collection $cards) use ($target, $sources, $inspectionSources, &$impact) {
+                array_push($impact, ...$this->cardImpact($cards, $target, $sources, $inspectionSources));
+            }, 'c.ordinal', 'ordinal');
+
+        return $impact;
+    }
+
+    /** Keep both graph and legacy evidence lookups bounded by the card block. */
+    private function cardImpact(Collection $cards, array $target, array $sources, array $inspectionSources): array
+    {
+        $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())
+            ->pluck('plan', 'id')->map(fn ($raw) => json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
+        $graphPlans = $plans->filter(fn (array $prior) => Execution::hasGraph($prior) || Execution::hasGraph($target));
+        $graphCards = $cards->whereIn('release_id', $graphPlans->keys());
+        $legacyCards = $cards->whereNotIn('release_id', $graphPlans->keys());
+        $ids = $cards->pluck('id');
+        $batchHolds = DB::table('execution_holds')->whereNull('cleared_at')->whereNull('card_id')
+            ->whereIn('batch_id', $cards->pluck('batch_id')->unique())->pluck('batch_id')->flip();
+        $unitHolds = DB::table('execution_holds as h')->join('execution_cards as c', 'c.id', '=', 'h.card_id')
+            ->whereColumn('h.batch_id', 'c.batch_id')->whereNull('h.cleared_at')->whereIn('h.card_id', $ids)
+            ->distinct()->pluck('h.card_id')->flip();
+        $reworks = DB::table('execution_reworks')->whereNull('closed_at')->whereIn('card_id', $ids)->pluck('card_id')->flip();
+        $done = DB::table('execution_passes')->whereIn('card_id', $legacyCards->pluck('id'))->whereNull('invalidated_at')
+            ->whereNotNull('finished_at')->get(['card_id', 'step_no'])->groupBy('card_id')->map->pluck('step_no');
         $facts = collect($sources)->mapWithKeys(fn ($table) => [$table => DB::table($table)->whereIn('card_id', $legacyCards->pluck('id'))
             ->when($table === 'execution_station_claims', fn ($query) => $query->where(fn ($claims) => $claims->whereNull('released_at')->orWhereNotNull('finished_at')))
             ->selectRaw('card_id, max(step_no) as last_step')->groupBy('card_id')->pluck('last_step', 'card_id')]);
@@ -310,21 +334,23 @@ class EngineeringChangeService
             ->pluck('serial_unit_id')
             ->flip();
         $graphFacts = $graphCards->isEmpty() ? [] : $this->graphEvidence($graphCards, $sources);
+        $boundaries = $plans->except($graphPlans->keys())->map(fn (array $prior) => $this->boundary($prior, $target));
         $graphChanges = $graphPlans->map(fn (array $prior) => $this->graphChanges($prior, $target));
 
-        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings, $labels, $openBadParts, $graphFacts, $graphChanges, $inspectionSources) {
+        return $cards->map(function ($card) use ($plans, $target, $boundaries, $facts, $bindings, $labels, $openBadParts, $graphFacts, $graphChanges, $inspectionSources, $batchHolds, $unitHolds, $reworks, $done) {
+            $card->restricted = $batchHolds->has($card->batch_id) || $unitHolds->has($card->id) || $reworks->has($card->id);
             $prior = $plans[$card->release_id];
             if ($graphChanges->has($card->release_id)) {
                 return $this->graphImpact($card, $prior, $target, $graphChanges[$card->release_id], $graphFacts, $labels->has($card->id), $openBadParts->has($card->serial_unit_id));
             }
-            $boundary = $this->boundary($prior, $target);
-            $stages = array_column(Execution::readySteps($card, $prior), 'number');
+            $boundary = $boundaries[$card->release_id];
+            $stages = array_column(Execution::readyAfter($prior, $done->get($card->id, collect())->all()), 'number');
             $stage = $stages[0] ?? null;
             $last = max((int) ($bindings[$card->serial_unit_id] ?? 0), $facts->max(fn ($rows) => (int) ($rows[$card->id] ?? 0)));
             $disposed = in_array($card->status, SerialUnit::TERMINAL_STATUSES, true);
             $qualityFacts = $facts->only(['execution_ipqc', 'execution_tests', 'execution_test_tasks', ...$inspectionSources]);
             $signed = $card->fqc_at || ($boundary !== null && $qualityFacts->max(fn ($rows) => (int) ($rows[$card->id] ?? 0)) >= $boundary);
-            $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || Execution::openRework($card) || $openBadParts->has($card->serial_unit_id);
+            $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || $card->restricted || $openBadParts->has($card->serial_unit_id);
             $affected = $boundary !== null && ($last >= $boundary || $restricted || $signed);
             $canMigrate = ! $disposed && ! $restricted && ! $signed && ! $affected;
 
@@ -396,7 +422,7 @@ class EngineeringChangeService
         $labelChanged = ($priorLabel['id'] ?? null) !== ($targetLabel['id'] ?? null)
             || ($priorLabel === null) !== ($targetLabel === null);
         $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED
-            || $facts['lotHeld']->has($card->serial_unit_id) || Execution::holds($card)->exists() || Execution::openRework($card) || $hasOpenBadPart;
+            || $facts['lotHeld']->has($card->serial_unit_id) || $card->restricted || $hasOpenBadPart;
         $disposed = in_array($card->status, SerialUnit::TERMINAL_STATUSES, true);
         $boundary = reset($changed) ?: ($qualityChanged ? (int) end($prior['steps'])['number'] : null);
         $releaseBoundStep = array_key_first($facts['releaseBound'][$card->id] ?? []);

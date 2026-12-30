@@ -95,18 +95,27 @@ class ImportPreviewTest extends TestCase
             ->assertJsonPath('warnings.0.fix.delimiter', 'semicolon');
     }
 
-    public function test_a_file_that_is_not_utf8_is_reported_with_the_encoding_that_reads_it(): void
+    public function test_chinese_csv_is_decoded_without_a_windows_1250_fix_and_manual_legacy_selection_still_works(): void
     {
-        // "Zażółć" as Windows-1250 bytes. Written literally: the bundled mbstring
-        // knows no CP1250 (which is why the reader converts with iconv), and a
-        // lone 0xBF is invalid UTF-8 on its own — exactly the case the check is for.
-        $token = $this->remember("code,name\r\nA,Za\xBF\xF3\xB3\xE6\r\n");
+        $token = $this->remember(iconv('UTF-8', 'GB18030', "code,name\r\nA,齿轮泵\r\n"));
+        $url = "/admin/import/product-types/preview/{$token}";
+        foreach (['utf-8', 'gb18030'] as $encoding) {
+            $this->actingAs($this->admin)->postJson($url, ['delimiter' => 'comma', 'encoding' => $encoding])
+                ->assertOk()->assertJsonPath('previewRows.0.name', '齿轮泵')->assertJsonPath('warnings', []);
+        }
 
-        $this->actingAs($this->admin)
-            ->postJson("/admin/import/product-types/preview/{$token}", ['delimiter' => 'comma', 'encoding' => 'utf-8'])
-            ->assertOk()
-            ->assertJsonPath('warnings.0.code', 'encoding_not_utf8')
-            ->assertJsonPath('warnings.0.fix.encoding', 'windows-1250');
+        $this->remember("code,name\r\nA,Za\xBF\xF3\xB3\xE6\r\n", $token);
+        $this->postJson($url, ['delimiter' => 'comma', 'encoding' => 'windows-1250'])
+            ->assertOk()->assertJsonPath('previewRows.0.name', 'Zażółć');
+    }
+
+    public function test_malformed_bytes_do_not_replace_the_last_working_settings(): void
+    {
+        $token = $this->remember("code,name\nA,\xFF\n");
+        $this->actingAs($this->admin)->postJson("/admin/import/product-types/preview/{$token}", [
+            'delimiter' => 'comma', 'encoding' => 'gb18030',
+        ])->assertUnprocessable()->assertJsonPath('message', '无法读取导入文件，请检查文件格式、分隔符和编码后重试。');
+        $this->assertSame(['delimiter' => 'auto', 'encoding' => 'utf-8'], session('import.uploads.'.$token)['file_options']);
     }
 
     public function test_a_correctly_read_file_raises_no_warning(): void

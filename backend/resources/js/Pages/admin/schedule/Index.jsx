@@ -5,6 +5,8 @@ import { DataTable } from '@openmes/ui/table';
 import AppLayout from '../../../layouts/AppLayout';
 import Tooltip from '../../../components/Tooltip';
 import DueCountdown, { SETTLED_STATUSES } from '../../../components/DueCountdown';
+import { fmtWeek } from './calendar';
+import { usePlantDate } from '../../../lib/usePlantDate';
 import { formatDate, formatNumber, __ } from '../../../lib/i18n';
 
 const STATUS_COLORS = {
@@ -24,42 +26,17 @@ const STATUS_LABELS = {
     REJECTED: 'Rejected', CANCELLED: 'Cancelled',
 };
 
-function fmtWeek(isoDateStr) {
-    const d = new Date(isoDateStr);
-    const year = d.getFullYear();
-    // ISO week
-    const tmp = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-    const dayNum = tmp.getUTCDay() || 7;
-    tmp.setUTCDate(tmp.getUTCDate() + 4 - dayNum);
-    const yearStart = new Date(Date.UTC(tmp.getUTCFullYear(), 0, 1));
-    const week = Math.ceil((((tmp - yearStart) / 86400000) + 1) / 7);
-    return `${year}-W${String(week).padStart(2, '0')}`;
-}
-
-function parseWeekStart(weekParam) {
-    if (!weekParam) return null;
-    const [y, w] = weekParam.split('-W').map(Number);
-    const jan4 = new Date(y, 0, 4);
-    const day = jan4.getDay() || 7;
-    const monday = new Date(jan4);
-    monday.setDate(jan4.getDate() - (day - 1) + (w - 1) * 7);
-    return monday;
-}
-
 export default function ScheduleIndex() {
     const { workOrders = [], byLine = {}, lines = [], days = [], weekStart, weekEnd, lineId, currentShift, auth } = usePage().props;
     // UX only — WorkOrderPolicy::create is enforced on the create page itself.
     const canCreate = !!auth?.user?.can?.createWorkOrders;
 
-    const isCurrentWeek = (() => {
-        const now = new Date();
-        const ws = weekStart ? new Date(weekStart) : null;
-        const we = weekEnd ? new Date(weekEnd) : null;
-        return ws && we && now >= ws && now <= we;
-    })();
-
-    const prevWeek = weekStart ? fmtWeek(new Date(new Date(weekStart).getTime() - 7 * 86400000)) : '';
-    const nextWeek = weekStart ? fmtWeek(new Date(new Date(weekStart).getTime() + 7 * 86400000)) : '';
+    const today = usePlantDate();
+    const weekStartDay = typeof weekStart === 'string' ? weekStart.slice(0, 10) : '';
+    const weekEndDay = typeof weekEnd === 'string' ? weekEnd.slice(0, 10) : '';
+    const isCurrentWeek = Boolean(weekStartDay && weekEndDay && today >= weekStartDay && today <= weekEndDay);
+    const prevWeek = weekStart ? fmtWeek(weekStart, -1) : '';
+    const nextWeek = weekStart ? fmtWeek(weekStart, 1) : '';
 
     const navigate = (params) => router.get('/admin/schedule/list', params, { preserveState: false });
 
@@ -106,14 +83,14 @@ export default function ScheduleIndex() {
 
                         <input
                             type="week"
-                            value={weekStart ? fmtWeek(new Date(weekStart)) : ''}
+                            value={weekStart ? fmtWeek(weekStart) : ''}
                             onChange={(e) => navigate({ week: e.target.value, line_id: lineId || '' })}
                             className="form-input text-sm py-2 min-h-0"
                         />
 
                         <Dropdown
                             value={lineId == null ? '' : String(lineId)}
-                            onChange={(v) => navigate({ week: weekStart ? fmtWeek(new Date(weekStart)) : '', line_id: v })}
+                            onChange={(v) => navigate({ week: weekStart ? fmtWeek(weekStart) : '', line_id: v })}
                             options={[
                                 { value: '', label: __('All Lines') },
                                 ...lines.map((l) => ({ value: String(l.id), label: l.name })),

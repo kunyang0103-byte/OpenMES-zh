@@ -5,6 +5,7 @@ namespace App\Http\Requests;
 use App\Rules\SafeWebhookUrl;
 use App\Support\TenantContext;
 use App\Support\WebhookEventRegistry;
+use Closure;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -38,7 +39,34 @@ class WebhookRequest extends FormRequest
             'events.*' => [Rule::in(WebhookEventRegistry::keys())],
             // Optional signing secret; auto-generated when left blank on create.
             'secret' => ['nullable', 'string', 'min:16', 'max:255'],
-            'headers' => ['nullable', 'array'],
+            'headers' => ['nullable', 'array', function (string $attribute, mixed $headers, Closure $fail): void {
+                if (! is_array($headers)) {
+                    return;
+                }
+                // TrimStrings may already have removed leading or trailing control bytes.
+                if ($this->isJson()) {
+                    $original = json_decode($this->getContent(), true)['headers'] ?? [];
+                    foreach ((array) $original as $value) {
+                        if (is_string($value) && preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', $value)) {
+                            $fail('请求头值不能包含换行符或其他控制字符。');
+
+                            return;
+                        }
+                    }
+                }
+                foreach ($headers as $name => $value) {
+                    $lower = strtolower(str_replace('_', '-', (string) $name));
+                    if (! is_string($name) || ! preg_match('/\A[A-Za-z0-9!#$%&\'*+.^_`|~-]+\z/', $name)
+                        || in_array($lower, ['host', 'content-length', 'content-type', 'transfer-encoding', 'connection',
+                            'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate', 'proxy-connection'], true)
+                        || str_starts_with($lower, 'x-openmes-')
+                        || (is_string($value) && preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', $value))) {
+                        $fail('请求头名称或值无效，不能覆盖传输或签名请求头。');
+
+                        return;
+                    }
+                }
+            }],
             'headers.*' => ['nullable', 'string', 'max:1024'],
             'is_active' => ['nullable', 'boolean'],
             // Body-only HMAC (pre-timestamp scheme) for receivers not yet migrated.

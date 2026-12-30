@@ -833,8 +833,14 @@ export default function TracePage() {
         : lookup.loading ? { state: 'busy', label: '查询中…' }
             : lookup.error ? { state: 'error', label: '查询失败' } : { state: 'ok', label: '已加载' };
 
+    const result = lookup.data;
+    const shown = result?.limit ?? result?.units?.length ?? result?.matches?.length
+        ?? result?.bindings?.length ?? result?.where_used?.length;
     const body = <>
         <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
+        {result?.truncated && !lookup.loading && !lookup.error && <InlineAlert tone="warning">
+            {shown ? `仅展示前 ${shown} 条匹配记录，请缩小检索条件。` : '仅展示部分匹配记录，请缩小检索条件。'}
+        </InlineAlert>}
         {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
             {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
             {internal && type === 'serial' && lookup.error.status === 404 && (

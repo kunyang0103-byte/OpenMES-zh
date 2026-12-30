@@ -19,22 +19,24 @@
           - units: a mono grid in the remaining height
     --}}
     @php
-        $m = 3;
         $small = $heightMm < 40;
+        $m = $small ? 2 : 3;
         $noPt = $heightMm >= 50 ? 15 : ($small ? 10 : 12);
         $metaPt = $small ? 6.5 : 8;
         $noH = $noPt * 0.3528 * 1.15;                    // one line of the number
         $metaTop = $m + $noH + 0.6;
         $metaH = 2 * $metaPt * 0.3528 * 1.35;            // two lines
-        $qr = $template->hasField('qr') ? min(22, max(10, $heightMm * 0.3)) : 0;
+        $qr = (collect($labels)->contains('has_qr', true)) ? min(22, max(10, $heightMm * 0.3)) : 0;
         $textW = $widthMm - 2 * $m - ($qr ? $qr + 2 : 0);
         $headBottom = max($metaTop + $metaH + 1.2, $m + $qr);   // dompdf sets lines a touch taller than the estimate
-        $barH = $template->hasField('barcode') ? ($small ? 5 : max(7, $heightMm * 0.13)) : 0;
+        $barH = collect($labels)->contains('has_barcode', true) ? ($small ? 5 : max(7, $heightMm * 0.13)) : 0;
         $barTop = $headBottom + 1;
         $unitsTop = $barTop + ($barH ? $barH + 1.5 : 0);
         $rowH = 3.3;                                     // 7pt mono at 1.35 line height
         $maxRows = max(0, (int) floor(($heightMm - $m - $unitsTop) / $rowH));
-        $cols = max(1, (int) floor(($widthMm - 2 * $m) / 24));
+        $cols = max(1, (int) floor(($widthMm - 2 * $m) / 30));
+        $columnW = ($widthMm - 2 * $m) / $cols;
+        $metaCapacity = (int) floor($textW * 4.4 / $metaPt);
     @endphp
     <style>
         @page { size: {{ $widthMm }}mm {{ $heightMm }}mm; margin: 0; }
@@ -49,9 +51,8 @@
         .qr img { width: {{ $qr }}mm; height: {{ $qr }}mm; }
         .bar { left: {{ $m }}mm; top: {{ $barTop }}mm; width: {{ $widthMm - 2 * $m }}mm; height: {{ $barH }}mm; text-align: center; }
         .bar img { max-width: 100%; height: {{ $barH }}mm; }
-        .units { position: absolute; left: {{ $m }}mm; top: {{ $unitsTop }}mm; width: {{ $widthMm - 2 * $m }}mm; border-collapse: collapse; border-top: 0.3mm solid #000; }
-        .units td { font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace; font-size: 7pt; line-height: 1.35; padding: 0 1mm 0 0; white-space: nowrap; }
-        .units td.more { color: #555; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif; }
+        .unit { width: {{ $columnW - 1 }}mm; height: {{ $rowH }}mm; font-family: DejaVu Sans Mono, 'OpenMES Label Sans', monospace; font-size: 7pt; line-height: 1.2; }
+        .more { color: #555; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif 'OpenMES Label Sans', DejaVu Sans, sans-serif; }
     </style>
 </head>
 <body>
@@ -62,28 +63,27 @@
         $cap = $maxRows * $cols;
         $shown = count($units) > $cap ? array_slice($units, 0, max(0, $cap - 1)) : $units;
         $more = count($units) - count($shown);
-        $rows = array_chunk($shown, $cols);
-        if ($more > 0) { if ($rows === []) { $rows[] = []; } $rows[count($rows) - 1][] = '+'.$more; }
+        if ($more > 0 && $cap > 0) {
+            $shown[] = '另有 '.$more.' 件';
+        }
         $show = fn (string $key) => $template->hasField($key) ? ($f[$key] ?? null) : null;
         $line1 = implode(' · ', array_filter([$show('wo_number'), $show('product')]));
-        $line2 = implode(' · ', array_filter([$show('location'), $show('prod_date')]));
+        $line2 = implode(' · ', array_filter([$show('quantity'), $show('location'), $show('prod_date')]));
     @endphp
     <div class="label">
-        <div class="abs no">{{ $f['carton_no'] }}</div>
-        <div class="abs meta">{{ $line1 }}<br>@if($show('quantity'))<strong>{{ $show('quantity') }}</strong>@if($line2 !== '') · @endif @endif{{ $line2 }}</div>
+        @if($show('carton_no'))
+            <div class="abs no">{{ mb_strimwidth($show('carton_no'), 0, (int) floor($textW * 4.4 / $noPt), '…', 'UTF-8') }}</div>
+        @endif
+        <div class="abs meta">{{ mb_strimwidth($line1, 0, $metaCapacity, '…', 'UTF-8') }}<br>{{ mb_strimwidth($line2, 0, $metaCapacity, '…', 'UTF-8') }}</div>
         @if($label['has_qr'])
             <div class="abs qr"><img src="{{ $label['qr_png'] }}" /></div>
         @endif
         @if($label['has_barcode'] && $barH)
             <div class="abs bar"><img src="{{ $label['barcode_png'] }}" /></div>
         @endif
-        @if($rows !== [] && $maxRows > 0)
-        <table class="units">
-            @foreach($rows as $row)
-                <tr>@foreach($row as $sn)<td class="{{ str_starts_with($sn, '+') ? 'more' : '' }}">{{ str_starts_with($sn, '+') ? '+'.__(':count more', ['count' => substr($sn, 1)]) : $sn }}</td>@endforeach</tr>
-            @endforeach
-        </table>
-        @endif
+        @foreach($shown as $index => $sn)
+            <div class="abs unit {{ $more > 0 && $loop->last ? 'more' : '' }}" style="left: {{ $m + ($index % $cols) * $columnW }}mm; top: {{ $unitsTop + intdiv($index, $cols) * $rowH }}mm;">{{ mb_strimwidth($sn, 0, (int) floor(($columnW - 1) * 4.4 / 7), '…', 'UTF-8') }}</div>
+        @endforeach
     </div>
     @if(!$loop->last)<div class="page-break"></div>@endif
 @endforeach

@@ -33,6 +33,8 @@ class BenchEndpointsTest extends TestCase
         $this->ben = User::factory()->create();
         $this->ben->assignRole('Operator');
         $this->wo = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->anna->lines()->attach($this->wo->line_id);
+        $this->ben->lines()->attach($this->wo->line_id);
     }
 
     public function test_a_pallet_is_taken_onto_a_bench_and_taken_over_visibly(): void

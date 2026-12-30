@@ -31,34 +31,40 @@ class TraceabilityService
     /** Hard cap on backward recursion to guard against cyclic / deep chains. */
     private const MAX_DEPTH = 10;
 
+    private const CHUNK_SIZE = 500;
+
+    private const MAX_LOTS = 5000;
+
+    private const MAX_CONSUMPTIONS = 10000;
+
+    private const MAX_RESULTS = 1000;
+
     /**
-     * Forward trace: every batch step / batch / work order that consumed the lot,
+     * Forward trace: recent consumptions and affected work orders for the lot,
      * plus - for a finished-goods lot (source_batch_id set) - the output pallet(s)
      * it was packed onto and the customer order(s) it fulfils. Genealogy no longer
      * dead-ends at the finished lot: it continues to pallet and customer order.
      *
-     * @return array{lot: array, consumptions: Collection, work_orders: Collection}
+     * @return array{lot: array, consumptions: Collection, work_orders: Collection, truncated: bool, ...}
      */
     public function forwardTrace(MaterialLot $lot): array
     {
-        // Only the work-order chain is needed downstream (work_orders + total).
-        // Heavier relations (workstation, batch numbers, recordedBy) were trimmed
-        // because the caller discards them.
         $consumptions = $lot->consumptions()
-            ->with([
-                'batchStep:id,batch_id',
-                'batchStep.batch:id,work_order_id',
-                'batchStep.batch.workOrder:id,order_no,product_type_id,status',
-                'batchStep.batch.workOrder.productType:id,name,code',
-            ])
-            ->orderByDesc('consumed_at')
-            ->get();
-
-        $workOrders = $consumptions
-            ->map(fn ($c) => $c->batchStep?->batch?->workOrder)
-            ->filter()
-            ->unique('id')
-            ->values();
+            ->orderByDesc('consumed_at')->orderByDesc('id')->limit(self::MAX_RESULTS + 1)->get();
+        $truncated = $consumptions->count() > self::MAX_RESULTS;
+        $consumptions = $consumptions->take(self::MAX_RESULTS);
+        // Group independently of the detail cap. A thousand recent draws on a
+        // single order must not hide another order in the same recall.
+        $consumingOrders = $lot->consumptions()
+            ->join('batch_steps', 'batch_steps.id', '=', 'batch_step_lot_consumption.batch_step_id')
+            ->join('batches', 'batches.id', '=', 'batch_steps.batch_id')
+            ->whereNull('batch_steps.deleted_at')->whereNull('batches.deleted_at')
+            ->selectRaw('batches.work_order_id, MAX(batch_step_lot_consumption.consumed_at) as last_consumed_at')
+            ->groupBy('batches.work_order_id');
+        $workOrders = WorkOrder::joinSub($consumingOrders->getQuery(), 'draws', 'draws.work_order_id', '=', 'work_orders.id')
+            ->with('productType:id,name,code')
+            ->orderByDesc('draws.last_consumed_at')->orderByDesc('work_orders.id')->limit(self::MAX_RESULTS)
+            ->get(['work_orders.id', 'order_no', 'product_type_id', 'status']);
 
         $packing = $this->finishedGoodsPacking($lot);
 
@@ -66,7 +72,8 @@ class TraceabilityService
             'lot' => $lot->only(['id', 'lot_number', 'material_id', 'status', 'supplier_lot_no', 'source_container_no']),
             'consumptions' => $consumptions,
             'work_orders' => $workOrders,
-            'total_consumed' => (float) $consumptions->sum('quantity_consumed'),
+            'total_consumed' => (float) $lot->consumptions()->sum('quantity_consumed'),
+            'truncated' => $truncated || $packing['truncated'],
             'is_finished_good' => $lot->source_batch_id !== null,
             'pallets' => $packing['pallets'],
             'customer_orders' => $packing['customer_orders'],
@@ -81,12 +88,12 @@ class TraceabilityService
      *
      * A raw/inbound lot (no source_batch_id) returns empty collections.
      *
-     * @return array{pallets: Collection, customer_orders: Collection}
+     * @return array{pallets: Collection, customer_orders: Collection, truncated: bool}
      */
     private function finishedGoodsPacking(MaterialLot $lot): array
     {
         if ($lot->source_batch_id === null) {
-            return ['pallets' => collect(), 'customer_orders' => collect()];
+            return ['pallets' => collect(), 'customer_orders' => collect(), 'truncated' => false];
         }
 
         // withTrashed: a finished lot must still resolve its pallets / customer
@@ -95,8 +102,10 @@ class TraceabilityService
         $pallets = Pallet::withTrashed()
             ->where('batch_id', $lot->source_batch_id)
             ->with(['workOrder:id,order_no,customer_order_no'])
-            ->orderBy('pallet_no')
-            ->get();
+            ->orderBy('pallet_no')->limit(self::MAX_RESULTS + 1)
+            ->get(['id', 'work_order_id', 'pallet_no', 'status', 'qty', 'location', 'shipped_at']);
+        $truncated = $pallets->count() > self::MAX_RESULTS;
+        $pallets = $pallets->take(self::MAX_RESULTS);
 
         $batch = Batch::withTrashed()
             ->with(['workOrder' => fn ($q) => $q->withTrashed()->select('id', 'order_no', 'customer_order_no')])
@@ -118,7 +127,7 @@ class TraceabilityService
             'shipped_at' => $p->shipped_at?->format('Y-m-d H:i'),
         ])->values();
 
-        return ['pallets' => $pallets, 'customer_orders' => $customerOrders];
+        return ['pallets' => $pallets, 'customer_orders' => $customerOrders, 'truncated' => $truncated];
     }
 
     /**
@@ -136,93 +145,112 @@ class TraceabilityService
      */
     public function recallImpact(Collection $sourceLots): array
     {
-        $visitedLotIds = [];
-        $affected = []; // work_order_id => aggregate row
-        $affectedBatchIds = []; // batch_id => true (batches that consumed the recalled material)
+        $truncated = $sourceLots->count() > self::MAX_LOTS;
+        $sourceLots = $sourceLots->take(self::MAX_LOTS);
+        foreach ($sourceLots->chunk(self::CHUNK_SIZE) as $chunk) {
+            (new \Illuminate\Database\Eloquent\Collection($chunk->all()))->loadMissing('material:id,name');
+        }
         $frontier = $sourceLots->pluck('id')->filter()->unique()->values()->all();
-        $truncated = false;
+        $visitedLotIds = array_fill_keys($frontier, true);
+        $affected = $affectedBatchIds = [];
+        $remaining = self::MAX_CONSUMPTIONS;
 
-        for ($depth = 0; ! empty($frontier); $depth++) {
+        for ($depth = 0; $frontier; $depth++) {
             if ($depth >= self::MAX_DEPTH) {
                 $truncated = true;
                 break;
             }
 
-            foreach ($frontier as $id) {
-                $visitedLotIds[$id] = true;
-            }
-
-            $consumptions = BatchStepLotConsumption::query()
-                ->whereIn('material_lot_id', $frontier)
-                ->with([
-                    'batchStep:id,batch_id',
-                    // Recall must see through soft-deleted intermediates, otherwise
-                    // a deleted batch/WO would hide downstream affected lots.
-                    'batchStep.batch' => fn ($q) => $q->withTrashed()->select('id', 'batch_number', 'work_order_id'),
-                    'batchStep.batch.workOrder' => fn ($q) => $q->withTrashed()->select('id', 'order_no', 'product_type_id', 'status'),
-                    'batchStep.batch.workOrder.productType:id,name,code',
-                ])
-                ->get();
-
             $consumingBatchIds = [];
+            foreach (array_chunk($frontier, self::CHUNK_SIZE) as $lotIds) {
+                $consumptions = BatchStepLotConsumption::whereIn('material_lot_id', $lotIds)
+                    ->select('id', 'batch_step_id', 'quantity_consumed')
+                    ->with([
+                        'batchStep' => fn ($q) => $q->withTrashed()->select('id', 'batch_id'),
+                        'batchStep.batch' => fn ($q) => $q->withTrashed()->select('id', 'batch_number', 'work_order_id'),
+                        'batchStep.batch.workOrder' => fn ($q) => $q->withTrashed()->select('id', 'order_no', 'product_type_id', 'status'),
+                        'batchStep.batch.workOrder.productType:id,name',
+                    ])->lazyById(self::CHUNK_SIZE);
 
-            foreach ($consumptions as $consumption) {
-                $batch = $consumption->batchStep?->batch;
-                if (! $batch) {
-                    continue; // orphaned consumption (no batch step / batch at all)
+                foreach ($consumptions as $consumption) {
+                    if ($remaining-- <= 0) {
+                        $truncated = true;
+                        break 3;
+                    }
+                    $batch = $consumption->batchStep?->batch;
+                    if (! $batch) {
+                        continue;
+                    }
+                    $consumingBatchIds[$batch->id] = true;
+                    $workOrder = $batch->workOrder;
+                    if (! $workOrder) {
+                        continue;
+                    }
+                    if (! isset($affected[$workOrder->id]) && count($affected) >= self::MAX_RESULTS) {
+                        $truncated = true;
+                        break 3;
+                    }
+                    $affectedBatchIds[$batch->id] = $workOrder->id;
+                    $affected[$workOrder->id] ??= [
+                        'id' => $workOrder->id,
+                        'order_no' => $workOrder->order_no,
+                        'product' => $workOrder->productType?->name,
+                        'status' => $workOrder->status,
+                        'quantity_consumed' => 0.0,
+                        'batches' => [],
+                    ];
+                    $affected[$workOrder->id]['quantity_consumed'] += (float) $consumption->quantity_consumed;
+                    if ($batch->batch_number !== null) {
+                        $affected[$workOrder->id]['batches'][$batch->batch_number] = $batch->batch_number;
+                    }
                 }
-
-                // Track the batch for the downstream walk even if its WO is gone.
-                $consumingBatchIds[$batch->id] = true;
-                $affectedBatchIds[$batch->id] = true;
-
-                $workOrder = $batch->workOrder;
-                if (! $workOrder) {
-                    continue; // WO unrecoverable; batch still walked downstream
-                }
-
-                $row = $affected[$workOrder->id] ?? [
-                    'id' => $workOrder->id,
-                    'order_no' => $workOrder->order_no,
-                    'product' => $workOrder->productType?->name,
-                    'status' => $workOrder->status,
-                    'quantity_consumed' => 0.0,
-                    'batches' => [],
-                ];
-                $row['quantity_consumed'] += (float) $consumption->quantity_consumed;
-                if ($batch->batch_number !== null && ! in_array($batch->batch_number, $row['batches'], true)) {
-                    $row['batches'][] = $batch->batch_number;
-                }
-                $affected[$workOrder->id] = $row;
             }
 
-            // Next level: output lots of the consuming batches we haven't walked yet.
-            $frontier = MaterialLot::withTrashed()
-                ->whereIn('source_batch_id', array_keys($consumingBatchIds))
-                ->pluck('id')
-                ->reject(fn ($id) => isset($visitedLotIds[$id]))
-                ->unique()
-                ->values()
-                ->all();
+            $frontier = [];
+            foreach (array_chunk(array_keys($consumingBatchIds), self::CHUNK_SIZE) as $ids) {
+                $outputs = MaterialLot::withTrashed()->whereIn('source_batch_id', $ids)
+                    ->select('id')->lazyById(self::CHUNK_SIZE);
+                foreach ($outputs as $lot) {
+                    if (isset($visitedLotIds[$lot->id])) {
+                        continue;
+                    }
+                    if (count($visitedLotIds) >= self::MAX_LOTS) {
+                        $truncated = true;
+                        break 3;
+                    }
+                    $frontier[] = $lot->id;
+                    $visitedLotIds[$lot->id] = true;
+                }
+            }
         }
 
-        $serialsByWorkOrder = empty($affected)
-            ? collect()
-            : SerialUnit::query()
-                ->whereIn('work_order_id', array_keys($affected))
-                // Only units from batches that consumed the recalled material;
-                // null batch_id is the legacy fallback (pre-batch-linked serials).
-                ->where(function ($query) use ($affectedBatchIds) {
-                    $query->whereIn('batch_id', array_keys($affectedBatchIds))
-                        ->orWhereNull('batch_id');
-                })
-                ->orderByDesc('produced_at')
-                ->orderByDesc('id')
-                ->get(['id', 'serial_no', 'status', 'work_order_id', 'produced_at'])
-                ->groupBy('work_order_id');
+        // Legacy serials have no batch. Query them once per order, separately
+        // from the affected batches, to avoid repeating them across chunks.
+        $serialsByWorkOrder = [];
+        $remaining = self::MAX_RESULTS;
+        foreach (['batch_id' => array_keys($affectedBatchIds), 'work_order_id' => array_keys($affected)] as $column => $ids) {
+            foreach (array_chunk($ids, self::CHUNK_SIZE) as $chunk) {
+                $serials = SerialUnit::whereIn($column, $chunk)
+                    ->when($column === 'work_order_id', fn ($q) => $q->whereNull('batch_id'))
+                    ->orderByDesc('produced_at')->orderByDesc('id')->limit($remaining + 1)
+                    ->get(['id', 'serial_no', 'status', 'work_order_id', 'batch_id', 'produced_at']);
+                foreach ($serials as $unit) {
+                    if ($unit->batch_id !== null && $affectedBatchIds[$unit->batch_id] != $unit->work_order_id) {
+                        continue;
+                    }
+                    if ($remaining-- <= 0) {
+                        $truncated = true;
+                        break 3;
+                    }
+                    $serialsByWorkOrder[$unit->work_order_id][] = $unit;
+                }
+            }
+        }
 
         $workOrders = collect($affected)->values()->map(function (array $row) use ($serialsByWorkOrder) {
-            $serials = ($serialsByWorkOrder[$row['id']] ?? collect())
+            $row['batches'] = array_values($row['batches']);
+            $serials = collect($serialsByWorkOrder[$row['id']] ?? [])
+                ->sortBy([['produced_at', 'desc'], ['id', 'desc']])
                 ->map(fn (SerialUnit $unit) => [
                     'serial_no' => $unit->serial_no,
                     'status' => $unit->status,
@@ -264,7 +292,8 @@ class TraceabilityService
         $sourceLots = $unit->batch_id
             ? MaterialLot::with('material:id,name,code')
                 ->where('source_batch_id', $unit->batch_id)
-                ->get()
+                ->orderBy('id')->limit(self::MAX_LOTS + 1)
+                ->get(['id', 'material_id', 'lot_number', 'supplier_lot_no'])
             : collect();
 
         return $this->recallImpact($sourceLots);
@@ -442,13 +471,7 @@ class TraceabilityService
     {
         $lotIds = BatchStepLotConsumption::query()
             ->whereHas('batchStep', fn ($q) => $q->where('batch_id', $batch->id))
-            ->pluck('material_lot_id')
-            ->unique()
-            ->values();
-
-        if ($lotIds->isEmpty()) {
-            return collect();
-        }
+            ->select('material_lot_id');
 
         return MaterialLot::with('material:id,name,code')
             ->whereIn('id', $lotIds)
@@ -598,6 +621,7 @@ class TraceabilityService
     private function traceWorkOrders(Builder $query): Collection
     {
         $workOrders = $query
+            ->select('id', 'order_no', 'product_type_id', 'status')
             ->with([
                 'productType:id,name',
                 'pallets:id,work_order_id,batch_id,pallet_no,status',
@@ -644,7 +668,7 @@ class TraceabilityService
 
     /**
      * Distinct consumed (component) material lots for many batches at once,
-     * keyed by batch id - two queries total regardless of batch count.
+     * keyed by batch id. Keep both sets of parameter bindings bounded.
      *
      * @param  array<int, int>  $batchIds
      * @return array<int, array<int, MaterialLot>>
@@ -655,24 +679,25 @@ class TraceabilityService
             return [];
         }
 
-        $pairs = BatchStepLotConsumption::query()
-            ->join('batch_steps', 'batch_step_lot_consumption.batch_step_id', '=', 'batch_steps.id')
-            ->whereNull('batch_steps.deleted_at')
-            ->whereIn('batch_steps.batch_id', $batchIds)
-            ->select('batch_steps.batch_id', 'batch_step_lot_consumption.material_lot_id')
-            ->distinct()
-            ->get();
-
-        $lots = MaterialLot::with('material:id,name,code')
-            ->whereIn('id', $pairs->pluck('material_lot_id')->unique())
-            ->get()
-            ->keyBy('id');
-
         $map = [];
-        foreach ($pairs as $pair) {
-            $lot = $lots->get($pair->material_lot_id);
-            if ($lot) {
-                $map[$pair->batch_id][] = $lot;
+        foreach (array_chunk($batchIds, self::CHUNK_SIZE) as $ids) {
+            $pairs = BatchStepLotConsumption::query()
+                ->join('batch_steps', 'batch_step_lot_consumption.batch_step_id', '=', 'batch_steps.id')
+                ->whereNull('batch_steps.deleted_at')
+                ->whereIn('batch_steps.batch_id', $ids)
+                ->select('batch_steps.batch_id', 'batch_step_lot_consumption.material_lot_id')
+                ->distinct()->toBase()->get();
+
+            $lots = $pairs->pluck('material_lot_id')->unique()->chunk(self::CHUNK_SIZE)
+                ->flatMap(fn ($lotIds) => MaterialLot::with('material:id,name,code')
+                    ->whereIn('id', $lotIds)->get(['id', 'material_id', 'lot_number', 'supplier_lot_no', 'status']))
+                ->keyBy('id');
+
+            foreach ($pairs as $pair) {
+                $lot = $lots->get($pair->material_lot_id);
+                if ($lot) {
+                    $map[$pair->batch_id][] = $lot;
+                }
             }
         }
 
@@ -722,17 +747,21 @@ class TraceabilityService
      * installed or since removed. This is the recall question for a bought-in
      * part the system knows only by the serial on its label.
      *
-     * @return array{identifier: string, units: Collection<int, array<string, mixed>>}
+     * @return array{identifier: string, material: ?array, units: Collection<int, array<string, mixed>>, truncated: bool}
      */
     public function componentTrace(string $identifier): array
     {
-        $bindings = SerialUnitComponent::where('identifier', $identifier)
-            ->with(['unit:id,serial_no,psn,status,work_order_id', 'unit.workOrder:id,order_no,product_type_id', 'unit.workOrder.productType:id,name', 'material:id,code,name', 'workstation:id,name', 'boundBy:id,name'])
-            ->orderByDesc('bound_at')->orderByDesc('id')
-            ->get();
+        $ids = SerialUnitComponent::where('identifier', $identifier)
+            ->orderByDesc('bound_at')->orderByDesc('id')->limit(self::MAX_RESULTS + 1)->pluck('id');
+        $bindings = $ids->take(self::MAX_RESULTS)->chunk(self::CHUNK_SIZE)
+            ->flatMap(fn ($chunk) => SerialUnitComponent::whereIn('id', $chunk)
+                ->with(['unit:id,serial_no,psn,status,work_order_id', 'unit.workOrder:id,order_no,product_type_id',
+                    'unit.workOrder.productType:id,name', 'material:id,code,name', 'workstation:id,name', 'boundBy:id,name'])
+                ->orderByDesc('bound_at')->orderByDesc('id')->get());
 
         return [
             'identifier' => $identifier,
+            'truncated' => $ids->count() > self::MAX_RESULTS,
             'material' => $bindings->first()?->material?->only(['code', 'name']),
             'units' => $bindings->map(fn (SerialUnitComponent $c) => [
                 'serial_no' => $c->unit?->serial_no,

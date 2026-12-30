@@ -5,11 +5,11 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Attachment;
 use App\Models\Batch;
-use App\Models\Issue;
-use App\Models\MaintenanceEvent;
 use App\Models\WorkOrder;
+use App\Scopes\TenantScope;
 use App\Services\Media\ExifOrientation;
 use App\Services\Media\ImageSanitizer;
+use App\Services\Quality\NonConformanceReportService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -63,6 +63,7 @@ class AttachmentController extends Controller
     public function show(Attachment $attachment): JsonResponse
     {
         $this->authorize('view', $attachment);
+        $this->authorizeParentEntity($attachment->entity_type, $attachment->entity_id, checkViewAccess: true);
         $attachment->load('uploadedBy');
 
         return response()->json(['data' => $attachment]);
@@ -81,7 +82,7 @@ class AttachmentController extends Controller
         $this->authorizeParentEntity(
             $request->string('entity_type')->toString(),
             $request->integer('entity_id'),
-            checkViewAccess: false,
+            checkViewAccess: true,
         );
 
         $file = $request->file('file');
@@ -133,6 +134,7 @@ class AttachmentController extends Controller
     public function destroy(Attachment $attachment): JsonResponse
     {
         $this->authorize('delete', $attachment);
+        $this->authorizeParentEntity($attachment->entity_type, $attachment->entity_id, checkViewAccess: true);
         Storage::delete($attachment->storage_path);
         $attachment->delete();
 
@@ -142,6 +144,7 @@ class AttachmentController extends Controller
     public function download(Attachment $attachment): StreamedResponse|JsonResponse
     {
         $this->authorize('view', $attachment);
+        $this->authorizeParentEntity($attachment->entity_type, $attachment->entity_id, checkViewAccess: true);
 
         if (! Storage::exists($attachment->storage_path)) {
             return response()->json(['message' => 'File no longer exists on storage.'], 404);
@@ -161,7 +164,7 @@ class AttachmentController extends Controller
     }
 
     /**
-     * Ensure the parent entity exists in the caller's tenant and, when listing,
+     * Ensure the parent entity exists in the caller's tenant and
      * verify the caller is allowed to view that entity.
      */
     private function authorizeParentEntity(string $entityType, int $entityId, bool $checkViewAccess): void
@@ -186,7 +189,7 @@ class AttachmentController extends Controller
         }
 
         if ($entityType === 'issue') {
-            $issue = Issue::with(['workOrder', 'material', 'productionDowntime', 'issueType'])->findOrFail($entityId);
+            $issue = app(NonConformanceReportService::class)->visibleIssues()->with(['workOrder', 'material', 'productionDowntime', 'issueType'])->findOrFail($entityId);
             if ($issue->work_order_id !== null) {
                 abort_if($issue->workOrder === null, 404);
                 if ($checkViewAccess) {
@@ -203,12 +206,7 @@ class AttachmentController extends Controller
         }
 
         if ($entityType === 'maintenance_event') {
-            $event = MaintenanceEvent::with(['line', 'tool', 'assignedTo'])->findOrFail($entityId);
-            $belongsToTenant = ($event->line_id !== null && $event->line !== null)
-                || ($event->tool_id !== null && $event->tool !== null)
-                || ($event->assigned_to_id !== null && $event->assignedTo !== null)
-                || ($event->line_id === null && $event->tool_id === null && $event->assigned_to_id === null);
-            abort_unless($belongsToTenant, 404);
+            $event = TenantScope::maintenanceFor(request()->user())->findOrFail($entityId);
             if ($checkViewAccess) {
                 $this->authorize('view', $event);
             }

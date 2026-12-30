@@ -136,7 +136,16 @@ class ErpReadSyncService
             throw new DomainException('ERP 同步任务正在执行中，请稍后再试。', 409);
         }
 
+        // Keep a session lock across the individual import transactions even when the cache lease expires.
+        $sessionLock = false;
+        $name = 'erp-read-sync:'.$tenantKey;
         try {
+            if (DB::connection()->getDriverName() === 'pgsql') {
+                $sessionLock = (bool) DB::selectOne('select pg_try_advisory_lock(hashtext(?)) as acquired', [$name], false)->acquired;
+                if (! $sessionLock) {
+                    throw new DomainException('ERP 同步任务正在执行中，请稍后再试。', 409);
+                }
+            }
             $start = hrtime(true);
             $run = ExecutionErpSyncRun::create([
                 'tenant_key' => $tenantKey, 'tenant_id' => $tenant, 'trigger' => $trigger, 'source_scope' => $scope,
@@ -145,7 +154,13 @@ class ErpReadSyncService
 
             return $this->context->within($tenant, fn () => $this->execute($run, $feeds, $file, $sha256, $start));
         } finally {
-            $lock->release();
+            try {
+                if ($sessionLock) {
+                    DB::selectOne('select pg_advisory_unlock(hashtext(?))', [$name], false);
+                }
+            } finally {
+                $lock->release();
+            }
         }
     }
 

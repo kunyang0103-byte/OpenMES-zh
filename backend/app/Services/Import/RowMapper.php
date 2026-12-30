@@ -19,9 +19,9 @@ class RowMapper
 
     public const CUSTOM_PREFIX = 'custom:';
 
-    private const TRUE_WORDS = ['1', 'true', 'yes', 'y', 'tak', 't', 'on', 'active', 'aktywny'];
+    private const TRUE_WORDS = ['1', 'true', 'yes', 'y', 'tak', 't', 'on', 'active', 'aktywny', '是', '启用', '真'];
 
-    private const FALSE_WORDS = ['0', 'false', 'no', 'n', 'nie', 'off', 'inactive', 'nieaktywny'];
+    private const FALSE_WORDS = ['0', 'false', 'no', 'n', 'nie', 'off', 'inactive', 'nieaktywny', '否', '停用', '禁用', '假'];
 
     /**
      * @param  array<string, mixed>  $fileRow  header => cell (plus SpreadsheetReader::ROW_KEY)
@@ -42,7 +42,7 @@ class RowMapper
                 continue;
             }
 
-            $value = trim((string) ($fileRow[$header] ?? ''));
+            $value = trim(str_replace("\0", '', (string) ($fileRow[$header] ?? '')));
 
             if ($value === '') {
                 continue;
@@ -99,7 +99,7 @@ class RowMapper
                 continue; // a stale profile naming a field this entity dropped
             }
 
-            $value = trim((string) ($fileRow[$header] ?? ''));
+            $value = trim(str_replace("\0", '', (string) ($fileRow[$header] ?? '')));
 
             if ($value === '') {
                 continue; // blank means "leave alone", never an error
@@ -120,21 +120,27 @@ class RowMapper
      */
     private function coerce(string $field, string $value, string $type): mixed
     {
+        if (in_array($type, ['number', 'integer', 'bool', 'date'], true)) {
+            $value = trim(mb_convert_kana($value, 'as', 'UTF-8'));
+        }
+
         switch ($type) {
             case 'number':
-                $normalised = $this->normaliseNumber($value);
+                $normalised = self::normaliseNumber($value);
 
-                if ($normalised === null) {
-                    throw new RowMappingException($field, __("':value' is not a number", ['value' => $value]));
+                if ($normalised === null || ! is_finite((float) $normalised)
+                    || ((float) $normalised == 0.0 && preg_match('/[1-9]/', strtok($normalised, 'eE')))) {
+                    throw new RowMappingException($field, '请输入有效且未超出范围的数字。');
                 }
 
                 return (float) $normalised;
 
             case 'integer':
-                $normalised = $this->normaliseNumber($value) ?? '';
+                $normalised = self::normaliseNumber($value) ?? '';
 
-                if (! preg_match('/^-?\d+$/', $normalised)) {
-                    throw new RowMappingException($field, __("':value' is not a whole number", ['value' => $value]));
+                // The integer columns used by the importers are signed 32-bit.
+                if (! preg_match('/^-?\d+$/D', $normalised) || $normalised < -2147483648 || $normalised > 2147483647) {
+                    throw new RowMappingException($field, '请输入有效且未超出范围的整数。');
                 }
 
                 return (int) $normalised;
@@ -150,13 +156,25 @@ class RowMapper
                     return false;
                 }
 
-                throw new RowMappingException($field, __("':value' is not yes/no", ['value' => $value]));
+                throw new RowMappingException($field, '请输入“是”或“否”。');
             case 'date':
-                try {
-                    return Carbon::parse($value)->toDateString();
-                } catch (\Throwable) {
-                    throw new RowMappingException($field, __("':value' is not a date", ['value' => $value]));
+                if (preg_match('/^(\d{4})年(\d{1,2})月(\d{1,2})日$/uD', $value, $parts)) {
+                    if (! checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
+                        throw new RowMappingException($field, '请输入有效日期。');
+                    }
+
+                    return sprintf('%04d-%02d-%02d', $parts[1], $parts[2], $parts[3]);
                 }
+                try {
+                    $date = Carbon::parse($value);
+                } catch (\Throwable) {
+                    throw new RowMappingException($field, '请输入有效日期。');
+                }
+                if (Carbon::getLastErrors()['warning_count'] ?? 0) {
+                    throw new RowMappingException($field, '请输入有效日期。');
+                }
+
+                return $date->toDateString();
 
             default:
                 return $value;
@@ -172,7 +190,7 @@ class RowMapper
      * both appear, the one that comes last is the decimal mark. Comma-only
      * groups of three digits are thousands separators.
      */
-    private function normaliseNumber(string $value): ?string
+    public static function normaliseNumber(string $value): ?string
     {
         $v = str_replace([' ', "\u{00A0}", "\u{202F}"], '', $value);
 
@@ -180,10 +198,13 @@ class RowMapper
         $lastDot = strrpos($v, '.');
 
         if ($lastComma !== false && $lastDot !== false) {
+            if (! preg_match('/^[+-]?\d{1,3}(?:(?:\.\d{3})+,\d+|(?:,\d{3})+\.\d+)$/D', $v)) {
+                return null;
+            }
             $v = $lastComma > $lastDot
                 ? str_replace('.', '', $v)               // 1.234,50
                 : str_replace(',', '', $v);              // 1,234.50
-        } elseif (substr_count($v, '.') > 1) {
+        } elseif (preg_match('/^[+-]?\d{1,3}(?:\.\d{3}){2,}$/D', $v)) {
             $v = str_replace('.', '', $v);               // 1.234.567
         } elseif (preg_match('/^[+-]?\d{1,3}(,\d{3})+$/D', $v)) {
             $v = str_replace(',', '', $v);               // 1,234,567

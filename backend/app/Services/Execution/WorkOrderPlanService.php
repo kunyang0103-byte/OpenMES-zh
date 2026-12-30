@@ -4,6 +4,7 @@ namespace App\Services\Execution;
 
 use App\Models\AuditLog;
 use App\Models\Batch;
+use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionMaterialVoucher;
 use App\Models\ExecutionUnitShortage;
@@ -216,6 +217,7 @@ class WorkOrderPlanService
             return $result;
         }
 
+        $sequence->assertResetConfiguration('order_no');
         for ($offset = 0; $offset < self::NUMBER_ATTEMPTS; $offset++) {
             $candidate = $sequence->previewNext($projectNo, $offset);
             if (! $this->referenceTaken($actor->tenant_id ?? 0, $candidate) && ! $this->numbersTaken([$candidate])) {
@@ -357,6 +359,7 @@ class WorkOrderPlanService
             }
         }
 
+        $sequence?->assertResetConfiguration('order_no');
         for ($attempt = 0; $attempt < self::NUMBER_ATTEMPTS; $attempt++) {
             $candidate = $sequence ? $sequence->generateNext($projectNo) : $reference;
             $numbers = $this->orderNumbers($candidate, $count);
@@ -593,6 +596,9 @@ class WorkOrderPlanService
                 default => $batch->status,
             };
             $batch->update(['target_qty' => $batchTarget, 'status' => $nextBatchStatus]);
+            if ($nextBatchStatus === Batch::STATUS_DONE) {
+                $this->completeRemainingSteps($batch);
+            }
             if ($returnCancelledAllocations && $nextBatchStatus === Batch::STATUS_CANCELLED) {
                 app(MaterialAllocationService::class)->returnForBatch($batch);
             }
@@ -669,12 +675,24 @@ class WorkOrderPlanService
                 ]);
             $cases = ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
                 ->where('serial_unit_id', $unit->id)->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])
+                // A disposition already spent the original lot quota, including reinspection receipts.
+                ->whereNull('quarantine_disposition')
                 ->orderBy('id')->lockForUpdate()->get();
             foreach ($cases as $case) {
                 $reason = '整机报废：'.$data['reason'];
                 $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
                     ->where('bad_part_case_id', $case->id)->whereNotIn('status', [ExecutionMaterialVoucher::CANCELLED, ExecutionMaterialVoucher::CLOSED])
                     ->lockForUpdate()->first();
+                if ($case->quarantine_scanned_at && ! $case->removed_component_id) {
+                    // The normal cancellation path reverses the exact line-side debit. Outstanding
+                    // replacements must stay quarantined until the warehouse settles them.
+                    if (in_array($case->status, [ExecutionBadPartCase::QUARANTINED, ExecutionBadPartCase::REISSUE_REQUESTED], true)
+                        && (! $voucher || ! app(MaterialVoucherService::class)->hasNetIssuedMaterial($voucher))) {
+                        app(BadPartWorkflowService::class)->cancel($case, $reason, $actor);
+                    }
+
+                    continue;
+                }
                 // Already issued stock must remain available to warehouse reconciliation.
                 if ($voucher && ! app(MaterialVoucherService::class)->hasIssuedMaterial($voucher)) {
                     $voucher->update(['status' => ExecutionMaterialVoucher::CANCELLED, 'cancelled_reason' => $reason]);
@@ -689,9 +707,18 @@ class WorkOrderPlanService
             $produced = self::completedCards($order)->count();
             $batch->update(['produced_qty' => self::completedCards($order)->where('c.batch_id', $batch->id)->count(),
                 'status' => $this->settledBatchCards($batch) >= $batch->target_qty ? Batch::STATUS_DONE : $batch->status]);
+            if ($batch->status === Batch::STATUS_DONE) {
+                $this->completeRemainingSteps($batch);
+            }
             $order->update(['produced_qty' => $produced, 'status' => $order->status === WorkOrder::STATUS_DONE && $produced < $order->planned_qty
                 ? WorkOrder::STATUS_IN_PROGRESS : $order->status]);
         });
+    }
+
+    private function completeRemainingSteps(Batch $batch): void
+    {
+        $batch->steps()->whereNotIn('status', [BatchStep::STATUS_DONE, BatchStep::STATUS_SKIPPED])
+            ->update(['status' => BatchStep::STATUS_DONE, 'completed_at' => now()]);
     }
 
     public function requestReplacement(WorkOrder $order, SerialUnit $unit, User $actor): void

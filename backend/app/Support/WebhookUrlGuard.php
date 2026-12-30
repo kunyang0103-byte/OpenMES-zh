@@ -191,24 +191,21 @@ class WebhookUrlGuard
     /** @return array<int, string> resolved IPv4/IPv6 addresses */
     private static function resolve(string $host): array
     {
-        // Obfuscated numeric hosts (decimal "2130706433", hex "0x7f000001") are
-        // resolved to an IP by libc/curl but slip past the literal-IP fast path,
-        // so canonicalize them first. Dotted but non-canonical forms (octal
-        // octets like "0177.0.0.1") are refused outright.
-        if (preg_match('/^(?:0x[0-9a-fA-F]+|\d+)$/', $host)) {
-            $n = stripos($host, '0x') === 0 ? hexdec($host) : (int) $host;
-            if ($n < 0 || $n > 4294967295) {
-                return [];
-            }
-            $host = long2ip((int) $n);
-        } elseif (preg_match('/^[0-9]+(?:\.[0-9]+)+$/', $host) && ! filter_var($host, FILTER_VALIDATE_IP)) {
-            return [];
+        if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            return [$host];
         }
 
-        // A literal IP is its own resolution (IPv6 literals arrive bracketed).
-        $literal = trim($host, '[]');
-        if (filter_var($literal, FILTER_VALIDATE_IP)) {
-            return [$literal];
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $literal = substr($host, 1, -1);
+
+            return filter_var($literal, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) ? [$literal] : [];
+        }
+
+        // Never reinterpret numeric hosts. curl may parse even a single
+        // leading-zero component as octal and bypass the pinned DNS entry.
+        if (! filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+            || preg_match('/\A(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+))*\.?\z/i', $host)) {
+            return [];
         }
 
         if (self::$resolver !== null) {

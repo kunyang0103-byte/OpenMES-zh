@@ -2,14 +2,19 @@
 
 namespace App\Services\Import;
 
+use App\Services\Execution\Import\XlsxWorkbookReader;
+use PhpOffice\PhpSpreadsheet\Calculation\Exception as CalculationException;
 use PhpOffice\PhpSpreadsheet\Cell\Cell;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Shared\Date;
 use RuntimeException;
+use XMLReader;
+use ZipArchive;
 
 /**
- * The one file reader behind the unified importer: CSV (any common delimiter and
- * the encodings Polish ERP exports actually use) and XLS/XLSX, normalised to the
+ * The one file reader behind the unified importer: CSV (including GB18030
+ * and legacy ERP encodings) and XLS/XLSX, normalised to the
  * same shape — a header list and associative rows keyed by header.
  *
  * Every row carries `_row`, its 1-based line (CSV) or sheet row (spreadsheet)
@@ -20,14 +25,16 @@ class SpreadsheetReader
 {
     public const DELIMITERS = ['auto', 'comma', 'semicolon', 'tab'];
 
-    public const ENCODINGS = ['utf-8', 'iso-8859-1', 'windows-1250'];
+    public const ENCODINGS = ['utf-8', 'gb18030', 'iso-8859-1', 'windows-1250'];
+
+    private const MAX_CELLS = 250_000;
 
     public const ROW_KEY = '_row';
 
     private const DELIMITER_CHARS = ['comma' => ',', 'semicolon' => ';', 'tab' => "\t"];
 
     /** Option value → the name iconv knows the code page by. */
-    private const ICONV_ENCODINGS = ['iso-8859-1' => 'ISO-8859-1', 'windows-1250' => 'CP1250'];
+    private const ICONV_ENCODINGS = ['gb18030' => 'GB18030', 'iso-8859-1' => 'ISO-8859-1', 'windows-1250' => 'CP1250'];
 
     /**
      * @param  array{delimiter?: string, encoding?: string}  $options
@@ -38,7 +45,7 @@ class SpreadsheetReader
     public function read(string $path, array $options = [], ?int $limit = null): array
     {
         if (! is_file($path)) {
-            throw new RuntimeException('Import file not found.');
+            throw new RuntimeException('导入文件不存在。');
         }
 
         $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
@@ -60,7 +67,7 @@ class SpreadsheetReader
         $content = file_get_contents($path);
 
         if ($content === false) {
-            throw new RuntimeException('Import file could not be read.');
+            throw new RuntimeException('无法读取导入文件。');
         }
 
         if (str_starts_with($content, "\xEF\xBB\xBF")) {
@@ -68,22 +75,17 @@ class SpreadsheetReader
             $encoding = 'utf-8';
         }
 
-        if (isset(self::ICONV_ENCODINGS[$encoding])) {
-            // iconv, not mbstring: the bundled mbstring knows no CP1250.
-            $converted = @iconv(self::ICONV_ENCODINGS[$encoding], 'UTF-8//IGNORE', $content);
-            $content = $converted === false ? $content : $converted;
-        }
-
         // GB18030 includes GBK. Convert only complete, valid streams so malformed
         // bytes cannot silently disappear from an identifier.
-        if (! mb_check_encoding($content, 'UTF-8')) {
-            $converted = @iconv('GB18030', 'UTF-8', $content);
+        if (isset(self::ICONV_ENCODINGS[$encoding]) || ! mb_check_encoding($content, 'UTF-8')) {
+            $converted = @iconv(self::ICONV_ENCODINGS[$encoding] ?? 'GB18030', 'UTF-8', $content);
             if ($converted === false) {
                 throw new RuntimeException('无法识别文件编码，请另存为 UTF-8 格式后重试。');
             }
             $content = $converted;
         }
 
+        $content = str_replace("\0", '', $content);
         $char = self::DELIMITER_CHARS[$delimiter] ?? $this->detectDelimiter($content);
 
         $handle = fopen('php://temp', 'r+');
@@ -93,7 +95,7 @@ class SpreadsheetReader
         $out = [];
         $line = 0;
 
-        while (($cells = fgetcsv($handle, 0, $char, '"', '\\')) !== false) {
+        while (($cells = fgetcsv($handle, 0, $char, '"', '')) !== false) {
             $line++;
 
             if ($cells === [null]) {
@@ -127,10 +129,64 @@ class SpreadsheetReader
         return $best;
     }
 
+    private function preflightWorkbook(string $path): string
+    {
+        // Never let the factory interpret a renamed XML/HTML file as another format.
+        if (file_get_contents($path, false, null, 0, 8) === "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+            return IOFactory::READER_XLS;
+        }
+
+        $zip = new ZipArchive;
+        if ($zip->open($path, ZipArchive::RDONLY) !== true) {
+            throw new RuntimeException('文件不是有效的 Excel 工作簿。');
+        }
+
+        $previous = libxml_use_internal_errors(true);
+        try {
+            XlsxWorkbookReader::validateArchive($zip);
+            $budget = self::MAX_CELLS;
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                if (! preg_match('/\.(?:xml|rels)$/iD', $zip->getNameIndex($i))) {
+                    continue;
+                }
+                $size = $zip->statIndex($i)['size'];
+                $content = $zip->getFromIndex($i, $size + 1);
+                if ($content === false || strlen($content) !== $size || $content === '' || str_contains($content, "\0")
+                    || stripos($content, '<!DOCTYPE') !== false || stripos($content, '<!ENTITY') !== false) {
+                    throw new RuntimeException('工作簿的 XML 中含有不允许的声明或编码，请重新导出。');
+                }
+                libxml_clear_errors();
+                $xml = new XMLReader;
+                if (! $xml->XML($content, null, LIBXML_NONET)) {
+                    throw new RuntimeException('工作簿中的 XML 格式错误，请重新导出。');
+                }
+                while ($xml->read()) {
+                    if ($xml->nodeType === XMLReader::DOC_TYPE) {
+                        throw new RuntimeException('工作簿中不允许包含文档类型声明。');
+                    }
+                    if ($xml->nodeType === XMLReader::ELEMENT && $xml->localName === 'c' && --$budget < 0) {
+                        throw new RuntimeException('工作簿的单元格数量超出限制，请拆分后重试。');
+                    }
+                }
+                $xml->close();
+                $error = libxml_get_last_error();
+                if ($error !== false && $error->level >= LIBXML_ERR_ERROR) {
+                    throw new RuntimeException('工作簿中的 XML 格式错误，请重新导出。');
+                }
+            }
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+            $zip->close();
+        }
+
+        return IOFactory::READER_XLSX;
+    }
+
     /** @return list<array{0: int, 1: array<string, string>}> */
     private function readSpreadsheet(string $path): array
     {
-        $reader = IOFactory::createReaderForFile($path);
+        $reader = IOFactory::createReader($this->preflightWorkbook($path));
         $reader->setReadEmptyCells(false);
         $book = $reader->load($path);
         try {
@@ -154,6 +210,25 @@ class SpreadsheetReader
                     $rows[$row][$column] = $value;
                 }
             }
+            // Fill only vertical data merges on populated rows. A merged header
+            // or a styled blank tail must never generate extra business records.
+            $budget = self::MAX_CELLS;
+            foreach ($sheet->getMergeCells() as $range) {
+                [[$left, $top], [$right, $bottom]] = Coordinate::rangeBoundaries($range);
+                $column = Coordinate::stringFromColumnIndex($left);
+                if ($left !== $right || $top < 2 || ! isset($headers[$column], $rows[$top][$column])) {
+                    continue;
+                }
+                $budget -= $bottom - $top;
+                if ($budget < 0 || $bottom < $top) {
+                    throw new RuntimeException('工作表中的合并单元格范围无效或过大，请检查后重试。');
+                }
+                for ($row = $top + 1; $row <= $bottom; $row++) {
+                    if (isset($rows[$row])) {
+                        $rows[$row][$column] ??= $rows[$top][$column];
+                    }
+                }
+            }
             $out = [1 => [1, $headers]];
             ksort($rows);
             foreach ($rows as $row => $cells) {
@@ -171,13 +246,20 @@ class SpreadsheetReader
 
     private function cellText(Cell $cell): string
     {
-        $value = $cell->getCalculatedValue();
+        try {
+            $value = $cell->getCalculatedValue();
+        } catch (CalculationException) {
+            $cached = $cell->getOldCalculatedValue();
+            $value = $cached === null || $cached === '' ? $cell->getValue() : $cached;
+        }
 
         if ($value === null || $value === '') {
             return '';
         }
 
-        if (is_numeric($value) && Date::isDateTime($cell)) {
+        // Supplying the resolved value prevents the date check from evaluating
+        // the broken formula again. Leave rounding to each field's own scale.
+        if (is_numeric($value) && is_finite((float) $value) && Date::isDateTime($cell, $value)) {
             $dt = Date::excelToDateTimeObject((float) $value);
 
             return (float) $value - floor((float) $value) > 0
@@ -189,13 +271,7 @@ class SpreadsheetReader
             return $value ? '1' : '0';
         }
 
-        if (is_float($value) || is_int($value)) {
-            // Plain PHP rendering: no thousands separator, no exponent for
-            // ordinary quantities, no trailing zeros.
-            return rtrim(rtrim(number_format((float) $value, 6, '.', ''), '0'), '.');
-        }
-
-        return trim((string) $value);
+        return trim(str_replace("\0", '', (string) $value));
     }
 
     /**

@@ -6,9 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\ProcessConfirmation;
+use App\Services\Lot\BatchReleaseService;
 use App\Services\Production\ProcessConfirmationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class ProcessConfirmationController extends Controller
 {
@@ -16,6 +18,8 @@ class ProcessConfirmationController extends Controller
 
     public function index(Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $confirmations = $batch->processConfirmations()->with('confirmedBy')->get();
 
         return response()->json(['data' => $confirmations]);
@@ -23,17 +27,19 @@ class ProcessConfirmationController extends Controller
 
     public function store(Request $request, Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         $validated = $request->validate([
             'confirmation_type' => 'required|string|in:parameters,drying,custom',
-            'batch_step_id' => 'nullable|exists:batch_steps,id',
+            'batch_step_id' => ['bail', 'nullable', 'integer', Rule::exists('batch_steps', 'id')->where('batch_id', $batch->id)->withoutTrashed()],
             'notes' => 'nullable|string',
             'value' => 'nullable|string|max:100',
         ]);
 
-        $step = isset($validated['batch_step_id']) ? BatchStep::find($validated['batch_step_id']) : null;
+        $step = isset($validated['batch_step_id']) ? BatchStep::where('batch_id', $batch->id)->findOrFail($validated['batch_step_id']) : null;
 
         if ($validated['confirmation_type'] === ProcessConfirmation::TYPE_DRYING) {
-            if (! $validated['value'] || ! is_numeric($validated['value'])) {
+            if (! is_numeric($validated['value'] ?? null)) {
                 return response()->json(['message' => 'Drying hours value is required.'], 422);
             }
 
@@ -61,6 +67,8 @@ class ProcessConfirmationController extends Controller
 
     public function status(Batch $batch): JsonResponse
     {
+        $this->authorize('view', BatchReleaseService::workOrderFor($batch, request()->user()));
+
         return response()->json([
             'data' => [
                 'confirmed_today' => $this->service->isConfirmedToday($batch),

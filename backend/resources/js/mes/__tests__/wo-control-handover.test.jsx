@@ -119,6 +119,23 @@ describe('工单控制与交接班', () => {
         expect(changed).toHaveBeenCalledTimes(2);
     });
 
+    it('同帧重复提交只发送一次，失败后释放互斥锁', async () => {
+        const submit = vi.fn(() => failure('请核对后重试。'));
+        await mount(<WorkOrderControlDrawer open workOrderId={5} />, (_, method) =>
+            method ? submit() : control('IN_PROGRESS'));
+        await fill('暂停原因', '等待确认');
+        const form = button('暂停工单').closest('form');
+        const send = () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await act(async () => {
+            send();
+            send();
+        });
+        expect(submit).toHaveBeenCalledOnce();
+        expect(container.textContent).toContain('请核对后重试。');
+        await act(async () => { send(); });
+        expect(submit).toHaveBeenCalledTimes(2);
+    });
+
     it('提交明确的变更字段并按草稿、待审批、已通过、已生效切换操作', async () => {
         let change;
         const writes = [];

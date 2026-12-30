@@ -5,14 +5,18 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Line;
 use App\Models\LineStatus;
+use App\Scopes\TenantScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class LineStatusController extends Controller
 {
     public function index(Line $line): JsonResponse
     {
+        $this->checkLine($line->id);
+
         return response()->json([
             'data' => $line->lineStatuses()->orderBy('sort_order')->orderBy('id')->get(),
         ]);
@@ -29,6 +33,7 @@ class LineStatusController extends Controller
 
     public function store(Request $request, Line $line): JsonResponse
     {
+        $this->checkLine($line->id);
         $this->authorize('create', LineStatus::class);
         $data = $request->validate([
             'name' => ['required', 'string', 'max:100'],
@@ -56,6 +61,7 @@ class LineStatusController extends Controller
 
     public function update(Request $request, LineStatus $lineStatus): JsonResponse
     {
+        $this->checkLine($lineStatus->line_id);
         $this->authorize('update', $lineStatus);
         $data = $request->validate([
             'name' => ['sometimes', 'required', 'string', 'max:100'],
@@ -79,6 +85,7 @@ class LineStatusController extends Controller
 
     public function destroy(LineStatus $lineStatus): JsonResponse
     {
+        $this->checkLine($lineStatus->line_id);
         $this->authorize('delete', $lineStatus);
         $lineStatus->delete();
 
@@ -87,10 +94,11 @@ class LineStatusController extends Controller
 
     public function reorder(Request $request, Line $line): JsonResponse
     {
+        $this->checkLine($line->id);
         $this->authorize('create', LineStatus::class);
         $data = $request->validate([
             'status_ids' => ['required', 'array', 'min:1'],
-            'status_ids.*' => ['integer', 'exists:line_statuses,id'],
+            'status_ids.*' => ['bail', 'integer', 'distinct', Rule::exists('line_statuses', 'id')->where('line_id', $line->id)],
         ]);
 
         $count = $line->lineStatuses()->whereIn('id', $data['status_ids'])->count();
@@ -100,12 +108,12 @@ class LineStatusController extends Controller
             ], 422);
         }
 
-        DB::transaction(function () use ($data) {
+        DB::transaction(function () use ($line, $data) {
             foreach ($data['status_ids'] as $i => $id) {
-                LineStatus::where('id', $id)->update(['sort_order' => 10000 + $i]);
+                $line->lineStatuses()->whereKey($id)->update(['sort_order' => 10000 + $i]);
             }
             foreach ($data['status_ids'] as $i => $id) {
-                LineStatus::where('id', $id)->update(['sort_order' => $i + 1]);
+                $line->lineStatuses()->whereKey($id)->update(['sort_order' => $i + 1]);
             }
         });
 
@@ -113,5 +121,17 @@ class LineStatusController extends Controller
             'message' => 'Reordered',
             'data' => $line->lineStatuses()->orderBy('sort_order')->get(),
         ]);
+    }
+
+    private function checkLine(?int $line): void
+    {
+        $actor = request()->user();
+        if ($line === null) {
+            abort_unless($actor->tenant_id === null, 403);
+
+            return;
+        }
+
+        TenantScope::linesFor($actor->tenant_id, $actor)->findOrFail($line);
     }
 }

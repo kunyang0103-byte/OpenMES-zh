@@ -8,7 +8,6 @@ use App\Models\User;
 use App\Support\Csv;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Response;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
@@ -99,27 +98,25 @@ class AuditLogController extends Controller
 
     public function export(Request $request)
     {
-        $auditLogs = $this->filteredLogs($request)->limit(10000)->get();
+        $query = $this->filteredLogs($request);
 
-        // Generate CSV
-        $csv = Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
+        $filename = 'audit_log_'.date('Y-m-d_H-i-s').'.csv';
 
-        foreach ($auditLogs as $log) {
-            $changes = $this->formatChanges($log);
-
-            $csv .= Csv::row([
-                $log->created_at->toIso8601String(),
-                $log->user ? $log->user->username : 'System',
-                $log->entity_type ? $log->entity_name.' #'.$log->entity_id : '—',
-                $log->action,
-                $log->ip_address ?? 'N/A',
-                $changes,
-            ]);
-        }
-
-        return Response::make($csv, 200, [
-            'Content-Type' => 'text/csv',
-            'Content-Disposition' => 'attachment; filename="audit_log_'.date('Y-m-d_H-i-s').'.csv"',
+        return response()->streamDownload(function () use ($query) {
+            echo "\xEF\xBB\xBF".Csv::row(['Timestamp', 'User', 'Entity', 'Action', 'IP Address', 'Changes']);
+            foreach ($query->orderByDesc('id')->lazy(200)->take(10000) as $log) {
+                echo Csv::row([
+                    $log->created_at->toIso8601String(),
+                    $log->user ? $log->user->username : 'System',
+                    $log->entity_type ? $log->entity_name.' #'.$log->entity_id : '—',
+                    $log->action,
+                    $log->ip_address ?? 'N/A',
+                    $this->formatChanges($log),
+                ]);
+            }
+        }, null, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
 
@@ -150,7 +147,7 @@ class AuditLogController extends Controller
     private function redactSensitive(array $items): array
     {
         foreach ($items as $key => $item) {
-            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
+            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|headers|cookie|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
                 $items[$key] = '[REDACTED]';
             } elseif (is_array($item)) {
                 $items[$key] = $this->redactSensitive($item);

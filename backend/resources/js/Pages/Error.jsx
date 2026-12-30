@@ -2,6 +2,7 @@ import { Head, usePage } from '@inertiajs/react';
 import AppLayout from '../layouts/AppLayout';
 import OperatorLayout from '../layouts/OperatorLayout';
 import { __ } from '../lib/i18n';
+import { appPath } from '../mes/lib/appPath.js';
 
 /**
  * Friendly error page rendered for production error statuses (see
@@ -27,7 +28,7 @@ const MESSAGES = {
     503: 'The service is temporarily unavailable. Please try again shortly.',
 };
 
-export default function ErrorPage({ status }) {
+export default function ErrorPage({ status, homeUrl = appPath('/') }) {
     const { auth } = usePage().props;
     const roles = auth?.user?.roles ?? [];
 
@@ -44,14 +45,14 @@ export default function ErrorPage({ status }) {
                     <p className="mt-2 text-sm text-om-muted">{__(message)}</p>
                     <div className="mt-6 flex items-center justify-center gap-3">
                         <a
-                            href="/"
+                            href={homeUrl}
                             className="bg-om-ink text-om-on-ink px-4 py-2 rounded-om-sm text-sm font-medium hover:bg-om-ink-hover"
                         >
                             {__('Back to dashboard')}
                         </a>
                         <button
                             type="button"
-                            onClick={() => window.location.reload()}
+                            onClick={() => { if (navigator.onLine !== false) window.location.reload(); }}
                             className="text-om-muted hover:text-om-ink text-sm"
                         >
                             {__('Try again')}

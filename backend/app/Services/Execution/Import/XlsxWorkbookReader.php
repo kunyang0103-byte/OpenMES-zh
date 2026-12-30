@@ -39,7 +39,7 @@ class XlsxWorkbookReader
         }
 
         try {
-            $this->validateArchive($zip);
+            self::validateArchive($zip);
             $workbook = $this->xml($zip, 'xl/workbook.xml');
             $relationships = $this->relationships($this->xml($zip, 'xl/_rels/workbook.xml.rels', self::PACKAGE_NS));
             $strings = [];
@@ -79,7 +79,8 @@ class XlsxWorkbookReader
         }
     }
 
-    private function validateArchive(ZipArchive $zip): void
+    /** Shared with the PhpSpreadsheet importer, before either reader expands XML. */
+    public static function validateArchive(ZipArchive $zip): void
     {
         if ($zip->numFiles > 500) {
             throw new InvalidArgumentException('工作簿内的文件数量超过 500 个，请精简后重试。');
@@ -95,7 +96,7 @@ class XlsxWorkbookReader
             $total += $entry['size'];
             if (($entry['size'] > self::MAX_ENTRY_BYTES && preg_match('/\.(?:xml|rels)$/iD', $entry['name']))
                 || $total > self::MAX_TOTAL_BYTES
-                || ($entry['comp_size'] > 0 && $entry['size'] > 200 * $entry['comp_size'])) {
+                || $entry['size'] > 200 * $entry['comp_size']) {
                 throw new InvalidArgumentException('工作簿解压后的大小或压缩比超出限制，请拆分后重试。');
             }
         }
@@ -132,7 +133,7 @@ class XlsxWorkbookReader
             if (! str_ends_with((string) $rel['Type'], '/worksheet') || strcasecmp((string) $rel['TargetMode'], 'External') === 0) {
                 continue;
             }
-            $target = rawurldecode((string) $rel['Target']);
+            $target = preg_replace('~^(?:\./)+~', '', rawurldecode((string) $rel['Target']));
             $path = str_starts_with($target, '/') ? substr($target, 1) : 'xl/'.$target;
             if (! preg_match('~^xl/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.xml$~iD', $path)) {
                 throw new InvalidArgumentException('工作簿中的工作表引用无效，请重新导出。');
@@ -219,8 +220,12 @@ class XlsxWorkbookReader
     private function value(SimpleXMLElement $cell, array $strings): string|bool|null
     {
         $value = isset($cell->v) ? (string) $cell->v : null;
+        $type = (string) $cell->attributes()['t'];
+        if (isset($cell->f) && ($value === null || $type === 'e' || (trim($value) === '' && $type !== 'str'))) {
+            throw new InvalidArgumentException('单元格 '.(string) $cell->attributes()['r'].' 的公式缺少有效的缓存结果，请在 Excel 中重新计算并保存后再导入。');
+        }
 
-        return match ((string) $cell->attributes()['t']) {
+        return match ($type) {
             's' => $value !== null && ctype_digit($value) && isset($strings[(int) $value]) ? $strings[(int) $value]
                 : throw new InvalidArgumentException('工作簿中的共享字符串引用无效，请重新导出。'),
             'inlineStr' => $this->richText($cell->is),

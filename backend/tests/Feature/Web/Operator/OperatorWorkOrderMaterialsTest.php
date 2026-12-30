@@ -35,6 +35,7 @@ class OperatorWorkOrderMaterialsTest extends TestCase
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
     }
 
     private function material(string $code, float $stock, float $reserved = 0): Material

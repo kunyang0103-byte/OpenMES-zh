@@ -4,6 +4,7 @@ namespace App\Services\Production;
 
 use App\Models\BatchStep;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Models\Workstation;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -33,7 +34,7 @@ class OperatorProductionRateService
      * sorted fastest first. Optionally narrowed by line, time window or a
      * specific operator / workstation.
      *
-     * @return \Illuminate\Support\Collection<int, array>
+     * @return Collection<int, array>
      */
     public function rates(
         ?int $lineId = null,
@@ -47,6 +48,7 @@ class OperatorProductionRateService
         $query = BatchStep::query()
             ->join('batches', 'batch_steps.batch_id', '=', 'batches.id')
             ->whereNull('batches.deleted_at')
+            ->whereIn('batches.work_order_id', WorkOrder::withTrashed()->select('id'))
             ->where('batch_steps.status', BatchStep::STATUS_DONE)
             ->whereNotNull('batch_steps.completed_by_id')
             ->whereNotNull('batch_steps.workstation_id')
@@ -78,31 +80,26 @@ class OperatorProductionRateService
                 'SUM(batch_steps.duration_minutes) as total_minutes, '.
                 'COUNT(*) as steps_count, '.
                 'MAX(batch_steps.completed_at) as last_produced_at'
-            )
-            ->get();
+            );
 
-        if ($perBatch->isEmpty()) {
+        // Preserve all-history rates, but return only the fastest pairs. Group
+        // twice in SQL so repeated steps never double-count a batch's output.
+        $rows = DB::query()->fromSub($perBatch, 'per_batch')
+            ->selectRaw('operator_id, workstation_id, SUM(produced_units) as produced_units,
+                SUM(total_minutes) as total_minutes, SUM(steps_count) as steps_count,
+                MAX(last_produced_at) as last_produced_at')
+            ->groupBy('operator_id', 'workstation_id')
+            ->orderByRaw('SUM(produced_units) * 60.0 / SUM(total_minutes) DESC')
+            ->orderBy('operator_id')->orderBy('workstation_id')->limit(2000)->get();
+        if ($rows->isEmpty()) {
             return collect();
         }
 
-        // Fold the per-batch rows up to one row per (operator, workstation).
-        $rows = $perBatch
-            ->groupBy(fn ($r) => $r->operator_id.':'.$r->workstation_id)
-            ->map(fn ($group) => (object) [
-                'operator_id' => $group->first()->operator_id,
-                'workstation_id' => $group->first()->workstation_id,
-                'produced_units' => $group->sum('produced_units'),
-                'total_minutes' => $group->sum('total_minutes'),
-                'steps_count' => $group->sum('steps_count'),
-                'last_produced_at' => $group->max('last_produced_at'),
-            ])
-            ->values();
-
         // Resolve names once through Eloquent so soft-delete scopes still apply.
-        $operatorNames = User::whereIn('id', $rows->pluck('operator_id')->unique())->pluck('name', 'id');
+        $operatorNames = User::whereIntegerInRaw('id', $rows->pluck('operator_id')->unique())->pluck('name', 'id');
         $workstations = Workstation::with('line:id,name')
-            ->whereIn('id', $rows->pluck('workstation_id')->unique())
-            ->get()
+            ->whereIntegerInRaw('id', $rows->pluck('workstation_id')->unique())
+            ->get(['id', 'name', 'code', 'line_id'])
             ->keyBy('id');
 
         return $rows

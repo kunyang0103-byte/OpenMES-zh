@@ -29,7 +29,7 @@ let activeLocale = 'en';
 let activeTimezone;
 
 /** Load (and activate) a locale's messages. Call once before the first render. */
-export async function loadLocale(locale) {
+export async function loadLocale(locale, onChunkError = () => {}) {
     const loader = localeFiles[`../../../lang/${locale}.json`];
     const core = loader ? (await loader()).default ?? {} : {};
 
@@ -37,7 +37,11 @@ export async function loadLocale(locale) {
     const fromModules = await Promise.all(
         Object.entries(moduleLocaleFiles)
             .filter(([path]) => path.endsWith(suffix))
-            .map(([, load]) => load().then((m) => m.default ?? {})),
+            .map(([, load]) => load().then((m) => m.default ?? {}).catch((error) => {
+                // An optional module must not discard the core dictionary.
+                onChunkError(error);
+                return {};
+            })),
     );
 
     messages = mergeMessages(core, fromModules);

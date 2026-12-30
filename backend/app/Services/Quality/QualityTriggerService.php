@@ -414,14 +414,17 @@ class QualityTriggerService
     private function raiseFailureIssue(QualityControlTask $task, QualityCheck $check, User $user): ?int
     {
         $blocking = (bool) $task->trigger->is_blocking;
-        $issueTypeId = $this->resolveIssueTypeId($blocking);
-        if ($issueTypeId === null) {
+        $type = IssueType::qualityFailure($user->tenant_id, $blocking
+            ? ['IN_PROCESS_QC_FAIL', 'QUALITY_ISSUE', 'OTHER']
+            : ['QUALITY_ISSUE', 'OTHER']);
+        if ($type === null) {
             return null;
         }
 
         $issue = $this->issueService->createIssue([
             'work_order_id' => $task->work_order_id,
-            'issue_type_id' => $issueTypeId,
+            'issue_type_id' => $type->id,
+            'blocks_work_order' => $type->is_blocking,
             'source' => Issue::SOURCE_IN_PROCESS,
             'title' => __('In-process QC fail: :reason', ['reason' => $task->due_reason ?? __('quality control')]),
             'description' => __('Quality control ":trigger" failed during production (check #:check).', [
@@ -432,25 +435,5 @@ class QualityTriggerService
         ]);
 
         return $issue->id;
-    }
-
-    /**
-     * Failing blocking controls raise a blocking non-conformance (stops the work
-     * order, like inbound QC); non-blocking controls raise an informational one.
-     */
-    private function resolveIssueTypeId(bool $blocking): ?int
-    {
-        $codes = $blocking
-            ? ['IN_PROCESS_QC_FAIL', 'QUALITY_ISSUE', 'OTHER']
-            : ['QUALITY_ISSUE', 'OTHER'];
-
-        foreach ($codes as $code) {
-            $id = IssueType::where('code', $code)->value('id');
-            if ($id !== null) {
-                return $id;
-            }
-        }
-
-        return null;
     }
 }

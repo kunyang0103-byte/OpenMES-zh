@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { apiCall } from './http';
+import { checkResponse, useVisiblePoll } from './useVisiblePoll';
 
 /**
  * Operator panel presence for Admin -> Workstation devices.
@@ -114,54 +115,46 @@ function sendInactive(lineId, workstationId) {
  * workstationId: a bench id, null for "all workstations", or undefined when
  * the page doesn't say (then the server keeps the last one it had).
  */
-function send(status, lineId, workstationId, { keepalive = false } = {}) {
+function send(status, lineId, workstationId, { keepalive = false, signal } = {}) {
     lastSentAt = Date.now();
     const body = { device_uuid: deviceId(), status, line_id: lineId ?? null };
     if (workstationId !== undefined) body.workstation_id = workstationId;
-    if (keepalive) {
-        // Survives the page being closed; sendBeacon can't carry the CSRF header.
-        return fetch('/operator/heartbeat', {
-            method: 'POST',
-            keepalive: true,
-            headers: {
-                'Content-Type': 'application/json',
-                Accept: 'application/json',
-                'X-CSRF-TOKEN': document.querySelector('meta[name=csrf-token]')?.content ?? '',
-                'X-Requested-With': 'XMLHttpRequest',
-            },
-            body: JSON.stringify(body),
-        }).catch(() => {});
-    }
-    return apiCall('/operator/heartbeat', 'POST', body).catch(() => {});
+    return apiCall('/operator/heartbeat', 'POST', body, { keepalive, signal });
 }
 
 /** Mount once in the operator layout. */
 export function useOperatorHeartbeat(lineId, workstationId) {
+    // A layout render between beats must not reset the polling timer.
+    const immediate = useMemo(() => Date.now() - lastSentAt > MIN_GAP_MS, [lineId, workstationId]);
+    const { expired, expire } = useVisiblePoll(async (signal) => {
+        markTab(true);
+        checkResponse(await send('active', lineId, workstationId, { signal }));
+    }, HEARTBEAT_INTERVAL_MS, {
+        immediate,
+        resource: `${lineId}:${workstationId}`,
+    });
+
     useEffect(() => {
-        if (typeof window === 'undefined') return undefined;
-
-        const visible = () => document.visibilityState !== 'hidden';
-        const beat = () => {
-            if (!visible()) return;
-            markTab(true);
-            send('active', lineId, workstationId);
+        if (expired) return;
+        let inactive = false;
+        const hide = () => {
+            if (inactive) return;
+            inactive = true;
+            sendInactive(lineId, workstationId)?.then((response) => {
+                if (response.status === 401) expire();
+            }).catch(() => {});
         };
-
-        if (visible()) {
-            markTab(true);
-            if (Date.now() - lastSentAt > MIN_GAP_MS) beat();
-        }
-        const timer = setInterval(beat, HEARTBEAT_INTERVAL_MS);
-
-        const onVisibility = () => (visible() ? beat() : sendInactive(lineId, workstationId));
-        const onPageHide = () => sendInactive(lineId, workstationId);
-        document.addEventListener('visibilitychange', onVisibility);
-        window.addEventListener('pagehide', onPageHide);
-
+        const visibility = () => {
+            if (document.hidden) hide();
+            else inactive = false;
+        };
+        if (!document.hidden) markTab(true);
+        document.addEventListener('visibilitychange', visibility);
+        window.addEventListener('pagehide', hide);
         return () => {
-            clearInterval(timer);
-            document.removeEventListener('visibilitychange', onVisibility);
-            window.removeEventListener('pagehide', onPageHide);
+            document.removeEventListener('visibilitychange', visibility);
+            window.removeEventListener('pagehide', hide);
         };
-    }, [lineId, workstationId]);
+    }, [lineId, workstationId, expire, expired]);
+    return expired;
 }

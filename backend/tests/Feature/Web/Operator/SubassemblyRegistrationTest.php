@@ -44,6 +44,7 @@ class SubassemblyRegistrationTest extends TestCase
             'tracking_type' => 'serial', 'is_manufactured' => true, 'producing_process_template_id' => $routing->id]);
         $this->subOrder = WorkOrder::factory()->create(['line_id' => $line->id, 'product_type_id' => $subProduct->id, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
         // The station works on the order's line (unit actions are line-scoped).
+        $this->operator->lines()->attach($line);
         $this->withSession(['selected_line_id' => $line->id]);
     }
 

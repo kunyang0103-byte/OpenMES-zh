@@ -9,6 +9,7 @@ use App\Models\UnitCarton;
 use App\Models\User;
 use Database\Seeders\LabelTemplatesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -68,7 +69,7 @@ class UnitCartonLabelTest extends TestCase
 
     public function test_with_shared_process_serials_the_latest_unit_wins(): void
     {
-        \Illuminate\Support\Facades\DB::table('system_settings')->updateOrInsert(['key' => 'unit_psn_unique'], ['value' => 'false']);
+        DB::table('system_settings')->updateOrInsert(['key' => 'unit_psn_unique'], ['value' => 'false']);
         SerialUnit::create(['serial_no' => 'SN-OLD', 'psn' => 'P-SHARED']);
         SerialUnit::create(['serial_no' => 'SN-NEW', 'psn' => 'P-SHARED']);
 
@@ -109,7 +110,9 @@ class UnitCartonLabelTest extends TestCase
         $this->assertNotSame($foreign->id, $default->id);
 
         $default->delete();
-        $this->get($url)->assertNotFound();
+        $this->get($url)->assertOk()->assertHeader('content-type', 'application/pdf');
+        $this->assertSoftDeleted($default);
+        $this->assertNull(LabelTemplate::defaultFor(LabelTemplate::TYPE_CARTON));
         $this->assertSame(1, LabelTemplate::forScope(null)->withTrashed()->forType(LabelTemplate::TYPE_CARTON)->count());
     }
 }

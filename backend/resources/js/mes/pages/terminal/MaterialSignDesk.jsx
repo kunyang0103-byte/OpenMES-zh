@@ -1,3 +1,4 @@
+import { useCountdown } from '../../lib/useCountdown.js';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useIsPresent } from 'motion/react';
 import { CheckCircle2, FilterX, KeyRound, PackageCheck, ScanBarcode, ShieldAlert, SlidersHorizontal } from 'lucide-react';
@@ -7,7 +8,7 @@ import Card from '../../components/ui/Card.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
-import { countdownText, useCountdown } from './TerminalUI.jsx';
+import { countdownText } from './TerminalUI.jsx';
 import { playScanTone, prepareScanAudio } from './scanAudio.js';
 import { isUncertain, materialSignRead, materialSignWrite, sessionKey } from './terminalApi.js';
 

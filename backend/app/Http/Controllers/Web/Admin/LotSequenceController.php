@@ -2,18 +2,20 @@
 
 namespace App\Http\Controllers\Web\Admin;
 
+use App\Http\Controllers\Concerns\StaysOnList;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\LotSequenceRequest;
 use App\Models\LotSequence;
 use App\Models\ProductType;
 use App\Rules\ValidLotPattern;
+use App\Rules\VisibleToCaller;
 use App\Services\Lot\LotPatternFormatter;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 
 class LotSequenceController extends Controller
 {
-    use \App\Http\Controllers\Concerns\StaysOnList;
+    use StaysOnList;
 
     public function index()
     {
@@ -35,7 +37,7 @@ class LotSequenceController extends Controller
 
     public function store(LotSequenceRequest $request)
     {
-        LotSequence::create($request->payload());
+        $request->persist($request->payload());
 
         return $this->saved($request, redirect()->route('admin.lot-sequences.index'), __('LOT sequence created successfully.'));
     }
@@ -54,7 +56,7 @@ class LotSequenceController extends Controller
 
     public function update(LotSequenceRequest $request, LotSequence $lotSequence)
     {
-        $lotSequence->update($request->payload());
+        $request->persist($request->payload(), $lotSequence);
 
         return $this->saved($request, redirect()->route('admin.lot-sequences.index'), __('LOT sequence updated successfully.'));
     }
@@ -75,7 +77,7 @@ class LotSequenceController extends Controller
         $validated = $request->validate([
             'pattern' => ['required', 'string', 'max:100', new ValidLotPattern],
             'pad_size' => ['nullable', 'integer', 'min:1', 'max:10'],
-            'product_type_id' => ['nullable', 'exists:product_types,id'],
+            'product_type_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => ProductType::where('tenant_id', $request->user()->tenant_id))],
         ]);
 
         $productCode = isset($validated['product_type_id'])

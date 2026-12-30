@@ -577,6 +577,13 @@ class MaterialHandoffService
     public function returnMaterial(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor): void
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
+        Execution::require($qty > 0, '退料数量必须大于零。');
+        DB::transaction(fn () => $this->returnLocked($order, $id, $code, $qty, $ref, $reason, $actor), attempts: 3);
+    }
+
+    private function returnLocked(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor): void
+    {
+        $order = Execution::lockForNoKeyUpdate(WorkOrder::where('tenant_id', $actor->tenant_id))->findOrFail($order->id);
         $row = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('id', $id)->lockForUpdate()->firstOrFail();
         $lot = $this->lockStockLot($order, $code);
         Execution::require($lot->id === $row->material_lot_id, '退料批次与原发料不符。');
@@ -588,11 +595,26 @@ class MaterialHandoffService
         }
         Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists(), '原发料单未过账，无法退料。');
         $row->is_consumable = $this->isConsumable($order, $row);
+        if ($row->is_consumable) {
+            // Lock target consumable balances before computing returnable balance so concurrent
+            // consumable_backflush cannot drain shared workshop stock between check and ledger write.
+            DB::table('lineside_balances')
+                ->where('tenant_id', $order->tenant_id)
+                ->where('material_id', $lot->material_id)
+                ->where('category', 'consumable')
+                ->where('revision_key', LinesideLedger::revision($row->actual_revision ?? null))
+                ->whereIn('id', DB::table('lineside_movements')->where('tenant_id', $order->tenant_id)
+                    ->where('work_order_id', $order->id)->where('material_lot_id', $lot->id)
+                    ->whereIn('movement_type', ['receive_transfer', 'receive_supplement'])->select('balance_id'))
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get(['id']);
+        }
         $returnable = $this->returnable($order, $lot, $row);
         if ($returnable < $qty) {
             $signed = $row->is_consumable ? $this->transferQuantities($row)['net_qty']
                 : $this->netSigned($order->id, $lot->id, $row->substitute_approval_id, $row->release_id);
-            $used = $row->is_consumable ? 0 : $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id);
+            $used = $row->is_consumable ? max(0, $signed - $returnable) : $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id);
             Execution::require(false, '退料数量超过可退余量（当前可退 '.round($returnable, 4).'，已签收 '.round($signed, 4).'，已投用 '.round($used, 4).'）。');
         }
         // Mirror the original booking. ERP-only issues never debited the MES store.
@@ -617,7 +639,19 @@ class MaterialHandoffService
     public function returnable(WorkOrder $order, MaterialLot $lot, object $row, ?array $inventory = null): float
     {
         if ($this->isConsumable($order, $row)) {
-            return max(0.0, $this->transferQuantities($row)['net_qty']);
+            // A workshop balance can be shared across orders. Never return another order's receipts.
+            $balance = DB::table('lineside_balances as b')->join('lineside_movements as m', 'm.balance_id', '=', 'b.id')
+                ->where('b.tenant_id', $order->tenant_id)->where('m.tenant_id', $order->tenant_id)
+                ->where('b.material_id', $lot->material_id)->where('b.category', 'consumable')
+                ->where('b.revision_key', LinesideLedger::revision($row->actual_revision ?? null))
+                ->where('m.work_order_id', $order->id)
+                ->whereIn('b.id', DB::table('lineside_movements')->where('tenant_id', $order->tenant_id)
+                    ->where('work_order_id', $order->id)->where('material_lot_id', $lot->id)
+                    ->whereIn('movement_type', ['receive_transfer', 'receive_supplement'])->select('balance_id'))
+                ->groupBy('b.id', 'b.on_hand_qty')->selectRaw('b.on_hand_qty, sum(m.quantity_delta) as remaining')
+                ->get()->sum(fn ($b) => max(0, min((float) $b->on_hand_qty, round((float) $b->remaining, 4))));
+
+            return max(0.0, min($this->transferQuantities($row)['net_qty'], round($balance, 4)));
         }
         $lotBalance = round($this->netSigned($order->id, $lot->id, $row->substitute_approval_id, $row->release_id)
             - $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id), 4);

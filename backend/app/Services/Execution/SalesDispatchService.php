@@ -11,24 +11,30 @@ use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Logistics\ShipmentLoadingService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Services\Warehouse\StockDocumentService;
 use App\Support\Integration\ShipmentPresenter;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class SalesDispatchService
 {
     public function create(string $number, string $salesOrder, array $rows, User $actor, array $logistics = []): Shipment
     {
         Execution::authorize($actor, Execution::SHIP);
+
+        return DB::transaction(fn () => $this->createLocked($number, $salesOrder, $rows, $actor, $logistics), attempts: 3);
+    }
+
+    private function createLocked(string $number, string $salesOrder, array $rows, User $actor, array $logistics): Shipment
+    {
         $entries = [];
         $containers = [];
         $containerUnits = [];
         $counts = [];
         $customer = null;
-        $lines = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('order_no', $salesOrder)
-            ->where('active', true)->orderBy('id')->lockForUpdate()->get()->keyBy('line_no');
         if ($existing = Shipment::where('tenant_id', $actor->tenant_id)->where('shipment_no', $number)->lockForUpdate()->first()) {
             $this->authorizeShipmentOrders($existing, $actor);
             $previous = DB::table('execution_dispatch_units as d')->join('execution_sales_lines as s', 's.id', '=', 'd.sales_line_id')
@@ -46,13 +52,27 @@ class SalesDispatchService
 
             return $existing;
         }
+        // Match confirmation: shipment (on replay), orders, sales lines, cartons, pallets, units.
+        $requested = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('serial_no', array_column($rows, 'serial'))
+            ->get()->keyBy('serial_no');
+        $orderIds = $requested->pluck('work_order_id')->unique();
+        Execution::require(! $orderIds->containsStrict(null), '请扫描有效的成品 SN。');
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->whereIn('id', $orderIds)->orderBy('id');
+        abort_unless(Execution::lockForNoKeyUpdate($orders)->get(['id'])->count() === $orderIds->count(), 404);
+        $lines = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('order_no', $salesOrder)
+            ->where('active', true)->orderBy('id')->lockForUpdate()->get()->keyBy('line_no');
+        $cartons = UnitCarton::whereIn('id', $requested->pluck('carton_id')->filter())->orderBy('id')->lockForUpdate()->get();
+        Pallet::whereIn('id', $requested->pluck('pallet_id')->concat($cartons->pluck('pallet_id'))->filter())
+            ->orderBy('id')->lockForUpdate()->get();
+        $locked = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('id', $requested->pluck('id'))
+            ->orderBy('id')->lockForUpdate()->get()->keyBy('serial_no');
         foreach ($rows as $row) {
             $line = $lines->get($row['line']);
             Execution::require((bool) $line, 'ERP 快照中没有该销售单的有效行。');
-            $unit = Execution::lookup($row['serial'], $actor);
-            Execution::require($unit && $unit->serial_no === $row['serial'], '请扫描有效的成品 SN。');
-            Execution::order($unit->work_order_id, $actor);
-            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            $unit = $locked->get($row['serial']);
+            $original = $requested->get($row['serial']);
+            Execution::require($unit && $original && $unit->id === $original->id && $unit->work_order_id === $original->work_order_id
+                && $unit->carton_id === $original->carton_id && $unit->pallet_id === $original->pallet_id, '请扫描有效的成品 SN。');
             app(FinishedGoodsService::class)->assertStored($unit);
             BadPartWorkflowService::assertNoOpenCases($unit);
             $card = Execution::card($unit);
@@ -235,7 +255,7 @@ class SalesDispatchService
         $units = $this->units($pallet, $carton, lock: true);
         $this->assertNoScrap($units);
         foreach ($units as $unit) {
-            Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
+            Execution::require(! MaterialLotStopService::holds($unit), MaterialLotStopService::MESSAGE);
             if (! $unit->workOrder?->execution_release_id) {
                 continue;
             }
@@ -254,8 +274,8 @@ class SalesDispatchService
             return null;
         }
         $units = $this->units($pallet, $carton);
-        if ($units->contains(fn ($unit) => \App\Services\Quality\MaterialLotStopService::holds($unit))) {
-            return \App\Services\Quality\MaterialLotStopService::MESSAGE;
+        if ($units->contains(fn ($unit) => MaterialLotStopService::holds($unit))) {
+            return MaterialLotStopService::MESSAGE;
         }
         if (app(UnitShortageService::class)->openCountsForUnits($units->modelKeys()) !== []) {
             return '托盘或箱内存在未关闭的欠料记录，请先补齐。';
@@ -278,7 +298,7 @@ class SalesDispatchService
             }
             try {
                 app(FinishedGoodsService::class)->assertStored($unit);
-            } catch (\Illuminate\Validation\ValidationException $e) {
+            } catch (ValidationException $e) {
                 return collect($e->errors())->flatten()->first();
             }
         }

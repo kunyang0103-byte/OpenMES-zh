@@ -10,6 +10,7 @@ use App\Models\StockDocumentLine;
 use App\Models\TemplateStep;
 use App\Models\WorkOrder;
 use App\Services\Warehouse\PalletStockDocumentService;
+use App\Services\WorkOrder\WorkOrderService;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -76,34 +77,33 @@ class NetRequirementsService
             ->whereBetween('due_date', [$from, $to])
             ->when($lineId, fn ($q) => $q->where('line_id', $lineId))
             ->with('bomTemplates:process_templates.id')
-            ->get(['id', 'order_no', 'product_type_id', 'planned_qty', 'line_id', 'due_date', 'process_snapshot']);
+            ->select('id', 'order_no', 'product_type_id', 'planned_qty', 'process_snapshot->bom as frozen_bom');
 
-        // Orders without a frozen BOM or a selected one fall back to the newest
-        // active template, the same rule the work order itself uses when none is picked.
-        $fallback = $this->activeTemplateByProductType(
-            $workOrders->filter(fn (WorkOrder $wo) => $this->snapshotBom($wo) === null && $wo->bomTemplates->isEmpty())
-                ->pluck('product_type_id')->unique()->filter()
-        );
+        $pending = []; // material_id => qty needed at this level
+        $relatedWos = []; // material_id => [order_no => true]
+        $orderCount = 0;
+        $workOrders->chunkById(500, function ($orders) use (&$pending, &$relatedWos, &$orderCount) {
+            $orderCount += $orders->count();
+            $fallback = $this->activeTemplateByProductType(
+                $orders->filter(fn (WorkOrder $wo) => $wo->frozen_bom === null && $wo->bomTemplates->isEmpty())
+                    ->pluck('product_type_id')->unique()->filter()
+            );
 
-        // Level 1 demand: the direct components of each order's product. Nothing
-        // is exploded yet — a subassembly is demand in its own right first.
-        $pending = [];        // material_id => qty needed at this level
-        $relatedWos = [];     // material_id => [order_no => true]
-
-        foreach ($workOrders as $wo) {
-            foreach ($this->levelOneComponents($wo, $fallback) as $line) {
-                $required = round($line['required_per_unit'] * (float) $wo->planned_qty, 4);
-                if ($required <= 0) {
-                    continue;
+            foreach ($orders as $wo) {
+                foreach ($this->levelOneComponents($wo, $fallback) as $line) {
+                    $required = round($line['required_per_unit'] * (float) $wo->planned_qty, 4);
+                    if ($required <= 0) {
+                        continue;
+                    }
+                    $mid = $line['material_id'];
+                    $pending[$mid] = ($pending[$mid] ?? 0) + $required;
+                    $relatedWos[$mid][$wo->order_no] = true;
                 }
-                $mid = $line['material_id'];
-                $pending[$mid] = ($pending[$mid] ?? 0) + $required;
-                $relatedWos[$mid][$wo->order_no] = true;
             }
-        }
+        });
 
         if (empty($pending)) {
-            return $this->emptyReport($from, $to, $lineId, $workOrders->count(), $includeOpenOrders);
+            return $this->emptyReport($from, $to, $lineId, $orderCount, $includeOpenOrders);
         }
 
         $onOrder = $includeOpenOrders ? $this->openOrderSupply($to) : [];
@@ -114,7 +114,7 @@ class NetRequirementsService
 
         while ($pending !== [] && $level < BomExplosionService::MAX_DEPTH) {
             $materials = Material::with('producingTemplate')
-                ->whereIn('id', array_keys($pending))
+                ->whereIntegerInRaw('id', array_keys($pending))
                 ->get()
                 ->keyBy('id');
 
@@ -194,7 +194,7 @@ class NetRequirementsService
             'requirements' => $requirements,
             'shortages' => $shortages,
             'totals' => [
-                'work_orders' => $workOrders->count(),
+                'work_orders' => $orderCount,
                 'components' => count($requirements),
                 'shortage_components' => count($shortages),
                 'total_shortfall' => round(array_sum(array_column($shortages, 'net_qty')), 4),
@@ -210,7 +210,7 @@ class NetRequirementsService
      * edited since does not change what the order uses. MRP reads the same
      * lines. An order without a snapshot falls back to its selected BOMs
      * (`work_order_boms`), summed per material as
-     * {@see \App\Services\WorkOrder\WorkOrderService::mergeBoms()} does, and
+     * {@see WorkOrderService::mergeBoms()} does, and
      * one with neither to the newest active template.
      *
      * @param  Collection<int, ProcessTemplate>  $fallback
@@ -254,7 +254,7 @@ class NetRequirementsService
      */
     private function snapshotBom(WorkOrder $wo): ?array
     {
-        $bom = $wo->process_snapshot['bom'] ?? null;
+        $bom = json_decode($wo->frozen_bom ?? 'null', true);
         if (! is_array($bom)) {
             return null;
         }
@@ -358,49 +358,55 @@ class NetRequirementsService
 
         $orders = WorkOrder::query()
             ->whereIn('status', self::SUPPLY_STATUSES)
-            ->whereIn('product_type_id', $materialByProduct->keys())
+            ->whereIntegerInRaw('product_type_id', $materialByProduct->keys())
             ->where(fn ($q) => $q->whereNull('due_date')->orWhere('due_date', '<=', $to))
-            ->get(['id', 'product_type_id', 'planned_qty', 'produced_qty', 'process_snapshot']);
-
-        // An order whose pallets book its output receives it as a product, never
-        // as the material, so it is no supply of the material either — the same
-        // rule completion follows (WorkOrderStockDocumentService). An order not
-        // started yet has no batch steps, so its frozen routing decides.
-        if (PalletStockDocumentService::mode() !== PalletStockDocumentService::OFF) {
-            $packedByBatch = BatchStep::where('kind', TemplateStep::KIND_PACKING)
-                ->join('batches', 'batches.id', '=', 'batch_steps.batch_id')
-                ->whereIn('batches.work_order_id', $orders->pluck('id'))
-                ->distinct()
-                ->pluck('batches.work_order_id')
-                ->flip();
-            $orders = $orders->reject(fn (WorkOrder $order) => $packedByBatch->has($order->id)
-                || collect($order->process_snapshot['steps'] ?? [])->contains('kind', TemplateStep::KIND_PACKING));
+            ->select('id', 'product_type_id', 'planned_qty', 'produced_qty');
+        $checkPacking = PalletStockDocumentService::mode() !== PalletStockDocumentService::OFF;
+        if ($checkPacking) {
+            $orders->addSelect('process_snapshot->steps as frozen_steps');
         }
-
-        if ($orders->isEmpty()) {
-            return [];
-        }
-
-        $received = StockDocumentLine::query()
-            ->join('stock_documents', 'stock_documents.id', '=', 'stock_document_lines.stock_document_id')
-            ->where('stock_documents.type', StockDocument::TYPE_MATERIAL_RECEIPT)
-            ->where('stock_documents.status', StockDocument::STATUS_POSTED)
-            ->whereNull('stock_documents.deleted_at')
-            ->whereIn('stock_documents.work_order_id', $orders->pluck('id'))
-            ->groupBy('stock_documents.work_order_id', 'stock_document_lines.material_id')
-            ->selectRaw('stock_documents.work_order_id as work_order_id, stock_document_lines.material_id as material_id, SUM(stock_document_lines.quantity) as qty')
-            ->get()
-            ->mapWithKeys(fn ($r) => [$r->work_order_id.':'.$r->material_id => (float) $r->qty]);
 
         $supply = [];
-        foreach ($orders as $order) {
-            $materialId = $materialByProduct->get($order->product_type_id);
-            $expected = max((float) $order->planned_qty, (float) $order->produced_qty);
-            $left = $expected - ($received[$order->id.':'.$materialId] ?? 0);
-            if ($left > 0) {
-                $supply[$materialId] = round(($supply[$materialId] ?? 0) + $left, 4);
+        $orders->chunkById(500, function ($orders) use ($checkPacking, $materialByProduct, &$supply) {
+            // An order whose pallets book its output receives it as a product, never
+            // as the material, so it is no supply of the material either — the same
+            // rule completion follows (WorkOrderStockDocumentService). An order not
+            // started yet has no batch steps, so its frozen routing decides.
+            if ($checkPacking) {
+                $packedByBatch = BatchStep::where('kind', TemplateStep::KIND_PACKING)
+                    ->join('batches', 'batches.id', '=', 'batch_steps.batch_id')
+                    ->whereIn('batches.work_order_id', $orders->pluck('id'))
+                    ->distinct()
+                    ->pluck('batches.work_order_id')
+                    ->flip();
+                $orders = $orders->reject(fn (WorkOrder $order) => $packedByBatch->has($order->id)
+                    || collect(json_decode($order->frozen_steps ?? '[]', true) ?? [])->contains('kind', TemplateStep::KIND_PACKING));
             }
-        }
+
+            if ($orders->isEmpty()) {
+                return;
+            }
+
+            $received = StockDocumentLine::query()
+                ->join('stock_documents', 'stock_documents.id', '=', 'stock_document_lines.stock_document_id')
+                ->where('stock_documents.type', StockDocument::TYPE_MATERIAL_RECEIPT)
+                ->where('stock_documents.status', StockDocument::STATUS_POSTED)
+                ->whereNull('stock_documents.deleted_at')
+                ->whereIn('stock_documents.work_order_id', $orders->pluck('id'))
+                ->groupBy('stock_documents.work_order_id', 'stock_document_lines.material_id')
+                ->selectRaw('stock_documents.work_order_id as work_order_id, stock_document_lines.material_id as material_id, SUM(stock_document_lines.quantity) as qty')
+                ->get()
+                ->mapWithKeys(fn ($r) => [$r->work_order_id.':'.$r->material_id => (float) $r->qty]);
+
+            foreach ($orders as $order) {
+                $materialId = $materialByProduct->get($order->product_type_id);
+                $expected = max((float) $order->planned_qty, (float) $order->produced_qty);
+                $left = $expected - ($received[$order->id.':'.$materialId] ?? 0);
+                if ($left > 0) {
+                    $supply[$materialId] = round(($supply[$materialId] ?? 0) + $left, 4);
+                }
+            }
+        });
 
         return $supply;
     }

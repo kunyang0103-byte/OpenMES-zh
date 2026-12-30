@@ -74,6 +74,7 @@ class WoTimeLotPickingTest extends TestCase
         ]);
 
         // target 10 * 2 per unit = 20 required.
+        $this->operator->lines()->attach($wo->line_id);
         $this->batch = app(WorkOrderService::class)->createBatch($wo, 10);
         $this->step = $this->batch->steps()->where('step_number', 1)->first();
     }

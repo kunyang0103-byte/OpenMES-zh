@@ -65,14 +65,14 @@ class OpeningStockController extends Controller
         }
         if (($ticket['purpose'] ?? null) !== 'mes_opening_stock' || ($ticket['actor'] ?? null) !== $actor->id
             || $ticket['tenant'] !== $actor->tenant_id || $ticket['expires'] <= now()->timestamp) {
-            return Json::error(409, 'STALE_PREVIEW', 'The opening stock preview has expired or is invalid.');
+            return Json::error(409, 'STALE_PREVIEW', '期初库存预览已过期或无效，请重新预览。');
         }
 
         try {
             $count = $this->stock->confirm($ticket['preview'], $actor);
         } catch (ValidationException $error) {
             if (isset($error->errors()['preview'])) {
-                return Json::error(409, 'STALE_PREVIEW', 'The material or bin changed. Preview the count again.');
+                return Json::error(409, 'STALE_PREVIEW', '物料或库位已变更，请重新预览盘点结果。');
             }
             throw $error;
         }

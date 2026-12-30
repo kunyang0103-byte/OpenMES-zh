@@ -48,6 +48,7 @@ class ShiftMonitorController extends Controller
         }
 
         return Inertia::render('production/shift-monitor/Index', [
+            'followLive' => ! $request->filled('shift') && ! $request->filled('date'),
             'stations' => $this->stations($request->user()->tenant_id),
             'selected' => [
                 'workstationId' => $workstation->id,
@@ -180,6 +181,13 @@ class ShiftMonitorController extends Controller
             return [null, null];
         }
 
+        $shifts = Shift::forActiveTenantLines($request->user()->tenant_id);
+        if (! $request->filled('date') && ! $request->filled('shift')) {
+            // Re-evaluate every live check, including after midnight. An
+            // overnight shift keeps the business date on which it opened.
+            return [$workstation, ShiftWindow::current($workstation->line_id, $shifts)];
+        }
+
         // A hand-edited ?date= shouldn't 500 the page — an unparseable one just
         // means "no date given", which lands on the shift running now.
         $date = null;
@@ -191,7 +199,6 @@ class ShiftMonitorController extends Controller
             }
         }
 
-        $shifts = Shift::forActiveTenantLines($request->user()->tenant_id);
         $shift = $shifts->first(fn (Shift $candidate) => $candidate->id === $request->integer('shift')
             && $candidate->runsOnLine($workstation->line_id));
 
@@ -227,7 +234,7 @@ class ShiftMonitorController extends Controller
                 ?? ShiftWindow::fallbackAround($date->copy()->setTime(12, 0))];
         }
 
-        // No date and no shift: whatever this line is running now.
+        // Invalid historical selectors fall back to the live window.
         return [$workstation, ShiftWindow::current($workstation->line_id, $shifts)];
     }
 

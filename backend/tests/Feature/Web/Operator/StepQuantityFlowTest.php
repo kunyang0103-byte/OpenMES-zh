@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Web\Operator;
 
+use App\Models\AuditLog;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\Line;
@@ -15,12 +16,14 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Connectivity\ActionExecutor;
+use App\Services\Machine\MachineCounterService;
 use App\Services\WorkOrder\BatchService;
 use App\Services\WorkOrder\MachineProductionService;
 use App\Services\WorkOrder\WorkOrderService;
 use App\Support\ProductionFlow;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -45,6 +48,7 @@ class StepQuantityFlowTest extends TestCase
         $this->operator = User::factory()->create();
         $this->operator->assignRole('Operator');
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
     }
 
     /** One batch of 10 through three plain sequential steps. */
@@ -431,12 +435,12 @@ class StepQuantityFlowTest extends TestCase
                 $ws = Workstation::factory()->create(['line_id' => $this->line->id]);
                 $step->update(['workstation_id' => $ws->id, 'status' => BatchStep::STATUS_IN_PROGRESS]);
                 $mapping = $this->countStepMapping(['step_number' => $stepNumber, 'also_count_work_order' => true]);
-                $counters = app(\App\Services\Machine\MachineCounterService::class);
+                $counters = app(MachineCounterService::class);
                 $counters->configure($counters->forSource($mapping), ['workstation_id' => $ws->id, 'batch_step_id' => $step->id,
                     'mode' => 'pulse', 'kind' => 'good', 'note' => 'Test assignment'], $this->operator->id);
                 $mappings[$stepNumber] = $mapping;
             }
-            $result = app(ActionExecutor::class)->executeSingle($mappings[$stepNumber], ['event_id' => (string) \Illuminate\Support\Str::uuid(), 'timestamp' => now()->toISOString()]);
+            $result = app(ActionExecutor::class)->executeSingle($mappings[$stepNumber], ['event_id' => (string) Str::uuid(), 'timestamp' => now()->toISOString()]);
             $this->assertSame('ok', $result['status'], (string) $result['message']);
 
             return json_decode($result['message'], true);
@@ -686,7 +690,7 @@ class StepQuantityFlowTest extends TestCase
         ])->assertSessionHasNoErrors();
         $this->assertEquals(3, $step->fresh()->passed_qty);
         $this->assertEquals(3, $this->step($batch, 2)->incomingQty());
-        $audit = \App\Models\AuditLog::where('action', 'quantity_corrected')->sole();
+        $audit = AuditLog::where('action', 'quantity_corrected')->sole();
         $this->assertEquals($this->operator->id, $audit->user_id);
         $this->assertEquals(4, $audit->before_state['passed_qty']);
         $this->assertEquals(3, $audit->after_state['passed_qty']);
@@ -711,7 +715,7 @@ class StepQuantityFlowTest extends TestCase
         }
         $this->postJson($url, ['good_qty' => 3, 'expected_good_qty' => 4, 'reason' => ' '])->assertUnprocessable()->assertJsonValidationErrors('reason');
         $this->assertEquals(4, $step->fresh()->passed_qty);
-        $this->assertSame(0, \App\Models\AuditLog::where('action', 'quantity_corrected')->count());
+        $this->assertSame(0, AuditLog::where('action', 'quantity_corrected')->count());
     }
 
     public function test_final_step_correction_updates_order_output_and_rejects_machine_or_stopped_work(): void
@@ -765,6 +769,7 @@ class StepQuantityFlowTest extends TestCase
         DB::table('system_settings')->updateOrInsert(['key' => 'production_qty_edit_policy'], ['value' => '"full"']);
         $other = User::factory()->create();
         $other->assignRole('Operator');
+        $other->lines()->attach($this->line);
         $this->actingAs($other)->post($url, $payload)->assertSessionHasErrors('good_qty');
         $this->assertEquals(0, $step->fresh()->passed_qty);
     }

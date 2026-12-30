@@ -89,13 +89,21 @@ async function change(selector, value) {
     });
 }
 
+function inspectPrintSheet(inspect) {
+    expect(get('.lineside-print')).toBeNull();
+    act(() => window.dispatchEvent(new Event('beforeprint')));
+    inspect(get('.lineside-print'));
+    act(() => window.dispatchEvent(new Event('afterprint')));
+    expect(get('.lineside-print')).toBeNull();
+}
+
 describe('线边仓', () => {
     it('隐藏时不轮询，暂时断网保留上次数据，失去权限后清除', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
         let status = null;
         await mount(({ path }) => path === 'summary' && status && failure(status, '读取失败'));
-        expect(get('.lineside-print').textContent).toContain('密封胶');
+        inspectPrintSheet((sheet) => expect(sheet.textContent).toContain('密封胶'));
         const count = requests.length;
         hidden.mockReturnValue(true);
         document.dispatchEvent(new Event('visibilitychange'));
@@ -104,27 +112,33 @@ describe('线边仓', () => {
         status = 503;
         hidden.mockReturnValue(false);
         await act(async () => document.dispatchEvent(new Event('visibilitychange')));
-        expect(get('.lineside-print').textContent).toContain('密封胶');
+        inspectPrintSheet((sheet) => expect(sheet.textContent).toContain('密封胶'));
         expect(container.textContent).toContain('上次读取的库存');
         status = 403;
         await click('重试');
-        expect(get('.lineside-print')).toBeNull();
+        inspectPrintSheet((sheet) => expect(sheet).toBeNull());
     });
 
     it('keeps inaccessible data out of the screen and print sheet until a successful retry', async () => {
         let denied = true;
         await mount(({ path }) => path === 'summary' && denied && failure(404, '产线不可用'));
         expect(get('[role="alert"]').textContent).toContain('产线不可用');
-        expect(get('.lineside-print')).toBeNull();
+        inspectPrintSheet((sheet) => expect(sheet).toBeNull());
         expect(button('打印盘点表').disabled).toBe(true);
         denied = false;
         await click('重试');
-        expect(get('.lineside-print').textContent).toContain('密封胶');
+        inspectPrintSheet((sheet) => expect(sheet.textContent).toContain('密封胶'));
         expect(get('[role="alert"]')).toBeNull();
     });
 
     it('keeps the summary, downloads and blank count sheet scoped to applied filters', async () => {
-        const print = vi.spyOn(window, 'print').mockImplementation(() => {});
+        const print = vi.spyOn(window, 'print').mockImplementation(() => {
+            expect(get('.lineside-print').textContent).toContain('甲&乙');
+            expect(get('.lineside-print').textContent).not.toContain('SN-9');
+            const cells = [...container.querySelectorAll('.lineside-print tbody td')];
+            expect(cells.length).toBeGreaterThanOrEqual(3);
+            expect(cells.slice(-3).every((cell) => !cell.textContent)).toBe(true);
+        });
         await mount();
         expect([...container.querySelectorAll('.ws-stat strong')].map((node) => node.textContent)).toEqual(['1', '1', '1', '1']);
         expect(get('table[aria-label="在库预装半成品明细"]').textContent).toContain('SN-9');
@@ -144,9 +158,7 @@ describe('线边仓', () => {
         }
         await click('打印盘点表');
         expect(print).toHaveBeenCalledOnce();
-        expect(get('.lineside-print').textContent).toContain('甲&乙');
-        expect(get('.lineside-print').textContent).not.toContain('SN-9');
-        expect([...container.querySelectorAll('.lineside-print tbody td')].slice(-3).every((cell) => !cell.textContent)).toBe(true);
+        expect(get('.lineside-print')).toBeNull();
         await click('重置');
         expect(requests.at(-1).query).toEqual({ lineside_warehouse_id: '11' });
     });
@@ -163,7 +175,7 @@ describe('线边仓', () => {
         expect(requests.at(-1).query.lineside_warehouse_id).toBe('12');
         await act(async () => finish(json({ ...summary, balances: [{ ...balance, material_code: '旧料' }] })));
         expect(container.textContent).not.toContain('旧料');
-        expect(get('.lineside-print').textContent).toContain('二线');
+        inspectPrintSheet((sheet) => expect(sheet.textContent).toContain('二线'));
         expect(get('a[download]').href).toContain('lineside_warehouse_id=12');
     });
 

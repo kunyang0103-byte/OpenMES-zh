@@ -144,6 +144,7 @@ use App\Http\Controllers\Web\ViewAsController;
 use App\Http\Middleware\CheckInstallation;
 use App\Http\Middleware\EditLegacyProcessSteps;
 use App\Http\Middleware\EnsurePasswordChanged;
+use App\Http\Middleware\EnsureStandaloneAdmin;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\LogRequest;
 use App\Http\Middleware\RedirectMesBrowserEntry;
@@ -347,20 +348,20 @@ Route::middleware('auth')->group(function () {
         Route::get('/profile', [SettingsController::class, 'showProfileForm'])->name('profile');
         Route::post('/profile', [SettingsController::class, 'updateProfile'])->name('update-profile');
         // Admin-only system settings
-        Route::get('/system', [SettingsController::class, 'showSystemSettings'])->name('system')->middleware('role:Admin');
-        Route::post('/system', [SettingsController::class, 'updateSystemSettings'])->name('update-system')->middleware('role:Admin');
+        Route::get('/system', [SettingsController::class, 'showSystemSettings'])->name('system')->middleware(EnsureStandaloneAdmin::class);
+        Route::post('/system', [SettingsController::class, 'updateSystemSettings'])->name('update-system')->middleware(EnsureStandaloneAdmin::class);
         // Admin-only quality targets (scrap rate, first-pass yield) — own route so
         // saving them never posts, or is blocked by, the rest of the system form.
-        Route::post('/production-targets', [SettingsController::class, 'updateProductionTargets'])->name('update-production-targets')->middleware('role:Admin');
+        Route::post('/production-targets', [SettingsController::class, 'updateProductionTargets'])->name('update-production-targets')->middleware(EnsureStandaloneAdmin::class);
         // Telemetry: the admin can read the exact report before deciding, and
         // can make a cloned installation a stranger again.
-        Route::get('/telemetry/preview', [SettingsController::class, 'previewTelemetry'])->name('telemetry.preview')->middleware('role:Admin');
-        Route::post('/telemetry/reset-id', [SettingsController::class, 'resetTelemetryId'])->name('telemetry.reset-id')->middleware('role:Admin');
+        Route::get('/telemetry/preview', [SettingsController::class, 'previewTelemetry'])->name('telemetry.preview')->middleware(EnsureStandaloneAdmin::class);
+        Route::post('/telemetry/reset-id', [SettingsController::class, 'resetTelemetryId'])->name('telemetry.reset-id')->middleware(EnsureStandaloneAdmin::class);
         // Admin-only sample data
-        Route::post('/sample-data', [SettingsController::class, 'loadSampleData'])->name('sample-data')->middleware('role:Admin');
+        Route::post('/sample-data', [SettingsController::class, 'loadSampleData'])->name('sample-data')->middleware(EnsureStandaloneAdmin::class);
         // Admin-only settings export/import
-        Route::get('/export', [SettingsController::class, 'exportSettings'])->name('export')->middleware('role:Admin');
-        Route::post('/import', [SettingsController::class, 'importSettings'])->name('import')->middleware(['role:Admin', 'throttle:30,1']);
+        Route::get('/export', [SettingsController::class, 'exportSettings'])->name('export')->middleware(EnsureStandaloneAdmin::class);
+        Route::post('/import', [SettingsController::class, 'importSettings'])->name('import')->middleware([EnsureStandaloneAdmin::class, 'throttle:30,1']);
         // Admin-only backup & recovery
         Route::post('/backups/full', [BackupController::class, 'createFullBackup'])->name('backups.full')->middleware('role:Admin');
         Route::post('/backups/data', [BackupController::class, 'createDataBackup'])->name('backups.data')->middleware('role:Admin');
@@ -395,8 +396,8 @@ Route::middleware('auth')->group(function () {
             Route::delete('/api-keys/{apiKey}', [ApiKeyController::class, 'destroy'])->name('api-keys.destroy');
         });
         // Admin-only role × tab access matrix
-        Route::get('/access', [SettingsController::class, 'showAccess'])->name('access')->middleware('role:Admin');
-        Route::post('/access', [SettingsController::class, 'updateAccess'])->name('update-access')->middleware('role:Admin');
+        Route::get('/access', [SettingsController::class, 'showAccess'])->name('access')->middleware(EnsureStandaloneAdmin::class);
+        Route::post('/access', [SettingsController::class, 'updateAccess'])->name('update-access')->middleware(EnsureStandaloneAdmin::class);
     });
 
     // Legacy change password route (redirect to settings)
@@ -1058,7 +1059,7 @@ Route::middleware('auth')->group(function () {
         // (would collide with PUT /webhooks/{webhook}) and explicitly Admin-only:
         // the Webhooks tab permission alone must not widen SSRF reach.
         Route::put('/webhook-allowlist', [WebhookController::class, 'updateAllowlist'])
-            ->name('webhooks.allowlist.update')->middleware('role:Admin');
+            ->name('webhooks.allowlist.update')->middleware(EnsureStandaloneAdmin::class);
         Route::resource('webhooks', WebhookController::class)->except(['show']);
         Route::post('/webhooks/{webhook}/toggle-active', [WebhookController::class, 'toggleActive'])->name('webhooks.toggle-active');
         Route::post('/webhooks/{webhook}/test', [WebhookController::class, 'test'])->name('webhooks.test');
@@ -1086,19 +1087,19 @@ Route::middleware('auth')->group(function () {
         Route::get('/logs/activity/export', [ActivityLogController::class, 'export'])->name('logs.activity.export');
 
         // System Logs (Laravel app log + failed jobs + deployments)
-        Route::get('/logs/system', [SystemLogController::class, 'index'])->name('logs.system');
-        Route::get('/logs/system/tail', [SystemLogController::class, 'tail'])->name('logs.system.tail');
-        Route::post('/logs/system/failed-jobs/{uuid}/retry', [SystemLogController::class, 'retryFailedJob'])
+        Route::get('/logs/system', [SystemLogController::class, 'index'])->middleware(EnsureStandaloneAdmin::class)->name('logs.system');
+        Route::get('/logs/system/tail', [SystemLogController::class, 'tail'])->middleware(EnsureStandaloneAdmin::class)->name('logs.system.tail');
+        Route::post('/logs/system/failed-jobs/{uuid}/retry', [SystemLogController::class, 'retryFailedJob'])->middleware(EnsureStandaloneAdmin::class)
             ->name('logs.system.retry-failed-job');
 
         // Modules
-        Route::get('/modules', [AdminModulesController::class, 'index'])->name('modules.index');
-        Route::get('/modules/install', [AdminModulesController::class, 'install'])->name('modules.install');
-        Route::get('/modules/store', [AdminModulesController::class, 'store'])->name('modules.store');
-        Route::post('/modules/upload', [AdminModulesController::class, 'upload'])->middleware('throttle:30,1')->name('modules.upload');
-        Route::post('/modules/{name}/enable', [AdminModulesController::class, 'enable'])->name('modules.enable');
-        Route::post('/modules/{name}/disable', [AdminModulesController::class, 'disable'])->name('modules.disable');
-        Route::delete('/modules/{name}', [AdminModulesController::class, 'destroy'])->name('modules.destroy');
+        Route::get('/modules', [AdminModulesController::class, 'index'])->middleware(EnsureStandaloneAdmin::class)->name('modules.index');
+        Route::get('/modules/install', [AdminModulesController::class, 'install'])->middleware(EnsureStandaloneAdmin::class)->name('modules.install');
+        Route::get('/modules/store', [AdminModulesController::class, 'store'])->middleware(EnsureStandaloneAdmin::class)->name('modules.store');
+        Route::post('/modules/upload', [AdminModulesController::class, 'upload'])->middleware(EnsureStandaloneAdmin::class)->middleware('throttle:30,1')->name('modules.upload');
+        Route::post('/modules/{name}/enable', [AdminModulesController::class, 'enable'])->middleware(EnsureStandaloneAdmin::class)->name('modules.enable');
+        Route::post('/modules/{name}/disable', [AdminModulesController::class, 'disable'])->middleware(EnsureStandaloneAdmin::class)->name('modules.disable');
+        Route::delete('/modules/{name}', [AdminModulesController::class, 'destroy'])->middleware(EnsureStandaloneAdmin::class)->name('modules.destroy');
 
         // ── Gate 2: Company Structure ────────────────────────────────────────
         // Factories

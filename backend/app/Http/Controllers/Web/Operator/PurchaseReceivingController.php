@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationOperation;
+use App\Services\Packaging\LabelGenerator;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Warehouse\PurchaseDeliveryIntakeService;
 use App\Services\Warehouse\PurchaseReceivingService;
@@ -21,10 +22,10 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 use Inertia\Inertia;
 use Inertia\Response;
-use Picqer\Barcode\BarcodeGeneratorPNG;
 
 class PurchaseReceivingController extends Controller
 {
@@ -63,7 +64,7 @@ class PurchaseReceivingController extends Controller
                     if (preg_match('/^(RCV-[[:alnum:]]+)-(P|H)$/D', $code, $parts)) {
                         $match->orWhere(function ($split) use ($parts) {
                             $split->whereHas('inspection', fn ($inspection) => $inspection->where('lot_number', $parts[1]))
-                                ->whereIn('id', \Illuminate\Support\Facades\DB::table('receiving_resolutions')
+                                ->whereIn('id', DB::table('receiving_resolutions')
                                     ->when($parts[2] === 'H', fn ($resolution) => $resolution->where('held_qty', '>', 0))
                                     ->select('purchase_receipt_id'));
                         });
@@ -306,7 +307,10 @@ class PurchaseReceivingController extends Controller
             abort_unless($receipt->resolution()?->held_lot_id, 404);
             $number = $inspection->lot_number.'-H';
         }
-        $barcode = (new BarcodeGeneratorPNG)->getBarcode($number, BarcodeGeneratorPNG::TYPE_CODE_128, 2, 50);
+        $labels = app(LabelGenerator::class);
+        $image = $labels->barcodePng($number, 'code128') ?? $labels->qrPng($number);
+        abort_if($image === null, 422, '批次号过长，无法生成标签，请缩短批次号后重试。');
+        $barcode = base64_decode(substr($image, strlen('data:image/png;base64,')), true);
 
         return view('receiving.label', [
             'barcode' => $barcode,

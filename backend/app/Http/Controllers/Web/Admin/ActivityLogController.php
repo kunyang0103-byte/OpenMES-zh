@@ -10,7 +10,7 @@ use App\Support\Csv;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Response;
+use Inertia\Inertia;
 
 class ActivityLogController extends Controller
 {
@@ -61,6 +61,11 @@ class ActivityLogController extends Controller
                 ->limit(self::SOURCE_LIMIT)
                 ->get()
                 ->map(function (AuditLog $log) {
+                    foreach (['before_state', 'after_state'] as $field) {
+                        if (is_array($log->{$field})) {
+                            $log->setAttribute($field, $this->redactSensitive($log->{$field}));
+                        }
+                    }
                     $log->setAttribute('source', 'audit');
 
                     return $log;
@@ -75,7 +80,7 @@ class ActivityLogController extends Controller
 
             if (! $skipRequests) {
                 $requestQuery = RequestLog::with('user')
-                    ->whereHas('user', fn ($u) => $u->withTrashed())
+                    ->whereHas('user', fn ($u) => $u->withTrashed()->where('tenant_id', $request->user()->tenant_id))
                     ->whereBetween('created_at', [$from, $to]);
 
                 if ($userId) {
@@ -118,7 +123,7 @@ class ActivityLogController extends Controller
         $actions = AuditLog::query()->where('tenant_id', $request->user()->tenant_id)->distinct()->pluck('action')->filter()->sort()->values();
         $entityTypes = AuditLog::query()->where('tenant_id', $request->user()->tenant_id)->distinct()->pluck('entity_type')->filter()->sort()->values();
 
-        return \Inertia\Inertia::render('admin/logs/Activity', [
+        return Inertia::render('admin/logs/Activity', [
             'logs' => $logs,
             'users' => $users,
             'actions' => $actions,
@@ -148,106 +153,53 @@ class ActivityLogController extends Controller
         $action = $request->input('action');
         $entityType = $request->input('entity_type');
 
-        $audits = collect();
-        $requests = collect();
+        // Select only the export columns. Merge the two sorted streams without
+        // hydrating request payloads or the before/after audit snapshots.
+        $audits = AuditLog::with('user:id,name')
+            ->select('id', 'created_at', 'user_id', 'entity_type', 'entity_id', 'action', 'ip_address')
+            ->where('tenant_id', $request->user()->tenant_id)
+            ->whereBetween('created_at', [$from, $to])
+            ->when($userId, fn ($q) => $q->where('user_id', $userId))
+            ->when($action, fn ($q) => $q->where('action', $action))
+            ->when($entityType, fn ($q) => $q->where('entity_type', $entityType));
+        $requests = RequestLog::with('user:id,name')
+            ->select('id', 'created_at', 'user_id', 'path', 'method', 'status', 'duration_ms', 'ip_address')
+            ->whereHas('user', fn ($q) => $q->withTrashed()->where('tenant_id', $request->user()->tenant_id))
+            ->whereBetween('created_at', [$from, $to])
+            ->when($userId, fn ($q) => $q->where('user_id', $userId));
 
-        if ($source !== 'request') {
-            $auditQuery = AuditLog::with('user')
-                ->where('tenant_id', $request->user()->tenant_id)
-                ->whereBetween('created_at', [$from, $to]);
-
-            if ($userId) {
-                $auditQuery->where('user_id', $userId);
-            }
-            if ($action) {
-                $auditQuery->where('action', $action);
-            }
-            if ($entityType) {
-                $auditQuery->where('entity_type', $entityType);
-            }
-
-            $audits = $auditQuery->orderByDesc('created_at')
-                ->limit(self::EXPORT_LIMIT)
-                ->get()
-                ->map(function (AuditLog $log) {
-                    $log->setAttribute('source', 'audit');
-
-                    return $log;
-                });
-        }
-
-        if ($source !== 'audit') {
-            $skipRequests = $entityType || $action;
-
-            if (! $skipRequests) {
-                $requestQuery = RequestLog::with('user')
-                    ->whereHas('user', fn ($u) => $u->withTrashed())
-                    ->whereBetween('created_at', [$from, $to]);
-
-                if ($userId) {
-                    $requestQuery->where('user_id', $userId);
-                }
-
-                $requests = $requestQuery->orderByDesc('created_at')
-                    ->limit(self::EXPORT_LIMIT)
-                    ->get()
-                    ->map(function (RequestLog $log) {
-                        $log->setAttribute('source', 'request');
-
-                        return $log;
-                    });
-            }
-        }
-
-        $merged = $audits->concat($requests)
-            ->sortByDesc(fn ($row) => $row->created_at?->timestamp ?? 0)
-            ->values();
-
-        $csv = Csv::row([
-            'created_at', 'user', 'source', 'entity', 'action',
-            'path', 'method', 'status', 'duration_ms', 'ip',
-        ]);
-
-        foreach ($merged as $log) {
-            if ($log->source === 'audit') {
-                $entity = class_basename($log->entity_type ?? '');
-                if ($log->entity_id) {
-                    $entity .= ' #'.$log->entity_id;
-                }
-                $row = [
-                    $log->created_at?->toIso8601String(),
-                    $log->user?->name ?? 'System',
-                    'audit',
-                    $entity,
-                    $log->action,
-                    '',
-                    '',
-                    '',
-                    '',
-                    $log->ip_address ?? '',
-                ];
-            } else {
-                $row = [
-                    $log->created_at?->toIso8601String(),
-                    $log->user?->name ?? 'Guest',
-                    'request',
-                    '',
-                    '',
-                    $log->path,
-                    $log->method,
-                    $log->status,
-                    $log->duration_ms,
-                    $log->ip_address ?? '',
-                ];
-            }
-
-            $csv .= Csv::row($row);
-        }
-
+        $stream = fn ($query) => $query->orderByDesc('created_at')->orderByDesc('id')
+            ->lazy(200)->take(self::EXPORT_LIMIT)->getIterator();
+        $audit = $source !== 'request' ? $stream($audits) : null;
+        $log = $source !== 'audit' && ! $entityType && ! $action ? $stream($requests) : null;
         $filename = 'activity_log_'.date('Y-m-d_H-i-s').'.csv';
 
-        return Response::make($csv, 200, [
-            'Content-Type' => 'text/csv',
+        return response()->streamDownload(function () use ($audit, $log) {
+            echo "\xEF\xBB\xBF".Csv::row([
+                'created_at', 'user', 'source', 'entity', 'action',
+                'path', 'method', 'status', 'duration_ms', 'ip',
+            ]);
+
+            while ($audit?->valid() || $log?->valid()) {
+                if (! $log?->valid() || ($audit?->valid() && $audit->current()->created_at >= $log->current()->created_at)) {
+                    $row = $audit->current();
+                    $entity = class_basename($row->entity_type ?? '').($row->entity_id ? ' #'.$row->entity_id : '');
+                    echo Csv::row([
+                        $row->created_at?->toIso8601String(), $row->user?->name ?? 'System', 'audit',
+                        $entity, $row->action, '', '', '', '', $row->ip_address ?? '',
+                    ]);
+                    $audit->next();
+                } else {
+                    $row = $log->current();
+                    echo Csv::row([
+                        $row->created_at?->toIso8601String(), $row->user?->name ?? 'Guest', 'request',
+                        '', '', $row->path, $row->method, $row->status, $row->duration_ms, $row->ip_address ?? '',
+                    ]);
+                    $log->next();
+                }
+            }
+        }, null, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }
@@ -268,5 +220,18 @@ class ActivityLogController extends Controller
             : Carbon::now()->endOfDay();
 
         return [$from, $to];
+    }
+
+    private function redactSensitive(array $items): array
+    {
+        foreach ($items as $key => $item) {
+            if (preg_match('/password|secret|token|credential|private[_-]?key|api[_-]?key|ca[_-]?cert|badge[_-]?code|authorization|passphrase|recovery[_-]?code|headers|cookie|(^|[_.-])pins?($|[_.-])/i', (string) $key)) {
+                $items[$key] = '[REDACTED]';
+            } elseif (is_array($item)) {
+                $items[$key] = $this->redactSensitive($item);
+            }
+        }
+
+        return $items;
     }
 }

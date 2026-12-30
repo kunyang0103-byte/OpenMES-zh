@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../lib/useVisiblePoll';
 import ShapeChangeWatcher from './ShapeChangeWatcher';
 
 /**
@@ -26,39 +27,27 @@ export default function LiveRefresh({
     intervalMs = 10000,
     enabled = true,
     onRefresh,
+    onExpired,
 }) {
     const cbRef = useRef(onRefresh);
     cbRef.current = onRefresh;
     const lastUpdate = useRef(null);
 
+    useEffect(() => { lastUpdate.current = null; }, [pollUrl]);
+    const { expired } = useVisiblePoll(async (signal) => {
+        const data = await pollJson(pollUrl, signal);
+        if (!data.last_updated) return;
+        const previous = lastUpdate.current;
+        lastUpdate.current = data.last_updated;
+        if (previous !== null && previous !== data.last_updated) await cbRef.current?.();
+    }, intervalMs, { enabled: enabled && Boolean(pollUrl), resource: pollUrl });
+
     useEffect(() => {
-        if (!enabled || !pollUrl) return undefined;
-        let t = null;
-        const tick = async () => {
-            try {
-                const r = await fetch(pollUrl, {
-                    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                });
-                // Session gone (expired / logged out in another tab). Keep polling
-                // and every tick 401s forever — a left-open tab quietly generates
-                // hundreds of errors. Stop; a real navigation will bounce to login.
-                if (r.status === 401 || r.status === 419) { clearInterval(t); return; }
-                if (!r.ok) return;
-                const d = await r.json();
-                if (!d.last_updated) return;
-                // First tick just seeds the baseline (don't refresh on mount).
-                if (lastUpdate.current === null) { lastUpdate.current = d.last_updated; return; }
-                if (d.last_updated !== lastUpdate.current) {
-                    lastUpdate.current = d.last_updated;
-                    cbRef.current?.();
-                }
-            } catch { /* silent — try again next tick */ }
-        };
-        t = setInterval(tick, intervalMs);
-        return () => clearInterval(t);
-    }, [enabled, pollUrl, intervalMs]);
+        if (expired) onExpired?.();
+    }, [expired, onExpired]);
 
     // Instant push over the shared Reverb socket — always on when enabled.
     if (!enabled) return null;
-    return <ShapeChangeWatcher shape={shape} onChange={() => cbRef.current?.()} />;
+    if (expired) return <p role="alert" className="text-om-blocked">{LOGIN_EXPIRED}</p>;
+    return <ShapeChangeWatcher shape={shape} onChange={() => { if (!document.hidden) cbRef.current?.(); }} />;
 }

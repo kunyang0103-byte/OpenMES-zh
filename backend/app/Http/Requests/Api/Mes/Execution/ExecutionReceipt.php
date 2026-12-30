@@ -5,6 +5,7 @@ namespace App\Http\Requests\Api\Mes\Execution;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ShippingCommandAccess;
 use Closure;
+use Illuminate\Database\DeadlockException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
@@ -96,11 +97,41 @@ class ExecutionReceipt
     private function commitSuccess(Closure $operation): mixed
     {
         $depth = DB::transactionLevel();
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                return $this->attempt($operation, $depth);
+            } catch (\Throwable $error) {
+                // A PostgreSQL deadlock aborts the whole transaction, including savepoints.
+                if ($depth !== 0 || $attempt >= 3 || ! self::isDeadlock($error)) {
+                    throw $error;
+                }
+                usleep(random_int(1000, 5000) * $attempt);
+            }
+        }
+    }
+
+    public static function isDeadlock(?\Throwable $error): bool
+    {
+        for (; $error; $error = $error->getPrevious()) {
+            if ($error instanceof DeadlockException || $error->getCode() === '40P01'
+                || ($error instanceof \PDOException && ($error->errorInfo[0] ?? null) === '40P01')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function attempt(Closure $operation, int $depth): mixed
+    {
         DB::beginTransaction();
         try {
             $response = $operation();
             // Laravel may render an exception into a response inside the
             // routing pipeline. A failed response must roll back its writes.
+            if (self::isDeadlock($response->exception ?? null)) {
+                throw $response->exception;
+            }
             if ($response->isSuccessful()) {
                 DB::commit();
             } else {

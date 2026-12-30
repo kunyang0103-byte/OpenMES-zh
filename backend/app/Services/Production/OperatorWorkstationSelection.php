@@ -5,8 +5,11 @@ namespace App\Services\Production;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\Line;
+use App\Models\ProcessTemplate;
+use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Scopes\TenantScope;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
@@ -44,9 +47,7 @@ class OperatorWorkstationSelection
         $raw = $request->query('line');
         if (is_numeric($raw)) {
             $id = (int) $raw;
-            $allowed = $user->hasRole('Admin') || $user->hasRole('Supervisor')
-                ? Line::whereKey($id)->exists()
-                : $user->lines()->where('lines.id', $id)->exists();
+            $allowed = $this->assignedLine($request, $id);
             $borrowed = ! $allowed && $allowShiftSupport && app(ShiftSupport::class)->allows($user, $id);
             if ($allowed || $borrowed) {
                 if ((int) $request->session()->get('selected_line_id') !== $id) {
@@ -72,6 +73,10 @@ class OperatorWorkstationSelection
 
                 return null;
             }
+        } elseif ($id && ! $this->assignedLine($request, (int) $id)) {
+            $request->session()->forget(['selected_line_id', 'selected_workstation_id', 'selected_shift_support_line_id']);
+
+            return null;
         }
         if ($id) {
             $request->session()->put('selected_line_id', $id);
@@ -103,6 +108,9 @@ class OperatorWorkstationSelection
      */
     public function servesWorkOrder(Request $request, WorkOrder $workOrder): bool
     {
+        if ($workOrder->tenant_id !== $request->user()?->tenant_id) {
+            return false;
+        }
         if ($this->onSelectedLine($request, $workOrder)) {
             return true;
         }
@@ -130,7 +138,7 @@ class OperatorWorkstationSelection
     {
         $step->loadMissing('batch.workOrder');
         $workOrder = $step->batch?->workOrder;
-        if (! $workOrder) {
+        if (! $workOrder || $workOrder->tenant_id !== $request->user()?->tenant_id) {
             return false;
         }
         if ($this->onSelectedLine($request, $workOrder)) {
@@ -157,6 +165,23 @@ class OperatorWorkstationSelection
         return (int) ($lineId ?? $workOrder->line_id) ?: null;
     }
 
+    private function assignedLine(Request $request, int $lineId): bool
+    {
+        $actor = $request->user();
+        if (! $actor) {
+            return false;
+        }
+
+        if ($actor->isWorkstationAccount()) {
+            return $actor->workstation()->where('line_id', $lineId)
+                ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->exists();
+        }
+
+        return $actor->hasAnyRole(['Admin', 'Supervisor'])
+            ? Line::where('tenant_id', $actor->tenant_id)->whereKey($lineId)->exists()
+            : $actor->lines()->where('lines.tenant_id', $actor->tenant_id)->whereKey($lineId)->exists();
+    }
+
     private function onSelectedLine(Request $request, WorkOrder $workOrder): bool
     {
         $user = $request->user();
@@ -166,7 +191,7 @@ class OperatorWorkstationSelection
             return false;
         }
 
-        return $lineId && (int) $workOrder->line_id === (int) $lineId;
+        return $lineId && (int) $workOrder->line_id === (int) $lineId && $this->assignedLine($request, (int) $lineId);
     }
 
     /**
@@ -187,6 +212,9 @@ class OperatorWorkstationSelection
         $user = $request->user();
         $stationId = $this->storedWorkstationId($request);
         if (! $user || ! $stationId) {
+            return null;
+        }
+        if (! Workstation::whereKey($stationId)->whereHas('line', fn ($q) => $q->where('tenant_id', $user->tenant_id))->exists()) {
             return null;
         }
         if ($user->account_type === 'workstation') {
@@ -219,9 +247,18 @@ class OperatorWorkstationSelection
         }
 
         // A workstation may belong to another line when routing spans lines.
-        return Workstation::whereKey($id)
+        $station = Workstation::whereKey($id)
+            ->whereHas('line', fn ($line) => $line->where('tenant_id', $request->user()->tenant_id))
+            ->when($request->user()->isWorkstationAccount(), fn ($q) => $q->whereKey($request->user()->workstation_id))
             ->when(! $allowOtherLines, fn ($q) => $q->where('line_id', $lineId))
             ->first();
+        if ($station && (int) $station->line_id !== $lineId && ! $this->assignedLine($request, $station->line_id)) {
+            $request->session()->forget('selected_workstation_id');
+
+            return null;
+        }
+
+        return $station;
     }
 
     /**
@@ -315,29 +352,36 @@ class OperatorWorkstationSelection
         }
         $active = [];
         $launch = [];
-        $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+        $hasCards = false;
+        $query = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.work_order_id', $order->id)->whereNotIn('u.status', ['shipped', 'scrapped', 'consumed'])
-            ->get(['c.*']);
-        $releases = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
-            ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
-        $finished = DB::table('execution_passes')->whereIn('card_id', $cards->pluck('id'))
-            ->whereNotNull('finished_at')->whereNull('invalidated_at')->get(['card_id', 'step_no'])->groupBy('card_id');
-        $claims = DB::table('execution_station_claims')->whereIn('card_id', $cards->pluck('id'))->whereNull('released_at')
-            ->get(['card_id', 'step_no', 'cycle', 'workstation_id'])->groupBy('card_id');
-        foreach ($cards as $card) {
-            $locked = $releases[$card->release_id];
-            foreach (Execution::readyAfter($locked, $finished->get($card->id, collect())->pluck('step_no')->all()) as $step) {
-                $claim = $claims->get($card->id, collect())->first(fn ($row) => $row->step_no === $step['number']
-                    && $row->cycle === Execution::stepCycle($card, $step['number']));
-                array_push($active, ...($claim ? [(int) $claim->workstation_id] : StationAssignments::stationIds($step)));
+            ->select(['c.id', 'c.release_id', 'c.ordinal', 'c.cycle', 'c.operation_cycles']);
+        foreach ($query->lazyById(500, 'c.ordinal', 'ordinal')->chunk(500) as $chunk) {
+            $hasCards = true;
+            $cards = $chunk->collect();
+            $releases = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
+                ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
+            $finished = DB::table('execution_passes')->whereIn('card_id', $cards->pluck('id'))
+                ->whereNotNull('finished_at')->whereNull('invalidated_at')->get(['card_id', 'step_no'])->groupBy('card_id');
+            $claims = DB::table('execution_station_claims')->whereIn('card_id', $cards->pluck('id'))->whereNull('released_at')
+                ->get(['card_id', 'step_no', 'cycle', 'workstation_id'])->groupBy('card_id');
+            foreach ($cards as $card) {
+                $locked = $releases[$card->release_id];
+                foreach (Execution::readyAfter($locked, $finished->get($card->id, collect())->pluck('step_no')->all()) as $step) {
+                    $claim = $claims->get($card->id, collect())->first(fn ($row) => $row->step_no === $step['number']
+                        && $row->cycle === Execution::stepCycle($card, $step['number']));
+                    foreach ($claim ? [(int) $claim->workstation_id] : StationAssignments::stationIds($step) as $id) {
+                        $active[$id] = $id;
+                    }
+                }
             }
         }
-        if ($cards->isEmpty() && $this->liveBatches($order)->isEmpty() && in_array($order->status, WorkOrder::ACTIVE_STATUSES, true)) {
+        if (! $hasCards && $this->liveBatches($order)->isEmpty() && in_array($order->status, WorkOrder::ACTIVE_STATUSES, true)) {
             $preparation = collect(app(WorkOrderPreparation::class)->forTraveler($order->execution_release_id, $plan))->firstWhere('current', true);
             $launch = StationAssignments::stationIds($preparation['step'] ?? UnitLabelService::labelStep($plan) ?? $plan['steps'][0]);
         }
 
-        return $this->graphStations[$order->id] = ['active' => array_values(array_unique($active)), 'launch' => $launch];
+        return $this->graphStations[$order->id] = ['active' => array_values($active), 'launch' => $launch];
     }
 
     /**
@@ -359,5 +403,19 @@ class OperatorWorkstationSelection
             : $steps->where('variant_group', $group);
 
         return $firstSteps->contains(fn ($s) => (int) ($s['workstation_id'] ?? 0) === (int) $workstation->id);
+    }
+
+    public static function mayViewTemplate(User $user, ProcessTemplate $template): bool
+    {
+        if ($user->isWorkstationAccount() || $template->tenant_id !== $user->tenant_id
+            || ! $template->productType()->where('tenant_id', $user->tenant_id)->exists()) {
+            return false;
+        }
+
+        return $user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('manage process templates')
+            || ! $template->productType->lines()->exists()
+            || $template->productType->lines()->whereIn('lines.id', TenantScope::linesFor($user->tenant_id, $user)->select('id'))->exists()
+            || WorkOrder::forUser($user)->where('tenant_id', $user->tenant_id)
+                ->where('product_type_id', $template->product_type_id)->where('process_snapshot->template_id', $template->id)->exists();
     }
 }

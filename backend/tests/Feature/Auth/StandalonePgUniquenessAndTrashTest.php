@@ -69,7 +69,11 @@ class StandalonePgUniquenessAndTrashTest extends TestCase
         $this->assertTrue(DB::table('custom_field_definitions')->insert(['entity_type' => 'work_order'] + $rows['custom_field_definitions']));
         $this->assertTrue(DB::table('lot_sequences')->insert(['purpose' => 'unit_serial'] + $rows['lot_sequences']));
         $generic = ['product_type_id' => null] + $rows['lot_sequences'];
-        $this->assertTrue(DB::table('lot_sequences')->insert([$generic, $generic]));
+        $genericId = DB::table('lot_sequences')->insertGetId($generic);
+        $this->assertThrows(fn () => DB::transaction(fn () => DB::table('lot_sequences')->insert($generic)), UniqueConstraintViolationException::class);
+        $this->assertTrue(DB::table('lot_sequences')->insert($generic + ['tenant_id' => $tenant->id]));
+        DB::table('lot_sequences')->where('id', $genericId)->update(['deleted_at' => now()]);
+        $this->assertTrue(DB::table('lot_sequences')->insert($generic));
     }
 
     private function assertCompetingInsertWaits(string $table, string $code): void

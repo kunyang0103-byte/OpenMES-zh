@@ -8,6 +8,7 @@ use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\TemplateStepMedia;
 use App\Services\Media\ImageSanitizer;
+use App\Services\Production\OperatorWorkstationSelection;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -135,6 +136,8 @@ class TemplateStepMediaController extends Controller
         ProcessTemplate $processTemplate,
         TemplateStepMedia $media,
     ) {
+        abort_if(auth()->user()->isWorkstationAccount(), 403);
+        abort_unless(OperatorWorkstationSelection::mayViewTemplate(auth()->user(), $processTemplate), 404);
         abort_unless($media->process_template_id === $processTemplate->id, 404);
         abort_unless(Storage::exists($media->storage_path), 404);
 
@@ -144,7 +147,7 @@ class TemplateStepMediaController extends Controller
             'Content-Type' => $contentType,
             'Content-Disposition' => $inline ? 'inline' : 'attachment',
             'X-Content-Type-Options' => 'nosniff',
-            'Cache-Control' => 'private, max-age=3600',
+            'Cache-Control' => 'private, no-store',
         ]);
     }
 
@@ -177,6 +180,8 @@ class TemplateStepMediaController extends Controller
         ProcessTemplate $processTemplate,
         ?TemplateStepMedia $media = null,
     ): void {
+        abort_if(auth()->user()->isWorkstationAccount(), 403);
+        abort_unless($processTemplate->tenant_id === auth()->user()->tenant_id && $productType->tenant_id === auth()->user()->tenant_id, 404);
         abort_unless($processTemplate->product_type_id === $productType->id, 404);
 
         if ($media) {

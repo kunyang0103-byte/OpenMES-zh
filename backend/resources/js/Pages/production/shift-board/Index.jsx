@@ -4,7 +4,7 @@ import { Head, router, usePage } from '@inertiajs/react';
 import AppLayout from '../../../layouts/AppLayout';
 import PageTitle from '../../../components/PageTitle';
 import { echo } from '../../../lib/echo';
-import { apiGet } from '../../../lib/http';
+import { LOGIN_EXPIRED, pollJson, useVisiblePoll } from '../../../lib/useVisiblePoll';
 import { __, durationLabel } from '../../../lib/i18n';
 import { STATE_TONE, elapsedLabel, isDowntime, stateLabel } from '../../../components/shift-board/tokens';
 
@@ -60,29 +60,15 @@ export default function ShiftBoardIndex() {
 
     const [lastOk, setLastOk] = useState(() => Date.now());
 
-    const inFlight = useRef(false);
-    const refresh = useCallback(async () => {
-        if (inFlight.current) return;
-        inFlight.current = true;
-
+    const { refresh, expired } = useVisiblePoll(async (signal) => {
         const params = new URLSearchParams();
         if (linesQuery) params.set('lines', linesQuery);
-
-        try {
-            const res = await apiGet(`${basePath}/check?${params}`);
-            if (!res.ok) return;
-            const json = await res.json();
-            if (json.data) {
-                setSnapshot(json.data);
-                setLastOk(Date.now());
-            }
-        } catch (_) {
-            // Keep the last good snapshot. A board hangs unattended for weeks;
-            // blanking it on one dropped fetch would read as "plant stopped".
-        } finally {
-            inFlight.current = false;
+        const json = await pollJson(`${basePath}/check?${params}`, signal);
+        if (json.data) {
+            setSnapshot(json.data);
+            setLastOk(Date.now());
         }
-    }, [basePath, linesQuery]);
+    }, FALLBACK_POLL_MS, { resource: linesQuery });
 
     const stationIds = useMemo(() => snapshot?.stationIds ?? [], [snapshot?.stationIds]);
     const stationKey = stationIds.join(',');
@@ -99,26 +85,21 @@ export default function ShiftBoardIndex() {
     useEffect(() => () => clearTimeout(coalesceTimer.current), []);
 
     useEffect(() => {
-        if (!stationIds.length) return undefined;
+        if (!stationIds.length || expired) return undefined;
 
         const names = stationIds.map((id) => `shift-monitor.${id}`);
         names.forEach((name) => echo.private(name).listen('.changed', scheduleRefresh));
 
         return () => names.forEach((name) => echo.leave(name));
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [stationKey, scheduleRefresh]);
-
-    useEffect(() => {
-        const id = setInterval(() => refresh(), FALLBACK_POLL_MS);
-        return () => clearInterval(id);
-    }, [refresh]);
+    }, [stationKey, scheduleRefresh, expired]);
 
     // The clocks advance locally between pushes: a tile that only moved when
     // the server spoke would sit frozen through the longest stops, which are
     // exactly the ones somebody is standing there watching.
     const [now, setNow] = useState(() => Date.now());
     useEffect(() => {
-        const id = setInterval(() => setNow(Date.now()), TICK_MS);
+        const id = setInterval(() => { if (!document.hidden) setNow(Date.now()); }, TICK_MS);
         return () => clearInterval(id);
     }, []);
 
@@ -135,6 +116,7 @@ export default function ShiftBoardIndex() {
 
     const board = (
         <div className={kiosk ? 'flex h-screen min-h-0 flex-col bg-om-bg' : 'flex h-full min-h-0 flex-col'}>
+            {expired && <p role="alert" className="bg-om-blocked-bg p-3 text-om-blocked">{LOGIN_EXPIRED}</p>}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden border border-om-line2 bg-om-card">
                 <header className="flex flex-shrink-0 flex-wrap items-center gap-3 border-b border-om-line2 px-5 py-3">
                     <span className={`font-medium text-om-text ${kiosk ? 'text-2xl' : 'text-sm'}`}>

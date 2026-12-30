@@ -71,6 +71,7 @@ class PackingMaterialsTest extends TestCase
     private function order(int $qty = 4): array
     {
         $wo = WorkOrder::factory()->create(['product_type_id' => $this->product->id, 'process_snapshot' => $this->template->fresh()->toSnapshot(), 'planned_qty' => $qty, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $this->operator->lines()->syncWithoutDetaching([$wo->line_id]);
         $batch = app(WorkOrderService::class)->createBatch($wo, $qty);
         $svc = app(BatchService::class);
         $s1 = $batch->steps()->where('step_number', 1)->first();

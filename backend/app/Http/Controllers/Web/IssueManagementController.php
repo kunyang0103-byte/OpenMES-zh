@@ -13,14 +13,15 @@ use App\Models\DowntimeReason;
 use App\Models\Issue;
 use App\Models\IssueAction;
 use App\Models\IssueType;
-use App\Models\Line;
 use App\Models\ScrapReason;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Scopes\TenantScope;
 use App\Services\CustomFieldService;
 use App\Services\IssueService;
 use App\Services\Quality\IssueActionService;
+use App\Services\Quality\NonConformanceReportService;
 use App\Support\ProductionFlow;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -37,14 +38,15 @@ class IssueManagementController extends Controller
     {
         return Inertia::render('shared/issues/Index', [
             'issueTypeNames' => IssueType::pluck('name', 'id'),
-            'lineNames' => Line::pluck('name', 'id'),
+            'lineNames' => TenantScope::linesFor($request->user()->tenant_id, $request->user())->pluck('name', 'id'),
             'reporterNames' => User::pluck('name', 'id'),
-            'workOrderNos' => WorkOrder::pluck('order_no', 'id'),
+            'workOrderNos' => WorkOrder::forUser($request->user())->pluck('order_no', 'id'),
             // "Report issue" dialog: what can be picked.
             'issueTypes' => IssueType::active()->orderBy('name')->get(['id', 'name', 'is_blocking']),
             'scrapReasons' => ScrapReason::where('is_active', true)->orderBy('code')->get(['id', 'code', 'name']),
             'downtimeReasons' => DowntimeReason::active()->orderBy('name')->get(['id', 'code', 'name']),
-            'workstations' => Workstation::where('is_active', true)->orderBy('name')->get(['id', 'line_id', 'code', 'name']),
+            'workstations' => Workstation::where('is_active', true)
+                ->whereIn('line_id', TenantScope::linesFor($request->user()->tenant_id, $request->user())->select('id'))->orderBy('name')->get(['id', 'line_id', 'code', 'name']),
             'reportableWorkOrders' => $this->reportableWorkOrders(),
             'issueCustomFields' => $cf->clientConfig('issue'),
         ]);
@@ -58,7 +60,7 @@ class IssueManagementController extends Controller
     {
         $transfer = ProductionFlow::isTransfer();
 
-        return WorkOrder::whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
+        return WorkOrder::forUser(request()->user())->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
             ->when($transfer, fn ($q) => $q->withExists(['batches as has_step_batches' => fn ($b) => $b
                 ->where('status', '!=', Batch::STATUS_CANCELLED)
                 ->whereHas('steps')]))
@@ -82,6 +84,11 @@ class IssueManagementController extends Controller
      */
     public function store(StoreManagedIssueRequest $request, CustomFieldService $cf)
     {
+        WorkOrder::forUser($request->user())->findOrFail($request->validated('work_order_id'));
+        IssueType::findOrFail($request->validated('issue_type_id'));
+        if ($request->validated('downtime_reason_id')) {
+            DowntimeReason::availableTo($request->user()->tenant_id)->findOrFail($request->validated('downtime_reason_id'));
+        }
         $effect = $request->validated('effect');
         $customFields = $cf->touched($request) ? ($cf->fromRequest($request, 'issue') ?: null) : null;
 
@@ -118,6 +125,7 @@ class IssueManagementController extends Controller
 
     public function acknowledge(Request $request, Issue $issue)
     {
+        $this->checkIssue($issue);
         if ($issue->status !== Issue::STATUS_OPEN) {
             return redirect()->back()->with('error', __('Issue is not in OPEN status.'));
         }
@@ -129,6 +137,7 @@ class IssueManagementController extends Controller
 
     public function resolve(Request $request, Issue $issue)
     {
+        $this->checkIssue($issue);
         $request->validate([
             'resolution_notes' => 'nullable|string|max:2000',
         ]);
@@ -150,7 +159,9 @@ class IssueManagementController extends Controller
     public function bulk(BulkIssueActionRequest $request)
     {
         $action = $request->validated('action');
-        $issues = Issue::whereIn('id', $request->validated('ids'))->get();
+        $ids = array_unique($request->validated('ids'));
+        $issues = app(NonConformanceReportService::class)->visibleIssues()->whereIn('id', $ids)->get();
+        abort_unless($issues->count() === count($ids), 404);
 
         // Acknowledging only applies to an issue nobody has looked at yet;
         // resolving applies to both live statuses. Anything already resolved or
@@ -206,6 +217,7 @@ class IssueManagementController extends Controller
 
     public function close(Issue $issue)
     {
+        $this->checkIssue($issue);
         if ($issue->status !== Issue::STATUS_RESOLVED) {
             return redirect()->back()->with('error', __('Only resolved issues can be closed.'));
         }
@@ -228,6 +240,7 @@ class IssueManagementController extends Controller
      */
     public function disposition(SetDispositionRequest $request, Issue $issue, IssueService $service)
     {
+        $this->checkIssue($issue);
         $service->setDisposition($issue, $request->validated(), $request->user()->id);
 
         return redirect()->back()->with('success', __('Disposition recorded.'));
@@ -238,6 +251,8 @@ class IssueManagementController extends Controller
     /** JSON list of an issue's actions (for the actions modal). */
     public function actions(Issue $issue)
     {
+        $this->checkIssue($issue);
+
         return response()->json([
             'actions' => $this->serializeActions($issue),
         ]);
@@ -245,6 +260,10 @@ class IssueManagementController extends Controller
 
     public function storeAction(StoreIssueActionRequest $request, Issue $issue, IssueActionService $service)
     {
+        if ($request->validated('assigned_to_id')) {
+            User::where('tenant_id', $request->user()->tenant_id)->findOrFail($request->validated('assigned_to_id'));
+        }
+        $this->checkIssue($issue);
         $service->create($issue, $request->validated());
 
         return response()->json(['actions' => $this->serializeActions($issue->fresh())], 201);
@@ -252,6 +271,10 @@ class IssueManagementController extends Controller
 
     public function updateAction(UpdateIssueActionRequest $request, IssueAction $action)
     {
+        if ($request->validated('assigned_to_id')) {
+            User::where('tenant_id', $request->user()->tenant_id)->findOrFail($request->validated('assigned_to_id'));
+        }
+        $this->checkIssue($action->issue);
         $action->update($request->validated());
 
         return response()->json(['actions' => $this->serializeActions($action->issue)]);
@@ -276,6 +299,7 @@ class IssueManagementController extends Controller
 
     public function destroyAction(IssueAction $action)
     {
+        $this->checkIssue($action->issue);
         $issue = $action->issue;
         $action->delete();
 
@@ -285,6 +309,7 @@ class IssueManagementController extends Controller
     /** Run a transition, mapping DomainException to a 422 with the actions list. */
     private function runAction(callable $fn, IssueAction $action)
     {
+        $this->checkIssue($action->issue);
         try {
             $fn();
         } catch (\DomainException $e) {
@@ -315,5 +340,10 @@ class IssueManagementController extends Controller
                 'notes' => $a->notes,
             ])
             ->all();
+    }
+
+    private function checkIssue(?Issue $issue): void
+    {
+        abort_unless($issue && app(NonConformanceReportService::class)->visibleIssues()->whereKey($issue->id)->exists(), 404);
     }
 }

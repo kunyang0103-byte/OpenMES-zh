@@ -277,14 +277,16 @@ class SchedulePlannerService
                     ->orWhere(function ($q2) use ($rangeStart, $rangeEnd) {
                         $q2->whereNull('due_date')
                             ->where(function ($q3) use ($rangeStart, $rangeEnd) {
-                                // Match by week_number if due_date is null
-                                $weekNumbers = [];
-                                $cursor = $rangeStart->copy();
-                                while ($cursor->lte($rangeEnd)) {
-                                    $weekNumbers[] = $cursor->isoWeek();
+                                $weeks = [];
+                                $cursor = $rangeStart->copy()->startOfWeek(Carbon::MONDAY);
+                                $last = $rangeEnd->copy()->startOfWeek(Carbon::MONDAY);
+                                while ($cursor->lte($last)) {
+                                    $weeks[$cursor->isoWeekYear()][] = $cursor->isoWeek();
                                     $cursor->addWeek();
                                 }
-                                $q3->whereIn('week_number', array_unique($weekNumbers));
+                                foreach ($weeks as $year => $numbers) {
+                                    $q3->orWhere(fn ($pair) => $pair->where('production_year', $year)->whereIn('week_number', $numbers));
+                                }
                             });
                     });
             })

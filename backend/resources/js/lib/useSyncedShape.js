@@ -13,8 +13,10 @@ import { realtimeCollection } from './realtimeCollection';
  */
 function useLiveCollection(name, { fallbackMs } = {}) {
     const collection = useMemo(() => realtimeCollection(name, undefined, { fallbackMs }), [name, fallbackMs]);
-    const { data = [], isLoading } = useLiveQuery((q) => q.from({ r: collection }));
-    return { data, isLoading };
+    const { data = [], isLoading, isIdle } = useLiveQuery({
+        query: (q) => q.from({ r: collection }), startSync: false,
+    }, [collection]);
+    return { data, isLoading: isIdle || isLoading };
 }
 
 export function useLiveShape(name, options) {

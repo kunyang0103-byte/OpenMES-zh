@@ -25,7 +25,7 @@ import { clearSessionCache } from './sopMediaCache.js';
 import { isScanMuted, playScanTone, prepareScanAudio, setScanMuted } from './scanAudio.js';
 import TerminalJob from './TerminalJob.jsx';
 import { countdownText, StationFeedback, useCountdown } from './TerminalUI.jsx';
-import { focusOf, inlineFocus, multipart, payload, stationRoot, stationWrite } from './terminalApi.js';
+import { focusOf, inlineFocus, multipart, payload, sessionKey, stationRoot, stationWrite } from './terminalApi.js';
 import useStationDesk from './useStationDesk.js';
 import './terminal.css';
 
@@ -197,13 +197,16 @@ function StationCockpit({ model }) {
     const [pendingPreparation, setPendingPreparation] = useState(null);
     const job = pendingPreparation || desk?.job?.mode === 'preparation_required' ? null : desk?.job;
     const focusKey = contextKey(job);
-    const queue = useLabelQueue(station.id);
+    const queueOwner = [worker?.id, session.revision, session.shift?.id ?? worker?.shift_id].join(':');
+    const queue = useLabelQueue(station.id, queueOwner, worker?.session_id);
     const addLabels = queue.add;
     const packing = usePackaging(job, session, queue.add);
     const [selected, setSelection] = useState(null);
     const [ledger, setLedger] = useState(null);
     const [lastCompleted, setLastCompleted] = useState(null);
     const [intent, setIntent] = useState('auto');
+    const [pendingBadge, setPendingBadge] = useState(null);
+    const badgeContext = JSON.stringify([sessionKey(session), focusKey, intent]);
     const masked = !worker || intent !== 'auto';
     const [muted, setMuted] = useState(isScanMuted);
     const [scannerReady, setScannerReady] = useState(false);
@@ -285,6 +288,9 @@ function StationCockpit({ model }) {
         setOperation((previous) => previous?.key === focusKey ? previous : null);
     }, [focusKey]);
     useEffect(() => {
+        setPendingBadge(null);
+    }, [badgeContext]);
+    useEffect(() => {
         if (feedback?.outcome !== 'misscan_cancelled') return;
         setLedger(null);
         setSelection(null);
@@ -305,7 +311,7 @@ function StationCockpit({ model }) {
         setSelection(null);
         if (scanner.current) scanner.current.value = '';
         focusScanner();
-    }, [worker?.session_id, focusScanner]);
+    }, [worker?.session_id, queueOwner, focusScanner]);
 
     function write(path, values, method, options) {
         return run(stationWrite(session, path, values, method), { expected: session, ...options });
@@ -505,8 +511,21 @@ function StationCockpit({ model }) {
         }, { expected: session, message: '扫码成功。' });
     }
 
-    async function badgeScan(code, badgeIntent) {
-        const result = await write('/badge', { code, intent: badgeIntent, revision: session.revision }, 'POST', {
+    async function badgeScan(code, badgeIntent, replay = false) {
+        // A badge can change the operator. Keep it in memory only, and recheck
+        // the session before a manual retry. A non-badge still needs workScan.
+        const perform = stationWrite(session, '/badge', { code, intent: badgeIntent, revision: session.revision });
+        const result = await run(async () => {
+            setPendingBadge(null);
+            try {
+                return await perform();
+            } catch (error) {
+                if (error.code === 'network_error') setPendingBadge({ code, badgeIntent, context: badgeContext });
+                throw error;
+            }
+        }, {
+            expected: session,
+            replay,
             recoverable: false,
             skipRefreshOn: (res) => res?.status === 'not_badge',
         });
@@ -622,6 +641,14 @@ function StationCockpit({ model }) {
             </div>
         </header>
         <div className="st-workstation">
+            {pendingBadge?.context === badgeContext && <InlineAlert tone="warning" title="扫码结果待确认"
+                actions={<div className="mes-button-row">
+                    <Button disabled={locked} onClick={() => badgeScan(pendingBadge.code, pendingBadge.badgeIntent, true)}>重试本次扫码</Button>
+                    <Button variant="secondary" disabled={locked} onClick={() => {
+                        setPendingBadge(null);
+                        focusScanner();
+                    }}>放弃本次扫码</Button>
+                </div>}>网络异常，请恢复连接并核对在岗人员后重试。</InlineAlert>}
             {materialSignOnly ? (
                 <MaterialSignDesk
                     variant="fullscreen"

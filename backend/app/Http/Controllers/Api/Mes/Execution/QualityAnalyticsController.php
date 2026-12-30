@@ -21,6 +21,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\LazyCollection;
 
 class QualityAnalyticsController
 {
@@ -95,8 +96,10 @@ class QualityAnalyticsController
             ->select(['serial_units.id', 'serial_units.status', 'serial_units.work_order_id', 'c.id as card_id', 'c.batch_id', 'd.id as decision_id'])
             ->selectRaw('COALESCE(d.created_at, c.fqc_at, c.completed_at, serial_units.produced_at, serial_units.shipped_at, serial_units.updated_at) as finished_at');
 
+        // The IN subquery deduplicates all three sources once. Only evidence reads repeat per block.
         DB::query()->fromSub($units, 'u')->where('finished_at', '>=', $from)->where('finished_at', '<', $until)
-            ->chunkById(500, function (Collection $rows) use ($tenantId, &$daily) {
+            ->orderBy('u.id')->cursor()->chunk(500)->each(function (LazyCollection $chunk) use ($tenantId, &$daily) {
+                $rows = $chunk->collect();
                 $ids = $rows->pluck('id');
                 $cards = $rows->pluck('card_id')->filter();
                 $reworks = DB::table('execution_reworks')->whereIn('card_id', $cards)->distinct()->pluck('card_id')->flip();
@@ -135,7 +138,7 @@ class QualityAnalyticsController
                     $daily[$date]['scrapped_units'] += (int) $scrapped;
                     $daily[$date]['defective_units'] += (int) $defective;
                 }
-            }, 'u.id', 'id');
+            });
 
         $summary = [];
         foreach (['total_units', 'first_pass_units', 'reworked_units', 'scrapped_units', 'defective_units'] as $key) {
@@ -231,6 +234,28 @@ class QualityAnalyticsController
             ]);
             $this->addScrap($categories, $category, $qty, ['category' => $category]);
             $this->addScrap($lines, $line?->id ?? 0, $qty, ['line_id' => $line?->id, 'line_name' => $line?->name ?? '未指定产线']);
+        }
+
+        $decisions = DB::table('execution_scrap_decisions as d')
+            ->join('execution_cards as c', 'c.id', '=', 'd.original_card_id')
+            ->join('work_orders as w', 'w.id', '=', 'c.work_order_id')
+            ->leftJoin('lines as l', fn ($join) => $join->on('l.id', '=', 'w.line_id')->where('l.tenant_id', $tenantId))
+            ->whereIn('c.work_order_id', $orders(WorkOrder::query())->select('id'))
+            ->where('d.created_at', '>=', $from)->where('d.created_at', '<', $until)
+            ->select(['d.id', 'd.created_at', 'd.reason', 'l.id as line_id', 'l.name as line_name']);
+        foreach ($decisions->lazyById(500, 'd.id', 'id') as $decision) {
+            $date = substr($decision->created_at, 0, 10);
+            $daily[$date] ??= $this->emptyDay($date);
+            $daily[$date]['scrap_qty']++;
+            $count++;
+            $total++;
+            $this->addScrap($reasons, 'execution:'.$decision->reason, 1, [
+                'scrap_reason_id' => null, 'code' => 'EXECUTION_SCRAP', 'name' => $decision->reason, 'category' => 'execution',
+            ]);
+            $this->addScrap($categories, 'execution', 1, ['category' => 'execution']);
+            $this->addScrap($lines, $decision->line_id ?? 0, 1, [
+                'line_id' => $decision->line_id, 'line_name' => $decision->line_name ?? '未指定产线',
+            ]);
         }
 
         return [

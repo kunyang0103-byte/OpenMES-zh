@@ -8,17 +8,24 @@ use App\Models\Line;
 use App\Models\LotSequence;
 use App\Models\Material;
 use App\Models\MaterialType;
+use App\Models\ProcessSegment;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\ScrapReason;
 use App\Models\TemplateStep;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
+use App\Services\Settings\ConfigurationImporter;
+use App\Support\TenantContext;
+use App\Support\TimezoneRegistry;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -44,7 +51,7 @@ class SettingsConfigurationImportTest extends TestCase
     protected function tearDown(): void
     {
         // The imported plant timezone is cached process-wide; later tests start from the env zone.
-        \App\Support\TimezoneRegistry::flush();
+        TimezoneRegistry::flush();
 
         parent::tearDown();
     }
@@ -102,9 +109,17 @@ class SettingsConfigurationImportTest extends TestCase
 
         $this->actingAs($admin)->post(route('settings.import'), ['settings_file' => $this->file([
             'material_types' => [['id' => 10, 'code' => 'CFG-CATEGORY', 'name' => 'Owned category', 'tenant_id' => $other->id]],
-            'workstation_types' => [['id' => 20, 'code' => 'CFG-CAPABILITY', 'name' => 'Owned capability', 'tenant_key' => $other->id]],
-            'materials' => [['code' => 'CFG-MATERIAL', 'name' => 'Imported material', 'material_type_id' => 10]],
-        ])])->assertSessionHas('success');
+        ])])->assertForbidden();
+        $this->actingAs($admin)->getJson(route('settings.export'))->assertForbidden();
+
+        $importer = app(ConfigurationImporter::class);
+        app(TenantContext::class)->within($tenant->id, function () use ($importer, $other) {
+            $importer->import([
+                'material_types' => [['id' => 10, 'code' => 'CFG-CATEGORY', 'name' => 'Owned category', 'tenant_id' => $other->id]],
+                'workstation_types' => [['id' => 20, 'code' => 'CFG-CAPABILITY', 'name' => 'Owned capability', 'tenant_key' => $other->id]],
+                'materials' => [['code' => 'CFG-MATERIAL', 'name' => 'Imported material', 'material_type_id' => 10]],
+            ]);
+        });
 
         $category = MaterialType::where('tenant_id', $tenant->id)->sole();
         $capability = WorkstationType::where('tenant_key', $tenant->id)->sole();
@@ -117,18 +132,28 @@ class SettingsConfigurationImportTest extends TestCase
         $this->assertDatabaseHas('workstation_types', ['id' => $sharedCapability->id, 'name' => 'Shared capability']);
 
         $legacy = Material::factory()->create(['tenant_id' => $tenant->id, 'material_type_id' => $sharedCategory->id]);
-        $export = $this->getJson(route('settings.export'))->assertOk()->json();
+        $export = app(TenantContext::class)->within($tenant->id, function () use ($importer) {
+            $out = [];
+            foreach (['material_types', 'workstation_types', 'materials'] as $table) {
+                $query = $importer->readableRows($table);
+                if (Schema::hasColumn($table, 'deleted_at')) {
+                    $query->whereNull('deleted_at');
+                }
+                $out[$table] = $query->get()->map(fn ($r) => (array) $r)->toArray();
+            }
+
+            return $out;
+        });
         $this->assertEqualsCanonicalizing([$sharedCategory->id, $category->id], array_column($export['material_types'], 'id'));
         $this->assertEqualsCanonicalizing([$sharedCapability->id, $capability->id], array_column($export['workstation_types'], 'id'));
-        $roundTrip = array_intersect_key($export, array_flip(['material_types', 'workstation_types', 'materials']));
-        $this->post(route('settings.import'), ['settings_file' => $this->file($roundTrip)])->assertSessionHas('success');
+        app(TenantContext::class)->within($tenant->id, fn () => $importer->import($export));
         $this->assertSame('Owned category', $category->fresh()->name);
         $this->assertSame('Owned capability', $capability->fresh()->name);
         $this->assertSame($sharedCategory->id, $legacy->fresh()->material_type_id);
 
-        $this->post(route('settings.import'), ['settings_file' => $this->file([
+        app(TenantContext::class)->within($tenant->id, fn () => $importer->import([
             'materials' => [['code' => 'CFG-FOREIGN-REF', 'name' => 'Uncategorized', 'material_type_id' => $foreignCategory->id]],
-        ])])->assertSessionHas('success');
+        ]));
         $this->assertNull(Material::where('code', 'CFG-FOREIGN-REF')->sole()->material_type_id);
     }
 
@@ -136,9 +161,9 @@ class SettingsConfigurationImportTest extends TestCase
     {
         // Something the importer did not foresee: the admin reads the reason on
         // the page (a server's logs may be out of reach), and nothing is kept.
-        $this->mock(\App\Services\Settings\ConfigurationImporter::class, function ($mock) {
+        $this->mock(ConfigurationImporter::class, function ($mock) {
             $mock->shouldReceive('import')->andReturnUsing(function () {
-                \App\Models\Line::factory()->create(['code' => 'HALF-DONE']);
+                Line::factory()->create(['code' => 'HALF-DONE']);
                 throw new \RuntimeException('column "surprise" does not exist');
             });
         });
@@ -173,7 +198,7 @@ class SettingsConfigurationImportTest extends TestCase
         $this->assertSame(TemplateStep::where('process_template_id', $template->id)->where('step_number', 1)->value('id'), $bom->template_step_id);
         $this->assertSame($product->id, LotSequence::where('name', 'Imported PSN')->value('product_type_id'));
         $this->assertTrue(ScrapReason::where('code', 'IMP-NC')->exists());
-        $this->assertSame(\App\Models\Warehouse::where('code', 'IMP-FG')->value('id'), $line->warehouse_id);
+        $this->assertSame(Warehouse::where('code', 'IMP-FG')->value('id'), $line->warehouse_id);
 
         // Settings: known keys as the form stores them; unknown keys stay out.
         $this->assertSame('"pl"', DB::table('system_settings')->where('key', 'language')->value('value'));
@@ -220,14 +245,14 @@ class SettingsConfigurationImportTest extends TestCase
 
     public function test_a_second_default_warehouse_comes_in_as_a_regular_one_and_keeps_its_lines(): void
     {
-        \App\Models\Warehouse::factory()->finishedGoods()->isDefault()->create(['code' => 'OLD-FG']);
+        Warehouse::factory()->finishedGoods()->isDefault()->create(['code' => 'OLD-FG']);
 
         $this->actingAs($this->admin)->post(route('settings.import'), ['settings_file' => $this->file([
             'warehouses' => [['id' => 1, 'code' => 'NEW-FG', 'name' => 'New', 'kind' => 'finished_goods', 'is_default' => true, 'is_active' => true]],
             'lines' => [['id' => 1, 'code' => 'IMP-WL', 'name' => 'Line', 'warehouse_id' => 1]],
         ])])->assertSessionHas('success');
 
-        $new = \App\Models\Warehouse::where('code', 'NEW-FG')->firstOrFail();
+        $new = Warehouse::where('code', 'NEW-FG')->firstOrFail();
         $this->assertFalse((bool) $new->is_default);
         $this->assertSame($new->id, Line::where('code', 'IMP-WL')->value('warehouse_id'));
     }
@@ -267,7 +292,7 @@ class SettingsConfigurationImportTest extends TestCase
 
     public function test_worker_skills_and_their_certification_come_in_when_the_tables_exist(): void
     {
-        if (! \Illuminate\Support\Facades\Schema::hasTable('worker_skills')) {
+        if (! Schema::hasTable('worker_skills')) {
             $this->markTestSkipped('Worker skills ship with an optional module.');
         }
 
@@ -302,7 +327,7 @@ class SettingsConfigurationImportTest extends TestCase
 
     public function test_skills_of_a_worker_the_file_does_not_carry_are_not_given_to_another_worker(): void
     {
-        if (! \Illuminate\Support\Facades\Schema::hasTable('worker_skills')) {
+        if (! Schema::hasTable('worker_skills')) {
             $this->markTestSkipped('Worker skills ship with an optional module.');
         }
         $unrelatedId = DB::table('workers')->insertGetId(['code' => 'HERE-W', 'name' => 'Someone else', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
@@ -319,8 +344,8 @@ class SettingsConfigurationImportTest extends TestCase
     /** Skills ship with an optional module; the tests build the table when it is not there. */
     private function skillsTable(): void
     {
-        if (! \Illuminate\Support\Facades\Schema::hasTable('skills')) {
-            \Illuminate\Support\Facades\Schema::create('skills', function (\Illuminate\Database\Schema\Blueprint $table) {
+        if (! Schema::hasTable('skills')) {
+            Schema::create('skills', function (Blueprint $table) {
                 $table->id();
                 $table->string('code', 50)->unique();
                 $table->string('name');
@@ -350,7 +375,7 @@ class SettingsConfigurationImportTest extends TestCase
             DB::table('skills')->where('code', 'DEMO-TIG')->value('id'),
             DB::table('skills')->where('code', 'DEMO-BEND')->value('id'),
         ];
-        $this->assertSame($expected, \App\Models\ProcessSegment::where('code', 'SEG-IMP')->first()->required_skill_ids);
+        $this->assertSame($expected, ProcessSegment::where('code', 'SEG-IMP')->first()->required_skill_ids);
     }
 
     public function test_required_skills_the_file_does_not_carry_are_kept_only_when_they_exist_here(): void
@@ -365,7 +390,7 @@ class SettingsConfigurationImportTest extends TestCase
             ],
         ])])->assertSessionHas('success');
 
-        $this->assertSame([$here], \App\Models\ProcessSegment::where('code', 'SEG-KEEP')->first()->required_skill_ids);
-        $this->assertNull(\App\Models\ProcessSegment::where('code', 'SEG-NONE')->first()->required_skill_ids);
+        $this->assertSame([$here], ProcessSegment::where('code', 'SEG-KEEP')->first()->required_skill_ids);
+        $this->assertNull(ProcessSegment::where('code', 'SEG-NONE')->first()->required_skill_ids);
     }
 }

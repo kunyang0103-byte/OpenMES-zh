@@ -2,10 +2,12 @@
 
 namespace App\Http\Requests\Rework;
 
+use App\Models\BatchStep;
 use App\Models\Issue;
+use App\Rules\VisibleToCaller;
 use App\Rules\WholePieces;
+use App\Services\Quality\NonConformanceReportService;
 use Illuminate\Foundation\Http\FormRequest;
-use Illuminate\Validation\Rule;
 
 /**
  * Send pieces of a non-conformance back to an earlier operation (#400).
@@ -21,14 +23,17 @@ class StoreReworkOperationRequest extends FormRequest
             return false;
         }
 
-        return $issue->workOrder ? $this->user()->can('update', $issue->workOrder) : true;
+        return $issue->workOrder && app(NonConformanceReportService::class)->visibleIssues()->whereKey($issue->id)->exists()
+            && $this->user()->can('update', $issue->workOrder);
     }
 
     public function rules(): array
     {
-        $step = fn () => Rule::exists('batch_steps', 'id')->whereNull('deleted_at');
         $issue = $this->route('issue');
         $issue = $issue instanceof Issue ? $issue : null;
+
+        $step = fn () => new VisibleToCaller(fn () => BatchStep::whereHas('batch',
+            fn ($q) => $q->where('work_order_id', $issue?->work_order_id)));
 
         return [
             'quantity' => ['required', 'numeric', 'gt:0', 'max:9999999', new WholePieces($issue?->workOrder?->productType)],

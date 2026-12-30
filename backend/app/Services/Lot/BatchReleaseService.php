@@ -8,11 +8,31 @@ use App\Models\MaterialLot;
 use App\Models\QualityControlTask;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Scopes\TenantScope;
+use App\Services\Execution\Execution;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 
 class BatchReleaseService
 {
     public function __construct(private LotService $lotService) {}
+
+    public static function workOrderFor(Batch $batch, ?User $user = null): WorkOrder
+    {
+        $user ??= auth()->user();
+        abort_unless($user instanceof User, 401);
+        abort_if($user->isWorkstationAccount() || ! $user->canLoginWorkbench(), 403);
+        $order = $batch->workOrder;
+        abort_unless($order && $order->tenant_id === $user->tenant_id, 404);
+
+        return $order;
+    }
+
+    public static function mayRelease(User $user): bool
+    {
+        return ! $user->isWorkstationAccount() && ($user->hasAnyRole(['Admin', 'Supervisor'])
+            || Execution::can($user, Execution::FINAL));
+    }
 
     /** Did this batch consume any material lot that is currently on hold? */
     private function hasHeldConsumedLot(Batch $batch): bool
@@ -44,12 +64,20 @@ class BatchReleaseService
         }
 
         return DB::transaction(function () use ($batch, $user, $releaseType) {
-            if ($batch->work_order_id !== null) {
-                WorkOrder::whereKey($batch->work_order_id)->lockForUpdate()->first();
+            $order = WorkOrder::withoutGlobalScope(TenantScope::class)
+                ->whereKey($batch->work_order_id)->lockForUpdate()->first();
+            if (! $order || $order->tenant_id !== $user->tenant_id) {
+                throw new \RuntimeException('批次所属工单不存在或不可访问。');
+            }
+            if (! self::mayRelease($user) || ! $user->can('view', $order)) {
+                throw new AuthorizationException('无权放行该工单的批次。');
             }
 
             $locked = Batch::whereKey($batch->id)->lockForUpdate()->firstOrFail();
-            $locked->loadMissing('workOrder.productType');
+            if ($locked->work_order_id !== $order->id) {
+                throw new \RuntimeException('批次所属工单已变更，请刷新后重试。');
+            }
+            $locked->setRelation('workOrder', $order);
 
             if (! $locked->canRelease()) {
                 if ($locked->isReleased()) {
@@ -60,7 +88,7 @@ class BatchReleaseService
 
             // Quality gate: don't release a batch whose work order is blocked by an
             // open non-conformance, or that consumed a held (quarantined/rejected) lot.
-            if ($locked->workOrder?->isBlocked()) {
+            if ($order->isBlocked()) {
                 throw new \RuntimeException('Cannot release: the work order is blocked by an open non-conformance.');
             }
             if ($this->hasHeldConsumedLot($locked)) {

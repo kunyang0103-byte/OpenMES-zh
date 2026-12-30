@@ -20,10 +20,13 @@ class AlertController extends Controller
 
     public function index(): JsonResponse
     {
-        $openIssues = Issue::with(['issueType', 'workOrder', 'reportedBy'])
-            ->whereIn('status', self::OPEN_STATUSES)
-            ->orderByDesc('created_at')
-            ->get()
+        $issues = Issue::whereIn('status', self::OPEN_STATUSES)->whereHas('issueType', fn ($q) => $q->withTrashed())
+            ->where(fn ($q) => $q->whereNull('work_order_id')->orWhereHas('workOrder', fn ($order) => $order->withTrashed()));
+        $listIssues = fn (bool $blocking) => (clone $issues)
+            ->with(['issueType:id,name', 'workOrder:id,order_no', 'reportedBy:id,name'])
+            ->where('blocks_work_order', $blocking)
+            ->orderByDesc('created_at')->orderByDesc('id')->limit(500)
+            ->get(['id', 'title', 'description', 'status', 'issue_type_id', 'work_order_id', 'reported_by_id', 'blocks_work_order', 'created_at'])
             ->map(fn (Issue $i) => [
                 'id' => $i->id,
                 'title' => $i->title,
@@ -36,15 +39,11 @@ class AlertController extends Controller
                 'created_at' => optional($i->created_at)->toIso8601String(),
             ]);
 
-        $blocking = $openIssues->where('is_blocking', true)->values();
-        $nonBlocking = $openIssues->where('is_blocking', false)->values();
-
-        $overdue = WorkOrder::with('line')
-            ->whereNotNull('due_date')
-            ->whereDate('due_date', '<', today())
-            ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
-            ->orderBy('due_date')
-            ->get()
+        $overdueQuery = WorkOrder::where('due_date', '<', today()->toDateString())
+            ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES);
+        $overdue = (clone $overdueQuery)->with('line:id,name')
+            ->orderBy('due_date')->orderBy('id')->limit(500)
+            ->get(['id', 'order_no', 'line_id', 'due_date', 'status'])
             ->map(fn (WorkOrder $o) => [
                 'id' => $o->id,
                 'order_no' => $o->order_no,
@@ -53,10 +52,10 @@ class AlertController extends Controller
                 'status' => $o->status,
             ]);
 
-        $blocked = WorkOrder::with('line')
-            ->where('status', WorkOrder::STATUS_BLOCKED)
-            ->orderByDesc('updated_at')
-            ->get()
+        $blockedQuery = WorkOrder::where('status', WorkOrder::STATUS_BLOCKED);
+        $blocked = (clone $blockedQuery)->with('line:id,name')
+            ->orderByDesc('updated_at')->orderByDesc('id')->limit(500)
+            ->get(['id', 'order_no', 'line_id', 'updated_at'])
             ->map(fn (WorkOrder $o) => [
                 'id' => $o->id,
                 'order_no' => $o->order_no,
@@ -66,11 +65,11 @@ class AlertController extends Controller
 
         return response()->json([
             'data' => [
-                'blocking_issues' => $blocking,
-                'non_blocking_issues' => $nonBlocking,
+                'blocking_issues' => $listIssues(true),
+                'non_blocking_issues' => $listIssues(false),
                 'overdue_orders' => $overdue,
                 'blocked_orders' => $blocked,
-                'total' => $blocking->count() + $nonBlocking->count() + $overdue->count() + $blocked->count(),
+                'total' => $issues->count() + $overdueQuery->count() + $blockedQuery->count(),
             ],
         ]);
     }

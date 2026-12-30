@@ -11,6 +11,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Support\TimezoneRegistry;
 use Carbon\Carbon;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -31,7 +32,7 @@ class OeeDowntimeListingTest extends TestCase
     {
         parent::setUp();
         TimezoneRegistry::flush();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
         $this->line = Line::factory()->create();
@@ -438,10 +439,10 @@ class OeeDowntimeListingTest extends TestCase
 
     public function test_operators_can_still_list_both(): void
     {
-        // These routes are open to every authenticated role (operators report
-        // downtime from the shop floor); paging must not change that.
+        // Operators report downtime on their assigned lines, including with pagination.
         $operator = User::factory()->create();
         $operator->assignRole('Operator');
+        $operator->lines()->attach($this->line);
         $this->seedOeeDays(1);
         $this->downtime();
 

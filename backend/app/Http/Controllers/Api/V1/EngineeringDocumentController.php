@@ -35,6 +35,11 @@ class EngineeringDocumentController extends Controller
 
         $q = $this->access->ownedDocumentsQuery($request->user()->tenant_id)->latest('id');
 
+        if ($this->requiresOrder($request)) {
+            $refs = $request->filled('work_order_id') ? $this->access->frozenOrderDocuments($this->order($request)) : [];
+            $q->whereKey(array_column($refs, 'document_id'));
+        }
+
         if ($request->filled('entity_type')) {
             $q->where('entity_type', $request->string('entity_type'));
         }
@@ -61,13 +66,14 @@ class EngineeringDocumentController extends Controller
     public function show(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeView($request);
-        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
+        $engineeringDocument = $this->readableDocument($request, $engineeringDocument->id);
 
         return response()->json(['data' => $engineeringDocument]);
     }
 
     public function store(StoreEngineeringDocumentRequest $request): JsonResponse
     {
+        $this->authorizeManage($request);
         $doc = $this->service->store($request->validated(), $request->file('file'), $request->user());
 
         return response()->json(['data' => $doc], 201);
@@ -84,6 +90,7 @@ class EngineeringDocumentController extends Controller
         $this->authorizeView($request);
 
         abort_unless($workOrder->tenant_id === $request->user()->tenant_id, 404);
+        $this->authorize('view', $workOrder);
 
         return response()->json(['data' => $this->access->frozenOrderDocuments($workOrder)]);
     }
@@ -91,7 +98,7 @@ class EngineeringDocumentController extends Controller
     public function download(Request $request, EngineeringDocument $engineeringDocument): StreamedResponse
     {
         $this->authorizeView($request);
-        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
+        $engineeringDocument = $this->readableDocument($request, $engineeringDocument->id);
 
         $disk = Storage::disk($engineeringDocument->disk());
         abort_unless($disk->exists($engineeringDocument->storage_path), 404, 'File no longer exists on storage.');
@@ -113,6 +120,7 @@ class EngineeringDocumentController extends Controller
         return $disk->download($engineeringDocument->storage_path, $engineeringDocument->original_filename, [
             'Content-Type' => $contentType,
             'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
             'Content-Disposition' => $disposition,
         ]);
     }
@@ -152,7 +160,7 @@ class EngineeringDocumentController extends Controller
     public function viewerUrl(Request $request, EngineeringDocument $engineeringDocument): JsonResponse
     {
         $this->authorizeView($request);
-        $engineeringDocument = $this->access->findOwnedDocument($engineeringDocument->id, $request->user()->tenant_id);
+        $engineeringDocument = $this->readableDocument($request, $engineeringDocument->id);
 
         abort_unless(
             $engineeringDocument->package_type === EngineeringPackageType::InteractiveHtml && $engineeringDocument->entry_point,
@@ -218,11 +226,36 @@ class EngineeringDocumentController extends Controller
 
     private function authorizeView(Request $request): void
     {
+        abort_if($request->user()?->isWorkstationAccount(), 403);
         abort_unless($request->user()?->can('view engineering documents'), 403);
     }
 
     private function authorizeManage(Request $request): void
     {
+        abort_if($request->user()?->isWorkstationAccount(), 403);
         abort_unless($request->user()?->can('manage engineering documents'), 403);
+    }
+
+    private function requiresOrder(Request $request): bool
+    {
+        $actor = $request->user();
+
+        return $actor->hasAnyRole(['Operator', 'Tester']) && ! $actor->hasAnyRole(['Admin', 'Supervisor'])
+            && ! $actor->can('manage engineering documents');
+    }
+
+    private function order(Request $request): WorkOrder
+    {
+        $order = WorkOrder::where('tenant_id', $request->user()->tenant_id)->findOrFail($request->integer('work_order_id'));
+        $this->authorize('view', $order);
+
+        return $order;
+    }
+
+    private function readableDocument(Request $request, int $id): EngineeringDocument
+    {
+        return $this->requiresOrder($request)
+            ? $this->access->findFrozenOrderDocument($this->order($request), $id)
+            : $this->access->findOwnedDocument($id, $request->user()->tenant_id);
     }
 }

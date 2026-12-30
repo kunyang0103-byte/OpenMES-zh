@@ -5,17 +5,23 @@ namespace Tests\Feature\WorkOrder;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\Line;
+use App\Models\ScheduleChangeLog;
 use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Schedule\CapacityService;
+use App\Services\Schedule\SchedulePlannerService;
 use App\Services\WorkOrder\BatchService;
 use App\Services\WorkOrder\MachineProductionService;
+use App\Services\WorkOrder\WorkOrderService;
 use App\Support\ProductionFlow;
 use App\Support\TimezoneRegistry;
 use Carbon\Carbon;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
 use Inertia\Testing\AssertableInertia;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class PlannedStartTest extends TestCase
@@ -31,13 +37,14 @@ class PlannedStartTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(\Database\Seeders\RolesAndPermissionsSeeder::class);
+        $this->seed(RolesAndPermissionsSeeder::class);
         TimezoneRegistry::save('Europe/Warsaw');
         TimezoneRegistry::refresh();
         $this->travelTo(Carbon::parse('2026-09-16 10:00:00', 'Europe/Warsaw'));
         $this->admin = User::factory()->create()->assignRole('Admin');
         $this->operator = User::factory()->create()->assignRole('Operator');
         $this->line = Line::factory()->create();
+        $this->operator->lines()->attach($this->line);
         ProductionFlow::set(ProductionFlow::WHOLE_BATCH);
     }
 
@@ -173,7 +180,7 @@ class PlannedStartTest extends TestCase
     public function test_capacity_drilldown_uses_start_instead_of_deadline(): void
     {
         $order = $this->order(['planned_start_at' => '2026-09-18 07:30:00']);
-        $service = app(\App\Services\Schedule\CapacityService::class);
+        $service = app(CapacityService::class);
         $rows = $service->cellOrders($this->line->id, Carbon::parse('2026-09-18'), Carbon::parse('2026-09-18'));
         $this->assertContains($order->id, array_column($rows, 'id'));
         $this->assertSame([], $service->cellOrders($this->line->id, Carbon::parse('2026-09-30'), Carbon::parse('2026-09-30')));
@@ -181,7 +188,7 @@ class PlannedStartTest extends TestCase
 
     public function test_api_persists_start_and_rejects_premature_transition(): void
     {
-        \Laravel\Sanctum\Sanctum::actingAs($this->admin);
+        Sanctum::actingAs($this->admin);
         $response = $this->postJson('/api/v1/work-orders', [
             'order_no' => 'API-START', 'planned_qty' => 10, 'line_id' => $this->line->id,
             'planned_start_at' => '2026-09-17T08:15',
@@ -208,7 +215,7 @@ class PlannedStartTest extends TestCase
         $future = $this->order(['status' => WorkOrder::STATUS_DONE]);
         $legacy = $this->order(['status' => WorkOrder::STATUS_DONE, 'planned_start_at' => null]);
         $cancelled = $this->order(['status' => WorkOrder::STATUS_CANCELLED, 'planned_start_at' => null]);
-        \App\Services\WorkOrder\WorkOrderService::applyBulkTransition([$future->id, $legacy->id, $cancelled->id], 'reopen');
+        WorkOrderService::applyBulkTransition([$future->id, $legacy->id, $cancelled->id], 'reopen');
         $this->assertSame(WorkOrder::STATUS_DONE, $future->fresh()->status);
         $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $legacy->fresh()->status);
         $this->assertSame(WorkOrder::STATUS_CANCELLED, $cancelled->fresh()->status);
@@ -217,9 +224,9 @@ class PlannedStartTest extends TestCase
     public function test_undo_cannot_restore_a_future_start_after_production_begins(): void
     {
         $order = $this->order();
-        $planner = app(\App\Services\Schedule\SchedulePlannerService::class);
+        $planner = app(SchedulePlannerService::class);
         $planner->updateOrder($order, ['planned_start_at' => '2026-09-16T09:00']);
-        $change = \App\Models\ScheduleChangeLog::where('work_order_id', $order->id)->firstOrFail();
+        $change = ScheduleChangeLog::where('work_order_id', $order->id)->firstOrFail();
         $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
         try {
             $planner->undoChange($change);

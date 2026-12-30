@@ -48,7 +48,7 @@ class UpdateController extends Controller implements HasMiddleware
     public function check(): JsonResponse
     {
         $current = config('version.current', 'v0.0.0');
-        if (! config('app.update_check_enabled', true)) {
+        if (! config('app.update_check_enabled', false)) {
             return response()->json(['available' => false, 'current' => $current]);
         }
 
@@ -62,10 +62,11 @@ class UpdateController extends Controller implements HasMiddleware
                 Log::warning('Update check failed: '.$e->getMessage());
             }
 
-            return null;
+            // Cache::remember treats null as a miss on every subsequent poll.
+            return ['unreachable' => true];
         });
 
-        if (! $remote) {
+        if (empty($remote['version'])) {
             return response()->json(['available' => false, 'current' => $current]);
         }
 

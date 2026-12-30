@@ -9,9 +9,11 @@ use App\Models\MaterialAllocation;
 use App\Models\User;
 use App\Models\Worker;
 use App\Models\WorkOrder;
+use App\Support\CurrencyRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia as Assert;
 use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
 
 class ProductionCostReportControllerTest extends TestCase
@@ -95,13 +97,16 @@ class ProductionCostReportControllerTest extends TestCase
         $response = $this->actingAs($this->admin)->get(route('admin.cost-reports.export'));
 
         $response->assertOk();
-        $this->assertStringContainsString('text/csv', $response->headers->get('Content-Type'));
-        $response->assertSee('Total cost');
+        $response->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
+        $body = $response->baseResponse instanceof StreamedResponse
+            ? $response->streamedContent() : $response->getContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBFOrder,", $body);
+        $this->assertStringContainsString('Total cost', $body);
     }
 
     private function useEuro(): void
     {
-        \App\Support\CurrencyRegistry::save('EUR');
+        CurrencyRegistry::save('EUR');
     }
 
     public function test_index_carries_the_installation_currency(): void
@@ -136,7 +141,7 @@ class ProductionCostReportControllerTest extends TestCase
         $this->useEuro();
         $this->costedWorkOrder();
 
-        $csv = $this->actingAs($this->admin)->get(route('admin.cost-reports.export'))->getContent();
+        $csv = $this->actingAs($this->admin)->get(route('admin.cost-reports.export'))->streamedContent();
 
         $this->assertStringContainsString('Currency', $csv);
         $this->assertStringContainsString('EUR', $csv);

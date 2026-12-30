@@ -231,7 +231,7 @@ class StationTerminalWorkTest extends TestCase
         $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
     }
 
-    public function test_direct_print_provisions_the_missing_serial_template_and_respects_admin_changes(): void
+    public function test_direct_print_provisions_missing_templates_and_falls_back_without_overwriting_admin_changes(): void
     {
         LabelTemplate::create([
             'name' => 'Only Work Order', 'type' => LabelTemplate::TYPE_WORK_ORDER, 'size' => '100x50',
@@ -254,10 +254,12 @@ class StationTerminalWorkTest extends TestCase
 
         $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
         $template->update(['fields_config' => ['serial' => true]]);
-        $this->getJson($url, $headers)->assertUnprocessable();
-        $this->getJson('/station-terminal/work?unit='.$unit->id, $headers)->assertOk()->assertJsonPath('job.can_print', false);
+        $this->getJson($url, $headers)->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->getJson('/station-terminal/work?unit='.$unit->id, $headers)->assertOk()->assertJsonPath('job.can_print', true);
+        $this->assertSame(['serial' => true], $template->fresh()->fields_config);
         $template->delete();
-        $this->getJson($url, $headers)->assertUnprocessable();
+        $this->getJson($url, $headers)->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->assertSoftDeleted($template);
         $this->assertSame(1, LabelTemplate::withTrashed()->forType(LabelTemplate::TYPE_SERIAL_UNIT)->count());
     }
 
