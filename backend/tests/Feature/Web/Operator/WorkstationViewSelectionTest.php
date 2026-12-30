@@ -427,6 +427,7 @@ class WorkstationViewSelectionTest extends TestCase
     public function test_order_detail_only_accepts_cross_line_station_when_routing_is_enabled(): void
     {
         $foreign = Workstation::factory()->create(['line_id' => Line::factory()->create()->id]);
+        $this->operator->lines()->attach($foreign->line_id);
         $url = "/operator/work-order/{$this->atStationB->id}?workstation={$foreign->id}";
         foreach ([false, true] as $enabled) {
             DB::table('system_settings')->updateOrInsert(['key' => 'workstation_routing_enabled'], ['value' => json_encode($enabled)]);
@@ -435,5 +436,11 @@ class WorkstationViewSelectionTest extends TestCase
                     ? $page->where('selectedWorkstation.id', $foreign->id)
                     : $page->where('selectedWorkstation', null));
         }
+
+        $unassigned = Workstation::factory()->create(['line_id' => Line::factory()->create()->id]);
+        $this->actingAs($this->operator)->withSession(['selected_line_id' => $this->line->id])
+            ->get("/operator/work-order/{$this->atStationB->id}?workstation={$unassigned->id}")
+            ->assertOk()
+            ->assertInertia(fn (AssertableInertia $page) => $page->where('selectedWorkstation', null));
     }
 }

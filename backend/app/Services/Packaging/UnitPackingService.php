@@ -315,7 +315,7 @@ class UnitPackingService
                 return false;
             }
             $filled = ($config['unit'] ?? 'carton') === 'pallet'
-                ? $pallet->units()->where('status', '!=', SerialUnit::STATUS_SCRAPPED)->count()
+                ? $pallet->units()->count()
                 : $pallet->cartons()->where('status', UnitCarton::STATUS_CLOSED)->count();
             if ($filled < $capacity) {
                 return false;
